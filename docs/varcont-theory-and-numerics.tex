@@ -396,6 +396,11 @@ in Applications of Bifurcation Theory, Academic Press (1977), pp.~359--384.
 R.~T.~Shield,
 \emph{Inverse deformation results in finite elasticity},
 Zeitschrift f\"ur angewandte Mathematik und Physik (ZAMP) \textbf{18} (1967), 490--500.
+
+\bibitem{Doedel2007}
+E.~J.~Doedel et al.,
+\emph{AUTO-07P: Continuation and bifurcation software for ordinary differential equations},
+Concordia University (2007).
 \end{thebibliography}
 
 % ============================================================================
@@ -661,5 +666,44 @@ Testing $|\vect{v}_0^\top \vect{R}_\mu| / (\|\vect{v}_0\|_2 \|\vect{R}_\mu\|_2) 
 
 \paragraph{Why Goldstone Pinning (\texttt{Pin}) Is Needed for Interior Localization.}
 Finally, imagine a single localized neck or anti-crack sitting in the \emph{interior} of a bar with no foundation ($\lambda_2 = \infty$ or $c_{\mathrm{sym}} = 0$). Shifting the peak left or right by a tiny distance $\delta X$ leaves the energy almost unchanged---a nearly flat valley in the energy landscape ($\lambda_0 \approx \pm 10^{-13}$). To Newton's solver, that flat valley looks like a singular stiffness matrix even far from any fold. Placing one invisible ``thumbtack'' at the center ($w(0.5) = 0$) prevents the peak from drifting sideways during Newton iterations while exerting zero force on the symmetric equilibrium; once converged, \texttt{VarCont} removes the thumbtack to evaluate true physical stability on the full unconstrained matrix $\mat{K}$.
+
+% ============================================================================
+\section{Why \texttt{VarCont} Needs Far Fewer Parameters than AUTO-07p}
+\label{app:vs_auto}
+% ============================================================================
+
+Users accustomed to general-purpose BVP continuation packages such as \textbf{AUTO-07p}~\cite{Doedel2007} often notice that tracing 1D gradient-elasticity branches in AUTO requires careful tuning of many numerical constants (\texttt{NTST}, \texttt{NCOL}, \texttt{THU}, \texttt{THL}, \texttt{EPSL}, \texttt{EPSU}, \texttt{ISP}, \texttt{ISW}, \texttt{IRS}, \texttt{MXBF}, \texttt{DS}, \texttt{DSMAX}). The reason is structural: \emph{AUTO-07p is a general-purpose first-order ODE solver that discards the variational structure of the problem, whereas \texttt{VarCont} is built directly around the energy functional $E[w; \mu]$.}
+
+\begin{table}[ht]
+\centering
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}p{2.9cm}p{5.9cm}p{6.2cm}@{}}
+\toprule
+Aspect & AUTO-07p (General First-Order BVP) & \texttt{VarCont} (Variational $C^1$ Hermite FEM) \\
+\midrule
+Problem form & Rewrite 4th-order ODE as non-symmetric 4-variable 1st-order system $(w, w', w'', w''')$ & Discretize energy $E[w;\mu]$ directly; Hessian $\mat{K} = \nabla^2 E$ stays symmetric, half-bandwidth $b_w = 3$ \\
+Stability \& Morse index & No energy or symmetric Hessian; detects BPs via scalar determinant sign; needs external stability code & Exact $O(n)$ banded spectrum (\texttt{dsbevx\_}) gives Morse index $n_-$, $\kappa_{\mathrm{raw}}$, $\kappa_{H^1}$, and Maxwell $\Delta E = 0$ automatically \\
+Arclength scaling & $(w, w', w'', w''')$ span $6+$ orders of magnitude; requires tuning \texttt{THU}/\texttt{THL}/\texttt{DS} & Mesh- and mode-independent physical strain norm $\|w'\|_{L^2}$ plus automatic row scaling $\gamma = \operatorname{median}|K_{ii}|$ \\
+Derivatives \& domain & Hand-coded \texttt{DFDU}/\texttt{DFDP} or finite differences; can step into $\eta \le 0$ & Exact \texttt{Jet2} AutoDiff ($W, W', W''$) + exact FEM variations + automatic $\eta > 0$ backtracking \\
+Secondary branches & Manual loop: read BP labels, edit \texttt{IRS}, set \texttt{ISW = -1}, run $\pm\texttt{DS}$, deduplicate by hand & Automated BFS tree (Depth $1 \to 2 \to 3$) with Fredholm + transverse-tangent + Goldstone filters \\
+\bottomrule
+\end{tabular}
+\caption{Structural comparison between AUTO-07p and \texttt{VarCont} on 1D variational gradient-elasticity problems.}
+\label{tab:vs_auto}
+\end{table}
+
+\begin{enumerate}[leftmargin=1.8em]
+  \item \textbf{Preserving variational symmetry ($\mat{K} = \nabla^2 E$):}
+  Converting a fourth-order Euler--Lagrange equation into a first-order system $(w, w', w'', w''')$ destroys symmetry and discards the energy functional. AUTO therefore cannot read off the exact Morse index $n_-$, can miss closely spaced or simultaneous bifurcation crossings when tracking a single scalar determinant, and cannot distinguish locally stable from unstable equilibria without a separate stability solver. By discretizing $E[w; \mu]$ directly in $C^1$ cubic Hermite elements, \texttt{VarCont} keeps $\mat{K}$ strictly symmetric and banded ($b_w = 3$), making exact inertia, stability, and Maxwell energy comparisons ($E = E_{\mathrm{hom}}$) automatic.
+  \item \textbf{Eliminating multi-scale arclength distortion:}
+  In first-order BVP form, $w$ is $O(10^{-2})$ while $w'''$ reaches $O(10^4)$ inside narrow localization bands, so unweighted arclength is swamped by $w'''$ unless the user hand-tunes weight vectors (\texttt{THU}, \texttt{THL}). Measuring arclength in the continuum strain norm $\|\vect{w}\|_{\mat{S}} = \|w'\|_{L^2}$ puts state and load in the same dimensionless units across all mesh sizes $N_e$ and mode numbers $n$.
+  \item \textbf{Exact derivatives and admissibility guards:}
+  Instead of hand-coding error-prone first-order Jacobians or relying on finite differences that lose accuracy near sharp peaks, \texttt{VarCont} evaluates exact $W, W', W''$ via \texttt{Jet2} forward AutoDiff and exact discrete FEM variations $\vect{R}, \mat{K}, \vect{R}_\mu$, combined with automatic backtracking whenever a trial Newton step threatens domain violations (such as Eulerian $\eta \le 0$).
+  \item \textbf{Automated recursive bifurcation trees:}
+  Following secondary and tertiary branches in AUTO requires manually restarting from each detected BP label (\texttt{IRS}, \texttt{ISW = -1}, $\pm\texttt{DS}$). \texttt{VarCont} automates detection, Fredholm/transverse-tangent fold rejection, full-space orthogonalized branch switching, Goldstone pinning, and duplicate-bridge filtering in a single pass.
+  \item \textbf{Where AUTO-07p remains broader:}
+  AUTO-07p handles general \emph{non-variational} dynamical systems (Hopf bifurcations, limit cycles, homoclinic orbits, two-parameter fold/BP loci) and provides built-in moving-mesh $r$-adaptivity (\texttt{IAD = 3}) for ultra-sharp $\lambda_1 \lesssim 10^{-3}$ boundary layers. For 1D variational continuum problems, however, keeping the physics intact inside the discretization removes most of the numerical tuning burden.
+\end{enumerate}
 
 \end{document}
