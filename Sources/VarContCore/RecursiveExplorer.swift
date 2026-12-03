@@ -490,12 +490,23 @@ public enum RecursiveExplorer {
                 }
             }
 
-            let allBifs = ContinuationEngine.findTrivialBifurcations(
+            var allBifs = ContinuationEngine.findTrivialBifurcations(
                 model: model,
                 muMin: options.muScanMin,
                 muMax: options.muScanMax,
                 nScan: options.nScanTrivial
             )
+            // Automatic fallback: if the narrow BP scan window missed the spinodal, scan the full [muMin, muMax]
+            if allBifs.isEmpty && !Task.isCancelled &&
+               (options.continuation.muMin < options.muScanMin - 1e-6 || options.continuation.muMax > options.muScanMax + 1e-6) {
+                onProgress?(ExplorationProgress(fraction: 0.08, statusText: "No BPs in scan window — scanning full μ bounds...", branchesFound: 0, secondaryBPsFound: 0))
+                allBifs = ContinuationEngine.findTrivialBifurcations(
+                    model: model,
+                    muMin: options.continuation.muMin,
+                    muMax: options.continuation.muMax,
+                    nScan: max(options.nScanTrivial, 260)
+                )
+            }
             tree.trivialBifurcations = allBifs
 
             // Keep first `maxPrimaryModes` entry bifurcations (direction > 0), falling back to all if none

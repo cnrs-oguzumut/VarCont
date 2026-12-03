@@ -27,8 +27,6 @@ public struct SidebarInspector: View {
             RunFooterBar(vm: vm)
         }
         .background(Color(nsColor: .windowBackgroundColor))
-        .onChange(of: vm.formulation) { _, _ in vm.refreshPotentialPreview() }
-        .onChange(of: vm.potentialSelection) { _, _ in vm.refreshPotentialPreview() }
         .onChange(of: vm.customFormula) { _, _ in vm.refreshPotentialPreview() }
         .onChange(of: vm.customParameters) { _, _ in vm.refreshPotentialPreview() }
         .onChange(of: vm.twoWellA) { _, _ in vm.refreshPotentialPreview() }
@@ -63,15 +61,27 @@ public struct SidebarInspector: View {
     private var potentialSection: some View {
         SidebarCard(title: "Variational Model & Potential", icon: "function") {
             VStack(alignment: .leading, spacing: 10) {
-                Picker("Formulation", selection: $vm.formulation) {
+                Picker("Formulation", selection: Binding(
+                    get: { vm.formulation },
+                    set: { newVal in
+                        vm.formulation = newVal
+                        vm.handleFormulationChanged()
+                    }
+                )) {
                     ForEach(FormulationKind.allCases, id: \.self) { kind in
                         Text(kind == .lagrangian ? "Lagrangian" : "Eulerian").tag(kind)
                     }
                 }
                 .pickerStyle(.segmented)
 
-                Picker("Potential W", selection: $vm.potentialSelection) {
-                    ForEach(PotentialSelection.allCases) { pot in
+                Picker("Potential W", selection: Binding(
+                    get: { vm.potentialSelection },
+                    set: { newVal in
+                        vm.potentialSelection = newVal
+                        vm.handlePotentialChanged()
+                    }
+                )) {
+                    ForEach(PotentialSelection.compatible(with: vm.formulation)) { pot in
                         Text(pot.rawValue).tag(pot)
                     }
                 }
@@ -171,7 +181,13 @@ public struct SidebarInspector: View {
                 } else {
                     LabeledNumberRow(label: "Gradient coeff α (α̂)", value: $vm.alpha)
                     LabeledNumberRow(label: "Boundary tilt c_sym", value: $vm.cSym)
-                    Picker("Parameter μ", selection: $vm.eulerianParam) {
+                    Picker("Parameter μ", selection: Binding(
+                        get: { vm.eulerianParam },
+                        set: { newVal in
+                            vm.eulerianParam = newVal
+                            vm.syncScanWindowToPotential()
+                        }
+                    )) {
                         ForEach(EulerianParameterKind.allCases, id: \.self) { pk in
                             Text(pk.rawValue).tag(pk)
                         }

@@ -92,7 +92,7 @@ private struct ProfileCurveCanvas: View {
             let ys = profile.primaryField
             guard xs.count >= 2, ys.count == xs.count else { return }
 
-            let padL: CGFloat = 48, padR: CGFloat = 20, padT: CGFloat = 12, padB: CGFloat = 22
+            let padL: CGFloat = 58, padR: CGFloat = 20, padT: CGFloat = 12, padB: CGFloat = 22
             let rect = CGRect(
                 x: padL, y: padT,
                 width: max(40, size.width - padL - padR),
@@ -152,10 +152,18 @@ private struct ProfileCurveCanvas: View {
                 ctx.stroke(fPath, with: .color(.teal), style: StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
             }
 
-            // Labels
-            ctx.draw(Text(String(format: "%.2f", yHi)).font(.system(size: 9, design: .monospaced)).foregroundStyle(.secondary), at: CGPoint(x: 24, y: rect.minY + 4))
-            ctx.draw(Text(String(format: "%.2f", yLo)).font(.system(size: 9, design: .monospaced)).foregroundStyle(.secondary), at: CGPoint(x: 24, y: rect.maxY - 4))
-            ctx.draw(Text(fieldLabel).font(.system(size: 9.5, weight: .semibold)).foregroundStyle(.blue), at: CGPoint(x: rect.minX + 26, y: rect.minY + 9))
+            // Labels (right-aligned inside [0, padL - 6] so multi-digit values never clip on the left)
+            ctx.draw(
+                Text(String(format: "%.2f", yHi)).font(.system(size: 9, design: .monospaced)).foregroundStyle(.secondary),
+                at: CGPoint(x: padL - 6, y: rect.minY + 4),
+                anchor: .trailing
+            )
+            ctx.draw(
+                Text(String(format: "%.2f", yLo)).font(.system(size: 9, design: .monospaced)).foregroundStyle(.secondary),
+                at: CGPoint(x: padL - 6, y: rect.maxY - 4),
+                anchor: .trailing
+            )
+            ctx.draw(Text(fieldLabel).font(.system(size: 9.5, weight: .semibold)).foregroundStyle(.blue), at: CGPoint(x: rect.minX + 6, y: rect.minY + 9), anchor: .leading)
             ctx.draw(Text(profile.isEulerian ? "y ∈ [0, λ]" : "X ∈ [0, 1]").font(.system(size: 9.5)).foregroundStyle(.secondary), at: CGPoint(x: rect.midX, y: rect.maxY + 11))
         }
     }

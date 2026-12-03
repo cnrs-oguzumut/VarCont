@@ -37,6 +37,15 @@ public enum PotentialSelection: String, CaseIterable, Identifiable, Sendable {
     case custom = "Custom Formula"
 
     public var id: String { rawValue }
+
+    public static func compatible(with formulation: FormulationKind) -> [PotentialSelection] {
+        switch formulation {
+        case .lagrangian:
+            return [.st21, .custom]
+        case .eulerian:
+            return [.buriedATWReduced, .buriedATWOriginal, .st21Eulerian, .smooth2Well, .custom]
+        }
+    }
 }
 
 public enum DiagramLayoutMode: String, CaseIterable, Identifiable, Sendable {
@@ -197,9 +206,9 @@ public final class StudioViewModel {
             traceBothSignsOdd = false
             autoPinEvenInterior = true
             thetaMu = 0.05
-            dsInit = 0.06
-            dsMax = 0.4
-            maxSteps = 850
+            dsInit = 0.05
+            dsMax = 0.15
+            maxSteps = 1200
             panels = [
                 PanelConfig(id: 0, xMeasure: .mu, yMeasure: .energy),
                 PanelConfig(id: 1, xMeasure: .mu, yMeasure: .force),
@@ -228,9 +237,9 @@ public final class StudioViewModel {
             traceBothSignsSecondary = true
             autoPinEvenInterior = false
             thetaMu = 0.5
-            dsInit = 0.05
-            dsMax = 0.25
-            maxSteps = 600
+            dsInit = 0.04
+            dsMax = 0.09
+            maxSteps = 900
             panels = [
                 PanelConfig(id: 0, xMeasure: .mu, yMeasure: .deltaEnergy),
                 PanelConfig(id: 1, xMeasure: .mu, yMeasure: .ampS),
@@ -258,9 +267,9 @@ public final class StudioViewModel {
             traceBothSignsOdd = false
             autoPinEvenInterior = true
             thetaMu = 1.0
-            dsInit = 0.04
-            dsMax = 0.2
-            maxSteps = 600
+            dsInit = 0.035
+            dsMax = 0.09
+            maxSteps = 800
             panels = [
                 PanelConfig(id: 0, xMeasure: .mu, yMeasure: .phiL1),
                 PanelConfig(id: 1, xMeasure: .mu, yMeasure: .deltaEnergy),
@@ -288,9 +297,9 @@ public final class StudioViewModel {
             traceBothSignsOdd = false
             autoPinEvenInterior = true
             thetaMu = 0.3
-            dsInit = 0.04
-            dsMax = 0.25
-            maxSteps = 600
+            dsInit = 0.035
+            dsMax = 0.10
+            maxSteps = 800
             panels = [
                 PanelConfig(id: 0, xMeasure: .mu, yMeasure: .phiL1),
                 PanelConfig(id: 1, xMeasure: .mu, yMeasure: .deltaEnergy),
@@ -315,9 +324,9 @@ public final class StudioViewModel {
             maxDepth = 2
             maxTotalBranches = 6
             thetaMu = 1.0
-            dsInit = 0.04
-            dsMax = 0.15
-            maxSteps = 450
+            dsInit = 0.035
+            dsMax = 0.08
+            maxSteps = 600
             panels = [
                 PanelConfig(id: 0, xMeasure: .mu, yMeasure: .phiL1),
                 PanelConfig(id: 1, xMeasure: .mu, yMeasure: .energy),
@@ -371,6 +380,99 @@ public final class StudioViewModel {
             ]
         default:
             break
+        }
+    }
+
+    /// Called when the user switches Formulation manually in the sidebar: ensures a compatible potential
+    /// and updates the BP scan window to bracket the potential's spinodal automatically.
+    public func handleFormulationChanged() {
+        let compat = PotentialSelection.compatible(with: formulation)
+        if !compat.contains(potentialSelection) {
+            if formulation == .eulerian {
+                potentialSelection = (potentialSelection == .st21) ? .st21Eulerian : .buriedATWReduced
+            } else {
+                potentialSelection = .st21
+            }
+        }
+        syncScanWindowToPotential()
+        refreshPotentialPreview()
+    }
+
+    /// Called when the user switches Potential W manually in the sidebar.
+    public func handlePotentialChanged() {
+        syncScanWindowToPotential()
+        refreshPotentialPreview()
+    }
+
+    /// Keeps `muScanMin..muScanMax` bracketing the spinodal of the active potential when switching models.
+    public func syncScanWindowToPotential() {
+        switch potentialSelection {
+        case .st21:
+            muScanMin = 0.75
+            muScanMax = useElasticFoundation ? 1.15 : 1.3
+            if muMin >= muScanMin { muMin = 0.1 }
+            if muMax <= muScanMax { muMax = 10.0 }
+        case .st21Eulerian:
+            if eulerianParam == .meanAntiStrainP {
+                muScanMin = 1.65
+                muScanMax = 3.8
+                muMin = min(muMin, 1.2)
+                muMax = max(muMax, 4.5)
+            } else {
+                muScanMin = 0.25
+                muScanMax = 0.60
+                muMin = 0.15
+                muMax = 0.85
+            }
+        case .buriedATWReduced:
+            if eulerianParam == .meanAntiStrainP {
+                muScanMin = 1.1
+                muScanMax = 2.9
+                muMin = min(muMin, 0.8)
+                muMax = max(muMax, 3.4)
+            } else {
+                muScanMin = 0.34
+                muScanMax = 0.90
+                muMin = 0.25
+                muMax = 1.1
+            }
+        case .buriedATWOriginal:
+            if eulerianParam == .meanAntiStrainP {
+                muScanMin = 1.2
+                muScanMax = 3.6
+                muMin = 0.8
+                muMax = 4.2
+            } else {
+                muScanMin = 0.26
+                muScanMax = 0.80
+                muMin = 0.20
+                muMax = 1.0
+            }
+        case .smooth2Well:
+            if let (sM, sP) = Smooth2WellPotential(a: twoWellA).spinodalInterval {
+                if eulerianParam == .meanAntiStrainP {
+                    muScanMin = max(0.2, sM - 0.1)
+                    muScanMax = sP + 0.2
+                    muMin = max(0.1, sM * 0.6)
+                    muMax = sP * 1.4
+                } else {
+                    muScanMin = max(0.05, 1.0 / (sP + 0.2))
+                    muScanMax = 1.0 / max(0.2, sM - 0.1)
+                    muMin = muScanMin * 0.7
+                    muMax = muScanMax * 1.3
+                }
+            }
+        case .custom:
+            if case .success(let pot) = resolvePotential(), let (sM, sP) = pot.spinodalInterval {
+                if formulation == .eulerian && eulerianParam == .lengthLam {
+                    let hi = sP.isFinite ? sP : max(sM + 2.0, 4.0)
+                    muScanMin = max(0.05, 1.0 / hi)
+                    muScanMax = min(2.0, 1.0 / max(0.1, sM))
+                } else {
+                    muScanMin = sM - 0.05
+                    muScanMax = sP.isFinite ? (sP + 0.1) : (sM + 1.5)
+                }
+            }
         }
     }
 

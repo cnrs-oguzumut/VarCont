@@ -27,7 +27,7 @@ public struct BifurcationWorkspaceView: View {
     }
 
     private var diagramToolbar: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             Picker("Layout", selection: $vm.layoutMode) {
                 ForEach(DiagramLayoutMode.allCases) { mode in
                     Text(mode.rawValue).tag(mode)
@@ -35,7 +35,7 @@ public struct BifurcationWorkspaceView: View {
             }
             .labelsHidden()
             .pickerStyle(.segmented)
-            .frame(width: 132)
+            .frame(width: 112)
 
             Menu {
                 Button("ST21 Classic (E, ΔE, σ, κ)") { vm.applyMeasureSuite("ST21 Classic") }
@@ -44,7 +44,7 @@ public struct BifurcationWorkspaceView: View {
                 Button("Stability & Spectrum (κ, κ_H¹, n₋)") { vm.applyMeasureSuite("Stability & Spectrum") }
                 Button("Eulerian Phase Fractions (β_S, ν_S)") { vm.applyMeasureSuite("Eulerian Phases") }
             } label: {
-                Label("Measure Suites", systemImage: "square.grid.2x2")
+                Label("Suites", systemImage: "square.grid.2x2")
                     .font(.callout)
             }
             .menuStyle(.borderlessButton)
