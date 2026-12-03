@@ -1,0 +1,663 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{amsmath,amssymb,amsthm,mathtools}
+\usepackage{bm}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta}
+\usepackage{hyperref}
+\usepackage{enumitem}
+\usepackage{microtype}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!60!black,
+  citecolor=blue!60!black,
+  urlcolor=blue!60!black,
+  pdftitle={VarCont: Shield Duality, Variational Models, and Keller Pseudo-Arclength Continuation},
+  pdfauthor={VarCont Documentation}
+}
+
+\newcommand{\dd}{\,\mathrm{d}}
+\newcommand{\eps}{\varepsilon}
+\newcommand{\ebar}{\bar{\varepsilon}}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\vect}[1]{\mathbf{#1}}
+\newcommand{\mat}[1]{\mathbf{#1}}
+\newcommand{\normS}[1]{\left\|#1\right\|_{\mat{S}}}
+
+\newtheorem{remark}{Remark}
+\newtheorem{proposition}{Proposition}
+
+\title{\textbf{VarCont: Shield Duality, Variational Continuum Models,\\ and Keller Pseudo-Arclength Continuation}}
+\author{Technical \& Mathematical Reference for the \texttt{VarCont} Solver}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This note documents the continuum mechanics and numerical architecture underlying \textbf{VarCont}, a native macOS Swift~6 / Apple Accelerate studio for 1D variational $C^1$ cubic Hermite finite-element continuation. First, we resolve the apparent paradox of why applying the same mathematical energy expression in Lagrangian versus Eulerian coordinates produces cracks in tension versus anti-cracks in compression, establishing the exact Shield duality between the two formulations. Second, we present the complete set of variational models and constitutive potentials implemented in \texttt{VarContCore} together with exact second-order forward automatic differentiation (\texttt{Jet2}). Third, we detail the $C^1$ cubic Hermite discretization, the $\mat{S}$-weighted Keller pseudo-arclength continuation engine, exact banded stability analysis, fold/Maxwell refinement, and recursive primary $\to$ secondary $\to$ tertiary bifurcation-tree exploration.
+\end{abstract}
+
+\tableofcontents
+\bigskip
+
+% ============================================================================
+\section{Coordinate Invariance vs.\ Shield Duality}
+\label{sec:duality}
+% ============================================================================
+
+Let a one-dimensional elastic bar occupy the reference (Lagrangian) interval $X \in [0, 1]$ and deform via a strictly increasing, smooth map $y = y(X)$ onto the current (Eulerian) interval $y \in [0, L]$ (or $y \in [0, \lambda]$ under compression, with $\lambda < 1$). Let $X = X(y)$ denote the inverse map. The fundamental kinematic fields are:
+\begin{equation}
+  F(X) = \frac{\dd y}{\dd X} > 0, \qquad
+  \eps(X) = F(X) - 1 = u_X(X), \qquad
+  \eta(y) = \frac{\dd X}{\dd y} = \frac{1}{F} = \frac{\rho(y)}{\rho_0} > 0,
+\end{equation}
+where $u(X) = y(X) - X$ is the Lagrangian displacement, $F$ is the deformation gradient (stretch), $\eps$ is the engineering strain, and $\eta$ is the \emph{anti-strain} (equivalently, the dimensionless mass density $\rho/\rho_0$).
+
+\subsection{Exact Kinematic Pull-Back and Push-Forward Identities}
+
+Because $\dd y = F \dd X$ and $\dd X = \eta \dd y$, the spatial and material first derivatives of $F$ and $\eta$ are linked by the chain rule:
+\begin{align}
+  F_X &= \frac{\dd}{\dd X}\!\left(\frac{1}{\eta}\right)
+       = \frac{\dd}{\dd y}\!\left(\frac{1}{\eta}\right)\frac{\dd y}{\dd X}
+       = -\frac{\eta_y}{\eta^2} \cdot \frac{1}{\eta}
+       = -\frac{\eta_y}{\eta^3}, \label{eq:FX_from_etay}\\
+  \eta_y &= \frac{\dd}{\dd y}\!\left(\frac{1}{F}\right)
+          = \frac{\dd}{\dd X}\!\left(\frac{1}{F}\right)\frac{\dd X}{\dd y}
+          = -\frac{F_X}{F^2} \cdot \frac{1}{F}
+          = -\frac{F_X}{F^3}. \label{eq:etay_from_FX}
+\end{align}
+These identities immediately resolve an apparent paradox when comparing Lagrangian softening-bar models (such as Salman \& Truskinovsky~\cite{ST21}) with Eulerian anti-crack models.
+
+\subsection{Resolution of the Paradox: Same Functional vs.\ Dual Constitutive Law}
+
+\begin{proposition}[Coordinate Invariance]
+Rewriting the \emph{same} energy functional in another coordinate system never changes the physics (equilibria, energies, stability, or bifurcations).
+\end{proposition}
+
+Take the Lagrangian strain-gradient functional of Salman \& Truskinovsky~\cite{ST21} (§3, without elastic foundation), with softening potential $f(\eps) = \frac{\eps^2}{2 + \eps^2}$:
+\begin{equation}
+  E_{\mathrm{Lag}}[y] = \int_0^1 \!\left[ f(F - 1) + \frac{\lambda_1^2}{2}\,F_X^2 \right] \dd X.
+  \label{eq:ELag}
+\end{equation}
+Rewriting \eqref{eq:ELag} \emph{exactly} in Eulerian coordinates $y \in [0, \lambda]$ using $\dd X = \eta \dd y$, $F = 1/\eta$, and \eqref{eq:FX_from_etay} yields:
+\begin{equation}
+  E_{\mathrm{Lag}}[X] = \int_0^\lambda \!\left[ \eta\, f\!\left(\frac{1}{\eta} - 1\right) + \frac{\lambda_1^2}{2}\,\frac{\eta_y^2}{\eta^5} \right] \dd y.
+  \label{eq:ELag_in_Eul}
+\end{equation}
+Functional \eqref{eq:ELag_in_Eul} is mathematically identical to \eqref{eq:ELag}: it produces tensile cracks ($F \to \infty$, $\eta \to 0^+$) under tension and \emph{no} anti-cracks under compression.
+
+\medskip
+By contrast, the \textbf{Eulerian ST21 preset} in \texttt{VarCont} puts the \emph{same mathematical template} $f(\cdot) + \frac{\alpha}{2}(\cdot)'^2$ directly into Eulerian variables $(y, \eta)$:
+\begin{equation}
+  J_{\mathrm{Eul}}[X; \lambda] = \int_0^\lambda \!\left[ f(\eta - 1) + \frac{\alpha}{2}\,\eta_y^2 \right] \dd y,
+  \qquad f(\eta - 1) = \frac{(\eta - 1)^2}{2 + (\eta - 1)^2}.
+  \label{eq:JEul}
+\end{equation}
+Pulling \eqref{eq:JEul} back to reference coordinates $X \in [0, 1]$ using $\dd y = F \dd X$, $\eta = 1/F$, and \eqref{eq:etay_from_FX} reveals what physical material \eqref{eq:JEul} actually represents in the reference configuration:
+\begin{equation}
+  J_{\mathrm{Eul}}[y; \lambda] = \int_0^1 \!\left[ F\,f\!\left(\frac{1}{F} - 1\right) + \frac{\alpha}{2}\,\frac{F_X^2}{F^5} \right] \dd X.
+  \label{eq:JEul_in_Lag}
+\end{equation}
+Comparing \eqref{eq:ELag} and \eqref{eq:JEul_in_Lag} makes clear that \eqref{eq:JEul} is \emph{not} a coordinate change of \eqref{eq:ELag}; it is the \textbf{Shield-dual constitutive law}, differing physically in two fundamental ways:
+\begin{enumerate}[leftmargin=1.8em]
+  \item \textbf{Bulk energy density:} $W_{\mathrm{Lag}}(F) = F\,f(\frac{1}{F}-1)$ softens under \emph{compression} ($F \to 0^+ \implies W_{\mathrm{Lag}}(F) \sim F \to 0$, driving collapse into an anti-crack), while remaining convex and asymptotically linear under tension ($F \to \infty \implies W_{\mathrm{Lag}}(F) \sim \frac{1}{3}F$, ruling out tensile cracks). It is the exact Shield mirror of $f(F-1)$.
+  \item \textbf{Gradient regularization:} $\frac{\alpha}{2}\eta_y^2 \dd y = \frac{\alpha}{2}\frac{F_X^2}{F^5}\dd X$ penalizes \emph{spatial density gradients} in the deformed body $y$ (reflecting a fixed interaction length scale in current space, characteristic of fluids, granular media, or spatial nonlocal continua), whereas $\frac{\lambda_1^2}{2} F_X^2 \dd X$ penalizes \emph{material strain gradients} in the reference body $X$ (reflecting fixed bond connectivity in reference space, characteristic of elastic lattices).
+\end{enumerate}
+
+\begin{remark}[Why Unshifted $f(\eta)$ Is Unphysical in Eulerian Mode]
+In Lagrangian variables, the undeformed state is $\eps = F - 1 = 0$, so $f(\eps) = \frac{\eps^2}{2+\eps^2}$ has its unstressed minimum at $\eps = 0$. In Eulerian variables, the undeformed state is $\eta = 1/F = 1$. Using unshifted $f(\eta)$ puts the zero-energy ground state at $\eta = 0$ (zero density / infinite expansion). Shifting to $W(\eta) = f(\eta - 1)$ places the stress-free minimum properly at $\eta = 1$, with spinodal onset at $\eta > 1 + \sqrt{2/3} \approx 1.8165$.
+\end{remark}
+
+\subsection{Regularized Crack vs.\ Anti-Crack Scaling}
+
+Because $f(z) \to 1$ as $z \to +\infty$, both \eqref{eq:ELag} (in tension $\ebar > 0$) and \eqref{eq:JEul} (in compression $\lambda < 1$, $p = 1/\lambda > 1$) exhibit exact dual singular-limit scalings (identifying $\alpha \leftrightarrow \lambda_1^2$):
+\begin{itemize}[leftmargin=1.8em]
+  \item \textbf{Lagrangian crack} \eqref{eq:ELag}: outside the crack, $\eps \to 0$; the excess elongation $\Delta u = \ebar$ localizes in a reference zone of width $\ell_X$. Balancing bulk energy ($\sim \ell_X \cdot 1$) against gradient energy ($\sim \lambda_1^2 (\Delta u)^2 / \ell_X^3$) gives
+  \[
+    \ell_X^* \sim \lambda_1^{1/2}\sqrt{\ebar}, \qquad
+    \eps_{\max} \sim \lambda_1^{-1/2}\sqrt{\ebar}, \qquad
+    E_{\mathrm{crack}} \sim \lambda_1^{1/2}\sqrt{\ebar}.
+  \]
+  \item \textbf{Eulerian anti-crack} \eqref{eq:JEul}: outside the anti-crack, $\eta \to 1$ (carrying reference mass $\approx \lambda$); the excess reference mass $M_c = 1 - \lambda > 0$ collapses into a deformed core of width $\ell_y$. Balancing bulk energy ($\sim \ell_y \cdot 1$) against gradient energy ($\sim \alpha M_c^2 / \ell_y^3$) gives
+  \begin{align*}
+    \ell_y^* &\sim \alpha^{1/4}\sqrt{1 - \lambda}, &
+    \eta_{\max} &\sim \alpha^{-1/4}\sqrt{1 - \lambda} \to \infty, \\
+    F_{\min} &= \frac{1}{\eta_{\max}} \sim \alpha^{1/4} \to 0^+, &
+    J_{\mathrm{ac}} &\sim \alpha^{1/4}\sqrt{1 - \lambda}.
+  \end{align*}
+\end{itemize}
+In both cases, finite regularization ($\lambda_1 > 0$ or $\alpha > 0$) yields smooth, locally stable ($n_- = 0$) localized states bounded by subcritical folds and Maxwell transitions, while the singular limit ($\lambda_1 \to 0$ or $\alpha \to 0$) produces a zero-toughness crack ($[y] = \ebar$) or zero-toughness anti-crack ($[X] = 1 - \lambda$, Dirac mass concentration $\eta(y) \to 1 + (1-\lambda)\delta(y - y_0)$).
+
+\begin{table}[h]
+\centering
+\footnotesize
+\begin{tabular}{@{}p{3.0cm}p{6.0cm}p{6.3cm}@{}}
+\toprule
+Property & Lagrangian ST21 (\texttt{LagrangianST21Model}) & Eulerian Anti-Crack (\texttt{EulerianAntiCrackModel}) \\
+\midrule
+Domain \& unknown & Reference $X \in [0, 1]$, $y(X) = X + u(X)$ & Deformed $y \in [0, \lambda]$, inverse map $X(y)$ \\
+Control parameter $\mu$ & Mean strain $\ebar = L - 1$ & Mean anti-strain $p = 1/\lambda$ (or $\lambda$) \\
+Local field & Strain $\eps(X) = F - 1$ & Relative density $\eta(y) = \dd X/\dd y = 1/F$ \\
+Regularization length & Reference scale $\lambda_1$ (optional Winkler $\lambda_2$) & Deformed spatial scale $\sqrt{\alpha}$ \\
+Localized phase & Crack / neck ($\eps \gg 1$, $F \gg 1$) & Anti-crack / compaction ($\eta \gg 1$, $F \to 0^+$) \\
+\bottomrule
+\end{tabular}
+\caption{Side-by-side comparison of the two variational formulations in \texttt{VarContCore}.}
+\end{table}
+
+% ============================================================================
+\section{Variational Models and Potentials in \texttt{VarContCore}}
+\label{sec:models}
+% ============================================================================
+
+To treat both formulations with one problem-agnostic continuation engine, \texttt{VarContCore} uses a \textbf{homogeneous-shift decomposition} on the fixed computational domain $s \in [0, 1]$ so that:
+(i) essential Dirichlet boundary conditions are strictly $w(0) = w(1) = 0$;
+(ii) boundary slopes $w_s(0), w_s(1)$ remain free (automatically enforcing natural moment-free BCs $w_{ss}(0) = w_{ss}(1) = 0$ when $c_{\mathrm{sym}} = 0$);
+(iii) the homogeneous equilibrium is $\vect{w} \equiv \vect{0}$ for every $\mu$.
+
+\subsection{Model A: Lagrangian Strain-Gradient Continuum (\texttt{LagrangianST21Model})}
+
+Covering both Section~3 ($\lambda_2 = \infty$) and Section~4 ($\lambda_2 < \infty$, Winkler elastic foundation) of Salman \& Truskinovsky~\cite{ST21}, we decompose
+\begin{equation}
+  u(X) = \ebar\!\left(X - \frac{1}{2}\right) + w(X), \qquad X \in [0, 1], \qquad w(0) = w(1) = 0,
+\end{equation}
+so $\eps(X) = \ebar + w'(X)$ and $\eps'(X) = w''(X)$. With foundation stiffness $k_{\mathrm{f}} = \lambda_2^{-2}$ ($k_{\mathrm{f}} = 0$ if $\lambda_2 = \infty$), the energy functional is
+\begin{equation}
+  E[w; \ebar] = \int_0^1 \!\left[ f(\ebar + w') + \frac{\lambda_1^2}{2}(w'')^2 + \frac{k_{\mathrm{f}}}{2}\,w^2 \right] \dd X.
+\end{equation}
+The exact first variation (residual $R$), second variation (stiffness $K$), parameter sensitivity $R_\mu$, and conjugate macroscopic stress $\sigma = \partial E / \partial \ebar$ are:
+\begin{align}
+  \langle R(w,\ebar), \delta w \rangle &= \int_0^1 \!\left[ f'(\eps)\,\delta w' + \lambda_1^2 w''\,\delta w'' + k_{\mathrm{f}} w\,\delta w \right] \dd X, \\
+  \langle K(w,\ebar)\,\delta w_1, \delta w_2 \rangle &= \int_0^1 \!\left[ f''(\eps)\,\delta w_1'\delta w_2' + \lambda_1^2 \delta w_1''\delta w_2'' + k_{\mathrm{f}} \delta w_1\delta w_2 \right] \dd X, \\
+  \langle R_\mu(w,\ebar), \delta w \rangle &= \int_0^1 f''(\eps)\,\delta w' \dd X, \qquad
+  \sigma = \int_0^1 f'(\eps)\dd X.
+\end{align}
+Along the trivial branch $w \equiv 0$, eigenmodes $\delta w_n(X) = \sin(n\pi X)$ ($n = 1, 2, \dots$) yield the exact analytical bifurcation condition:
+\begin{equation}
+  \lambda_1^2 (n\pi)^4 + f''(\ebar_c)\,(n\pi)^2 + k_{\mathrm{f}} = 0.
+\end{equation}
+
+\subsection{Model B: Eulerian Anti-Crack Continuum (\texttt{EulerianAntiCrackModel})}
+
+Mapping the deformed domain $y \in [0, \lambda]$ onto the fixed coordinate $s = y / \lambda \in [0, 1]$ ($\dd y = \lambda \dd s$, $\partial_y = \lambda^{-1}\partial_s$) and writing the inverse map as
+\begin{equation}
+  X(s) = s + w(s), \qquad w(0) = w(1) = 0,
+\end{equation}
+gives the local anti-strain and curvature directly in terms of $w$:
+\begin{equation}
+  \eta(s) = \frac{1 + w_s(s)}{\lambda} > 0, \qquad
+  q(s) = \eta_y(s) = \frac{w_{ss}(s)}{\lambda^2}.
+\end{equation}
+Crucially, the fourth-order curvature penalty $\frac{\alpha}{2}\eta_y^2 \dd y = \frac{\alpha}{2\lambda^3}(w_{ss})^2 \dd s$ is \emph{purely quadratic} in $w$, completely avoiding the $1/F^6$ stiffness singularity of Lagrangian discretizations of Eulerian gradient models. Including an optional sign-symmetric boundary tilt $c_{\mathrm{sym}} \ge 0$ (which enforces $\eta_y(0) = +c_{\mathrm{sym}}$ and $\eta_y(\lambda) = -c_{\mathrm{sym}}$ as natural boundary conditions), the total energy is:
+\begin{equation}
+  J_\alpha[w; \lambda]
+  = \int_0^1 \!\left[ \lambda\, W(\eta) + \frac{\alpha}{2\lambda^3}(w_{ss})^2 \right] \dd s
+    + \frac{\alpha c_{\mathrm{sym}}}{\lambda}\big(2 + w_s(0) + w_s(1)\big).
+\end{equation}
+The exact discrete variations are:
+\begin{align}
+  \langle R(w,\lambda), \delta w \rangle
+    &= \int_0^1 \!\left[ W'(\eta)\,\delta w_s + \frac{\alpha}{\lambda^3} w_{ss}\,\delta w_{ss} \right] \dd s
+      + \frac{\alpha c_{\mathrm{sym}}}{\lambda}\big(\delta w_s(0) + \delta w_s(1)\big), \\
+  \langle K(w,\lambda)\,\delta w_1, \delta w_2 \rangle
+    &= \int_0^1 \!\left[ \frac{W''(\eta)}{\lambda}\,\delta w_{1,s}\delta w_{2,s}
+       + \frac{\alpha}{\lambda^3}\,\delta w_{1,ss}\delta w_{2,ss} \right] \dd s, \\
+  \langle R_\lambda(w,\lambda), \delta w \rangle
+    &= \int_0^1 \!\left[ -\frac{\eta}{\lambda}W''(\eta)\,\delta w_s
+       - \frac{3\alpha}{\lambda^4} w_{ss}\,\delta w_{ss} \right] \dd s
+      - \frac{\alpha c_{\mathrm{sym}}}{\lambda^2}\big(\delta w_s(0) + \delta w_s(1)\big),
+\end{align}
+with exact device force (conjugate to $\lambda$)
+\begin{equation}
+  P = \frac{\partial J_\alpha}{\partial \lambda}
+    = \int_0^1 \!\left[ W(\eta) - \eta W'(\eta) - \frac{3\alpha}{2} q^2 \right] \dd s
+      - \frac{\alpha c_{\mathrm{sym}}}{\lambda^2}\big(2 + w_s(0) + w_s(1)\big).
+\end{equation}
+When continuing in mean anti-strain $\mu = p = 1/\lambda$, the exact chain rule $\frac{\partial}{\partial p} = -\lambda^2 \frac{\partial}{\partial \lambda}$ gives $R_p = -\lambda^2 R_\lambda$ and $\partial J_\alpha / \partial p = -\lambda^2 P$. When $c_{\mathrm{sym}} > 0$, $w \equiv 0$ is no longer an equilibrium (all pitchforks unfold), so \texttt{VarCont} initializes at a fixed $\mu_0$ via banded Newton and continues bidirectionally in $\pm\mu$.
+
+\subsection{Built-In Potentials and \texttt{Jet2} Forward AutoDiff}
+
+Every potential supplies exact $(W(x), W'(x), W''(x))$:
+\begin{itemize}[leftmargin=1.8em]
+  \item \textbf{ST21 Softening} (\texttt{ST21Potential}): $f(\eps) = \eps^2 / (2 + \eps^2)$ (spinodal $\eps > \sqrt{2/3}$).
+  \item \textbf{ST21 Eulerian} (\texttt{ST21EulerianPotential}): $W(\eta) = (\eta - 1)^2 / (2 + (\eta - 1)^2)$ (spinodal $\eta > 1 + \sqrt{2/3}$).
+  \item \textbf{Smooth Buried ATW} (\texttt{BuriedATWPotential}): $C^2$ quintic-blended double well between $W_1(\eta) = 0.8(\eta-1)^2 + 0.45(\eta - 2 + \eta^{-1})$ and a shifted parabola $0.35(\eta - 3.2)^2 + C_{\mathrm{par}}$ integrated via exact 40-point Golub--Welsch Gauss--Legendre quadrature, with exact Brent Maxwell common-tangent reduction $\widehat{W}(u) = (W(e u) - \tau_M e u - \sigma_M)/e^2$ ($u \in [1, r]$, $r = \eta_+/\eta_- \approx 3.15875$).
+  \item \textbf{Smooth 2-Well} (\texttt{Smooth2WellPotential}): $W_u(\eta) = (1 - 1/\eta)^2(\eta - a)^2$.
+  \item \textbf{Custom Formula} (\texttt{CustomExpressionPotential}): user-typed expressions compiled once to zero-allocation bytecode evaluated in 2nd-order Forward AutoDiff (\texttt{Jet2}), propagating $(v, d_1, d_2) = (g(x), g'(x), g''(x))$ via exact chain, product, quotient, and integer/real power rules—requiring no symbolic algebra or finite differences.
+\end{itemize}
+
+% ============================================================================
+\section{\texorpdfstring{$C^1$}{C1} Cubic Hermite FEM Discretization and Linear Algebra}
+\label{sec:fem}
+% ============================================================================
+
+On a partition $0 = s_0 < s_1 < \dots < s_{N_e} = 1$ with element lengths $h_e = s_{e+1} - s_e$ (either uniform or smoothly graded toward boundaries via $\tanh(\beta u)/\tanh(\beta)$ or center via $\sinh(\beta u)/\sinh(\beta)$), each node $a$ carries two degrees of freedom: $w_a = w(s_a)$ and $\theta_a = w_s(s_a)$. Eliminating $w_0 = w_{N_e} = 0$ leaves $n = 2 N_e$ free DOFs $\vect{w} \in \R^n$.
+
+On each element $e$ with local coordinate $\xi = (s - s_e)/h_e \in [0, 1]$, the four cubic Hermite shape functions are
+\begin{align*}
+  N_0(\xi) &= 1 - 3\xi^2 + 2\xi^3, & N_1(\xi) &= h_e(\xi - 2\xi^2 + \xi^3), \\
+  N_2(\xi) &= 3\xi^2 - 2\xi^3,     & N_3(\xi) &= h_e(-\xi^2 + \xi^3),
+\end{align*}
+with $\vect{B}_1 = \dd\vect{N}/\dd s$ and $\vect{B}_2 = \dd^2\vect{N}/\dd s^2$. All element integrals use the \textbf{4-point Gauss--Legendre} rule (exact up to polynomial degree~7, which integrates the degree-6 Winkler mass matrix $\vect{N}\vect{N}^\top$ exactly).
+
+\subsection{Banded Structure and Apple Accelerate Solvers}
+
+Because adjacent elements share only 2 nodal DOFs, the global Hessian $\mat{K}$, the canonical $H^1_0$ strain-$L^2$ inner-product matrix $\mat{S} = \int_0^1 \vect{B}_1\vect{B}_1^\top \dd s$, and the $L^2$ mass matrix $\mat{M} = \int_0^1 \vect{N}\vect{N}^\top \dd s$ are all real symmetric with \textbf{exact half-bandwidth $b_w = 3$}.
+
+\texttt{VarContCore} stores these matrices in LAPACK column-major upper-banded layout (\texttt{Upper\-Banded\-Matrix}, size $4 \times n$) and invokes Apple Accelerate via a minimal C shim (\texttt{CAccelerateLAPACK}):
+\begin{itemize}[leftmargin=1.8em]
+  \item \textbf{Spectrum \& exact Morse index $n_-$:} \texttt{dsbevx\_} computes the lowest $k$ eigenvalues (and eigenvectors on demand) of $\mat{K}$ in $O(n)$ time ($\approx 0.2\text{ ms}$ at $N_e = 160$), never missing closely spaced modes.
+  \item \textbf{Mesh-independent stability $\kappa_{H^1} = \lambda_{\min}(\mat{K}, \mat{S})$:} \texttt{dsbgvx\_} solves the banded generalized eigenproblem $\mat{K}\vect{v} = \kappa_{H^1}\mat{S}\vect{v}$ directly in $O(n)$.
+  \item \textbf{Fixed-$\mu$ Newton solves:} \texttt{dgbsv\_} solves $\mat{K}\Delta\vect{w} = -\vect{R}$ in $O(n)$.
+  \item \textbf{Bordered continuation solves:} For $n \le 260$, AMX-accelerated \texttt{dgesv\_} solves the $(n+1)\times(n+1)$ bordered system in $< 0.1\text{ ms}$. For $n > 260$ on macOS~15.5+, \texttt{SparseFactorizationLUTPP} with natural ordering (\texttt{SparseOrderUser}, border placed last) eliminates the banded block in $O(n)$ with zero dense fill and stays nonsingular right through fold points.
+\end{itemize}
+
+% ============================================================================
+\section{Keller Pseudo-Arclength Continuation Engine}
+\label{sec:keller}
+% ============================================================================
+
+Equilibrium branches satisfy the nonlinear system $\vect{R}(\vect{w}, \mu) = \vect{0} \in \R^n$ with $\mu \in \R$. Near fold (limit) points, $\mat{K} = \partial\vect{R}/\partial\vect{w}$ becomes singular and fixed-$\mu$ Newton fails. Keller's pseudo-arclength continuation~\cite{Keller1977} parameterizes the curve $(\vect{w}(s), \mu(s))$ by a pseudo-arclength $s$ so that the augmented Jacobian stays nonsingular across folds.
+
+\subsection{Why the \texorpdfstring{$\mat{S}$}{S}-Weighted Inner Product Is Essential}
+
+In a naive Euclidean norm $\|\vect{w}\|_2^2 + \mu^2$, nodal slope DOFs scale as $O(1)$ while displacement DOFs scale as $O(1/(n\pi))$, and the sum grows linearly with $N_e$—swamping $\dot\mu$ by factors of $10^3\text{–}10^4$ on fine meshes or high modes. \texttt{VarCont} therefore equips $\R^n \times \R$ with the \textbf{mesh- and mode-independent $H^1_0$ strain-$L^2$ inner product}:
+\begin{equation}
+  \big\langle (\vect{a}, \alpha),\, (\vect{b}, \beta) \big\rangle_{\mat{S},\theta_\mu}
+  = \vect{a}^\top \mat{S}\,\vect{b} + \theta_\mu\,\alpha\beta,
+  \qquad
+  \vect{a}^\top \mat{S}\,\vect{b} = \int_0^1 a'(s)\,b'(s)\dd s,
+\end{equation}
+where $\theta_\mu > 0$ balances parameter steps against strain-norm steps.
+
+\subsection{Predictor--Corrector Step and Row-Scaled Bordered Newton}
+
+Given an equilibrium $(\vect{w}_k, \mu_k)$ and unit tangent $(\vect{t}_w, t_\mu)$ with $\vect{t}_w^\top \mat{S}\vect{t}_w + \theta_\mu t_\mu^2 = 1$:
+\begin{enumerate}[leftmargin=1.8em]
+  \item \textbf{Euler predictor:} $(\vect{w}_{\mathrm{pred}}, \mu_{\mathrm{pred}}) = (\vect{w}_k + \Delta s\,\vect{t}_w,\; \mu_k + \Delta s\,t_\mu)$.
+  \item \textbf{Hyperplane corrector:} Solve the $(n+1)$ equations
+  \begin{equation}
+    \vect{R}(\vect{w}, \mu) = \vect{0}, \qquad
+    g(\vect{w}, \mu) \equiv \vect{t}_w^\top \mat{S}(\vect{w} - \vect{w}_{\mathrm{pred}})
+      + \theta_\mu t_\mu(\mu - \mu_{\mathrm{pred}}) = 0.
+  \end{equation}
+  Each Newton iteration solves the \textbf{row-scaled bordered linear system}
+  \begin{equation}
+    \begin{bmatrix}
+      \mat{K} & \vect{R}_\mu \\[3pt]
+      \gamma\,(\mat{S}\vect{t}_w)^\top & \gamma\,\theta_\mu t_\mu
+    \end{bmatrix}
+    \begin{bmatrix} \Delta\vect{w} \\ \Delta\mu \end{bmatrix}
+    =
+    \begin{bmatrix} -\vect{R} \\ -\gamma\, g \end{bmatrix},
+    \qquad
+    \gamma = \operatorname{median}_i |K_{ii}|.
+    \label{eq:bordered}
+  \end{equation}
+  Row-scaling the constraint by $\gamma$ prevents ill-conditioning between the stiffness block ($O(h_e^{-3})$) and the $O(1)$ hyperplane row, and solving \eqref{eq:bordered} directly (never via Schur block elimination with $\mat{K}^{-1}$) stays well-conditioned straight through folds.
+  \item \textbf{Scale-aware convergence \& admissibility backtracking:}
+  At fine meshes ($N_e \ge 320$), floating-point cancellation limits $\|\vect{R}\|_\infty$ to $O(\eps_{\mathrm{mach}}\max_i|K_{ii}|)$. Newton therefore accepts convergence when
+  \[
+    \|\vect{R}\|_\infty < \max\!\big(\mathrm{tol}_R,\; 10^{-13}\max_i|K_{ii}|\,(1 + \|\vect{w}\|_\infty)\big)
+    \quad\text{and}\quad |g| < \mathrm{tol}_g,
+  \]
+  with a secondary tiny-step check ($\max(\|\Delta\vect{w}\|_{\mat{S}}, |\Delta\mu|) < 10^{-11}$). If a trial update $(\vect{w} + \alpha_{\mathrm{ls}}\Delta\vect{w}, \mu + \alpha_{\mathrm{ls}}\Delta\mu)$ violates domain admissibility (e.g.\ Eulerian $\eta \le 0$ or custom \texttt{log}/\texttt{sqrt} singularities), $\alpha_{\mathrm{ls}}$ is halved up to 12 times.
+  \item \textbf{Tangent update \& step adaptation:}
+  At the converged state, the new tangent solves \eqref{eq:bordered} with right-hand side $[\vect{0};\,\gamma]$, is normalized in $\langle\cdot,\cdot\rangle_{\mat{S},\theta_\mu}$, and is oriented so $\langle (\vect{t}_w^{\mathrm{new}}, t_\mu^{\mathrm{new}}), (\vect{t}_w, t_\mu)\rangle > 0$. Any step with $\cos\angle < 0$ (reversed branch) is rejected and $\Delta s$ is halved; fast convergence ($n_{\mathrm{it}} \le 3$, $\cos\angle > 0.96$) grows $\Delta s$ by $1.3\times$ up to $\Delta s_{\max}$.
+\end{enumerate}
+
+\subsection{Trivial Bifurcations, Branch Switching, Goldstone Pinning, and Exact Critical Points}
+
+\begin{itemize}[leftmargin=1.8em]
+  \item \textbf{Swap-proof trivial BP detection:} Scan exact banded inertia $n_-(\mu)$ on $\vect{w} = \vect{0}$; recursively bisect any interval with $|\Delta n_-| > 1$ until every crossing is isolated to $|\Delta n_-| = 1$; refine the $m$-th sorted eigenvalue $\lambda_m(\mu) = 0$ ($m = \min(n_a, n_b)$) via Brent's method (\texttt{brentq}, tolerance $10^{-11}$); extract the $\mat{S}$-normalized null eigenvector $\vect{v}_c$.
+  \item \textbf{Primary branch switching:} Predict $\vect{w}_{\mathrm{pred}} = \pm \delta\,\vect{v}_c$, $\mu_{\mathrm{pred}} = \mu_c$ and correct on the hyperplane $\vect{v}_c^\top\mat{S}(\vect{w} - \vect{w}_{\mathrm{pred}}) = 0$ (halving $\delta$ if needed) while verifying non-trivial amplitude and alignment $> 0.85$. For even modes ($n = 2, 4, 6, \dots$), both $+\vect{v}_c$ and $-\vect{v}_c$ are traced because boundary- versus interior-localized configurations have distinct stability.
+  \item \textbf{Goldstone translation pinning (\texttt{pinDOFs}):} On translation-invariant models ($\lambda_2 = \infty$ or $c_{\mathrm{sym}} = 0$), an interior-localized even mode (such as $n = 2\,(-\vect{v})$) carries a discrete translation near-zero mode $|\lambda_0| \sim 10^{-13}$ orthogonal to both $\vect{R}_\mu$ and $\vect{t}_w$, which makes the bordered matrix nearly singular. Pinning the midpoint displacement $w(0.5) = 0$ removes the single translation DOF cleanly (with zero pinning reaction force, $\max|R_{\mathrm{pin}}| \sim 10^{-13}$), while stability ($n_-, \kappa_{\mathrm{raw}}, \kappa_{H^1}$) is \emph{always} evaluated on the full unconstrained $\mat{K}$.
+  \item \textbf{Exact fold and Maxwell refinement:} Whenever $t_\mu$ changes sign across a step, \texttt{brentq} refines $t_\mu(s) = 0$ along the secant hyperplane to locate the exact fold ($\mathbf{\Delta}$). Whenever $\Delta E = E - E_{\mathrm{hom}}$ changes sign on a stable segment ($n_- = 0$), \texttt{brentq} refines $\Delta E(s) = 0$ to locate the exact global energy minimizer / Maxwell point ($\blacklozenge$).
+  \item \textbf{Reconnection \& isola closure:} As a branch returns to $\vect{w} = \vect{0}$ (or crosses onto $-\vect{w}$), step sizes contract as $\Delta s \le 0.45\,\|\vect{w}\|_{\mat{S}}$, and the endpoint snaps to the exact local trivial bifurcation point. Self-closing isolas are detected when distance to the start drops below $\Delta s$ with aligned tangents.
+\end{itemize}
+
+% ============================================================================
+\section{Recursive Bifurcation-Tree Continuation (Depth \texorpdfstring{$1 \to 2 \to 3$}{1 -> 2 -> 3})}
+\label{sec:recursive}
+% ============================================================================
+
+Following secondary and tertiary branches automatically is notoriously difficult in classical BVP continuation tools (such as AUTO-07p). \texttt{VarCont} implements a fully automated breadth-first \textbf{Bifurcation Tree Explorer} (\texttt{RecursiveExplorer}) backed by four mathematical safeguards:
+
+\begin{enumerate}[leftmargin=1.8em]
+  \item \textbf{Fold-safe secondary BP detection:} At every continuation point, the lowest $k$ eigenvalues of the full unconstrained $\mat{K}$ are cached. Across every consecutive segment away from $\vect{w} = \vect{0}$ (including segments adjacent to refined folds), any sorted index $m$ whose eigenvalue $\lambda_m$ changes sign with amplitude and jump $> 10^{-6}$ and slope $|\Delta\lambda_m/\Delta s| > 10^{-4}$ is refined via \texttt{brentq} along the secant hyperplane to locate $(\vect{w}_b, \mu_b)$ and unit nullvector $\vect{v}_0$ of $\mat{K}(\vect{w}_b, \mu_b)$.
+  \item \textbf{Exact Fredholm bifurcation vs.\ fold test (and Goldstone filter):}
+  At a simple \emph{fold}, $\vect{R}_\mu \notin \operatorname{range}(\mat{K})$ so $\vect{v}_0^\top \vect{R}_\mu = O(1)$, whereas at a simple \emph{bifurcation point}, $\vect{R}_\mu \in \operatorname{range}(\mat{K}) = (\ker \mat{K})^\perp$, so $\vect{v}_0^\top \vect{R}_\mu = 0$. \texttt{VarCont} enforces:
+  \begin{equation}
+    \frac{|\vect{v}_0^\top \vect{R}_\mu|}{\|\vect{v}_0\|_2\,\|\vect{R}_\mu\|_2} < 0.02,
+  \end{equation}
+  and on translation-invariant models rejects near-flat modes aligned ($\cos > 0.95$) with the spatial shift $w'(s)$.
+  \item \textbf{Full-space orthogonalized secondary tangent switching:}
+  Let $(\vect{t}_w, t_\mu)$ be the unit parent tangent at $(\vect{w}_b, \mu_b)$. Orthogonalizing $(\vect{v}_0, 0)$ against $(\vect{t}_w, t_\mu)$ in the full continuation metric $\langle\cdot,\cdot\rangle_{\mat{S},\theta_\mu}$ gives
+  \begin{equation}
+    c = \vect{v}_0^\top \mat{S}\,\vect{t}_w, \qquad
+    \tilde{\vect{t}}_w = \vect{v}_0 - c\,\vect{t}_w, \qquad
+    \tilde{t}_\mu = -c\,t_\mu,
+  \end{equation}
+  normalized so $\|\tilde{\vect{t}}_w\|_{\mat{S}}^2 + \theta_\mu \tilde{t}_\mu^2 = 1$. This vector lies \emph{exactly} in $\ker[\mat{K},\, \vect{R}_\mu]$ for both pitchfork ($c = 0$) and transcritical ($c \neq 0$) bifurcations. Symmetry-breaking child branches always clear any parent \texttt{pinDOFs}, step along $\pm\delta(\tilde{\vect{t}}_w, \tilde{t}_\mu)$ across a ladder $\delta \in \{0.04, 0.02, 0.08, 0.01, 0.005\}$, and enforce the \textbf{snap-back guard}
+  \[
+    \big\|\mathbf{d} - \langle\mathbf{d}, \mathbf{t}_{\mathrm{par}}\rangle \mathbf{t}_{\mathrm{par}}\big\|_{\mat{S},\theta_\mu} \ge 0.5\,\delta,
+    \qquad \mathbf{d} = (\vect{w}_1 - \vect{w}_b,\, \mu_1 - \mu_b),
+  \]
+  guaranteeing that Newton converges onto the bifurcating child branch rather than snapping back to the parent.
+  \item \textbf{Bridge connection \& deduplication:}
+  Child branches terminate cleanly upon reconnecting to the trivial branch, closing an isola, or meeting any previously traced branch (after leaving a neighborhood of the parent BP). Three-quantile comparison (25\%, 50\%, 75\% arclength) deduplicates identical bridges traversed from opposite ends (with optional spatial reflection deduplication $\tilde{w}_a = -w_{N_e-a}$, $\tilde{\theta}_a = +\theta_{N_e-a}$). Each newly traced branch is enqueued in BFS order up to the user-selected depth ($1, 2, 3$), and every detected BP also remains interactively clickable in the GUI (\texttt{Inspect} / \texttt{Trace +} / \texttt{Trace $-$}).
+\end{enumerate}
+
+% ============================================================================
+\section{Verified Benchmark Summary}
+\label{sec:benchmarks}
+% ============================================================================
+
+Every release build of \texttt{VarContCore} is verified by \texttt{swift test -c release} (7 suites, $\sim 10\text{ s}$ on Apple Silicon) against exact 6-digit reference benchmarks:
+
+\begin{table}[h]
+\centering
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Benchmark & Neutral BPs & Refined Folds ($\mathbf{\Delta}$) & Refined Maxwells ($\blacklozenge$) & Ref. \\
+\midrule
+ST21 §3 ($n=1$, $\lambda_1{=}0.02236$) & $0.821300,\, 6.776589$ & $0.559293,\, 18.774815$ & $0.596813,\, 12.716402$ & \cite{ST21} Figs.\ 7--8 \\
+ST21 §3 ($n=2$, $-\vect{v}$ pin)       & $0.836066,\, 4.603953$ & $0.717703,\, 8.556234$  & ---                     & \cite{ST21} Fig.\ 8 \\
+ST21 §4 ($n=4,3$, $\lambda_2{=}0.45$)  & $0.897334,\, 0.903472$ & Rec.: $2.997374,\, 2.926673$ & $\min\Delta E$: $-0.0774,\, -0.0794$ & \cite{ST21} Figs.\ 11--12 \\
+Buried ATW ($\hat\alpha{=}1.2{\times}10^{-3}$) & $1.464946,\, 2.486586$ & $1.174815,\, 2.716173$ & $1.238783,\, 2.650241$ & Reduced ATW \\
+Eul.\ ST21 $f(\eta{-}1)$ ($\alpha{=}10^{-3}$) & $1.850632,\, 3.491183$ & $1.777614,\, 3.605055$ & $1.793726,\, 3.568681$ & Shield dual \\
+\bottomrule
+\end{tabular}
+\caption{Exact 6-digit continuation benchmarks verified in \texttt{VarContCoreTests} (plus fine-mesh $N_e = 320$ \texttt{SparseFactorizationLUTPP}, unfolded $c_{\mathrm{sym}} = 0.5$, and automatic Depth-2 secondary BP continuation on ST21 §4).}
+\end{table}
+
+\begin{thebibliography}{9}
+\bibitem{ST21}
+O.~U.~Salman and L.~Truskinovsky,
+\emph{De-localizing brittle fracture},
+Journal of the Mechanics and Physics of Solids \textbf{154} (2021), 104517.
+
+\bibitem{Keller1977}
+H.~B.~Keller,
+\emph{Numerical solution of bifurcation and nonlinear eigenvalue problems},
+in Applications of Bifurcation Theory, Academic Press (1977), pp.~359--384.
+
+\bibitem{Shield1967}
+R.~T.~Shield,
+\emph{Inverse deformation results in finite elasticity},
+Zeitschrift f\"ur angewandte Mathematik und Physik (ZAMP) \textbf{18} (1967), 490--500.
+\end{thebibliography}
+
+% ============================================================================
+\newpage
+\appendix
+\section{A Physicist's Guide to Keller Continuation (with Toy Examples)}
+\label{app:physicist_keller}
+% ============================================================================
+
+Section~\ref{sec:keller} presents the exact equations implemented in \texttt{VarContCore}. This appendix strips away the notation and explains \emph{why} each ingredient exists using elementary mechanical toy problems.
+
+\subsection{Why Ordinary Load-Control Newton Fails at a Fold}
+
+Think of the simplest \textbf{variational} mechanical system with a snap-through (fold) point: a single scalar degree of freedom $x$ (playing the role of the displacement perturbation $\vect{w}$) controlled by a load $\mu$, with \textbf{potential energy}
+\begin{equation}
+  E(x; \mu) = \frac{1}{3}\,x^3 - \mu\,x.
+  \label{eq:toy_energy}
+\end{equation}
+Just as in our continuum FEM models, every quantity in \texttt{VarCont} is an exact derivative of $E(x; \mu)$:
+\begin{align}
+  R(x, \mu) &= \frac{\partial E}{\partial x} = x^2 - \mu = 0
+    && \text{(1st variation: equilibrium / force balance)}, \label{eq:toy_fold}\\
+  K(x, \mu) &= \frac{\partial^2 E}{\partial x^2} = 2x
+    && \text{(2nd variation: tangent stiffness / curvature)}, \\
+  R_\mu(x, \mu) &= \frac{\partial^2 E}{\partial x\,\partial\mu} = -1
+    && \text{(load sensitivity, non-zero at the fold)}.
+\end{align}
+Look at how the energy landscape $E(x; \mu)$ evolves as you lower $\mu$ (Figure~\ref{fig:toy_energy}):
+\begin{itemize}[leftmargin=1.8em]
+  \item \textbf{For $\mu > 0$:} Two equilibria exist at $x = \pm\sqrt{\mu}$. At $x = +\sqrt{\mu}$, $K = +2\sqrt{\mu} > 0$ (an \textbf{energy valley}, $n_- = 0$, \textbf{stable}); at $x = -\sqrt{\mu}$, $K = -2\sqrt{\mu} < 0$ (an \textbf{energy hilltop}, $n_- = 1$, \textbf{unstable}).
+  \item \textbf{At the fold $\mu = 0$:} The valley and hilltop merge at $x = 0$ into a flat cubic \textbf{inflection point} ($E = \frac{1}{3}x^3$, $K = 0$).
+  \item \textbf{For $\mu < 0$:} $E'(x) = x^2 + |\mu| > 0$ everywhere---a strictly tilted ramp with \textbf{no equilibrium at all}.
+\end{itemize}
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[scale=0.92, >=Stealth]
+  % Panel 1: mu = 0.6 > 0
+  \begin{scope}[xshift=0cm]
+    \draw[->, gray!65] (-1.6, 0) -- (1.7, 0) node[right, black, font=\footnotesize] {$x$};
+    \draw[->, gray!65] (0, -0.9) -- (0, 1.15) node[above, black, font=\footnotesize] {$E$};
+    \draw[blue!75!black, very thick, domain=-1.42:1.48, samples=60] plot (\x, {0.333*\x*\x*\x - 0.6*\x});
+    \fill[blue!75!black] (0.775, -0.310) circle (2.2pt);
+    \fill[white] (-0.775, 0.310) circle (2.2pt);
+    \draw[blue!75!black, thick] (-0.775, 0.310) circle (2.2pt);
+    \node[below, font=\scriptsize, blue!75!black] at (0.85, -0.35) {valley ($K>0$)};
+    \node[above, font=\scriptsize, blue!75!black] at (-0.78, 0.38) {hill ($K<0$)};
+    \node[font=\footnotesize\bfseries] at (0, -1.25) {$\mu > 0$: 2 equilibria};
+  \end{scope}
+
+  % Panel 2: mu = 0 (Fold)
+  \begin{scope}[xshift=5.3cm]
+    \draw[->, gray!65] (-1.6, 0) -- (1.7, 0) node[right, black, font=\footnotesize] {$x$};
+    \draw[->, gray!65] (0, -0.9) -- (0, 1.15) node[above, black, font=\footnotesize] {$E$};
+    \draw[orange!85!black, very thick, domain=-1.35:1.35, samples=60] plot (\x, {0.333*\x*\x*\x});
+    \fill[orange!85!black] (0, 0) circle (2.4pt);
+    \node[above left, font=\scriptsize, orange!85!black] at (-0.05, 0.08) {inflection ($K=0$)};
+    \node[font=\footnotesize\bfseries, orange!85!black] at (0, -1.25) {$\mu = 0$: Fold};
+  \end{scope}
+
+  % Panel 3: mu = -0.5 < 0
+  \begin{scope}[xshift=10.6cm]
+    \draw[->, gray!65] (-1.6, 0) -- (1.7, 0) node[right, black, font=\footnotesize] {$x$};
+    \draw[->, gray!65] (0, -0.9) -- (0, 1.15) node[above, black, font=\footnotesize] {$E$};
+    \draw[gray!75!black, very thick, domain=-1.15:1.15, samples=60] plot (\x, {0.333*\x*\x*\x + 0.5*\x});
+    \node[font=\footnotesize\bfseries] at (0, -1.25) {$\mu < 0$: no equilibrium};
+  \end{scope}
+\end{tikzpicture}
+\caption{Variational energy landscape $E(x; \mu) = \frac{1}{3}x^3 - \mu x$ across a fold. As $\mu \to 0^+$, the stable valley ($K > 0$, filled dot) and unstable hilltop ($K < 0$, open dot) merge into a flat inflection point ($K = 0$) and disappear for $\mu < 0$.}
+\label{fig:toy_energy}
+\end{figure}
+
+In the $(\mu, x)$ diagram, the equilibria $R(x, \mu) = x^2 - \mu = 0$ form a sideways parabola turning around at $(\mu, x) = (0, 0)$. Suppose you try to trace it via ordinary \textbf{fixed-load Newton}: pick $\mu_k$, solve $E'(x; \mu_k) = 0$ for $x$, then step to $\mu_{k+1} = \mu_k - \Delta\mu$. Two fatal things happen near the fold $(0, 0)$:
+\begin{enumerate}[leftmargin=1.8em]
+  \item \textbf{Zero stiffness:} The tangent stiffness is $K = \partial R/\partial x = 2x \to 0$. Newton's update $\Delta x = -R / K = -R / (2x)$ divides by zero and explodes.
+  \item \textbf{Stepping into thin air:} As soon as you ask for $\mu_{k+1} < 0$, no equilibrium exists at all, so fixed-load Newton can never turn the corner from the upper branch ($x > 0$) onto the lower branch ($x < 0$).
+\end{enumerate}
+
+\subsection{How Is \texorpdfstring{$s$}{s} Defined? (True Arclength vs.\ Pseudo-Arclength)}
+
+Think of the equilibrium states $R(x, \mu) = 0$ as a winding mountain switchback trail in the $(\mu, x)$ plane. If someone forces you to ``always move strictly west by $10\text{ m}$'', you walk straight off the cliff at the hairpin turn. Instead, Keller parameterizes the curve $(\mu(s), x(s))$ by an \textbf{arclength coordinate} $s$ measured along the trail itself.
+
+\paragraph{True arclength $s$.}
+Geometrically, true arclength $s$ is simply the \textbf{odometer distance along the curve}, defined incrementally by Pythagoras's theorem:
+\begin{equation}
+  \dd s^2 = \dd x^2 + \dd\mu^2
+  \qquad\Longleftrightarrow\qquad
+  \left(\frac{\dd x}{\dd s}\right)^2 + \left(\frac{\dd\mu}{\dd s}\right)^2 = 1.
+  \label{eq:true_arclength}
+\end{equation}
+(In our discretized continuum bar, we use the strain-weighted metric $\dd s^2 = \|\dd\vect{w}\|_{\mat{S}}^2 + \theta_\mu\dd\mu^2$.) You \emph{never} need a closed-form formula $s(\mu, x)$ in advance---just like walking a trail, you only choose a step size $\Delta s$ (e.g.\ \texttt{ds = 0.05}) to advance from point $k$ to point $k+1$.
+
+\paragraph{Why ``pseudo''-arclength (and where $g = 0$ comes from).}
+To step forward by $\Delta s$ from $(\mu_k, x_k)$:
+\begin{itemize}[leftmargin=1.8em]
+  \item Enforcing \emph{true} arclength would force $(\mu, x)$ onto a \textbf{circle} of radius $\Delta s$: $(x - x_k)^2 + (\mu - \mu_k)^2 = (\Delta s)^2$ (nonlinear).
+  \item \textbf{Keller's pseudo-arclength} replaces the circle with a \textbf{linear projection} onto the current unit tangent $\vect{t} = (t_\mu, t_x) = (\dd\mu/\dd s,\, \dd x/\dd s)$:
+  \begin{equation}
+    t_\mu(\mu - \mu_k) + t_x(x - x_k) = \Delta s.
+    \label{eq:pseudo_def}
+  \end{equation}
+  In plain words: \emph{``advance to a new equilibrium whose forward distance along the current tangent direction is $\Delta s$.''}
+\end{itemize}
+Now substitute the Euler predictor $\mu_{\mathrm{pred}} = \mu_k + \Delta s\, t_\mu$ and $x_{\mathrm{pred}} = x_k + \Delta s\, t_x$ (using $t_\mu^2 + t_x^2 = 1$):
+\begin{equation}
+  g(\mu, x) \;\equiv\; t_\mu(\mu - \mu_{\mathrm{pred}}) + t_x(x - x_{\mathrm{pred}})
+  \;=\; t_\mu(\mu - \mu_k) + t_x(x - x_k) - \Delta s\underbrace{(t_\mu^2 + t_x^2)}_{=\,1} \;=\; 0.
+  \label{eq:toy_hyperplane}
+\end{equation}
+Thus the ``$90^\circ$ perpendicular hyperplane $g = 0$'' in Figure~\ref{fig:keller_cartoon} is algebraically identical to the pseudo-arclength definition \eqref{eq:pseudo_def}. It is called \emph{pseudo}-arclength because the projected distance along $\vect{t}$ is exactly $\Delta s$, while the true curved distance along the branch differs only by $O(\Delta s^3)$---in exchange, \eqref{eq:toy_hyperplane} stays \textbf{strictly linear} in $(\mu, x)$.
+
+\begin{remark}[Spatial $s$ vs.\ Continuation Arclength $s$]
+In Section~\ref{sec:models}, the letter $s = y/\lambda \in [0, 1]$ denotes the normalized Eulerian spatial coordinate along the bar; in Section~\ref{sec:keller} and this appendix, $s$ denotes the continuation arclength along an equilibrium branch in state--parameter space. The two coordinates are independent.
+\end{remark}
+
+\subsection{Meaning of the Tangent Vector \texorpdfstring{$\vect{t}$}{t}, Predictor, and Hyperplane}
+
+Each geometric element in Figure~\ref{fig:keller_cartoon} has a direct mechanical meaning:
+\begin{itemize}[leftmargin=1.8em]
+  \item \textbf{Unit tangent vector $\vect{t} = (t_\mu, t_x)$:} The local \emph{compass direction} of the equilibrium curve at $(\mu_k, x_k)$, normalized so $t_\mu^2 + t_x^2 = 1$. Because force balance $R(x(s), \mu(s)) = 0$ holds everywhere along the curve, differentiating along $s$ by the chain rule gives the \textbf{tangent equation}
+  \[
+    \frac{\dd R}{\dd s} = \frac{\partial R}{\partial x}\,t_x + \frac{\partial R}{\partial \mu}\,t_\mu = K\,t_x + R_\mu\,t_\mu = 0.
+  \]
+  In words: if you nudge the load by $t_\mu\dd s$ and the amplitude by $t_x\dd s$, the residual force stays zero to first order.
+  \item \textbf{Sign of $t_\mu$ (how \texttt{VarCont} spots folds):} Moving forward along the trail increases the load when $t_\mu > 0$, decreases it (snap-back) when $t_\mu < 0$, and passes through a \textbf{vertical tangent = exact fold} precisely when $t_\mu = 0$. Requiring $\vect{t}_{\mathrm{new}}\cdot\vect{t}_{\mathrm{old}} > 0$ ensures we always keep walking \emph{forward} along the branch instead of reversing back over points we already visited.
+  \item \textbf{Euler predictor $\Delta s\,\vect{t}$:} Starting from $(\mu_k, x_k)$, we take a straight trial step of length $\Delta s$ along $\vect{t}$ to $(\mu_{\mathrm{pred}}, x_{\mathrm{pred}})$. Because the trail curves, this trial point lands slightly off the curve (and near a fold can even step into $\mu_{\mathrm{pred}} < 0$).
+  \item \textbf{Perpendicular hyperplane $g(\mu, x) = 0$:} The straight line (or, in $n$ dimensions, flat $n$-dimensional slice) passing through $(\mu_{\mathrm{pred}}, x_{\mathrm{pred}})$ at an \textbf{exact $90^\circ$ angle} to $\vect{t}$ defined by \eqref{eq:toy_hyperplane}. Bordered Newton slides \emph{strictly along this $90^\circ$ hyperplane} until it intersects the true equilibrium curve $R = 0$ at $(\mu_{k+1}, x_{k+1})$.
+\end{itemize}
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[scale=1.65, >=Stealth]
+  % Axes (mu horizontal, x vertical)
+  \draw[->, gray!65, thick] (-1.05, 0) -- (2.95, 0) node[right, black, font=\small] {$\mu$ (load)};
+  \draw[->, gray!65, thick] (0, -1.65) -- (0, 2.05) node[above, black, font=\small] {$x$ (amplitude)};
+
+  % Exact parabola mu = 0.35 * x^2
+  \draw[blue!75!black, very thick, domain=0:2.18, samples=90] plot ({0.35*\x*\x}, {\x});
+  \draw[blue!75!black, very thick, dashed, domain=-1.95:0, samples=90] plot ({0.35*\x*\x}, {\x});
+
+  % Branch labels (well clear of curves and hyperplane)
+  \node[blue!75!black, font=\small, anchor=west] at (1.72, 2.18) {Stable ($n_- = 0$)};
+  \node[blue!75!black, font=\small, anchor=west] at (1.28, -1.55) {Unstable ($n_- = 1$)};
+
+  % Exact geometric points for mu = 0.35 x^2:
+  % P_k: x_k = -0.45, mu_k = 0.07088
+  % Unit tangent t = (-0.30045, 0.95380), ds = 1.40
+  % P_pred = (-0.34975, 0.88532)
+  % Hyperplane direction n = (0.95380, 0.30045), exact intersection tau = 0.84222
+  % P_next = (0.45356, 1.13836)
+  \coordinate (Fold)  at (0, 0);
+  \coordinate (Pk)    at (0.07088, -0.45);
+  \coordinate (Ppred) at (-0.34975, 0.88532);
+  \coordinate (Pnext) at (0.45356, 1.13836);
+
+  % Perpendicular hyperplane g = 0 passing exactly through Ppred and Pnext
+  \draw[teal!70!black, thick, densely dotted]
+    ({-0.34975 - 0.50*0.95380}, {0.88532 - 0.50*0.30045})
+    -- ({-0.34975 + 2.15*0.95380}, {0.88532 + 2.15*0.30045});
+  \node[teal!70!black, font=\footnotesize, rotate=17.5, anchor=north west]
+    at (1.12, 1.32) {hyperplane $g = 0$};
+
+  % Exact 90-degree right-angle mark at Ppred between (-t) and (+n)
+  \pgfmathsetmacro{\sra}{0.13}
+  \draw[gray!75!black, thin]
+    ({-0.34975 + \sra*0.95380}, {0.88532 + \sra*0.30045})
+    -- ({-0.34975 + \sra*0.95380 + \sra*0.30045}, {0.88532 + \sra*0.30045 - \sra*0.95380})
+    -- ({-0.34975 + \sra*0.30045}, {0.88532 - \sra*0.95380});
+
+  % Red predictor vector ds * t from Pk to Ppred
+  \draw[->, red!75!black, very thick] (Pk) -- (Ppred);
+  \node[red!75!black, font=\small, left] at (-0.23, 0.34) {$\Delta s\,\vect{t}$};
+
+  % Teal Newton correction vector lying EXACTLY on hyperplane g = 0 from Ppred to Pnext
+  \draw[->, teal!75!black, very thick] (Ppred) -- (Pnext);
+  \node[teal!75!black, font=\footnotesize, above, rotate=17.5] at (0.04, 1.03) {Newton};
+
+  % Fold marker with clean leader line (zero overlap!)
+  \fill[orange!85!black] (Fold) circle (1.8pt);
+  \draw[orange!85!black, thin] (Fold) -- (0.55, 0.28);
+  \node[orange!85!black, font=\footnotesize\bfseries, right] at (0.55, 0.28) {Fold ($t_\mu = 0$)};
+
+  % Points & clean non-overlapping labels
+  \fill[black] (Pk) circle (1.8pt);
+  \node[black, font=\footnotesize, right] at (0.14, -0.50) {$(\mu_k, x_k)$};
+
+  \fill[red!75!black] (Ppred) circle (1.8pt);
+  \node[red!75!black, font=\footnotesize, above left] at (-0.36, 0.90) {$(\mu_{\mathrm{pred}}, x_{\mathrm{pred}})$};
+
+  \fill[teal!60!black] (Pnext) circle (1.9pt);
+  \node[teal!60!black, font=\footnotesize, below right] at (0.50, 1.08) {$(\mu_{k+1}, x_{k+1})$};
+\end{tikzpicture}
+\caption{Exact geometric view of Keller pseudo-arclength continuation on $\mu = 0.35\,x^2$. Starting from $(\mu_k, x_k)$ on the unstable branch, the predictor moves by $\Delta s$ along the unit tangent $\vect{t}$ (even into $\mu_{\mathrm{pred}} < 0$). Bordered Newton then corrects strictly along the $90^\circ$ perpendicular hyperplane $g = 0$ directly onto $(\mu_{k+1}, x_{k+1})$ on the stable upper branch.}
+\label{fig:keller_cartoon}
+\end{figure}
+
+\paragraph{Concrete 1-step calculation right AT the fold.}
+Stand literally on the singular fold $(x_k, \mu_k) = (0, 0)$ of $R(x, \mu) = x^2 - \mu = 0$. The tangent is purely vertical: $(t_x, t_\mu) = (1, 0)$.
+\begin{enumerate}[leftmargin=1.8em]
+  \item Predictor: $(x_{\mathrm{pred}}, \mu_{\mathrm{pred}}) = (\Delta s, 0)$.
+  \item Hyperplane: $1\cdot(x - \Delta s) + 0\cdot(\mu - 0) = 0 \implies x = \Delta s$.
+  \item Form the $2\times 2$ \textbf{bordered Jacobian} of the combined system $(R, g) = (0, 0)$ at $(0, 0)$:
+  \[
+    \mat{J}_{\mathrm{bordered}} =
+    \begin{bmatrix}
+      \partial R/\partial x & \partial R/\partial \mu \\
+      \partial g/\partial x & \partial g/\partial \mu
+    \end{bmatrix}
+    =
+    \begin{bmatrix}
+      2x & -1 \\
+      t_x & t_\mu
+    \end{bmatrix}_{(0,0)}
+    =
+    \begin{bmatrix}
+      0 & -1 \\
+      1 & 0
+    \end{bmatrix}.
+  \]
+\end{enumerate}
+Look at that matrix: even though the physical stiffness $K = 2x = 0$ is completely singular, $\det(\mat{J}_{\mathrm{bordered}}) = +1 \neq 0$! It is a pure $90^\circ$ rotation. Solving it gives $\Delta x = 0$ and $\Delta\mu = (\Delta s)^2$, landing on the \emph{exact} solution $(x, \mu) = (\Delta s, (\Delta s)^2)$ in a single Newton iteration. That is why \texttt{VarCont} solves the $(n+1)\times(n+1)$ bordered system \eqref{eq:bordered} directly instead of ever inverting $\mat{K}$.
+
+\subsection{What Are \texorpdfstring{$\mat{S}$}{S} and \texorpdfstring{$\gamma$}{gamma} Doing Physically?}
+
+In a discretized bar, $x$ is no longer a single number---it is a vector $\vect{w} \in \R^{2 N_e}$ holding nodal displacements $w_i$ and nodal slopes $\theta_i = w'(s_i)$. Two practical issues arise immediately, and both have simple physical meanings:
+
+\begin{itemize}[leftmargin=1.8em]
+  \item \textbf{Why the $\mat{S}$-metric instead of $\sum w_i^2$ (``a mesh-independent ruler''):}
+  Suppose you double the number of elements from $N_e = 100$ to $N_e = 200$. The naive Euclidean norm $\sum_i w_i^2$ doubles even though the physical bar did not change at all---making $\vect{w}$ drown out $\mu$ in the hyperplane equation. By contrast,
+  \[
+    \vect{w}^\top \mat{S}\,\vect{w} = \int_0^1 \big(w'(s)\big)^2 \dd s = \|\eps - \ebar\|_{L^2}^2
+  \]
+  is the \textbf{physical RMS strain fluctuation}: it has the exact same dimensionless units as the control strain $\ebar$ and stays invariant whether $N_e = 60$ or $N_e = 400$.
+  \item \textbf{Why row-scaling by $\gamma = \operatorname{median}|K_{ii}|$ (``unit balancing''):}
+  The FEM stiffness matrix has huge entries ($K_{ii} \sim \lambda_1^2 / h_e^3 \sim 10^5\text{–}10^7$), while the hyperplane row $(\mat{S}\vect{t}_w)^\top$ has $O(1)$ entries. Multiplying the last row of \eqref{eq:bordered} by $\gamma$ simply puts all rows in the same numerical units so Gaussian elimination stays accurate to machine precision.
+\end{itemize}
+
+\subsection{Pitchforks, Secondary Bifurcations, and the Fredholm Test in Plain Language}
+
+Now take a 1-DOF variational \textbf{pitchfork} (Landau's $\phi^4$ double-well energy, modeling an Euler buckled column or localization onset from a uniform bar):
+\begin{equation}
+  E(x; \mu) = \frac{1}{4}\,x^4 - \frac{\mu}{2}\,x^2
+  \quad\Longrightarrow\quad
+  R(x, \mu) = \frac{\partial E}{\partial x} = x\,(x^2 - \mu) = 0,
+  \qquad
+  K(x, \mu) = \frac{\partial^2 E}{\partial x^2} = 3x^2 - \mu.
+\end{equation}
+Along the flat trivial branch $x = 0$, the stiffness is $K(0, \mu) = -\mu$ and the load sensitivity is $R_\mu(0, \mu) = -x = 0$:
+\begin{itemize}[leftmargin=1.8em]
+  \item For $\mu < 0$: $K > 0$ (bowl curves upward, $n_- = 0$, \textbf{stable}).
+  \item At $\mu = 0$: $K = 0$ (the bowl flattens out).
+  \item For $\mu > 0$: $K < 0$ (the bowl turns into a hilltop, $n_- = 1$, \textbf{unstable}).
+\end{itemize}
+In a bar with $2N_e$ DOFs, the energy landscape has $2N_e$ principal curvatures (the eigenvalues $\lambda_0 \le \lambda_1 \le \dots$ of $\mat{K}$). The \textbf{Morse index $n_-$} is simply the number of downhill directions ($\lambda_j < 0$). Whenever $n_-$ jumps as you vary $\mu$, a mode $\vect{v}_c$ has just gone flat ($\lambda_m = 0$): that mode $\vect{v}_c$ tells you the exact buckling shape (e.g.\ $\sin(n\pi X)$). To jump onto the bifurcating branch, \texttt{VarCont} gives the bar a small kick $\pm \delta\,\vect{v}_c$, holds that amplitude fixed on a perpendicular hyperplane, and lets Newton settle onto the new branch.
+
+\paragraph{How \texttt{VarCont} tells a Fold apart from a Secondary Bifurcation (the Fredholm test).}
+Along an already-nonuniform branch, seeing an eigenvalue cross zero ($\lambda_m = 0$, soft mode $\vect{v}_0$) can mean \emph{two completely different things}:
+\begin{enumerate}[leftmargin=1.8em]
+  \item \textbf{It is a Fold (limit point):} Increasing the load $\mu$ exerts a generalized force $\vect{R}_\mu\,\delta\mu$ that pushes \textbf{directly along} the soft mode ($\vect{v}_0^\top \vect{R}_\mu \neq 0$)---like pressing down on the center of a shallow arch right in the direction it wants to snap. No new branch splits off; the existing curve simply turns around.
+  \item \textbf{It is a Secondary Bifurcation:} The loading force is \textbf{perpendicular} to the soft mode ($\vect{v}_0^\top \vect{R}_\mu = 0$). For example, on a symmetric 2-peak branch ($n = 4$ in ST21 §4), increasing the uniform average strain $\ebar$ pushes symmetrically on all peaks, whereas the soft mode $\vect{v}_0$ is an \emph{asymmetric} perturbation (one peak grows while another shrinks). Because the load has zero projection onto $\vect{v}_0$, it cannot choose left vs.\ right, so a \textbf{new symmetry-broken branch} splits off sideways!
+\end{enumerate}
+Testing $|\vect{v}_0^\top \vect{R}_\mu| / (\|\vect{v}_0\|_2 \|\vect{R}_\mu\|_2) < 0.02$ is literally checking whether the load pushes sideways ($\approx 0$, true bifurcation) or straight into the soft mode ($O(1)$, ordinary fold).
+
+\paragraph{Why Goldstone Pinning (\texttt{Pin}) Is Needed for Interior Localization.}
+Finally, imagine a single localized neck or anti-crack sitting in the \emph{interior} of a bar with no foundation ($\lambda_2 = \infty$ or $c_{\mathrm{sym}} = 0$). Shifting the peak left or right by a tiny distance $\delta X$ leaves the energy almost unchanged---a nearly flat valley in the energy landscape ($\lambda_0 \approx \pm 10^{-13}$). To Newton's solver, that flat valley looks like a singular stiffness matrix even far from any fold. Placing one invisible ``thumbtack'' at the center ($w(0.5) = 0$) prevents the peak from drifting sideways during Newton iterations while exerting zero force on the symmetric equilibrium; once converged, \texttt{VarCont} removes the thumbtack to evaluate true physical stability on the full unconstrained matrix $\mat{K}$.
+
+\end{document}
