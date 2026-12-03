@@ -510,7 +510,89 @@ Now substitute the Euler predictor $\mu_{\mathrm{pred}} = \mu_k + \Delta s\, t_\
   \;=\; t_\mu(\mu - \mu_k) + t_x(x - x_k) - \Delta s\underbrace{(t_\mu^2 + t_x^2)}_{=\,1} \;=\; 0.
   \label{eq:toy_hyperplane}
 \end{equation}
-Thus the ``$90^\circ$ perpendicular hyperplane $g = 0$'' in Figure~\ref{fig:keller_cartoon} is algebraically identical to the pseudo-arclength definition \eqref{eq:pseudo_def}. It is called \emph{pseudo}-arclength because the projected distance along $\vect{t}$ is exactly $\Delta s$, while the true curved distance along the branch differs only by $O(\Delta s^3)$---in exchange, \eqref{eq:toy_hyperplane} stays \textbf{strictly linear} in $(\mu, x)$.
+Thus the ``$90^\circ$ perpendicular hyperplane $g = 0$'' in Figure~\ref{fig:keller_cartoon} is algebraically identical to the pseudo-arclength definition \eqref{eq:pseudo_def}, and geometrically it is simply the \textbf{tangent line to the arclength circle at $(\mu_{\mathrm{pred}}, x_{\mathrm{pred}})$} (Figure~\ref{fig:circle_vs_pseudo}). It is called \emph{pseudo}-arclength because the projected distance along $\vect{t}$ is exactly $\Delta s$, while the true curved distance along the branch differs only by $O(\Delta s^3)$---in exchange, \eqref{eq:toy_hyperplane} stays \textbf{strictly linear} in $(\mu, x)$.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[scale=1.70, >=Stealth]
+  % Exact geometry for curve x(mu) = 0.28*mu + 0.42*mu^2 through Pk = (0, 0)
+  % t = (0.96296, 0.26963), angle = 15.64 deg, ds = 1.75
+  % P_pred   = (1.68519, 0.47185)
+  % P_true   = (1.33854, 1.12730)  (exact circle intersection, dist = 1.75)
+  % P_pseudo = (1.45449, 1.29578)  (exact hyperplane intersection, proj = 1.75)
+  \coordinate (Pk)      at (0, 0);
+  \coordinate (Ppred)   at (1.68519, 0.47185);
+  \coordinate (Ptrue)   at (1.33854, 1.12730);
+  \coordinate (Ppseudo) at (1.45449, 1.29578);
+
+  % Light shifted axes centered at (mu_k, x_k)
+  \draw[->, gray!55] (-0.55, 0) -- (2.55, 0) node[right, black, font=\footnotesize] {$\mu$};
+  \draw[->, gray!55] (0, -0.45) -- (0, 2.05) node[above, black, font=\footnotesize] {$x$};
+
+  % Equilibrium curve R(x, mu) = 0
+  \draw[blue!75!black, very thick, domain=-0.50:1.72, samples=80]
+    plot (\x, {0.28*\x + 0.42*\x*\x});
+  \node[blue!75!black, font=\footnotesize, anchor=west] at (1.76, 1.73) {$R(x, \mu) = 0$};
+
+  % True-arclength circle arc of radius ds = 1.75 centered at Pk
+  \draw[violet!80!black, thick, dashed] (-16:1.75) arc[start angle=-16, end angle=68, radius=1.75];
+  \node[violet!80!black, font=\footnotesize, anchor=east] at (0.55, 1.82) {True arclength circle};
+  \node[violet!80!black, font=\scriptsize, anchor=east] at (0.55, 1.62) {$(x-x_k)^2+(\mu-\mu_k)^2 = \Delta s^2$};
+  \draw[violet!80!black, thin] (0.58, 1.72) -- (0.86, 1.52);
+
+  % Keller linear projection hyperplane g = 0 (tangent to circle at Ppred!)
+  % Direction along hyperplane: n = (-t_x, t_mu) = (-0.26963, 0.96296)
+  \draw[teal!75!black, very thick]
+    ({1.68519 - 0.55*(-0.26963)}, {0.47185 - 0.55*(0.96296)})
+    -- ({1.68519 + 1.48*(-0.26963)}, {0.47185 + 1.48*(0.96296)});
+  \node[teal!75!black, font=\footnotesize, anchor=west] at (1.92, 0.94) {Keller hyperplane $g = 0$};
+  \node[teal!75!black, font=\scriptsize, anchor=west] at (1.92, 0.74) {$t_\mu(\mu-\mu_k) + t_x(x-x_k) = \Delta s$};
+  \draw[teal!75!black, thin] (1.89, 0.86) -- (1.57, 0.88);
+
+  % Step displacement vector (mu - mu_k, x - x_k) from Pk to Ppseudo (hypotenuse of projection triangle)
+  \draw[->, gray!70!black, thick, densely dotted] (Pk) -- (Ppseudo);
+  \node[gray!65!black, font=\scriptsize, rotate=41.7, anchor=south] at (0.58, 0.58) {$(\mu-\mu_k,\, x-x_k)$};
+
+  % Predictor vector ds * t along tangent from Pk to Ppred (base of projection right triangle)
+  \draw[->, red!75!black, very thick] (Pk) -- (Ppred);
+  \node[red!75!black, font=\scriptsize, rotate=15.6, anchor=south] at (1.16, 0.34) {proj.\ $= \Delta s$};
+
+  % Exact unit tangent vector t = (t_mu, t_x) of length 1.0 with its components t_mu and t_x
+  \coordinate (Ttip) at (0.96296, 0.26963);
+  \coordinate (Tfoot) at (0.96296, 0);
+  \draw[->, orange!85!black, ultra thick] (Pk) -- (Ttip);
+  \node[orange!85!black, font=\footnotesize\bfseries, rotate=15.6, anchor=south] at (0.50, 0.16) {$\vect{t}$};
+  % Horizontal component t_mu along mu-axis and vertical component t_x up to Ttip
+  \draw[orange!85!black, thick, densely dashed] (Pk) -- (Tfoot);
+  \draw[orange!85!black, thick, densely dashed] (Tfoot) -- (Ttip);
+  \draw[orange!85!black, thin] (0.96296 - 0.07, 0) -- (0.96296 - 0.07, 0.07) -- (0.96296, 0.07);
+  \node[orange!85!black, font=\footnotesize, below] at (0.50, -0.04) {$t_\mu$};
+  \node[orange!85!black, font=\footnotesize, right] at (0.99, 0.13) {$t_x$};
+
+  % Exact 90-degree right-angle mark at Ppred between (-t) and (+n)
+  \pgfmathsetmacro{\sra}{0.12}
+  \draw[gray!75!black, thin]
+    ({1.68519 - \sra*0.96296}, {0.47185 - \sra*0.26963})
+    -- ({1.68519 - \sra*0.96296 - \sra*0.26963}, {0.47185 - \sra*0.26963 + \sra*0.96296})
+    -- ({1.68519 - \sra*0.26963}, {0.47185 + \sra*0.96296});
+
+  % Markers and clean non-overlapping labels
+  \fill[black] (Pk) circle (1.8pt);
+  \node[black, font=\footnotesize, below left] at (-0.04, -0.04) {$(\mu_k, x_k)$};
+
+  \fill[red!75!black] (Ppred) circle (1.8pt);
+  \node[red!75!black, font=\footnotesize, right] at (1.82, 0.36) {$(\mu_{\mathrm{pred}}, x_{\mathrm{pred}})$};
+
+  \fill[violet!80!black] (Ptrue) circle (1.8pt);
+  \draw[violet!80!black, thin] (Ptrue) -- (0.94, 1.24);
+  \node[violet!80!black, font=\scriptsize, left] at (0.92, 1.24) {true arclength};
+
+  \fill[teal!70!black] (Ppseudo) circle (1.9pt);
+  \node[teal!70!black, font=\footnotesize, anchor=west] at (1.53, 1.33) {$(\mu_{k+1}, x_{k+1})$};
+\end{tikzpicture}
+\caption{Geometric meaning of Keller's linear projection \eqref{eq:pseudo_def}. True arclength intersects the equilibrium curve $R = 0$ with a nonlinear \emph{circle} of radius $\Delta s$ centered at $(\mu_k, x_k)$ (dashed purple). Keller's \emph{pseudo-arclength} replaces the circle with its tangent line at $(\mu_{\mathrm{pred}}, x_{\mathrm{pred}})$ (solid teal): dropping a perpendicular from $(\mu_{k+1}, x_{k+1})$ onto the tangent ray lands exactly at $(\mu_{\mathrm{pred}}, x_{\mathrm{pred}})$, so the forward projection of $(\mu_{k+1}-\mu_k,\, x_{k+1}-x_k)$ along $\vect{t}$ equals $\Delta s$.}
+\label{fig:circle_vs_pseudo}
+\end{figure}
 
 \begin{remark}[Spatial $s$ vs.\ Continuation Arclength $s$]
 In Section~\ref{sec:models}, the letter $s = y/\lambda \in [0, 1]$ denotes the normalized Eulerian spatial coordinate along the bar; in Section~\ref{sec:keller} and this appendix, $s$ denotes the continuation arclength along an equilibrium branch in state--parameter space. The two coordinates are independent.
