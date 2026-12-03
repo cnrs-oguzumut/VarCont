@@ -195,6 +195,12 @@ struct VarContCoreTests {
         let stCheck = model.evalState(wFree: stablePt.w, mu: stablePt.mu, needJac: true)
         let kH1 = AccelerateLA.smallestGeneralizedEigenvalue(stCheck.stiffness!, metric: mesh.S)
         #expect(kH1 > 0.0)
+
+        // Regression test: upper folds of ST21 §3 n=1 and n=2 MUST NOT be misclassified as secondary BPs!
+        let sec1 = RecursiveExplorer.detectSecondaryBifurcations(model: model, branch: br1, thetaMu: 0.05)
+        let sec2 = RecursiveExplorer.detectSecondaryBifurcations(model: model, branch: br2, thetaMu: 0.05)
+        #expect(sec1.isEmpty, "ST21 §3 n=1 upper fold must not be flagged as a secondary BP")
+        #expect(sec2.isEmpty, "ST21 §3 n=2 (-v) upper fold must not be flagged as a secondary BP")
     }
 
     // MARK: - 4. ST21 Section 4 Parity + Recursive Secondary Bifurcation Discovery

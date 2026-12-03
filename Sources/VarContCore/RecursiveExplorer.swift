@@ -270,21 +270,15 @@ public enum RecursiveExplorer {
                 guard vNormS > 1e-12 else { continue }
                 for j in 0..<v0.count { v0[j] /= vNormS }
 
-                // Goldstone translation-mode guard on translation-invariant models (lam2 = inf or c_sym = 0):
-                // A pure interior translation shifts w(s) -> w(s + eps), whose tangent is proportional to w'(s).
-                if model.supportsGoldstoneTranslation && eigSlope < 0.05 {
-                    let dFullW = mesh.toFull(g.w)
-                    var shiftVec = Array(repeating: 0.0, count: mesh.nFree)
-                    for a in 1..<mesh.ne {
-                        let fVal = mesh.invFree[2 * a]
-                        if fVal >= 0 { shiftVec[fVal] = dFullW[2 * a + 1] }
-                    }
-                    let shiftNorm = mesh.normS(shiftVec)
-                    if shiftNorm > 1e-8 {
-                        let cosShift = abs(mesh.dotS(v0, shiftVec)) / shiftNorm
-                        if cosShift > 0.95 {
-                            continue
-                        }
+                // Exact Goldstone translation-mode guard on translation-invariant models (lam2 = inf or c_sym = 0):
+                // Compare both v0 and its parent-orthogonal component against the exact Dirichlet translation
+                // generator delta_w(s) = w'(s) - ((1 - s) w'(0) + s w'(1)).
+                let transVec = model.supportsGoldstoneTranslation ? mesh.translationMode(of: g.w) : []
+                let transNorm = model.supportsGoldstoneTranslation ? mesh.normS(transVec) : 0.0
+                if transNorm > 1e-8 {
+                    let cosDirect = abs(mesh.dotS(v0, transVec)) / transNorm
+                    if cosDirect > 0.90 {
+                        continue
                     }
                 }
 
@@ -306,6 +300,24 @@ public enum RecursiveExplorer {
                 } else {
                     parentTW = secW
                     parentTMu = secMu
+                }
+
+                // Exact mesh-independent fold rejection:
+                // At a fold, t_mu = 0 and the nullvector v0 IS the parent tangent t_w (|v0^T S t_w| = 1),
+                // so the orthogonal bifurcation component has norm sqrt(1 - c^2) = 0.
+                // At a fold with a co-located Goldstone translation zero mode, check both |c| and whether
+                // the remaining orthogonal component aligns with the exact translation generator.
+                let cPar = mesh.dotS(v0, parentTW)
+                let orthNorm = sqrt(max(0.0, 1.0 - cPar * cPar))
+                guard orthNorm >= 0.15 else { continue }
+                if abs(parentTMu) < 0.05 && abs(cPar) > 0.25 { continue }
+
+                if transNorm > 1e-8 {
+                    let vPerp = zip(v0, parentTW).map { ($0 - cPar * $1) / orthNorm }
+                    let cosShift = abs(mesh.dotS(vPerp, transVec)) / transNorm
+                    if cosShift > 0.90 {
+                        continue
+                    }
                 }
 
                 // Deduplicate against already-detected BPs on this branch

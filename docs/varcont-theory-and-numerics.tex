@@ -331,12 +331,14 @@ Following secondary and tertiary branches automatically is notoriously difficult
 
 \begin{enumerate}[leftmargin=1.8em]
   \item \textbf{Fold-safe secondary BP detection:} At every continuation point, the lowest $k$ eigenvalues of the full unconstrained $\mat{K}$ are cached. Across every consecutive segment away from $\vect{w} = \vect{0}$ (including segments adjacent to refined folds), any sorted index $m$ whose eigenvalue $\lambda_m$ changes sign with amplitude and jump $> 10^{-6}$ and slope $|\Delta\lambda_m/\Delta s| > 10^{-4}$ is refined via \texttt{brentq} along the secant hyperplane to locate $(\vect{w}_b, \mu_b)$ and unit nullvector $\vect{v}_0$ of $\mat{K}(\vect{w}_b, \mu_b)$.
-  \item \textbf{Exact Fredholm bifurcation vs.\ fold test (and Goldstone filter):}
-  At a simple \emph{fold}, $\vect{R}_\mu \notin \operatorname{range}(\mat{K})$ so $\vect{v}_0^\top \vect{R}_\mu = O(1)$, whereas at a simple \emph{bifurcation point}, $\vect{R}_\mu \in \operatorname{range}(\mat{K}) = (\ker \mat{K})^\perp$, so $\vect{v}_0^\top \vect{R}_\mu = 0$. \texttt{VarCont} enforces:
+  \item \textbf{Exact Fredholm, transverse-tangent, and Goldstone fold/translation rejection:}
+  At a simple \emph{fold}, $t_\mu = 0$ and the nullvector $\vect{v}_0$ of $\mat{K}$ \emph{is} the parent tangent $\vect{t}_w$ itself, while at a simple \emph{bifurcation point}, $\vect{v}_0$ is transverse to $(\vect{t}_w, t_\mu)$ and $\vect{R}_\mu \in \operatorname{range}(\mat{K}) = (\ker \mat{K})^\perp$. \texttt{VarCont} enforces both the Fredholm check and the mesh-independent transverse-tangent guard:
   \begin{equation}
     \frac{|\vect{v}_0^\top \vect{R}_\mu|}{\|\vect{v}_0\|_2\,\|\vect{R}_\mu\|_2} < 0.02,
+    \qquad
+    \sqrt{1 - (\vect{v}_0^\top \mat{S}\,\vect{t}_w)^2} \ge 0.15,
   \end{equation}
-  and on translation-invariant models rejects near-flat modes aligned ($\cos > 0.95$) with the spatial shift $w'(s)$.
+  and on translation-invariant models ($\lambda_2 = \infty$ or $c_{\mathrm{sym}} = 0$) rejects modes aligned ($\cos > 0.90$ in $\mat{S}$) with the exact zero-Dirichlet translation generator $\delta w(s) = w'(s) - \big((1-s)w'(0) + s w'(1)\big)$.
   \item \textbf{Full-space orthogonalized secondary tangent switching:}
   Let $(\vect{t}_w, t_\mu)$ be the unit parent tangent at $(\vect{w}_b, \mu_b)$. Orthogonalizing $(\vect{v}_0, 0)$ against $(\vect{t}_w, t_\mu)$ in the full continuation metric $\langle\cdot,\cdot\rangle_{\mat{S},\theta_\mu}$ gives
   \begin{equation}

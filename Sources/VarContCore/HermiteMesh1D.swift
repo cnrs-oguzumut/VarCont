@@ -289,6 +289,39 @@ public struct HermiteMesh1D: Sendable, Equatable {
         return out
     }
 
+    /// Exact zero-Dirichlet generator of spatial translation for an interior localized profile:
+    ///   delta_w(s) = w'(s) - ((1 - s) w'(0) + s w'(1)),
+    ///   delta_w'(s) = w''(s) - (w'(1) - w'(0)).
+    /// Used to identify Goldstone translation modes on translation-invariant models.
+    public func translationMode(of zFree: [Double]) -> [Double] {
+        let d = toFull(zFree)
+        let w1Left = d[1]
+        let w1Right = d[2 * ne + 1]
+        let linSlope = w1Right - w1Left
+
+        // Estimate nodal curvature w''(s_a) via second-order central differences of nodal slopes w'(s_a)
+        var w2 = Array(repeating: 0.0, count: ne + 1)
+        w2[0] = (d[3] - d[1]) / he[0]
+        w2[ne] = (d[2 * ne + 1] - d[2 * (ne - 1) + 1]) / he[ne - 1]
+        for a in 1..<ne {
+            w2[a] = (d[2 * (a + 1) + 1] - d[2 * (a - 1) + 1]) / (nodes[a + 1] - nodes[a - 1])
+        }
+
+        var out = Array(repeating: 0.0, count: nFree)
+        for a in 0...ne {
+            let s = nodes[a]
+            let fVal = invFree[2 * a]
+            if fVal >= 0 {
+                out[fVal] = d[2 * a + 1] - ((1.0 - s) * w1Left + s * w1Right)
+            }
+            let fSlope = invFree[2 * a + 1]
+            if fSlope >= 0 {
+                out[fSlope] = w2[a] - linSlope
+            }
+        }
+        return out
+    }
+
     /// Estimate harmonic mode number n from sign changes of nodal slopes w'(s) ~ cos(n*pi*s).
     public func modeNumberEstimate(_ zFree: [Double]) -> Int {
         let d = toFull(zFree)
