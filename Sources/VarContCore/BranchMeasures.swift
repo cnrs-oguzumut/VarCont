@@ -1,0 +1,240 @@
+import Foundation
+
+/// Selectable bifurcation diagram axis measures (switchable instantaneously with zero recomputation).
+public enum BifurcationMeasure: String, CaseIterable, Identifiable, Sendable, Codable {
+    case mu = "Control Parameter"
+    case energy = "Total Energy"
+    case deltaEnergy = "Excess Energy ΔE"
+    case force = "Conjugate Force (σ / P)"
+    case ampS = "Strain Norm ‖w'‖_L²"
+    case phiL1 = "L¹ Order Parameter φ_L¹"
+    case normL2 = "Displacement Norm ‖w‖_L²"
+    case kappaRaw = "Stability κ_raw = λ_min(K)"
+    case kappaST21 = "Stability κ (ST21 h=10⁻³)"
+    case kappaH1 = "Stability κ_H¹ = λ_min(K,S)"
+    case morseIndex = "Morse Index n₋"
+    case maxField = "Peak Field max(ε / η)"
+    case minField = "Min Field min(ε / η)"
+    case contrast = "Phase Contrast (max − min)"
+    case leftField = "Left Boundary Field (s=0)"
+    case rightField = "Right Boundary Field (s=1)"
+    case midField = "Midpoint Field (s=0.5)"
+    case betaS = "Dense Fraction β_S"
+    case nuS = "Light Mass ν_S"
+
+    public var id: String { rawValue }
+
+    public func shortLabel(for formulation: FormulationKind, paramLabel: String) -> String {
+        let isEul = (formulation == .eulerian)
+        switch self {
+        case .mu: return paramLabel
+        case .energy: return isEul ? "J_α" : "E"
+        case .deltaEnergy: return isEul ? "ΔJ_α" : "ΔE"
+        case .force: return isEul ? "P" : "σ"
+        case .ampS: return "‖w'‖_L²"
+        case .phiL1: return "φ_L¹"
+        case .normL2: return "‖w‖_L²"
+        case .kappaRaw: return "κ_raw"
+        case .kappaST21: return "κ (ST21)"
+        case .kappaH1: return "κ_H¹"
+        case .morseIndex: return "n₋"
+        case .maxField: return isEul ? "max η" : "max ε"
+        case .minField: return isEul ? "min η" : "min ε"
+        case .contrast: return isEul ? "max η − min η" : "max ε − min ε"
+        case .leftField: return isEul ? "η(0)" : "ε(0)"
+        case .rightField: return isEul ? "η(λ)" : "ε(1)"
+        case .midField: return isEul ? "η(λ/2)" : "ε(1/2)"
+        case .betaS: return "β_S"
+        case .nuS: return "ν_S"
+        }
+    }
+
+    public func value(for pt: BranchPoint, ne: Int) -> Double {
+        switch self {
+        case .mu: return pt.mu
+        case .energy: return pt.energy
+        case .deltaEnergy: return pt.extra.dE
+        case .force: return pt.extra.deviceForceP
+        case .ampS: return pt.ampS
+        case .phiL1: return pt.extra.phiL1
+        case .normL2: return pt.extra.normL2
+        case .kappaRaw: return pt.kappaRaw
+        case .kappaST21: return pt.kappaRaw * Double(ne) / 1000.0
+        case .kappaH1: return pt.kappaH1
+        case .morseIndex: return Double(pt.nNeg)
+        case .maxField: return pt.extra.maxField
+        case .minField: return pt.extra.minField
+        case .contrast: return pt.extra.maxField - pt.extra.minField
+        case .leftField: return pt.extra.fieldLeft
+        case .rightField: return pt.extra.fieldRight
+        case .midField: return pt.extra.fieldMid
+        case .betaS: return pt.extra.betaS
+        case .nuS: return pt.extra.nuS
+        }
+    }
+
+    public func value(for bp: SecondaryBifurcation, ne: Int) -> Double {
+        switch self {
+        case .mu: return bp.mu
+        case .energy: return bp.energy
+        case .deltaEnergy: return bp.extra.dE
+        case .force: return bp.extra.deviceForceP
+        case .ampS: return bp.ampS
+        case .phiL1: return bp.extra.phiL1
+        case .normL2: return bp.extra.normL2
+        case .kappaRaw: return bp.kappaRaw
+        case .kappaST21: return bp.kappaRaw * Double(ne) / 1000.0
+        case .kappaH1: return bp.kappaH1
+        case .morseIndex: return Double(bp.eigIndex)
+        case .maxField: return bp.extra.maxField
+        case .minField: return bp.extra.minField
+        case .contrast: return bp.extra.maxField - bp.extra.minField
+        case .leftField: return bp.extra.fieldLeft
+        case .rightField: return bp.extra.fieldRight
+        case .midField: return bp.extra.fieldMid
+        case .betaS: return bp.extra.betaS
+        case .nuS: return bp.extra.nuS
+        }
+    }
+
+    /// Exact measure value for a SecondaryBifurcation given the mesh.
+    public func value(for bp: SecondaryBifurcation, mesh: HermiteMesh1D) -> Double {
+        value(for: bp, ne: mesh.ne)
+    }
+}
+
+/// Export utilities for CSV, JSON, and LaTeX tables.
+public enum BranchExporter {
+
+    public static func exportCSV(tree: BifurcationTree, ne: Int) -> String {
+        var lines: [String] = [
+            "branch_label,depth,mode_n,sign,mu,energy,dE,force,amp_S,phi_L1,norm_L2,kappa_raw,kappa_ST21,kappa_H1,n_neg,is_fold,max_field,min_field,field_left,field_right,field_mid,beta_S,nu_S"
+        ]
+        for br in tree.branches {
+            let safeLabel = br.label.replacingOccurrences(of: ",", with: ";")
+            for pt in br.points {
+                let row = [
+                    safeLabel,
+                    "\(br.depth)",
+                    "\(br.modeN)",
+                    "\(br.sign)",
+                    String(format: "%.10g", pt.mu),
+                    String(format: "%.10g", pt.energy),
+                    String(format: "%.10g", pt.extra.dE),
+                    String(format: "%.10g", pt.extra.deviceForceP),
+                    String(format: "%.10g", pt.ampS),
+                    String(format: "%.10g", pt.extra.phiL1),
+                    String(format: "%.10g", pt.extra.normL2),
+                    String(format: "%.10g", pt.kappaRaw),
+                    String(format: "%.10g", pt.kappaRaw * Double(ne) / 1000.0),
+                    String(format: "%.10g", pt.kappaH1),
+                    "\(pt.nNeg)",
+                    pt.isFold ? "1" : "0",
+                    String(format: "%.10g", pt.extra.maxField),
+                    String(format: "%.10g", pt.extra.minField),
+                    String(format: "%.10g", pt.extra.fieldLeft),
+                    String(format: "%.10g", pt.extra.fieldRight),
+                    String(format: "%.10g", pt.extra.fieldMid),
+                    pt.extra.betaS.isFinite ? String(format: "%.10g", pt.extra.betaS) : "",
+                    pt.extra.nuS.isFinite ? String(format: "%.10g", pt.extra.nuS) : ""
+                ].joined(separator: ",")
+                lines.append(row)
+            }
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    public static func exportLaTeXSummary(tree: BifurcationTree, paramSymbol: String = "\\mu") -> String {
+        var out = """
+        \\begin{table}[h]
+        \\centering
+        \\begin{tabular}{lcccccl}
+        \\hline
+        Branch & Depth & Mode & Folds ($\(paramSymbol)$) & Maxwells ($\(paramSymbol)$) & $\\min \\Delta E$ & Status \\\\
+        \\hline
+
+        """
+        for br in tree.branches {
+            let foldsStr = br.folds.isEmpty ? "---" : br.folds.map { String(format: "%.6f", $0.mu) }.joined(separator: ", ")
+            let maxStr = br.maxwells.isEmpty ? "---" : br.maxwells.map { String(format: "%.6f", $0.mu) }.joined(separator: ", ")
+            let minDE = br.points.map(\.extra.dE).min() ?? 0.0
+            let safeLabel = br.label
+                .replacingOccurrences(of: "_", with: "\\_")
+                .replacingOccurrences(of: "→", with: "$\\to$")
+                .replacingOccurrences(of: "−", with: "$-$")
+            out += "\(safeLabel) & \(br.depth) & \(br.modeN) & \(foldsStr) & \(maxStr) & \(String(format: "%.6f", minDE)) & \(br.stopReason.replacingOccurrences(of: "_", with: "\\_")) \\\\\n"
+        }
+        out += """
+        \\hline
+        \\end{tabular}
+        \\caption{VarCont bifurcation tree summary (\(tree.branches.count) branches, \(tree.secondaryBifurcations.count) secondary bifurcation points).}
+        \\end{table}
+        """
+        return out
+    }
+
+    public struct JSONReceipt: Codable, Sendable {
+        public struct BranchSummary: Codable, Sendable {
+            public let label: String
+            public let depth: Int
+            public let modeN: Int
+            public let sign: Int
+            public let nPoints: Int
+            public let muStart: Double
+            public let muEnd: Double
+            public let folds: [Double]
+            public let maxwells: [Double]
+            public let minDeltaE: Double
+            public let reconnected: Bool
+            public let stopReason: String
+        }
+        public struct SecondaryBPSummary: Codable, Sendable {
+            public let parentBranch: String
+            public let depth: Int
+            public let mu: Double
+            public let energy: Double
+            public let fredholmRatio: Double
+            public let modeN: Int
+        }
+        public let elapsedSeconds: Double
+        public let trivialBifurcations: [Double]
+        public let branches: [BranchSummary]
+        public let secondaryBifurcations: [SecondaryBPSummary]
+    }
+
+    public static func exportJSON(tree: BifurcationTree) throws -> Data {
+        let receipt = JSONReceipt(
+            elapsedSeconds: tree.elapsedSeconds,
+            trivialBifurcations: tree.trivialBifurcations.map(\.muC),
+            branches: tree.branches.map { br in
+                JSONReceipt.BranchSummary(
+                    label: br.label,
+                    depth: br.depth,
+                    modeN: br.modeN,
+                    sign: br.sign,
+                    nPoints: br.points.count,
+                    muStart: br.muStart,
+                    muEnd: br.points.last?.mu ?? br.muStart,
+                    folds: br.folds.map(\.mu),
+                    maxwells: br.maxwells.map(\.mu),
+                    minDeltaE: br.points.map(\.extra.dE).min() ?? 0.0,
+                    reconnected: br.reconnected,
+                    stopReason: br.stopReason
+                )
+            },
+            secondaryBifurcations: tree.secondaryBifurcations.map { bp in
+                JSONReceipt.SecondaryBPSummary(
+                    parentBranch: bp.parentBranchLabel,
+                    depth: bp.depth,
+                    mu: bp.mu,
+                    energy: bp.energy,
+                    fredholmRatio: bp.fredholmRatio,
+                    modeN: bp.modeN
+                )
+            }
+        )
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return try enc.encode(receipt)
+    }
+}

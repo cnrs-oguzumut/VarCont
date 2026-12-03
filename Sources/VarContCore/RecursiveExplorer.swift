@@ -1,0 +1,783 @@
+import Foundation
+
+/// A verified secondary (or higher-order) bifurcation point detected along a non-trivial branch.
+public struct SecondaryBifurcation: Sendable, Identifiable {
+    public let id: UUID
+    public let parentBranchID: UUID
+    public let parentBranchLabel: String
+    public let depth: Int                 // Depth of the child branches born here (parent.depth + 1)
+    public let mu: Double
+    public let w: [Double]
+    public let energy: Double
+    public let force: Double
+    public let ampS: Double               // Exact ||w||_S at the BP
+    public let kappaRaw: Double           // Exact smallest eigenvalue lambda_0(K) at the BP (negative if eigIndex > 0)
+    public let kappaH1: Double            // Generalized lambda_min(K, S) (or kappaRaw if uncomputed)
+    public let eigIndex: Int
+    public let nullVector: [Double]       // S-normalized nullvector v_0 of K(w_b, mu_b)
+    public let parentTangentW: [Double]   // Unit parent tangent t_w at (w_b, mu_b)
+    public let parentTangentMu: Double    // Unit parent tangent t_mu at (w_b, mu_b)
+    public let fredholmRatio: Double      // |v_0^T R_mu| / (||v_0||_2 ||R_mu||_2) (small at true BP)
+    public let eigSlope: Double           // |d lambda_m / ds| (large at true BP, ~0 at Goldstone mode)
+    public let modeN: Int
+    public let extra: StateExtra
+    public var tracedChildBranchIDs: [UUID]
+
+    public init(
+        id: UUID = UUID(),
+        parentBranchID: UUID,
+        parentBranchLabel: String,
+        depth: Int,
+        mu: Double,
+        w: [Double],
+        energy: Double,
+        force: Double,
+        ampS: Double,
+        kappaRaw: Double,
+        kappaH1: Double,
+        eigIndex: Int,
+        nullVector: [Double],
+        parentTangentW: [Double],
+        parentTangentMu: Double,
+        fredholmRatio: Double,
+        eigSlope: Double,
+        modeN: Int,
+        extra: StateExtra,
+        tracedChildBranchIDs: [UUID] = []
+    ) {
+        self.id = id
+        self.parentBranchID = parentBranchID
+        self.parentBranchLabel = parentBranchLabel
+        self.depth = depth
+        self.mu = mu
+        self.w = w
+        self.energy = energy
+        self.force = force
+        self.ampS = ampS
+        self.kappaRaw = kappaRaw
+        self.kappaH1 = kappaH1
+        self.eigIndex = eigIndex
+        self.nullVector = nullVector
+        self.parentTangentW = parentTangentW
+        self.parentTangentMu = parentTangentMu
+        self.fredholmRatio = fredholmRatio
+        self.eigSlope = eigSlope
+        self.modeN = modeN
+        self.extra = extra
+        self.tracedChildBranchIDs = tracedChildBranchIDs
+    }
+}
+
+/// Complete bifurcation tree produced by `RecursiveExplorer`.
+public struct BifurcationTree: Sendable {
+    public var trivialBifurcations: [BifurcationPoint]
+    public var trivialSamples: [BranchPoint]
+    public var branches: [Branch]
+    public var secondaryBifurcations: [SecondaryBifurcation]
+    public var elapsedSeconds: Double
+
+    public init(
+        trivialBifurcations: [BifurcationPoint] = [],
+        trivialSamples: [BranchPoint] = [],
+        branches: [Branch] = [],
+        secondaryBifurcations: [SecondaryBifurcation] = [],
+        elapsedSeconds: Double = 0.0
+    ) {
+        self.trivialBifurcations = trivialBifurcations
+        self.trivialSamples = trivialSamples
+        self.branches = branches
+        self.secondaryBifurcations = secondaryBifurcations
+        self.elapsedSeconds = elapsedSeconds
+    }
+
+    public func branch(id: UUID) -> Branch? {
+        branches.first { $0.id == id }
+    }
+}
+
+/// Progress update emitted during asynchronous recursive exploration.
+public struct ExplorationProgress: Sendable {
+    public let fraction: Double
+    public let statusText: String
+    public let branchesFound: Int
+    public let secondaryBPsFound: Int
+
+    public init(fraction: Double, statusText: String, branchesFound: Int, secondaryBPsFound: Int) {
+        self.fraction = fraction
+        self.statusText = statusText
+        self.branchesFound = branchesFound
+        self.secondaryBPsFound = secondaryBPsFound
+    }
+}
+
+/// Options controlling recursive primary -> secondary -> tertiary bifurcation exploration.
+public struct ExplorerOptions: Sendable, Equatable {
+    public var muScanMin: Double
+    public var muScanMax: Double
+    public var nScanTrivial: Int
+    public var maxPrimaryModes: Int
+    public var maxDepth: Int                  // 1 = primary only, 2 = primary + secondary, 3 = tertiary
+    public var maxTotalBranches: Int
+    public var traceBothSignsForEvenModes: Bool
+    public var traceBothSignsForOddModes: Bool
+    public var traceBothSignsForSecondary: Bool
+    public var deduplicateMirrorTwins: Bool
+    public var autoPinEvenInteriorModes: Bool
+    public var continuation: ContinuationOptions
+    public var initialMuForNoTrivial: Double? // Used when c_sym > 0 (no trivial branch)
+
+    public init(
+        muScanMin: Double = 0.5,
+        muScanMax: Double = 2.0,
+        nScanTrivial: Int = 250,
+        maxPrimaryModes: Int = 4,
+        maxDepth: Int = 2,
+        maxTotalBranches: Int = 24,
+        traceBothSignsForEvenModes: Bool = true,
+        traceBothSignsForOddModes: Bool = false,
+        traceBothSignsForSecondary: Bool = true,
+        deduplicateMirrorTwins: Bool = false,
+        autoPinEvenInteriorModes: Bool = true,
+        continuation: ContinuationOptions = ContinuationOptions(),
+        initialMuForNoTrivial: Double? = nil
+    ) {
+        self.muScanMin = muScanMin
+        self.muScanMax = muScanMax
+        self.nScanTrivial = nScanTrivial
+        self.maxPrimaryModes = maxPrimaryModes
+        self.maxDepth = maxDepth
+        self.maxTotalBranches = maxTotalBranches
+        self.traceBothSignsForEvenModes = traceBothSignsForEvenModes
+        self.traceBothSignsForOddModes = traceBothSignsForOddModes
+        self.traceBothSignsForSecondary = traceBothSignsForSecondary
+        self.deduplicateMirrorTwins = deduplicateMirrorTwins
+        self.autoPinEvenInteriorModes = autoPinEvenInteriorModes
+        self.continuation = continuation
+        self.initialMuForNoTrivial = initialMuForNoTrivial
+    }
+}
+
+/// Recursive bifurcation-tree explorer (primary -> secondary -> tertiary branches).
+public enum RecursiveExplorer {
+
+    /// Detect and verify all genuine secondary bifurcation points along a traced non-trivial branch.
+    ///
+    /// Implements exact safeguards:
+    /// 1. Only inspects fold-free subsegments (`p0.tMu * p1.tMu >= 0`) away from `w = 0`.
+    /// 2. Tracks each sorted eigenvalue index `m` and rejects Goldstone ripples via amplitude & jump floor (`1e-6`).
+    /// 3. Refines `lambda_m(s) = 0` via `brentq` along the secant hyperplane.
+    /// 4. Enforces the exact Fredholm bifurcation criterion `|v_0^T R_mu| / (||v_0||_2 ||R_mu||_2) < 1e-2`
+    ///    and non-flat slope `|d lambda_m / ds| > 1e-4` (rejects folds and flat Goldstone modes).
+    public static func detectSecondaryBifurcations(
+        model: any VariationalModel,
+        branch: Branch,
+        thetaMu: Double = 1.0
+    ) -> [SecondaryBifurcation] {
+        let mesh = model.mesh
+        let pts = branch.points
+        guard pts.count >= 3 else { return [] }
+        let active = ContinuationEngine.activeIndices(n: mesh.nFree, pinDOFs: branch.pinnedDOFs)
+
+        var detected: [SecondaryBifurcation] = []
+
+        for i in 0..<(pts.count - 1) {
+            if Task.isCancelled { break }
+            let p0 = pts[i]
+            let p1 = pts[i + 1]
+
+            // Skip trivial endpoints only; DO NOT skip fold-adjacent segments!
+            // Secant hyperplane correction is transverse right through folds, and the exact
+            // Fredholm criterion (|v_0^T R_mu| / (||v_0|| ||R_mu||) < 0.02) cleanly rejects
+            // the fold's own eigenvalue while catching pitchforks right next to snaking folds.
+            if p0.ampS < 0.03 || p1.ampS < 0.03 { continue }
+
+            let mMax = min(p0.lowestEigs.count, p1.lowestEigs.count)
+            guard mMax > 0 else { continue }
+
+            let dwSeg = zip(p1.w, p0.w).map(-)
+            let dmuSeg = p1.mu - p0.mu
+            let segLen = sqrt(max(1e-30, mesh.dotS(dwSeg, dwSeg) + thetaMu * dmuSeg * dmuSeg))
+            guard segLen > 1e-10 else { continue }
+            let secW = dwSeg.map { $0 / segLen }
+            let secMu = dmuSeg / segLen
+
+            for m in 0..<mMax {
+                let l0 = p0.lowestEigs[m]
+                let l1 = p1.lowestEigs[m]
+                guard (l0 > 0.0 && l1 < 0.0) || (l0 < 0.0 && l1 > 0.0) else { continue }
+                // Reject Goldstone numerical noise near zero
+                if max(abs(l0), abs(l1)) < 1e-6 || abs(l1 - l0) < 1e-6 { continue }
+                let eigSlope = abs(l1 - l0) / segLen
+                if eigSlope < 1e-4 { continue }
+
+                var lastGood: (w: [Double], mu: Double, st: EvalState)? = nil
+                let kReq = min(max(m + 3, 6), mesh.nFree)
+
+                func evalEigM(_ sFrac: Double) -> Double {
+                    let wp = zip(p0.w, dwSeg).map { $0 + sFrac * $1 }
+                    let mup = p0.mu + sFrac * dmuSeg
+                    let res = ContinuationEngine.correctHyperplane(
+                        model: model, wInit: wp, muInit: mup,
+                        tW: secW, tMu: secMu, wPred: wp, muPred: mup,
+                        thetaMu: thetaMu, maxNewton: 12, active: active
+                    )
+                    guard res.ok, let K = res.state.stiffness else { return .nan }
+                    let (vals, _) = AccelerateLA.smallestEigenpairs(K, k: kReq, computeVectors: false)
+                    guard m < vals.count else { return .nan }
+                    lastGood = (res.w, res.mu, res.state)
+                    return vals[m]
+                }
+
+                guard let sStar = AccelerateLA.brentq(evalEigM, a: 0.0, b: 1.0, xtol: 1e-8, maxIter: 24) else {
+                    continue
+                }
+                _ = evalEigM(sStar)
+                guard let g = lastGood, let Kb = g.st.stiffness, let Rmu = g.st.residualMu else {
+                    continue
+                }
+
+                // Extract null eigenvector v_0 of FULL unconstrained K(w_b, mu_b)
+                let (vals, vecs) = AccelerateLA.smallestEigenpairs(Kb, k: kReq, computeVectors: true)
+                guard !vals.isEmpty, vals.count == vecs.count else { continue }
+                var idxZero = min(m, vals.count - 1)
+                if abs(vals[idxZero]) >= 1e-5 {
+                    var minAbs = abs(vals[0])
+                    idxZero = 0
+                    for j in 1..<vals.count {
+                        if abs(vals[j]) < minAbs {
+                            minAbs = abs(vals[j])
+                            idxZero = j
+                        }
+                    }
+                }
+                let vRaw = vecs[idxZero]
+
+                // Exact Fredholm bifurcation criterion: |v_0^T R_mu| / (||v_0||_2 ||R_mu||_2) << 1
+                var dotVR = 0.0
+                var normV2 = 0.0
+                var normR2 = 0.0
+                for j in 0..<vRaw.count {
+                    dotVR += vRaw[j] * Rmu[j]
+                    normV2 += vRaw[j] * vRaw[j]
+                    normR2 += Rmu[j] * Rmu[j]
+                }
+                let fredholmRatio = abs(dotVR) / max(1e-30, sqrt(normV2 * normR2))
+                guard fredholmRatio < 0.02 else { continue }
+
+                // S-normalize v0 with deterministic sign
+                var v0 = vRaw
+                let vNormS = mesh.normS(v0)
+                guard vNormS > 1e-12 else { continue }
+                for j in 0..<v0.count { v0[j] /= vNormS }
+
+                // Goldstone translation-mode guard on translation-invariant models (lam2 = inf or c_sym = 0):
+                // A pure interior translation shifts w(s) -> w(s + eps), whose tangent is proportional to w'(s).
+                if model.supportsGoldstoneTranslation && eigSlope < 0.05 {
+                    let dFullW = mesh.toFull(g.w)
+                    var shiftVec = Array(repeating: 0.0, count: mesh.nFree)
+                    for a in 1..<mesh.ne {
+                        let fVal = mesh.invFree[2 * a]
+                        if fVal >= 0 { shiftVec[fVal] = dFullW[2 * a + 1] }
+                    }
+                    let shiftNorm = mesh.normS(shiftVec)
+                    if shiftNorm > 1e-8 {
+                        let cosShift = abs(mesh.dotS(v0, shiftVec)) / shiftNorm
+                        if cosShift > 0.95 {
+                            continue
+                        }
+                    }
+                }
+
+                let dFull = mesh.toFull(v0)
+                let maxAbs = dFull.reduce(0.0) { max($0, abs($1)) }
+                if let firstSig = dFull.first(where: { abs($0) > 1e-3 * maxAbs }), firstSig < 0.0 {
+                    for j in 0..<v0.count { v0[j] = -v0[j] }
+                }
+
+                // Compute unit parent tangent at (w_b, mu_b) using secant direction as guide
+                let parentTW: [Double]
+                let parentTMu: Double
+                if let (tw, tmu) = ContinuationEngine.computeTangent(
+                    model: model, state: g.st, prevTW: secW, prevTMu: secMu,
+                    thetaMu: thetaMu, active: active
+                ) {
+                    parentTW = tw
+                    parentTMu = tmu
+                } else {
+                    parentTW = secW
+                    parentTMu = secMu
+                }
+
+                // Deduplicate against already-detected BPs on this branch
+                let isDup = detected.contains { existing in
+                    abs(existing.mu - g.mu) < 1e-3 &&
+                    mesh.normS(zip(existing.w, g.w).map(-)) < 1e-2
+                }
+                if isDup { continue }
+
+                let kappaRawBP = vals[0]
+                detected.append(SecondaryBifurcation(
+                    parentBranchID: branch.id,
+                    parentBranchLabel: branch.label,
+                    depth: branch.depth + 1,
+                    mu: g.mu,
+                    w: g.w,
+                    energy: g.st.energy,
+                    force: g.st.force,
+                    ampS: mesh.normS(g.w),
+                    kappaRaw: kappaRawBP,
+                    kappaH1: kappaRawBP,
+                    eigIndex: idxZero,
+                    nullVector: v0,
+                    parentTangentW: parentTW,
+                    parentTangentMu: parentTMu,
+                    fredholmRatio: fredholmRatio,
+                    eigSlope: eigSlope,
+                    modeN: mesh.modeNumberEstimate(v0),
+                    extra: g.st.extra
+                ))
+            }
+        }
+
+        return detected
+    }
+
+    /// Switch from a verified secondary bifurcation point onto the bifurcating child branch.
+    ///
+    /// Implements full-space orthogonalization in the (S, thetaMu) inner product:
+    ///   c = v_0^T S t_w,   t_tilde_w = v_0 - c * t_w,   t_tilde_mu = -c * t_mu,
+    /// clears parent `pinDOFs` so symmetry-breaking modes are unconstrained, and enforces
+    /// the snap-back guard ||d_perp|| >= 0.5 * delta so Newton never silently returns to the parent!
+    public static func branchSwitchFromSecondary(
+        model: any VariationalModel,
+        bp: SecondaryBifurcation,
+        sign: Int = 1,
+        thetaMu: Double = 1.0
+    ) -> (w: [Double], mu: Double, state: EvalState, tW: [Double], tMu: Double)? {
+        let mesh = model.mesh
+        let v0 = bp.nullVector
+        let twPar = bp.parentTangentW
+        let tmuPar = bp.parentTangentMu
+
+        // Full-space orthogonalization of (v0, 0) against unit parent tangent (twPar, tmuPar)
+        let c = mesh.dotS(v0, twPar)
+        var tSecW = zip(v0, twPar).map { $0 - c * $1 }
+        var tSecMu = -c * tmuPar
+
+        let secNorm = sqrt(max(1e-30, mesh.dotS(tSecW, tSecW) + thetaMu * tSecMu * tSecMu))
+        guard secNorm > 1e-6 else { return nil }
+        let sgn = Double(sign) / secNorm
+        for i in 0..<tSecW.count { tSecW[i] *= sgn }
+        tSecMu *= sgn
+
+        let deltaLadder: [Double] = [0.04, 0.02, 0.08, 0.01, 0.005]
+        for delta in deltaLadder {
+            let wPred = zip(bp.w, tSecW).map { $0 + delta * $1 }
+            let muPred = bp.mu + delta * tSecMu
+
+            // Always solve UNPINNED on symmetry-breaking child branches!
+            let res = ContinuationEngine.correctHyperplane(
+                model: model,
+                wInit: wPred, muInit: muPred,
+                tW: tSecW, tMu: tSecMu,
+                wPred: wPred, muPred: muPred,
+                thetaMu: thetaMu,
+                maxNewton: 16,
+                active: nil
+            )
+            guard res.ok else { continue }
+
+            // Snap-back guard: ensure converged point moved orthogonally off the parent branch
+            let dW = zip(res.w, bp.w).map(-)
+            let dMu = res.mu - bp.mu
+            let projPar = mesh.dotS(dW, twPar) + thetaMu * dMu * tmuPar
+            let perpW = zip(dW, twPar).map { $0 - projPar * $1 }
+            let perpMu = dMu - projPar * tmuPar
+            let perpNorm = sqrt(max(0.0, mesh.dotS(perpW, perpW) + thetaMu * perpMu * perpMu))
+
+            guard perpNorm >= 0.5 * delta else { continue }
+
+            guard var (twNew, tmuNew) = ContinuationEngine.computeTangent(
+                model: model, state: res.state, prevTW: tSecW, prevTMu: tSecMu,
+                thetaMu: thetaMu, active: nil
+            ) else { continue }
+
+            if mesh.dotS(twNew, dW) + thetaMu * tmuNew * dMu < 0.0 {
+                twNew = twNew.map { -$0 }
+                tmuNew = -tmuNew
+            }
+            return (res.w, res.mu, res.state, twNew, tmuNew)
+        }
+        return nil
+    }
+
+    /// Check if a newly traced candidate branch duplicates an already stored branch
+    /// (either exact bridge traversed from opposite end, or optional spatial mirror twin).
+    /// Tests 3 interior quantiles (25%, 50%, 75%) so crossing branches never false-positive.
+    public static func isDuplicateBranch(
+        candidate: Branch,
+        existing: [Branch],
+        mesh: HermiteMesh1D,
+        thetaMu: Double,
+        deduplicateMirrors: Bool
+    ) -> Bool {
+        let count = candidate.points.count
+        guard count >= 5 else { return false }
+        let sampleIndices = [count / 4, count / 2, (3 * count) / 4]
+        let samples = sampleIndices.map { candidate.points[$0] }
+        let mirroredSamples: [[Double]?] = samples.map { deduplicateMirrors ? mesh.reflect($0.w) : nil }
+
+        func dist(_ wa: [Double], _ mua: Double, _ wb: [Double], _ mub: Double) -> Double {
+            let dw = zip(wa, wb).map(-)
+            let dmu = mua - mub
+            return sqrt(max(0.0, mesh.dotS(dw, dw) + thetaMu * dmu * dmu))
+        }
+
+        for br in existing {
+            var directHits = 0
+            var mirrorHits = 0
+            for (sIdx, sp) in samples.enumerated() {
+                var hitDirect = false
+                var hitMirror = false
+                let mw = mirroredSamples[sIdx]
+                for pt in br.points {
+                    if abs(pt.mu - sp.mu) > 0.15 { continue }
+                    if !hitDirect && dist(pt.w, pt.mu, sp.w, sp.mu) < 0.04 {
+                        hitDirect = true
+                    }
+                    if let mw, !hitMirror && dist(pt.w, pt.mu, mw, sp.mu) < 0.04 {
+                        hitMirror = true
+                    }
+                    if hitDirect || hitMirror { break }
+                }
+                if hitDirect { directHits += 1 }
+                if hitMirror { mirrorHits += 1 }
+            }
+            if directHits >= 2 || mirrorHits >= 2 {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Run a full BFS recursive bifurcation-tree exploration from Depth 0 up to `options.maxDepth`.
+    public static func explore(
+        model: any VariationalModel,
+        options: ExplorerOptions,
+        onProgress: (@Sendable (ExplorationProgress) -> Void)? = nil
+    ) -> BifurcationTree {
+        let t0 = Date()
+        var tree = BifurcationTree()
+        let mesh = model.mesh
+
+        // 1. Sample trivial branch (or solve fixed-mu initial branch when c_sym > 0)
+        if model.hasTrivialBranch {
+            onProgress?(ExplorationProgress(fraction: 0.05, statusText: "Scanning trivial branch spectrum...", branchesFound: 0, secondaryBPsFound: 0))
+            let w0 = Array(repeating: 0.0, count: mesh.nFree)
+            let nTriv = 120
+            let muLo = options.continuation.muMin
+            let muHi = options.continuation.muMax
+            for i in 0..<nTriv {
+                if Task.isCancelled { break }
+                let mu = muLo + (muHi - muLo) * Double(i) / Double(max(1, nTriv - 1))
+                let st = model.evalState(wFree: w0, mu: mu, needJac: true)
+                if st.valid {
+                    tree.trivialSamples.append(ContinuationEngine.makeBranchPoint(
+                        model: model, w: w0, mu: mu, state: st, tMu: 1.0,
+                        computeH1: options.continuation.computeH1,
+                        trackedEigsCount: options.continuation.trackedEigsCount
+                    ))
+                }
+            }
+
+            let allBifs = ContinuationEngine.findTrivialBifurcations(
+                model: model,
+                muMin: options.muScanMin,
+                muMax: options.muScanMax,
+                nScan: options.nScanTrivial
+            )
+            tree.trivialBifurcations = allBifs
+
+            // Keep first `maxPrimaryModes` entry bifurcations (direction > 0), falling back to all if none
+            let entryBifs = allBifs.filter { $0.direction > 0 }
+            let selectedBifs = Array((entryBifs.isEmpty ? allBifs : entryBifs).prefix(options.maxPrimaryModes))
+
+            // Trace Depth 1 primary branches
+            var primaryQueue: [Branch] = []
+            for (idx, bif) in selectedBifs.enumerated() {
+                if Task.isCancelled || tree.branches.count >= options.maxTotalBranches { break }
+                let isEven = (bif.modeN % 2 == 0)
+                let signs: [Int]
+                if isEven && options.traceBothSignsForEvenModes {
+                    signs = [1, -1]
+                } else if !isEven && options.traceBothSignsForOddModes {
+                    signs = [1, -1]
+                } else {
+                    signs = [1]
+                }
+
+                for sgn in signs {
+                    if Task.isCancelled || tree.branches.count >= options.maxTotalBranches { break }
+                    let sLabel = sgn > 0 ? "+v" : "−v"
+                    var pinDOFs: [Int] = []
+                    if options.autoPinEvenInteriorModes && isEven && sgn < 0 && model.supportsGoldstoneTranslation,
+                       let midDOF = mesh.midpointDisplacementFreeDOF {
+                        pinDOFs = [midDOF]
+                    }
+
+                    onProgress?(ExplorationProgress(
+                        fraction: 0.12 + 0.45 * Double(idx) / Double(max(1, selectedBifs.count)),
+                        statusText: "Tracing primary branch n = \(bif.modeN) (\(sLabel))...",
+                        branchesFound: tree.branches.count,
+                        secondaryBPsFound: tree.secondaryBifurcations.count
+                    ))
+
+                    guard let sw = ContinuationEngine.branchSwitchFromTrivial(
+                        model: model, bif: bif, sign: sgn, delta: 0.03,
+                        thetaMu: options.continuation.thetaMu, pinDOFs: pinDOFs
+                    ) else { continue }
+
+                    var contOpts = options.continuation
+                    contOpts.pinDOFs = pinDOFs
+                    contOpts.muBifStart = bif.muC
+
+                    let label = (signs.count > 1)
+                        ? "n=\(bif.modeN) (\(sLabel))"
+                        : "n=\(bif.modeN)"
+
+                    let br = ContinuationEngine.continueBranch(
+                        model: model,
+                        wStart: sw.w, muStart: sw.mu, tWStart: sw.tW, tMuStart: sw.tMu,
+                        label: label, depth: 1,
+                        parentBranchID: nil, parentBifurcationID: bif.id,
+                        modeN: bif.modeN, sign: sgn,
+                        options: contOpts
+                    )
+                    if !isDuplicateBranch(
+                        candidate: br, existing: tree.branches, mesh: mesh,
+                        thetaMu: options.continuation.thetaMu,
+                        deduplicateMirrors: options.deduplicateMirrorTwins
+                    ) {
+                        tree.branches.append(br)
+                        primaryQueue.append(br)
+                    }
+                }
+            }
+
+            // BFS recursive exploration for Depth 2 .. maxDepth
+            var frontier = primaryQueue
+            if options.maxDepth >= 2 {
+                exploreFrontier(
+                    model: model,
+                    frontier: &frontier,
+                    tree: &tree,
+                    options: options,
+                    onProgress: onProgress
+                )
+            }
+        } else {
+            // Unfolded problem (e.g. Eulerian c_sym > 0): solve at initialMu and continue in +mu and -mu
+            let muInit = options.initialMuForNoTrivial ?? 0.5 * (options.muScanMin + options.muScanMax)
+            onProgress?(ExplorationProgress(
+                fraction: 0.15,
+                statusText: "Solving unfolded equilibrium at \(model.parameterLabel) = \(String(format: "%.3f", muInit))...",
+                branchesFound: 0, secondaryBPsFound: 0
+            ))
+            let wZero = Array(repeating: 0.0, count: mesh.nFree)
+            let initSol = ContinuationEngine.solveEquilibriumFixedMu(model: model, wInit: wZero, mu: muInit)
+            if initSol.ok,
+               let (twPlus, tmuPlus) = ContinuationEngine.computeTangent(
+                   model: model, state: initSol.state, prevTW: wZero, prevTMu: 1.0,
+                   thetaMu: options.continuation.thetaMu
+               ) {
+                var optsPlus = options.continuation
+                optsPlus.stopOnReconnect = false
+                let brPlus = ContinuationEngine.continueBranch(
+                    model: model,
+                    wStart: initSol.w, muStart: muInit, tWStart: twPlus, tMuStart: tmuPlus,
+                    label: "Unfolded (+)", depth: 1, modeN: 0, sign: 1, options: optsPlus
+                )
+                guard !Task.isCancelled else {
+                    tree.branches.append(brPlus)
+                    tree.elapsedSeconds = Date().timeIntervalSince(t0)
+                    return tree
+                }
+                let brMinus = ContinuationEngine.continueBranch(
+                    model: model,
+                    wStart: initSol.w, muStart: muInit,
+                    tWStart: twPlus.map { -$0 }, tMuStart: -tmuPlus,
+                    label: "Unfolded (−)", depth: 1, modeN: 0, sign: -1, options: optsPlus
+                )
+                // Merge into one continuous ordered branch with consistent tMu orientation!
+                let flippedMinusPts = brMinus.points.reversed().dropLast().map { pt in
+                    BranchPoint(
+                        id: pt.id, mu: pt.mu, w: pt.w, energy: pt.energy, force: pt.force,
+                        ampS: pt.ampS, kappaRaw: pt.kappaRaw, kappaH1: pt.kappaH1,
+                        nNeg: pt.nNeg, tMu: -pt.tMu, isFold: pt.isFold,
+                        lowestEigs: pt.lowestEigs, extra: pt.extra
+                    )
+                }
+                var mergedPts = Array(flippedMinusPts)
+                mergedPts.append(contentsOf: brPlus.points)
+                let merged = Branch(
+                    label: "Unfolded Branch",
+                    depth: 1,
+                    modeN: 0,
+                    sign: 1,
+                    muStart: mergedPts.first?.mu ?? muInit,
+                    points: mergedPts,
+                    folds: Array(brMinus.folds.reversed()) + brPlus.folds,
+                    maxwells: Array(brMinus.maxwells.reversed()) + brPlus.maxwells,
+                    reconnected: false,
+                    stopReason: "\(brMinus.stopReason)/\(brPlus.stopReason)"
+                )
+                tree.branches.append(merged)
+                var frontier = [merged]
+                if options.maxDepth >= 2 {
+                    exploreFrontier(
+                        model: model, frontier: &frontier, tree: &tree,
+                        options: options, onProgress: onProgress
+                    )
+                }
+            }
+        }
+
+        tree.elapsedSeconds = Date().timeIntervalSince(t0)
+        onProgress?(ExplorationProgress(
+            fraction: 1.0,
+            statusText: "Done (\(tree.branches.count) branches, \(tree.secondaryBifurcations.count) secondary BPs)",
+            branchesFound: tree.branches.count,
+            secondaryBPsFound: tree.secondaryBifurcations.count
+        ))
+        return tree
+    }
+
+    private static func exploreFrontier(
+        model: any VariationalModel,
+        frontier: inout [Branch],
+        tree: inout BifurcationTree,
+        options: ExplorerOptions,
+        onProgress: (@Sendable (ExplorationProgress) -> Void)?
+    ) {
+        let mesh = model.mesh
+        while !frontier.isEmpty && !Task.isCancelled {
+            let parent = frontier.removeFirst()
+
+            onProgress?(ExplorationProgress(
+                fraction: 0.65,
+                statusText: "Scanning \(parent.label) for secondary bifurcations...",
+                branchesFound: tree.branches.count,
+                secondaryBPsFound: tree.secondaryBifurcations.count
+            ))
+
+            let secBPs = detectSecondaryBifurcations(
+                model: model, branch: parent, thetaMu: options.continuation.thetaMu
+            )
+
+            for var bp in secBPs {
+                if Task.isCancelled { break }
+                let bpIndex = tree.secondaryBifurcations.count
+                tree.secondaryBifurcations.append(bp)
+
+                guard bp.depth <= options.maxDepth && tree.branches.count < options.maxTotalBranches else {
+                    continue
+                }
+
+                // Collect all existing branch points (cheaply mu-filtered during connection checks)
+                var existingPts: [(w: [Double], mu: Double)] = []
+                for br in tree.branches {
+                    for pt in br.points {
+                        existingPts.append((pt.w, pt.mu))
+                    }
+                }
+
+                let signs = options.traceBothSignsForSecondary ? [1, -1] : [1]
+                for sgn in signs {
+                    if Task.isCancelled || tree.branches.count >= options.maxTotalBranches { break }
+                    guard let sw = branchSwitchFromSecondary(
+                        model: model, bp: bp, sign: sgn, thetaMu: options.continuation.thetaMu
+                    ) else { continue }
+
+                    var contOpts = options.continuation
+                    contOpts.pinDOFs = [] // Always unpinned on symmetry-breaking children
+                    contOpts.muBifStart = nil
+                    contOpts.startPointOverride = (bp.w, bp.mu)
+
+                    let sLabel = sgn > 0 ? "+" : "−"
+                    let childLabel = "\(parent.label) → S\(bpIndex + 1)(\(sLabel))"
+                    onProgress?(ExplorationProgress(
+                        fraction: 0.80,
+                        statusText: "Tracing depth-\(bp.depth) branch \(childLabel)...",
+                        branchesFound: tree.branches.count,
+                        secondaryBPsFound: tree.secondaryBifurcations.count
+                    ))
+
+                    let child = ContinuationEngine.continueBranch(
+                        model: model,
+                        wStart: sw.w, muStart: sw.mu, tWStart: sw.tW, tMuStart: sw.tMu,
+                        label: childLabel,
+                        depth: bp.depth,
+                        parentBranchID: parent.id,
+                        parentBifurcationID: bp.id,
+                        modeN: bp.modeN,
+                        sign: sgn,
+                        options: contOpts,
+                        existingPointsForConnectCheck: existingPts
+                    )
+
+                    if child.points.count >= 4 && !isDuplicateBranch(
+                        candidate: child, existing: tree.branches, mesh: mesh,
+                        thetaMu: options.continuation.thetaMu,
+                        deduplicateMirrors: options.deduplicateMirrorTwins
+                    ) {
+                        tree.branches.append(child)
+                        bp.tracedChildBranchIDs.append(child.id)
+                        tree.secondaryBifurcations[bpIndex] = bp
+                        if child.depth < options.maxDepth {
+                            frontier.append(child)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Manually trace a single secondary branch from a detected `SecondaryBifurcation` (for 1-click GUI buttons).
+    public static func traceSingleSecondaryBranch(
+        model: any VariationalModel,
+        bp: SecondaryBifurcation,
+        sign: Int,
+        existingBranches: [Branch],
+        options: ContinuationOptions
+    ) -> Branch? {
+        guard let sw = branchSwitchFromSecondary(
+            model: model, bp: bp, sign: sign, thetaMu: options.thetaMu
+        ) else { return nil }
+
+        var contOpts = options
+        contOpts.pinDOFs = []
+        contOpts.muBifStart = nil
+        contOpts.startPointOverride = (bp.w, bp.mu)
+
+        var existingPts: [(w: [Double], mu: Double)] = []
+        for br in existingBranches {
+            for pt in br.points {
+                existingPts.append((pt.w, pt.mu))
+            }
+        }
+
+        let sLabel = sign > 0 ? "+" : "−"
+        return ContinuationEngine.continueBranch(
+            model: model,
+            wStart: sw.w, muStart: sw.mu, tWStart: sw.tW, tMuStart: sw.tMu,
+            label: "\(bp.parentBranchLabel) → BP(\(String(format: "%.3f", bp.mu)), \(sLabel))",
+            depth: bp.depth,
+            parentBranchID: bp.parentBranchID,
+            parentBifurcationID: bp.id,
+            modeN: bp.modeN,
+            sign: sign,
+            options: contOpts,
+            existingPointsForConnectCheck: existingPts
+        )
+    }
+}

@@ -1,0 +1,1087 @@
+import Foundation
+
+/// A simple bifurcation point detected along the trivial branch w = 0.
+public struct BifurcationPoint: Sendable, Identifiable {
+    public let id: UUID
+    public let muC: Double
+    public let eigIndex: Int
+    public let modeN: Int
+    public let vC: [Double]       // S-normalized null eigenvector (||vC||_S = 1)
+    public let direction: Int     // +1 if entering instability as mu increases, -1 if leaving
+
+    public init(
+        id: UUID = UUID(),
+        muC: Double,
+        eigIndex: Int,
+        modeN: Int,
+        vC: [Double],
+        direction: Int
+    ) {
+        self.id = id
+        self.muC = muC
+        self.eigIndex = eigIndex
+        self.modeN = modeN
+        self.vC = vC
+        self.direction = direction
+    }
+}
+
+/// A single equilibrium state along a traced branch.
+public struct BranchPoint: Sendable, Identifiable {
+    public let id: UUID
+    public let mu: Double
+    public let w: [Double]
+    public let energy: Double
+    public let force: Double
+    public let ampS: Double
+    public let kappaRaw: Double
+    public let kappaH1: Double
+    public let nNeg: Int
+    public let tMu: Double
+    public let isFold: Bool
+    public let lowestEigs: [Double]
+    public let extra: StateExtra
+
+    public init(
+        id: UUID = UUID(),
+        mu: Double,
+        w: [Double],
+        energy: Double,
+        force: Double,
+        ampS: Double,
+        kappaRaw: Double,
+        kappaH1: Double,
+        nNeg: Int,
+        tMu: Double,
+        isFold: Bool = false,
+        lowestEigs: [Double] = [],
+        extra: StateExtra
+    ) {
+        self.id = id
+        self.mu = mu
+        self.w = w
+        self.energy = energy
+        self.force = force
+        self.ampS = ampS
+        self.kappaRaw = kappaRaw
+        self.kappaH1 = kappaH1
+        self.nNeg = nNeg
+        self.tMu = tMu
+        self.isFold = isFold
+        self.lowestEigs = lowestEigs
+        self.extra = extra
+    }
+}
+
+/// A traced equilibrium branch with refined folds, Maxwell points, and metadata.
+public struct Branch: Sendable, Identifiable {
+    public let id: UUID
+    public var label: String
+    public var depth: Int             // 0 = trivial/root, 1 = primary, 2 = secondary, 3 = tertiary
+    public var parentBranchID: UUID?
+    public var parentBifurcationID: UUID?
+    public var modeN: Int
+    public var sign: Int
+    public var muStart: Double
+    public var points: [BranchPoint]
+    public var folds: [BranchPoint]
+    public var maxwells: [BranchPoint]
+    public var reconnected: Bool
+    public var stopReason: String
+    public var pinnedDOFs: [Int]
+
+    public init(
+        id: UUID = UUID(),
+        label: String,
+        depth: Int = 1,
+        parentBranchID: UUID? = nil,
+        parentBifurcationID: UUID? = nil,
+        modeN: Int = 1,
+        sign: Int = 1,
+        muStart: Double,
+        points: [BranchPoint] = [],
+        folds: [BranchPoint] = [],
+        maxwells: [BranchPoint] = [],
+        reconnected: Bool = false,
+        stopReason: String = "",
+        pinnedDOFs: [Int] = []
+    ) {
+        self.id = id
+        self.label = label
+        self.depth = depth
+        self.parentBranchID = parentBranchID
+        self.parentBifurcationID = parentBifurcationID
+        self.modeN = modeN
+        self.sign = sign
+        self.muStart = muStart
+        self.points = points
+        self.folds = folds
+        self.maxwells = maxwells
+        self.reconnected = reconnected
+        self.stopReason = stopReason
+        self.pinnedDOFs = pinnedDOFs
+    }
+}
+
+/// Configuration for Keller S-weighted pseudo-arclength continuation.
+public struct ContinuationOptions: Sendable, Equatable {
+    public var muMin: Double
+    public var muMax: Double
+    public var dsInit: Double
+    public var dsMin: Double
+    public var dsMax: Double
+    public var maxSteps: Int
+    public var thetaMu: Double
+    public var stopOnReconnect: Bool
+    public var computeH1: Bool
+    public var refineFolds: Bool
+    public var refineMaxwells: Bool
+    public var trackedEigsCount: Int
+    public var pinDOFs: [Int]
+    public var muBifStart: Double?
+    public var startPointOverride: (w: [Double], mu: Double)?
+
+    public static func == (lhs: ContinuationOptions, rhs: ContinuationOptions) -> Bool {
+        lhs.muMin == rhs.muMin &&
+        lhs.muMax == rhs.muMax &&
+        lhs.dsInit == rhs.dsInit &&
+        lhs.dsMin == rhs.dsMin &&
+        lhs.dsMax == rhs.dsMax &&
+        lhs.maxSteps == rhs.maxSteps &&
+        lhs.thetaMu == rhs.thetaMu &&
+        lhs.stopOnReconnect == rhs.stopOnReconnect &&
+        lhs.computeH1 == rhs.computeH1 &&
+        lhs.refineFolds == rhs.refineFolds &&
+        lhs.refineMaxwells == rhs.refineMaxwells &&
+        lhs.trackedEigsCount == rhs.trackedEigsCount &&
+        lhs.pinDOFs == rhs.pinDOFs &&
+        lhs.muBifStart == rhs.muBifStart &&
+        lhs.startPointOverride?.mu == rhs.startPointOverride?.mu &&
+        lhs.startPointOverride?.w == rhs.startPointOverride?.w
+    }
+
+    public init(
+        muMin: Double = 0.0,
+        muMax: Double = 50.0,
+        dsInit: Double = 0.05,
+        dsMin: Double = 1e-5,
+        dsMax: Double = 0.5,
+        maxSteps: Int = 800,
+        thetaMu: Double = 1.0,
+        stopOnReconnect: Bool = true,
+        computeH1: Bool = false,
+        refineFolds: Bool = true,
+        refineMaxwells: Bool = true,
+        trackedEigsCount: Int = 8,
+        pinDOFs: [Int] = [],
+        muBifStart: Double? = nil,
+        startPointOverride: (w: [Double], mu: Double)? = nil
+    ) {
+        self.muMin = muMin
+        self.muMax = muMax
+        self.dsInit = dsInit
+        self.dsMin = dsMin
+        self.dsMax = dsMax
+        self.maxSteps = maxSteps
+        self.thetaMu = thetaMu
+        self.stopOnReconnect = stopOnReconnect
+        self.computeH1 = computeH1
+        self.refineFolds = refineFolds
+        self.refineMaxwells = refineMaxwells
+        self.trackedEigsCount = trackedEigsCount
+        self.pinDOFs = pinDOFs
+        self.muBifStart = muBifStart
+        self.startPointOverride = startPointOverride
+    }
+}
+
+/// Core Keller S-weighted pseudo-arclength continuation engine.
+public enum ContinuationEngine {
+
+    internal static func activeIndices(n: Int, pinDOFs: [Int]) -> [Int]? {
+        guard !pinDOFs.isEmpty else { return nil }
+        let pinSet = Set(pinDOFs)
+        return (0..<n).filter { !pinSet.contains($0) }
+    }
+
+    /// Locate all bifurcation points along the trivial branch w = 0 in [muMin, muMax].
+    /// Uses exact banded inertia n_-(mu), recursively bisects any bracket with |Delta n_-| > 1,
+    /// and refines each simple crossing with swap-proof `brentq` on the m-th sorted eigenvalue.
+    public static func findTrivialBifurcations(
+        model: any VariationalModel,
+        muMin: Double,
+        muMax: Double,
+        nScan: Int = 250,
+        maxEigsCheck: Int = 20,
+        tol: Double = 1e-11
+    ) -> [BifurcationPoint] {
+        let mesh = model.mesh
+        let w0 = Array(repeating: 0.0, count: mesh.nFree)
+
+        func inertiaOf(_ mu: Double) -> Int? {
+            let st = model.evalState(wFree: w0, mu: mu, needJac: true)
+            guard st.valid, let K = st.stiffness else { return nil }
+            return AccelerateLA.countNegativeEigenvalues(K)
+        }
+
+        var mus: [Double] = []
+        var inerts: [Int] = []
+        mus.reserveCapacity(nScan)
+        inerts.reserveCapacity(nScan)
+
+        let denom = Double(max(1, nScan - 1))
+        for i in 0..<nScan {
+            if Task.isCancelled { return [] }
+            let mu = muMin + (muMax - muMin) * Double(i) / denom
+            if let nNeg = inertiaOf(mu) {
+                mus.append(mu)
+                inerts.append(nNeg)
+            }
+        }
+        guard mus.count >= 2 else { return [] }
+
+        var stack: [(Double, Double, Int, Int)] = []
+        for i in stride(from: mus.count - 2, through: 0, by: -1) {
+            if inerts[i] != inerts[i + 1] {
+                stack.append((mus[i], mus[i + 1], inerts[i], inerts[i + 1]))
+            }
+        }
+
+        var isolated: [(Double, Double, Int, Int)] = []
+        while let (a, b, na, nb) = stack.popLast() {
+            if Task.isCancelled { return [] }
+            if abs(nb - na) == 1 {
+                isolated.append((a, b, na, nb))
+            } else if abs(nb - na) > 1 && (b - a) > 1e-10 {
+                let mid = 0.5 * (a + b)
+                if let nm = inertiaOf(mid) {
+                    if nm != nb { stack.append((mid, b, nm, nb)) }
+                    if na != nm { stack.append((a, mid, na, nm)) }
+                }
+            } else {
+                for mIdx in min(na, nb)..<max(na, nb) {
+                    isolated.append(nb > na ? (a, b, mIdx, mIdx + 1) : (a, b, mIdx + 1, mIdx))
+                }
+            }
+        }
+
+        var bifs: [BifurcationPoint] = []
+        for (a, b, na, nb) in isolated {
+            if Task.isCancelled { break }
+            let m = min(na, nb)
+            let kReq = min(max(m + 3, 4), mesh.nFree)
+
+            func eigM(_ mu: Double) -> Double {
+                let st = model.evalState(wFree: w0, mu: mu, needJac: true)
+                guard st.valid, let K = st.stiffness else { return .nan }
+                let (vals, _) = AccelerateLA.smallestEigenpairs(K, k: kReq, computeVectors: false)
+                guard m < vals.count else { return .nan }
+                return vals[m]
+            }
+
+            let fa = eigM(a)
+            let fb = eigM(b)
+            let muC: Double
+            if fa.isFinite && fb.isFinite && ((fa >= 0.0 && fb <= 0.0) || (fa <= 0.0 && fb >= 0.0)),
+               let root = AccelerateLA.brentq(eigM, a: a, b: b, xtol: tol, rtol: tol) {
+                muC = root
+            } else {
+                muC = 0.5 * (a + b)
+            }
+
+            let stC = model.evalState(wFree: w0, mu: muC, needJac: true)
+            guard stC.valid, let Kc = stC.stiffness else { continue }
+            let kVec = min(max(maxEigsCheck, m + 3), mesh.nFree)
+            let (vals, vecs) = AccelerateLA.smallestEigenpairs(Kc, k: kVec, computeVectors: true)
+            guard !vals.isEmpty, vals.count == vecs.count else { continue }
+
+            var idxZero = min(m, vals.count - 1)
+            if abs(vals[idxZero]) >= 1e-6 {
+                var minAbs = abs(vals[0])
+                idxZero = 0
+                for i in 1..<vals.count {
+                    if abs(vals[i]) < minAbs {
+                        minAbs = abs(vals[i])
+                        idxZero = i
+                    }
+                }
+            }
+            var v = vecs[idxZero]
+            let vNormS = mesh.normS(v)
+            if vNormS > 0.0 {
+                let inv = 1.0 / vNormS
+                for i in 0..<v.count { v[i] *= inv }
+            }
+
+            // Deterministic sign: first entry exceeding 1e-3 * max(|d_full|) is positive
+            let dFull = mesh.toFull(v)
+            let maxAbs = dFull.reduce(0.0) { max($0, abs($1)) }
+            let thresh = 1e-3 * maxAbs
+            if let firstSig = dFull.first(where: { abs($0) > thresh }), firstSig < 0.0 {
+                for i in 0..<v.count { v[i] = -v[i] }
+            }
+
+            let modeN = mesh.modeNumberEstimate(v)
+            let dir = nb > na ? 1 : -1
+            bifs.append(BifurcationPoint(muC: muC, eigIndex: m, modeN: modeN, vC: v, direction: dir))
+        }
+
+        bifs.sort { $0.muC < $1.muC }
+        return bifs
+    }
+
+    /// Build a `BranchPoint` computing lowest eigenvalues, exact Morse index `nNeg`, and optional `kappaH1`.
+    public static func makeBranchPoint(
+        model: any VariationalModel,
+        w: [Double],
+        mu: Double,
+        state st: EvalState,
+        tMu: Double,
+        computeH1: Bool = false,
+        isFold: Bool = false,
+        trackedEigsCount: Int = 8
+    ) -> BranchPoint {
+        let mesh = model.mesh
+        let K = st.stiffness!
+        let kQuery = min(max(trackedEigsCount, 4), mesh.nFree)
+        let (vals, _) = AccelerateLA.smallestEigenpairs(K, k: kQuery, computeVectors: false)
+        let kappaRaw = vals.first ?? .nan
+
+        let nNeg: Int
+        if let lastVal = vals.last, lastVal >= -1e-13 {
+            nNeg = vals.reduce(0) { $0 + ($1 < -1e-13 ? 1 : 0) }
+        } else if !vals.isEmpty {
+            nNeg = AccelerateLA.countNegativeEigenvalues(K)
+        } else {
+            nNeg = 0
+        }
+
+        let kappaH1 = computeH1
+            ? AccelerateLA.smallestGeneralizedEigenvalue(K, metric: mesh.S)
+            : kappaRaw
+
+        return BranchPoint(
+            mu: mu,
+            w: w,
+            energy: st.energy,
+            force: st.force,
+            ampS: mesh.normS(w),
+            kappaRaw: kappaRaw,
+            kappaH1: kappaH1,
+            nNeg: nNeg,
+            tMu: tMu,
+            isFold: isFold,
+            lowestEigs: vals,
+            extra: st.extra
+        )
+    }
+
+    /// Row-scaled bordered Newton corrector onto hyperplane:
+    ///   R_a(w, mu) = 0,   t_w^T S (w - wPred) + thetaMu * t_mu * (mu - muPred) = 0.
+    public static func correctHyperplane(
+        model: any VariationalModel,
+        wInit: [Double],
+        muInit: Double,
+        tW: [Double],
+        tMu: Double,
+        wPred: [Double],
+        muPred: Double,
+        thetaMu: Double = 1.0,
+        maxNewton: Int = 10,
+        tolR: Double = 1e-10,
+        tolG: Double = 1e-10,
+        active: [Int]? = nil
+    ) -> (ok: Bool, w: [Double], mu: Double, state: EvalState, iters: Int) {
+        let mesh = model.mesh
+        var w = wInit
+        var mu = muInit
+        var st = model.evalState(wFree: w, mu: mu, needJac: true)
+        guard st.valid else { return (false, w, mu, st, 0) }
+
+        func maxAbsResidual(_ R: [Double]) -> Double {
+            if let active {
+                var m = 0.0
+                for idx in active {
+                    let v = abs(R[idx])
+                    if v > m { m = v }
+                }
+                return m
+            }
+            var m = 0.0
+            for v in R {
+                let av = abs(v)
+                if av > m { m = av }
+            }
+            return m
+        }
+
+        func maxAbsVec(_ x: [Double]) -> Double {
+            var m = 0.0
+            for v in x {
+                let av = abs(v)
+                if av > m { m = av }
+            }
+            return m
+        }
+
+        func diffVec(_ a: [Double], _ b: [Double]) -> [Double] {
+            var out = Array(repeating: 0.0, count: a.count)
+            for i in 0..<a.count { out[i] = a[i] - b[i] }
+            return out
+        }
+
+        for it in 0..<maxNewton {
+            guard let K = st.stiffness, let Rmu = st.residualMu else {
+                return (false, w, mu, st, it)
+            }
+            let R = st.residual
+            let resR = maxAbsResidual(R)
+            let gArc = mesh.dotS(tW, diffVec(w, wPred)) + thetaMu * tMu * (mu - muPred)
+
+            let diagMax = K.maxAbsDiagonal()
+            let tolREff = max(tolR, 1e-13 * diagMax * (1.0 + maxAbsVec(w)))
+            if resR < tolREff && abs(gArc) < tolG {
+                return (true, w, mu, st, it)
+            }
+
+            let negR = R.map { -$0 }
+            guard let (dw, dmu) = AccelerateLA.solveBordered(
+                K: K, Rmu: Rmu, rowW: tW, rowMu: thetaMu * tMu,
+                rhsW: negR, rhsArc: -gArc, metricS: mesh.S, active: active
+            ) else {
+                return (false, w, mu, st, it)
+            }
+
+            let stepNorm = max(mesh.normS(dw), abs(dmu))
+
+            // Admissibility backtracking
+            var alphaLS = 1.0
+            var accepted = false
+            var stNext: EvalState = .invalid
+            for _ in 0..<12 {
+                var wTry = Array(repeating: 0.0, count: w.count)
+                for i in 0..<w.count { wTry[i] = w[i] + alphaLS * dw[i] }
+                let muTry = mu + alphaLS * dmu
+                let stTry = model.evalState(wFree: wTry, mu: muTry, needJac: alphaLS == 1.0)
+                if stTry.valid {
+                    let stFull = (alphaLS == 1.0) ? stTry : model.evalState(wFree: wTry, mu: muTry, needJac: true)
+                    if stFull.valid {
+                        w = wTry
+                        mu = muTry
+                        stNext = stFull
+                        accepted = true
+                        break
+                    }
+                }
+                alphaLS *= 0.5
+            }
+            if !accepted {
+                return (false, w, mu, st, it)
+            }
+
+            st = stNext
+            if stepNorm < 1e-11 {
+                let resN = maxAbsResidual(st.residual)
+                let gN = mesh.dotS(tW, diffVec(w, wPred)) + thetaMu * tMu * (mu - muPred)
+                if resN < max(1e-7, 1e-11 * diagMax) && abs(gN) < tolG * 10.0 {
+                    return (true, w, mu, st, it + 1)
+                }
+            }
+        }
+
+        guard let K = st.stiffness else { return (false, w, mu, st, maxNewton) }
+        let diagMax = K.maxAbsDiagonal()
+        let tolREff = max(tolR * 10.0, 1e-12 * diagMax * (1.0 + maxAbsVec(w)))
+        let gArc = mesh.dotS(tW, diffVec(w, wPred)) + thetaMu * tMu * (mu - muPred)
+        let ok = maxAbsResidual(st.residual) < tolREff && abs(gArc) < tolG * 10.0
+        return (ok, w, mu, st, maxNewton)
+    }
+
+    /// Compute unit tangent (tW, tMu) in the (S, thetaMu) norm, preserving orientation.
+    public static func computeTangent(
+        model: any VariationalModel,
+        state st: EvalState,
+        prevTW: [Double],
+        prevTMu: Double,
+        thetaMu: Double = 1.0,
+        active: [Int]? = nil
+    ) -> (tW: [Double], tMu: Double)? {
+        guard let K = st.stiffness, let Rmu = st.residualMu else { return nil }
+        let mesh = model.mesh
+        let zeros = Array(repeating: 0.0, count: mesh.nFree)
+        guard var (tw, tmu) = AccelerateLA.solveBordered(
+            K: K, Rmu: Rmu, rowW: prevTW, rowMu: thetaMu * prevTMu,
+            rhsW: zeros, rhsArc: 1.0, metricS: mesh.S, active: active
+        ) else {
+            return nil
+        }
+        let norm = sqrt(max(1e-30, mesh.dotS(tw, tw) + thetaMu * tmu * tmu))
+        let inv = 1.0 / norm
+        for i in 0..<tw.count { tw[i] *= inv }
+        tmu *= inv
+        if mesh.dotS(tw, prevTW) + thetaMu * tmu * prevTMu < 0.0 {
+            for i in 0..<tw.count { tw[i] = -tw[i] }
+            tmu = -tmu
+        }
+        return (tw, tmu)
+    }
+
+    /// Solve R(w, mu) = 0 at fixed mu via fast O(n) banded damped Newton.
+    public static func solveEquilibriumFixedMu(
+        model: any VariationalModel,
+        wInit: [Double],
+        mu: Double,
+        maxNewton: Int = 25,
+        tolR: Double = 1e-10,
+        pinDOFs: [Int] = []
+    ) -> (ok: Bool, w: [Double], state: EvalState) {
+        let mesh = model.mesh
+        let active = activeIndices(n: mesh.nFree, pinDOFs: pinDOFs)
+        var w = wInit
+        var st = model.evalState(wFree: w, mu: mu, needJac: true)
+        guard st.valid else { return (false, w, st) }
+
+        func maxRes(_ R: [Double]) -> Double {
+            if let active { return active.reduce(0.0) { max($0, abs(R[$1])) } }
+            return R.reduce(0.0) { max($0, abs($1)) }
+        }
+
+        for _ in 0..<maxNewton {
+            guard let K = st.stiffness else { return (false, w, st) }
+            let diagMax = K.maxAbsDiagonal()
+            let maxW = w.reduce(0.0) { max($0, abs($1)) }
+            if maxRes(st.residual) < max(tolR, 1e-13 * diagMax * (1.0 + maxW)) {
+                return (true, w, st)
+            }
+            let negR = st.residual.map { -$0 }
+            guard let dw = AccelerateLA.solveBanded(K, rhs: negR, active: active) else {
+                return (false, w, st)
+            }
+            var alphaLS = 1.0
+            var accepted = false
+            for _ in 0..<12 {
+                var wTry = Array(repeating: 0.0, count: w.count)
+                for i in 0..<w.count { wTry[i] = w[i] + alphaLS * dw[i] }
+                let stTry = model.evalState(wFree: wTry, mu: mu, needJac: alphaLS == 1.0)
+                if stTry.valid {
+                    let stFull = (alphaLS == 1.0) ? stTry : model.evalState(wFree: wTry, mu: mu, needJac: true)
+                    if stFull.valid {
+                        w = wTry
+                        st = stFull
+                        accepted = true
+                        break
+                    }
+                }
+                alphaLS *= 0.5
+            }
+            if !accepted { return (false, w, st) }
+        }
+        guard let K = st.stiffness else { return (false, w, st) }
+        let diagMax = K.maxAbsDiagonal()
+        let maxW = w.reduce(0.0) { max($0, abs($1)) }
+        let ok = maxRes(st.residual) < max(1e-8, 1e-12 * diagMax * (1.0 + maxW))
+        return (ok, w, st)
+    }
+
+    /// Refine exact fold point where tMu = 0 along [(w0, mu0), (w1, mu1)] via `brentq`.
+    public static func refineFold(
+        model: any VariationalModel,
+        w0: [Double], mu0: Double, tw0: [Double], tmu0: Double,
+        w1: [Double], mu1: Double, tw1: [Double], tmu1: Double,
+        thetaMu: Double = 1.0,
+        active: [Int]? = nil,
+        computeH1: Bool = false,
+        trackedEigsCount: Int = 8
+    ) -> BranchPoint? {
+        guard tmu0 * tmu1 < 0.0 else { return nil }
+        let mesh = model.mesh
+        let dwSeg = zip(w1, w0).map(-)
+        let dmuSeg = mu1 - mu0
+        let segLen = sqrt(max(1e-30, mesh.dotS(dwSeg, dwSeg) + thetaMu * dmuSeg * dmuSeg))
+        let secW = dwSeg.map { $0 / segLen }
+        let secMu = dmuSeg / segLen
+
+        var lastGood: (w: [Double], mu: Double, st: EvalState, tmu: Double)? = nil
+
+        func evalTMu(_ sFrac: Double) -> Double {
+            let wp = zip(w0, dwSeg).map { $0 + sFrac * $1 }
+            let mup = mu0 + sFrac * dmuSeg
+            let res = correctHyperplane(
+                model: model, wInit: wp, muInit: mup,
+                tW: secW, tMu: secMu, wPred: wp, muPred: mup,
+                thetaMu: thetaMu, maxNewton: 12, active: active
+            )
+            guard res.ok, let (_, tmuf) = computeTangent(
+                model: model, state: res.state, prevTW: tw0, prevTMu: tmu0,
+                thetaMu: thetaMu, active: active
+            ) else {
+                return .nan
+            }
+            lastGood = (res.w, res.mu, res.state, tmuf)
+            return tmuf
+        }
+
+        guard let sStar = AccelerateLA.brentq(evalTMu, a: 0.0, b: 1.0, xtol: 1e-7, maxIter: 20) else {
+            return nil
+        }
+        _ = evalTMu(sStar)
+        guard let g = lastGood else { return nil }
+        return makeBranchPoint(
+            model: model, w: g.w, mu: g.mu, state: g.st, tMu: g.tmu,
+            computeH1: computeH1, isFold: true, trackedEigsCount: trackedEigsCount
+        )
+    }
+
+    /// Refine every Maxwell (GEM) crossing where dE = E - E_hom = 0 on stable segments via `brentq`.
+    public static func refineMaxwellPoints(
+        model: any VariationalModel,
+        branch: Branch,
+        thetaMu: Double = 1.0,
+        pinDOFs: [Int] = []
+    ) -> [BranchPoint] {
+        let mesh = model.mesh
+        let active = activeIndices(n: mesh.nFree, pinDOFs: pinDOFs)
+        let pts = branch.points
+        guard pts.count >= 2 else { return [] }
+        var refined: [BranchPoint] = []
+
+        for i in 0..<(pts.count - 1) {
+            if Task.isCancelled { break }
+            let p0 = pts[i]
+            let p1 = pts[i + 1]
+            let d0 = p0.extra.dE
+            let d1 = p1.extra.dE
+            if (p0.nNeg == 0 || p1.nNeg == 0) && d0 * d1 <= 0.0 && p0.ampS > 0.05 && p1.ampS > 0.05 {
+                let dwSeg = zip(p1.w, p0.w).map(-)
+                let dmuSeg = p1.mu - p0.mu
+                let segLen = sqrt(max(1e-30, mesh.dotS(dwSeg, dwSeg) + thetaMu * dmuSeg * dmuSeg))
+                let secW = dwSeg.map { $0 / segLen }
+                let secMu = dmuSeg / segLen
+
+                var lastGood: (w: [Double], mu: Double, st: EvalState)? = nil
+
+                func evalDE(_ sFrac: Double) -> Double {
+                    let wp = zip(p0.w, dwSeg).map { $0 + sFrac * $1 }
+                    let mup = p0.mu + sFrac * dmuSeg
+                    let res = correctHyperplane(
+                        model: model, wInit: wp, muInit: mup,
+                        tW: secW, tMu: secMu, wPred: wp, muPred: mup,
+                        thetaMu: thetaMu, maxNewton: 12, active: active
+                    )
+                    guard res.ok else { return .nan }
+                    lastGood = (res.w, res.mu, res.state)
+                    return res.state.extra.dE
+                }
+
+                if let sStar = AccelerateLA.brentq(evalDE, a: 0.0, b: 1.0, xtol: 1e-9, maxIter: 25) {
+                    _ = evalDE(sStar)
+                    if let g = lastGood {
+                        let bp = makeBranchPoint(
+                            model: model, w: g.w, mu: g.mu, state: g.st, tMu: p0.tMu,
+                            computeH1: false, isFold: false
+                        )
+                        let isDup = refined.contains { abs($0.mu - bp.mu) < 1e-6 }
+                        if bp.nNeg == 0 && !isDup {
+                            refined.append(bp)
+                        }
+                    }
+                }
+            }
+        }
+        return refined
+    }
+
+    /// Switch from trivial branch (0, muC) onto the bifurcating branch along `sign * bif.vC`.
+    public static func branchSwitchFromTrivial(
+        model: any VariationalModel,
+        bif: BifurcationPoint,
+        sign: Int = 1,
+        delta: Double = 0.03,
+        thetaMu: Double = 1.0,
+        pinDOFs: [Int] = []
+    ) -> (w: [Double], mu: Double, state: EvalState, tW: [Double], tMu: Double)? {
+        let mesh = model.mesh
+        let active = activeIndices(n: mesh.nFree, pinDOFs: pinDOFs)
+        var v = bif.vC.map { Double(sign) * $0 }
+        for idx in pinDOFs where idx >= 0 && idx < v.count {
+            v[idx] = 0.0
+        }
+        let vNorm = mesh.normS(v)
+        guard vNorm > 0.0 else { return nil }
+        let invV = 1.0 / vNorm
+        for i in 0..<v.count { v[i] *= invV }
+
+        var dCur = delta
+        for _ in 0..<6 {
+            let wPred = v.map { dCur * $0 }
+            let muPred = bif.muC
+            let res = correctHyperplane(
+                model: model, wInit: wPred, muInit: muPred,
+                tW: v, tMu: 0.0, wPred: wPred, muPred: muPred,
+                thetaMu: thetaMu, maxNewton: 14, active: active
+            )
+            if res.ok {
+                let amp = mesh.normS(res.w)
+                let align = abs(mesh.dotS(v, res.w)) / max(amp, 1e-15)
+                if amp > 0.25 * dCur && align > 0.85,
+                   var (tw, tmu) = computeTangent(
+                       model: model, state: res.state, prevTW: v, prevTMu: 0.0,
+                       thetaMu: thetaMu, active: active
+                   ) {
+                    if mesh.dotS(tw, res.w) < 0.0 {
+                        tw = tw.map { -$0 }
+                        tmu = -tmu
+                    }
+                    return (res.w, res.mu, res.state, tw, tmu)
+                }
+            }
+            dCur *= 0.5
+        }
+        return nil
+    }
+
+    /// Trace an equilibrium branch via Keller's S-weighted pseudo-arclength continuation.
+    /// Supports cancellation via `Task.isCancelled`, exact fold & Maxwell refinement,
+    /// trivial reconnection snapping, closed-loop isola detection, and optional parent-branch connection stop.
+    public static func continueBranch(
+        model: any VariationalModel,
+        wStart: [Double],
+        muStart: Double,
+        tWStart: [Double],
+        tMuStart: Double,
+        label: String = "branch",
+        depth: Int = 1,
+        parentBranchID: UUID? = nil,
+        parentBifurcationID: UUID? = nil,
+        modeN: Int = 1,
+        sign: Int = 1,
+        options: ContinuationOptions = ContinuationOptions(),
+        existingPointsForConnectCheck: [(w: [Double], mu: Double)] = []
+    ) -> Branch {
+        let mesh = model.mesh
+        let active = activeIndices(n: mesh.nFree, pinDOFs: options.pinDOFs)
+
+        var branch = Branch(
+            label: label,
+            depth: depth,
+            parentBranchID: parentBranchID,
+            parentBifurcationID: parentBifurcationID,
+            modeN: modeN,
+            sign: sign,
+            muStart: options.muBifStart ?? muStart,
+            pinnedDOFs: options.pinDOFs
+        )
+
+        var w = wStart
+        var mu = muStart
+        var tw = tWStart
+        var tmu = tMuStart
+        let tnorm = sqrt(max(1e-30, mesh.dotS(tw, tw) + options.thetaMu * tmu * tmu))
+        for i in 0..<tw.count { tw[i] /= tnorm }
+        tmu /= tnorm
+
+        let twInitial = tw
+        let tmuInitial = tmu
+
+        if let startOv = options.startPointOverride {
+            let stOv = model.evalState(wFree: startOv.w, mu: startOv.mu, needJac: true)
+            if stOv.valid {
+                branch.points.append(makeBranchPoint(
+                    model: model, w: startOv.w, mu: startOv.mu, state: stOv, tMu: 0.0,
+                    computeH1: options.computeH1, trackedEigsCount: options.trackedEigsCount
+                ))
+            }
+        } else if let muBif = options.muBifStart {
+            let w0 = Array(repeating: 0.0, count: mesh.nFree)
+            let st0 = model.evalState(wFree: w0, mu: muBif, needJac: true)
+            if st0.valid {
+                branch.points.append(makeBranchPoint(
+                    model: model, w: w0, mu: muBif, state: st0, tMu: 0.0,
+                    computeH1: options.computeH1, trackedEigsCount: options.trackedEigsCount
+                ))
+            }
+        }
+
+        var st = model.evalState(wFree: w, mu: mu, needJac: true)
+        guard st.valid else {
+            branch.stopReason = "invalid_start"
+            return branch
+        }
+        branch.points.append(makeBranchPoint(
+            model: model, w: w, mu: mu, state: st, tMu: tmu,
+            computeH1: options.computeH1, trackedEigsCount: options.trackedEigsCount
+        ))
+
+        let dsMin = max(1e-10, options.dsMin)
+        let dsMax = max(dsMin, options.dsMax)
+        var ds = min(dsMax, max(dsMin, options.dsInit))
+        let ampInit = mesh.normS(w)
+        var maxAmpSeen = ampInit
+        var leftTrivial = false
+        var leftParent = (depth <= 1)
+        let originW = options.startPointOverride?.w ?? wStart
+        let originMu = options.startPointOverride?.mu ?? muStart
+
+        func metricDist(_ wa: [Double], _ mua: Double, _ wb: [Double], _ mub: Double) -> Double {
+            let dw = zip(wa, wb).map(-)
+            let dmu = mua - mub
+            return sqrt(max(0.0, mesh.dotS(dw, dw) + options.thetaMu * dmu * dmu))
+        }
+
+        func extrapMuReconnect(_ fallbackMu: Double) -> Double {
+            var muEst = fallbackMu
+            if branch.points.count >= 2 {
+                let p1 = branch.points[branch.points.count - 2]
+                let p2 = branch.points[branch.points.count - 1]
+                let a1Sq = p1.ampS * p1.ampS
+                let a2Sq = p2.ampS * p2.ampS
+                if a1Sq > 1.2 * a2Sq && a2Sq > 1e-12 {
+                    let muExt = (a1Sq * p2.mu - a2Sq * p1.mu) / (a1Sq - a2Sq)
+                    if abs(muExt - p2.mu) < 0.5 {
+                        muEst = muExt
+                    }
+                }
+            }
+            if model.hasTrivialBranch {
+                let span = max(0.05, 0.03 * abs(muEst))
+                let lo = max(options.muMin, muEst - span)
+                let hi = min(options.muMax, muEst + span)
+                if hi > lo {
+                    let localBifs = findTrivialBifurcations(
+                        model: model, muMin: lo, muMax: hi, nScan: 15, tol: 1e-11
+                    )
+                    if !localBifs.isEmpty {
+                        let sameMode = localBifs.filter { $0.modeN == modeN }
+                        let cands = sameMode.isEmpty ? localBifs : sameMode
+                        if let best = cands.min(by: { abs($0.muC - muEst) < abs($1.muC - muEst) }),
+                           abs(best.muC - muEst) < span {
+                            return best.muC
+                        }
+                    }
+                }
+            }
+            return muEst
+        }
+
+        var stepCount = 0
+        for _ in 0..<options.maxSteps {
+            if Task.isCancelled {
+                branch.stopReason = "cancelled"
+                break
+            }
+            if mu < options.muMin || mu > options.muMax {
+                branch.stopReason = "mu_bounds"
+                break
+            }
+
+            var accepted = false
+            while ds >= dsMin {
+                if Task.isCancelled {
+                    branch.stopReason = "cancelled"
+                    break
+                }
+                let wPred = zip(w, tw).map { $0 + ds * $1 }
+                let muPred = mu + ds * tmu
+                let res = correctHyperplane(
+                    model: model, wInit: wPred, muInit: muPred,
+                    tW: tw, tMu: tmu, wPred: wPred, muPred: muPred,
+                    thetaMu: options.thetaMu, active: active
+                )
+                if !res.ok {
+                    ds *= 0.5
+                    continue
+                }
+
+                let wNew = res.w
+                let muNew = res.mu
+                let stNew = res.state
+                let nIt = res.iters
+
+                let ampPrev = mesh.normS(w)
+                let ampNew = mesh.normS(wNew)
+
+                if options.stopOnReconnect && model.hasTrivialBranch && leftTrivial && ampNew < 1e-6 && ampPrev > 0.20 {
+                    ds *= 0.5
+                    continue
+                }
+
+                // Check reconnection via sign flip across w = 0 onto -w twin
+                if options.stopOnReconnect && model.hasTrivialBranch && leftTrivial && ampPrev > 1e-9 && ampNew > 1e-9 {
+                    let cosW = mesh.dotS(w, wNew) / (ampPrev * ampNew)
+                    if cosW < -0.25 && min(ampPrev, ampNew) < 2.0 {
+                        if ampPrev > 0.05 && ds > dsMin * 4.0 {
+                            ds *= 0.4
+                            continue
+                        }
+                        let frac = ampPrev / (ampPrev + ampNew)
+                        let muRec = extrapMuReconnect(mu + frac * (muNew - mu))
+                        let w0 = Array(repeating: 0.0, count: mesh.nFree)
+                        let st0 = model.evalState(wFree: w0, mu: muRec, needJac: true)
+                        if st0.valid {
+                            branch.points.append(makeBranchPoint(
+                                model: model, w: w0, mu: muRec, state: st0, tMu: 0.0,
+                                computeH1: options.computeH1, trackedEigsCount: options.trackedEigsCount
+                            ))
+                        }
+                        branch.reconnected = true
+                        branch.stopReason = "reconnected_cross"
+                        if options.refineMaxwells {
+                            branch.maxwells = refineMaxwellPoints(
+                                model: model, branch: branch, thetaMu: options.thetaMu, pinDOFs: options.pinDOFs
+                            )
+                        }
+                        return branch
+                    }
+                }
+
+                // Check clean reconnection directly onto w = 0
+                if options.stopOnReconnect && model.hasTrivialBranch && leftTrivial && ampNew < 5e-4 {
+                    let muRec = extrapMuReconnect(muNew)
+                    let w0 = Array(repeating: 0.0, count: mesh.nFree)
+                    let st0 = model.evalState(wFree: w0, mu: muRec, needJac: true)
+                    if st0.valid {
+                        branch.points.append(makeBranchPoint(
+                            model: model, w: w0, mu: muRec, state: st0, tMu: 0.0,
+                            computeH1: options.computeH1, trackedEigsCount: options.trackedEigsCount
+                        ))
+                    }
+                    branch.reconnected = true
+                    branch.stopReason = "reconnected"
+                    if options.refineMaxwells {
+                        branch.maxwells = refineMaxwellPoints(
+                            model: model, branch: branch, thetaMu: options.thetaMu, pinDOFs: options.pinDOFs
+                        )
+                    }
+                    return branch
+                }
+
+                guard let (twNew, tmuNew) = computeTangent(
+                    model: model, state: stNew, prevTW: tw, prevTMu: tmu,
+                    thetaMu: options.thetaMu, active: active
+                ) else {
+                    ds *= 0.5
+                    continue
+                }
+
+                let cosAng = mesh.dotS(tw, twNew) + options.thetaMu * tmu * tmuNew
+                if cosAng < 0.0 || (cosAng < 0.50 && ds > dsMin * 2.0) {
+                    ds *= 0.5
+                    continue
+                }
+
+                // Refine fold precisely whenever tMu changes sign
+                var isFold = (tmu * tmuNew < 0.0)
+                if isFold && options.refineFolds {
+                    if let bpFold = refineFold(
+                        model: model,
+                        w0: w, mu0: mu, tw0: tw, tmu0: tmu,
+                        w1: wNew, mu1: muNew, tw1: twNew, tmu1: tmuNew,
+                        thetaMu: options.thetaMu, active: active,
+                        computeH1: options.computeH1,
+                        trackedEigsCount: options.trackedEigsCount
+                    ) {
+                        branch.points.append(bpFold)
+                        branch.folds.append(bpFold)
+                        isFold = false
+                    }
+                }
+
+                let bp = makeBranchPoint(
+                    model: model, w: wNew, mu: muNew, state: stNew, tMu: tmuNew,
+                    computeH1: options.computeH1, isFold: isFold,
+                    trackedEigsCount: options.trackedEigsCount
+                )
+                branch.points.append(bp)
+                if isFold {
+                    branch.folds.append(bp)
+                }
+
+                w = wNew
+                mu = muNew
+                st = stNew
+                tw = twNew
+                tmu = tmuNew
+                stepCount += 1
+
+                maxAmpSeen = max(maxAmpSeen, ampNew)
+                if maxAmpSeen > max(0.05, 1.8 * ampInit) {
+                    leftTrivial = true
+                }
+
+                // Track departure from parent BP for secondary/tertiary branches
+                if !leftParent {
+                    let distOrigin = metricDist(w, mu, originW, originMu)
+                    if stepCount >= 5 && distOrigin > max(0.05, 2.5 * options.dsInit) {
+                        leftParent = true
+                    }
+                }
+
+                // Closed-loop isola guard
+                if stepCount > 12 {
+                    let distStart = metricDist(w, mu, wStart, muStart)
+                    let alignStart = mesh.dotS(tw, twInitial) + options.thetaMu * tmu * tmuInitial
+                    if distStart < max(ds * 1.2, 0.04) && alignStart > 0.7 {
+                        branch.reconnected = true
+                        branch.stopReason = "closed_isola"
+                        if options.refineMaxwells {
+                            branch.maxwells = refineMaxwellPoints(
+                                model: model, branch: branch, thetaMu: options.thetaMu, pinDOFs: options.pinDOFs
+                            )
+                        }
+                        return branch
+                    }
+                }
+
+                // Secondary/tertiary bridge reconnection to an existing parent/sibling branch
+                if depth >= 2 && leftParent && !existingPointsForConnectCheck.isEmpty {
+                    let connectTol = 0.015
+                    var connected = false
+                    for pt in existingPointsForConnectCheck {
+                        if abs(pt.mu - mu) < 0.08 && metricDist(w, mu, pt.w, pt.mu) < connectTol {
+                            connected = true
+                            break
+                        }
+                    }
+                    if connected {
+                        branch.reconnected = true
+                        branch.stopReason = "connected_to_existing_branch"
+                        if options.refineMaxwells {
+                            branch.maxwells = refineMaxwellPoints(
+                                model: model, branch: branch, thetaMu: options.thetaMu, pinDOFs: options.pinDOFs
+                            )
+                        }
+                        return branch
+                    }
+                }
+
+                if nIt <= 3 && cosAng > 0.96 {
+                    ds = min(dsMax, ds * 1.3)
+                } else if nIt >= 6 || cosAng < 0.85 {
+                    ds = max(dsMin, ds * 0.7)
+                }
+                if options.stopOnReconnect && model.hasTrivialBranch && leftTrivial && ampNew < ampPrev && ampNew < 0.8 {
+                    ds = max(dsMin, min(ds, 0.45 * ampNew))
+                }
+                accepted = true
+                break
+            }
+
+            if !accepted {
+                if branch.stopReason.isEmpty {
+                    branch.stopReason = "ds_min_reached"
+                }
+                break
+            }
+        }
+
+        if branch.stopReason.isEmpty {
+            branch.stopReason = "max_steps"
+        }
+        if options.refineMaxwells {
+            branch.maxwells = refineMaxwellPoints(
+                model: model, branch: branch, thetaMu: options.thetaMu, pinDOFs: options.pinDOFs
+            )
+        }
+        return branch
+    }
+}

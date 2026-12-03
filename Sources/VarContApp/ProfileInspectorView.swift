@@ -1,0 +1,230 @@
+import SwiftUI
+import VarContCore
+
+/// Bottom Spatial Profile & Deformed 1D Bar Inspector synced in real time with `HoverInspectionState`.
+public struct ProfileInspectorView: View {
+    @Bindable var vm: StudioViewModel
+
+    public init(vm: StudioViewModel) {
+        self.vm = vm
+    }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                Label("Spatial Profile & Deformed Bar", systemImage: "waveform.path")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+
+                if let target = vm.inspection.active {
+                    let pt = target.point
+                    HStack(spacing: 10) {
+                        Text(target.branchLabel)
+                            .font(.caption.weight(.semibold))
+                        Text("\(vm.activeParamLabel) = \(String(format: "%.5f", pt.mu))")
+                        Text("E = \(String(format: "%.5f", pt.energy))")
+                        Text("\(vm.activeFormulation == .eulerian ? "P" : "σ") = \(String(format: "%.5f", pt.extra.deviceForceP))")
+                        Text("κ = \(String(format: "%.3e", pt.kappaRaw))")
+                        Text(pt.nNeg == 0 ? "Stable (n₋=0)" : "Unstable (n₋=\(pt.nNeg))")
+                            .foregroundStyle(pt.nNeg == 0 ? .green : .red)
+                            .fontWeight(.semibold)
+                    }
+                    .font(.system(.caption, design: .monospaced))
+                } else {
+                    Text("Hover or click any point on a bifurcation curve to inspect its spatial profile")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                }
+
+                Spacer()
+
+                Toggle("Overlay Stretch F", isOn: $vm.showStretchFInProfile)
+                    .font(.caption)
+                    .toggleStyle(.checkbox)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(Color(nsColor: .controlBackgroundColor))
+
+            Divider()
+
+            if let target = vm.inspection.active,
+               let model = vm.activeModel,
+               target.point.w.count == model.mesh.nFree {
+                let profile = model.nodalProfile(wFree: target.point.w, mu: target.point.mu)
+                let spinodal = model.potential.spinodalInterval
+
+                VStack(spacing: 4) {
+                    ProfileCurveCanvas(
+                        profile: profile,
+                        spinodal: spinodal,
+                        showStretchF: vm.showStretchFInProfile,
+                        fieldLabel: model.fieldLabel
+                    )
+                    .frame(minHeight: 112)
+
+                    DeformedBarStripView(profile: profile)
+                        .frame(height: 30)
+                        .padding(.horizontal, 48)
+                        .padding(.bottom, 6)
+                }
+                .background(Color(nsColor: .textBackgroundColor))
+            } else {
+                Text("No active equilibrium state selected.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color(nsColor: .textBackgroundColor))
+            }
+        }
+    }
+}
+
+private struct ProfileCurveCanvas: View {
+    let profile: NodalProfile
+    let spinodal: (Double, Double)?
+    let showStretchF: Bool
+    let fieldLabel: String
+
+    var body: some View {
+        Canvas { ctx, size in
+            let xs = profile.isEulerian ? profile.coordY : profile.coordX
+            let ys = profile.primaryField
+            guard xs.count >= 2, ys.count == xs.count else { return }
+
+            let padL: CGFloat = 48, padR: CGFloat = 20, padT: CGFloat = 12, padB: CGFloat = 22
+            let rect = CGRect(
+                x: padL, y: padT,
+                width: max(40, size.width - padL - padR),
+                height: max(30, size.height - padT - padB)
+            )
+
+            let xMin = xs.first!
+            let xMax = max(xMin + 1e-6, xs.last!)
+            var yLo = ys.min() ?? 0.0
+            var yHi = ys.max() ?? 1.0
+            if showStretchF {
+                yLo = min(yLo, profile.stretchF.min() ?? yLo)
+                yHi = max(yHi, profile.stretchF.max() ?? yHi)
+            }
+            let dy = max(0.2, yHi - yLo)
+            yLo -= 0.1 * dy
+            yHi += 0.1 * dy
+
+            func pt(_ x: Double, _ y: Double) -> CGPoint {
+                let fx = (x - xMin) / (xMax - xMin)
+                let fy = (y - yLo) / (yHi - yLo)
+                return CGPoint(x: rect.minX + fx * rect.width, y: rect.maxY - fy * rect.height)
+            }
+
+            // Spinodal horizontal band (W'' < 0)
+            if let (sM, sP) = spinodal {
+                let bandLo = max(yLo, sM)
+                let bandHi = min(yHi, sP.isFinite ? sP : yHi)
+                if bandHi > bandLo {
+                    let topY = pt(xMin, bandHi).y
+                    let botY = pt(xMin, bandLo).y
+                    ctx.fill(
+                        Path(CGRect(x: rect.minX, y: topY, width: rect.width, height: botY - topY)),
+                        with: .color(Color.orange.opacity(0.11))
+                    )
+                }
+            }
+
+            // Frame & subtle midline
+            ctx.stroke(Path(rect), with: .color(Color.primary.opacity(0.20)), lineWidth: 0.9)
+
+            // Primary field curve eps(X) or eta(y)
+            var path = Path()
+            for i in 0..<xs.count {
+                let p = pt(xs[i], ys[i])
+                if i == 0 { path.move(to: p) } else { path.addLine(to: p) }
+            }
+            ctx.stroke(path, with: .color(.blue), lineWidth: 2.0)
+
+            // Optional stretch F overlay
+            if showStretchF {
+                var fPath = Path()
+                for i in 0..<xs.count {
+                    let p = pt(xs[i], profile.stretchF[i])
+                    if i == 0 { fPath.move(to: p) } else { fPath.addLine(to: p) }
+                }
+                ctx.stroke(fPath, with: .color(.teal), style: StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
+            }
+
+            // Labels
+            ctx.draw(Text(String(format: "%.2f", yHi)).font(.system(size: 9, design: .monospaced)).foregroundStyle(.secondary), at: CGPoint(x: 24, y: rect.minY + 4))
+            ctx.draw(Text(String(format: "%.2f", yLo)).font(.system(size: 9, design: .monospaced)).foregroundStyle(.secondary), at: CGPoint(x: 24, y: rect.maxY - 4))
+            ctx.draw(Text(fieldLabel).font(.system(size: 9.5, weight: .semibold)).foregroundStyle(.blue), at: CGPoint(x: rect.minX + 26, y: rect.minY + 9))
+            ctx.draw(Text(profile.isEulerian ? "y ∈ [0, λ]" : "X ∈ [0, 1]").font(.system(size: 9.5)).foregroundStyle(.secondary), at: CGPoint(x: rect.midX, y: rect.maxY + 11))
+        }
+    }
+}
+
+/// Visual 1D deformed bar with material marker beads colored by local strain ε(X) or anti-strain η(y).
+private struct DeformedBarStripView: View {
+    let profile: NodalProfile
+
+    var body: some View {
+        Canvas { ctx, size in
+            let ys = profile.coordY
+            let xs = profile.coordX
+            let field = profile.primaryField
+            guard ys.count >= 2, xs.count == ys.count else { return }
+
+            let yLo = ys.min() ?? 0.0
+            let yHi = max(yLo + 1e-6, ys.max() ?? 1.0)
+            let fLo = field.min() ?? 0.0
+            let fHi = max(fLo + 1e-6, field.max() ?? 1.0)
+            let midY = size.height * 0.5
+
+            // Draw bar body colored piecewise by local field intensity
+            for i in 0..<(ys.count - 1) {
+                let x0 = CGFloat((ys[i] - yLo) / (yHi - yLo)) * size.width
+                let x1 = CGFloat((ys[i + 1] - yLo) / (yHi - yLo)) * size.width
+                let t = min(1.0, max(0.0, (0.5 * (field[i] + field[i + 1]) - fLo) / (fHi - fLo)))
+                let col = Color(
+                    red: 0.12 + 0.80 * t,
+                    green: 0.45 - 0.18 * t,
+                    blue: 0.82 - 0.68 * t
+                )
+                let segRect = CGRect(x: min(x0, x1), y: midY - 6, width: max(1.0, abs(x1 - x0)), height: 12)
+                ctx.fill(Path(segRect), with: .color(col))
+            }
+
+            // Material marker beads spaced uniformly in reference coordinate X in [0, 1]
+            // (In Eulerian mode where y is uniform, interpolate y(X_target) so dense anti-cracks visibly bunch the beads!)
+            let nBeads = 28
+            for b in 0...nBeads {
+                let xTarget = Double(b) / Double(nBeads)
+                var yBead = yLo
+                if !profile.isEulerian {
+                    let idx = min(ys.count - 1, Int((xTarget * Double(ys.count - 1)).rounded()))
+                    yBead = ys[idx]
+                } else {
+                    // X(s) is strictly increasing from 0 to 1; find segment bracketing xTarget
+                    var lo = 0
+                    var hi = xs.count - 2
+                    while lo < hi {
+                        let mid = (lo + hi) / 2
+                        if xs[mid + 1] < xTarget { lo = mid + 1 } else { hi = mid }
+                    }
+                    let denom = max(1e-12, xs[lo + 1] - xs[lo])
+                    let frac = min(1.0, max(0.0, (xTarget - xs[lo]) / denom))
+                    yBead = ys[lo] + frac * (ys[lo + 1] - ys[lo])
+                }
+                let px = CGFloat((yBead - yLo) / (yHi - yLo)) * size.width
+                let bead = CGRect(x: px - 2.3, y: midY - 2.3, width: 4.6, height: 4.6)
+                ctx.fill(Path(ellipseIn: bead), with: .color(.white.opacity(0.92)))
+                ctx.stroke(Path(ellipseIn: bead), with: .color(.black.opacity(0.45)), lineWidth: 0.7)
+            }
+
+            // Rounded bar frame
+            ctx.stroke(
+                Path(roundedRect: CGRect(x: 0, y: midY - 6, width: size.width, height: 12), cornerRadius: 3),
+                with: .color(Color.primary.opacity(0.35)),
+                lineWidth: 1.0
+            )
+        }
+    }
+}

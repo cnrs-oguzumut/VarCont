@@ -1,0 +1,484 @@
+import SwiftUI
+import VarContCore
+
+/// Central multi-panel bifurcation diagram canvas supporting 1×1, 1×2, and 2×2 linked panels,
+/// instant zero-recompute X/Y measure switching, drag-to-zoom, and 120 fps linked crosshairs.
+public struct BifurcationWorkspaceView: View {
+    @Bindable var vm: StudioViewModel
+
+    public init(vm: StudioViewModel) {
+        self.vm = vm
+    }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            diagramToolbar
+            Divider()
+
+            GeometryReader { _ in
+                if vm.tree.branches.isEmpty && vm.tree.trivialSamples.isEmpty {
+                    emptyWelcomeState
+                } else {
+                    panelGrid
+                        .padding(8)
+                }
+            }
+        }
+    }
+
+    private var diagramToolbar: some View {
+        HStack(spacing: 10) {
+            Picker("Layout", selection: $vm.layoutMode) {
+                ForEach(DiagramLayoutMode.allCases) { mode in
+                    Text(mode.rawValue).tag(mode)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .frame(width: 132)
+
+            Menu {
+                Button("ST21 Classic (E, ΔE, σ, κ)") { vm.applyMeasureSuite("ST21 Classic") }
+                Button("Eulerian Classic (φ_L¹, ΔJ_α, P, κ)") { vm.applyMeasureSuite("Eulerian Classic") }
+                Button("Asymmetric Ends (ε/η at 0, 1, 0.5)") { vm.applyMeasureSuite("Asymmetric Ends") }
+                Button("Stability & Spectrum (κ, κ_H¹, n₋)") { vm.applyMeasureSuite("Stability & Spectrum") }
+                Button("Eulerian Phase Fractions (β_S, ν_S)") { vm.applyMeasureSuite("Eulerian Phases") }
+            } label: {
+                Label("Measure Suites", systemImage: "square.grid.2x2")
+                    .font(.callout)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+
+            Menu {
+                Toggle("Trivial Branch", isOn: $vm.showTrivialBranch)
+                Toggle("Fold Markers (▲)", isOn: $vm.showFolds)
+                Toggle("Maxwell Markers (◆)", isOn: $vm.showMaxwells)
+                Toggle("Trivial BPs (○)", isOn: $vm.showTrivialBPs)
+                Toggle("Secondary BPs (■)", isOn: $vm.showSecondaryBPs)
+                Divider()
+                Toggle("Color by Tree Depth", isOn: $vm.colorByDepth)
+                Toggle("Show Legend", isOn: $vm.showLegend)
+            } label: {
+                Label("Overlays", systemImage: "eye")
+                    .font(.callout)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+
+            Button {
+                vm.resetAllZooms()
+            } label: {
+                Label("Reset Zoom", systemImage: "arrow.counterclockwise")
+                    .font(.callout)
+            }
+            .buttonStyle(.borderless)
+
+            Spacer()
+
+            // Stability key pill
+            HStack(spacing: 10) {
+                HStack(spacing: 4) {
+                    Rectangle().fill(Color.primary).frame(width: 14, height: 2)
+                    Text("Stable").font(.caption2).foregroundStyle(.secondary)
+                }
+                HStack(spacing: 4) {
+                    Rectangle()
+                        .stroke(style: StrokeStyle(lineWidth: 1.8, dash: [3, 2]))
+                        .frame(width: 14, height: 1)
+                    Text("Unstable").font(.caption2).foregroundStyle(.secondary)
+                }
+                HStack(spacing: 3) {
+                    Rectangle().fill(Color.orange).frame(width: 7, height: 7)
+                    Text("2° BP").font(.caption2).foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(Color.primary.opacity(0.05))
+            .clipShape(Capsule())
+
+            Menu {
+                Button("Export Vector PDF…") { VectorExporter.exportPDF(vm: vm) }
+                Button("Export High-Res PNG (3×)…") { VectorExporter.exportPNG(vm: vm) }
+                Divider()
+                Button("Export CSV Data…") { VectorExporter.exportCSV(vm: vm) }
+                Button("Export JSON Receipt…") { VectorExporter.exportJSON(vm: vm) }
+                Button("Copy LaTeX Summary Table") { VectorExporter.copyLaTeXToClipboard(vm: vm) }
+            } label: {
+                Label("Export", systemImage: "square.and.arrow.up")
+                    .font(.callout)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .disabled(vm.tree.branches.isEmpty)
+
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    vm.showRightInspector.toggle()
+                }
+            } label: {
+                Image(systemName: "sidebar.right")
+            }
+            .buttonStyle(.borderless)
+            .help("Toggle Bifurcation Tree & Receipts Inspector")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    @ViewBuilder
+    private var panelGrid: some View {
+        switch vm.layoutMode {
+        case .single:
+            BifurcationPanelView(vm: vm, panelIndex: 0)
+        case .dual:
+            HStack(spacing: 8) {
+                BifurcationPanelView(vm: vm, panelIndex: 0)
+                BifurcationPanelView(vm: vm, panelIndex: 1)
+            }
+        case .quad:
+            VStack(spacing: 8) {
+                HStack(spacing: 8) {
+                    BifurcationPanelView(vm: vm, panelIndex: 0)
+                    BifurcationPanelView(vm: vm, panelIndex: 1)
+                }
+                HStack(spacing: 8) {
+                    BifurcationPanelView(vm: vm, panelIndex: 2)
+                    BifurcationPanelView(vm: vm, panelIndex: 3)
+                }
+            }
+        }
+    }
+
+    private var emptyWelcomeState: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "waveform.path.ecg.rectangle")
+                .font(.system(size: 46))
+                .foregroundStyle(.tint)
+            Text("VarCont — Variational Continuation Studio")
+                .font(.title2.weight(.semibold))
+            Text("Select a verified benchmark preset or enter any custom nonlinear potential W(ε) / W(η), choose recursion depth (Primary → Secondary → Tertiary), and press Run Continuation (⌘R).")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 460)
+            HStack(spacing: 10) {
+                Button("Run ST21 §4 (with Secondary BPs)") {
+                    vm.applyPreset(.st21Sec4, autoRun: true)
+                }
+                .buttonStyle(.borderedProminent)
+                Button("Run Eulerian Buried ATW") {
+                    vm.applyPreset(.eulerianBuriedATW, autoRun: true)
+                }
+                .buttonStyle(.bordered)
+                Button("Run ST21 §3") {
+                    vm.applyPreset(.st21Sec3, autoRun: true)
+                }
+                .buttonStyle(.bordered)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// A single interactive bifurcation diagram panel with per-panel X/Y measure pickers,
+/// cached CoreGraphics plot rendering, 120 fps linked crosshair overlay, and Shift-drag zoom.
+private struct BifurcationPanelView: View {
+    @Bindable var vm: StudioViewModel
+    let panelIndex: Int
+    @Environment(\.colorScheme) private var colorScheme
+
+    @State private var dragStart: CGPoint? = nil
+    @State private var dragCurrent: CGPoint? = nil
+
+    private var panel: PanelConfig {
+        vm.panels[panelIndex]
+    }
+
+    private var renderInput: DiagramRenderInput {
+        DiagramRenderInput(
+            tree: vm.tree,
+            ne: vm.activeNe,
+            formulation: vm.activeFormulation,
+            paramLabel: vm.activeParamLabel,
+            panel: panel,
+            hiddenBranchIDs: vm.hiddenBranchIDs,
+            showTrivialBranch: vm.showTrivialBranch,
+            showFolds: vm.showFolds,
+            showMaxwells: vm.showMaxwells,
+            showTrivialBPs: vm.showTrivialBPs,
+            showSecondaryBPs: vm.showSecondaryBPs,
+            showLegend: vm.showLegend && (panelIndex == 0 || vm.layoutMode == .single),
+            colorByDepth: vm.colorByDepth,
+            selectedBranchID: vm.inspection.pinned?.branchID
+        )
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // Compact per-panel measure selector header
+            HStack(spacing: 6) {
+                Text("Y:")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Picker("Y", selection: $vm.panels[panelIndex].yMeasure) {
+                    ForEach(BifurcationMeasure.allCases) { m in
+                        Text(m.rawValue).tag(m)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .controlSize(.small)
+
+                Text("vs X:")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Picker("X", selection: $vm.panels[panelIndex].xMeasure) {
+                    ForEach(BifurcationMeasure.allCases) { m in
+                        Text(m.rawValue).tag(m)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .controlSize(.small)
+
+                Spacer()
+
+                if panel.xZoom != nil || panel.yZoom != nil {
+                    Button {
+                        vm.resetZoom(panelID: panel.id)
+                    } label: {
+                        Image(systemName: "minus.magnifyingglass")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Reset zoom on this panel")
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(Color(nsColor: .controlBackgroundColor))
+
+            Divider()
+
+            // Main diagram canvas + isolated 120fps hover overlay
+            GeometryReader { geo in
+                let size = geo.size
+                let input = renderInput
+                let bounds = DiagramRenderer.computeBounds(size: size, input: input)
+
+                ZStack(alignment: .topLeading) {
+                    // Layer 1: Static high-DPI scientific diagram
+                    Canvas { ctx, sz in
+                        let style = DiagramStyle(isDark: colorScheme == .dark, forPrint: false)
+                        ctx.withCGContext { cg in
+                            DiagramRenderer.draw(in: cg, size: sz, input: input, style: style)
+                        }
+                    }
+
+                    // Layer 2: Isolated 120 fps linked crosshair overlay
+                    CrosshairOverlayView(
+                        inspection: vm.inspection,
+                        panel: panel,
+                        ne: vm.activeNe,
+                        bounds: bounds,
+                        formulation: vm.activeFormulation,
+                        paramLabel: vm.activeParamLabel,
+                        showReadout: panelIndex == 0 || vm.layoutMode == .single
+                    )
+
+                    // Layer 3: Zoom selection rubber-band rectangle
+                    if let s = dragStart, let c = dragCurrent {
+                        let zRect = CGRect(
+                            x: min(s.x, c.x), y: min(s.y, c.y),
+                            width: abs(c.x - s.x), height: abs(c.y - s.y)
+                        )
+                        Rectangle()
+                            .fill(Color.accentColor.opacity(0.14))
+                            .overlay(Rectangle().stroke(Color.accentColor, style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
+                            .frame(width: zRect.width, height: zRect.height)
+                            .offset(x: zRect.minX, y: zRect.minY)
+                    }
+                }
+                .contentShape(Rectangle())
+                .onContinuousHover { phase in
+                    switch phase {
+                    case .active(let loc):
+                        guard bounds.plotRect.contains(loc) else {
+                            vm.inspection.hovered = nil
+                            return
+                        }
+                        vm.inspection.hovered = nearestPoint(to: loc, bounds: bounds, input: input)
+                    case .ended:
+                        vm.inspection.hovered = nil
+                    }
+                }
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { value in
+                            let dist = hypot(value.translation.width, value.translation.height)
+                            if dist > 6 {
+                                dragStart = value.startLocation
+                                dragCurrent = value.location
+                            }
+                        }
+                        .onEnded { value in
+                            defer {
+                                dragStart = nil
+                                dragCurrent = nil
+                            }
+                            let dist = hypot(value.translation.width, value.translation.height)
+                            if dist > 10, let s = dragStart {
+                                let p1 = bounds.toData(point: CGPoint(x: min(s.x, value.location.x), y: max(s.y, value.location.y)))
+                                let p2 = bounds.toData(point: CGPoint(x: max(s.x, value.location.x), y: min(s.y, value.location.y)))
+                                if p2.x > p1.x && p2.y > p1.y {
+                                    vm.panels[panelIndex].xZoom = p1.x...p2.x
+                                    vm.panels[panelIndex].yZoom = p1.y...p2.y
+                                }
+                            } else if bounds.plotRect.contains(value.location) {
+                                if let hit = nearestPoint(to: value.location, bounds: bounds, input: input) {
+                                    vm.inspection.pinned = hit
+                                }
+                            }
+                        }
+                )
+                .highPriorityGesture(
+                    TapGesture(count: 2)
+                        .onEnded {
+                            vm.resetZoom(panelID: panel.id)
+                        }
+                )
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(Color.primary.opacity(0.12), lineWidth: 1)
+        )
+    }
+
+    private func nearestPoint(
+        to screenPt: CGPoint,
+        bounds: PlotBounds,
+        input: DiagramRenderInput
+    ) -> HoverInspectionState.Target? {
+        var bestDistSq: CGFloat = 28 * 28
+        var best: HoverInspectionState.Target? = nil
+        let xm = input.panel.xMeasure
+        let ym = input.panel.yMeasure
+
+        for (bIdx, br) in input.tree.branches.enumerated() where !input.hiddenBranchIDs.contains(br.id) {
+            for (pIdx, pt) in br.points.enumerated() {
+                let xv = xm.value(for: pt, ne: input.ne)
+                let yv = ym.value(for: pt, ne: input.ne)
+                guard xv.isFinite && yv.isFinite else { continue }
+                let sp = bounds.toScreen(x: xv, y: yv)
+                let dx = sp.x - screenPt.x
+                let dy = sp.y - screenPt.y
+                let d2 = dx * dx + dy * dy
+                if d2 < bestDistSq {
+                    bestDistSq = d2
+                    best = HoverInspectionState.Target(
+                        branchID: br.id,
+                        branchLabel: br.label,
+                        pointIndex: pIdx,
+                        point: pt,
+                        colorIndex: bIdx
+                    )
+                }
+            }
+        }
+
+        if best == nil && input.showTrivialBranch {
+            for (pIdx, pt) in input.tree.trivialSamples.enumerated() {
+                let xv = xm.value(for: pt, ne: input.ne)
+                let yv = ym.value(for: pt, ne: input.ne)
+                guard xv.isFinite && yv.isFinite else { continue }
+                let sp = bounds.toScreen(x: xv, y: yv)
+                let dx = sp.x - screenPt.x
+                let dy = sp.y - screenPt.y
+                let d2 = dx * dx + dy * dy
+                if d2 < bestDistSq {
+                    bestDistSq = d2
+                    best = HoverInspectionState.Target(
+                        branchID: nil,
+                        branchLabel: "Trivial (w = 0)",
+                        pointIndex: pIdx,
+                        point: pt,
+                        colorIndex: 0
+                    )
+                }
+            }
+        }
+
+        return best
+    }
+}
+
+/// Separate lightweight view reading ONLY `HoverInspectionState` so 120 fps cursor movement never redraws curves.
+private struct CrosshairOverlayView: View {
+    let inspection: HoverInspectionState
+    let panel: PanelConfig
+    let ne: Int
+    let bounds: PlotBounds
+    let formulation: FormulationKind
+    let paramLabel: String
+    let showReadout: Bool
+
+    var body: some View {
+        if let target = inspection.active {
+            let xv = panel.xMeasure.value(for: target.point, ne: ne)
+            let yv = panel.yMeasure.value(for: target.point, ne: ne)
+            if xv.isFinite && yv.isFinite {
+                let sp = bounds.toScreen(x: xv, y: yv)
+                ZStack(alignment: .topLeading) {
+                    if bounds.plotRect.contains(sp) {
+                        Canvas { ctx, _ in
+                            var vLine = Path()
+                            vLine.move(to: CGPoint(x: sp.x, y: bounds.plotRect.minY))
+                            vLine.addLine(to: CGPoint(x: sp.x, y: bounds.plotRect.maxY))
+                            var hLine = Path()
+                            hLine.move(to: CGPoint(x: bounds.plotRect.minX, y: sp.y))
+                            hLine.addLine(to: CGPoint(x: bounds.plotRect.maxX, y: sp.y))
+                            let dash = StrokeStyle(lineWidth: 0.9, dash: [3, 3])
+                            ctx.stroke(vLine, with: .color(Color.accentColor.opacity(0.65)), style: dash)
+                            ctx.stroke(hLine, with: .color(Color.accentColor.opacity(0.65)), style: dash)
+
+                            let ring = CGRect(x: sp.x - 5.5, y: sp.y - 5.5, width: 11, height: 11)
+                            ctx.fill(Path(ellipseIn: ring), with: .color(target.point.nNeg == 0 ? Color.green : Color.red))
+                            ctx.stroke(Path(ellipseIn: ring), with: .color(.white), lineWidth: 1.8)
+                        }
+                        .allowsHitTesting(false)
+                    }
+
+                    if showReadout {
+                        let pt = target.point
+                        HStack(spacing: 8) {
+                            Circle()
+                                .fill(pt.nNeg == 0 ? Color.green : Color.red)
+                                .frame(width: 7, height: 7)
+                            Text(target.branchLabel)
+                                .font(.caption2.weight(.semibold))
+                            Text("\(paramLabel)=\(String(format: "%.5f", pt.mu))")
+                            Text("ΔE=\(String(format: "%.5f", pt.extra.dE))")
+                            Text("n₋=\(pt.nNeg)")
+                            Text(pt.nNeg == 0 ? "STABLE" : "UNSTABLE")
+                                .fontWeight(.semibold)
+                                .foregroundStyle(pt.nNeg == 0 ? .green : .red)
+                        }
+                        .font(.system(.caption2, design: .monospaced))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(.ultraThinMaterial)
+                        .clipShape(RoundedRectangle(cornerRadius: 5))
+                        .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.primary.opacity(0.12), lineWidth: 0.7))
+                        .offset(x: bounds.plotRect.minX + 8, y: bounds.plotRect.minY + 8)
+                        .allowsHitTesting(false)
+                    }
+                }
+            }
+        }
+    }
+}

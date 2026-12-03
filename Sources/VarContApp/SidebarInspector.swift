@@ -1,0 +1,470 @@
+import SwiftUI
+import VarContCore
+
+/// Left inspector sidebar: Presets, Formulation & Custom Potential Editor (with live W/W'/W'' mini-plot),
+/// Physical Parameters, Mesh, and Recursive Continuation controls.
+public struct SidebarInspector: View {
+    @Bindable var vm: StudioViewModel
+    @State private var showAdvancedContinuation = false
+
+    public init(vm: StudioViewModel) {
+        self.vm = vm
+    }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    presetSection
+                    potentialSection
+                    physicsAndMeshSection
+                    recursionAndContinuationSection
+                }
+                .padding(14)
+            }
+
+            Divider()
+            RunFooterBar(vm: vm)
+        }
+        .background(Color(nsColor: .windowBackgroundColor))
+        .onChange(of: vm.formulation) { _, _ in vm.refreshPotentialPreview() }
+        .onChange(of: vm.potentialSelection) { _, _ in vm.refreshPotentialPreview() }
+        .onChange(of: vm.customFormula) { _, _ in vm.refreshPotentialPreview() }
+        .onChange(of: vm.customParameters) { _, _ in vm.refreshPotentialPreview() }
+        .onChange(of: vm.twoWellA) { _, _ in vm.refreshPotentialPreview() }
+    }
+
+    // MARK: - 1. Presets
+
+    private var presetSection: some View {
+        SidebarCard(title: "Benchmark Presets", icon: "sparkles") {
+            VStack(alignment: .leading, spacing: 8) {
+                Picker("Preset", selection: Binding(
+                    get: { vm.selectedPreset },
+                    set: { vm.applyPreset($0, autoRun: false) }
+                )) {
+                    ForEach(BuiltinPreset.allCases) { p in
+                        Text(p.rawValue).tag(p)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+
+                Text(vm.selectedPreset.subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    // MARK: - 2. Formulation & Nonlinear Potential
+
+    private var potentialSection: some View {
+        SidebarCard(title: "Variational Model & Potential", icon: "function") {
+            VStack(alignment: .leading, spacing: 10) {
+                Picker("Formulation", selection: $vm.formulation) {
+                    ForEach(FormulationKind.allCases, id: \.self) { kind in
+                        Text(kind == .lagrangian ? "Lagrangian" : "Eulerian").tag(kind)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                Picker("Potential W", selection: $vm.potentialSelection) {
+                    ForEach(PotentialSelection.allCases) { pot in
+                        Text(pot.rawValue).tag(pot)
+                    }
+                }
+                .pickerStyle(.menu)
+
+                if vm.potentialSelection == .smooth2Well {
+                    LabeledNumberRow(label: "Well separation a", value: $vm.twoWellA)
+                }
+
+                if vm.potentialSelection == .custom {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(vm.formulation == .eulerian ? "Formula W(eta) — exact AutoDiff W, W', W''" : "Formula f(e) — exact AutoDiff f, f', f''")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+
+                        TextField("e.g. e^2 / (2 + e^2)", text: $vm.customFormula)
+                            .font(.system(.callout, design: .monospaced))
+                            .textFieldStyle(.roundedBorder)
+
+                        Text("Vars: \(vm.formulation == .eulerian ? "eta, u" : "e, eps, x") · Fns: exp, log, sqrt, sin, cos, tanh · Use * or space in 2*e - 1")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+
+                        if let err = vm.formulaError {
+                            Label(err, systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                        }
+
+                        // Dynamic named parameters
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("Named Parameters")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Button {
+                                    let nextChar = ["c", "d", "k", "m", "q"].first { ch in
+                                        !vm.customParameters.contains { $0.name == ch }
+                                    } ?? "p\(vm.customParameters.count + 1)"
+                                    vm.customParameters.append(NamedParameterItem(name: nextChar, value: 1.0))
+                                } label: {
+                                    Image(systemName: "plus.circle")
+                                }
+                                .buttonStyle(.plain)
+                                .help("Add named parameter")
+                            }
+
+                            ForEach($vm.customParameters) { $param in
+                                HStack(spacing: 6) {
+                                    TextField("name", text: $param.name)
+                                        .font(.system(.caption, design: .monospaced))
+                                        .frame(width: 44)
+                                        .textFieldStyle(.roundedBorder)
+                                    Text("=")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    TextField("val", value: $param.value, format: .number)
+                                        .font(.system(.caption, design: .monospaced))
+                                        .textFieldStyle(.roundedBorder)
+                                    Button {
+                                        vm.customParameters.removeAll { $0.id == param.id }
+                                    } label: {
+                                        Image(systemName: "minus.circle")
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Live mini-plot of W, W', W'' highlighting spinodal region (W'' < 0)
+                if let preview = vm.potentialPreview {
+                    PotentialMiniPlotView(preview: preview)
+                        .frame(height: 82)
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.primary.opacity(0.10), lineWidth: 1))
+                }
+            }
+        }
+    }
+
+    // MARK: - 3. Physical Parameters & Hermite Mesh
+
+    private var physicsAndMeshSection: some View {
+        SidebarCard(title: "Physics & C¹ Hermite Mesh", icon: "slider.horizontal.3") {
+            VStack(alignment: .leading, spacing: 8) {
+                if vm.formulation == .lagrangian {
+                    LabeledNumberRow(label: "Gradient scale λ₁", value: $vm.lam1)
+                    Toggle("Winkler foundation (λ₂ < ∞)", isOn: $vm.useElasticFoundation)
+                        .font(.callout)
+                    if vm.useElasticFoundation {
+                        LabeledNumberRow(label: "Foundation scale λ₂", value: $vm.lam2)
+                    }
+                } else {
+                    LabeledNumberRow(label: "Gradient coeff α (α̂)", value: $vm.alpha)
+                    LabeledNumberRow(label: "Boundary tilt c_sym", value: $vm.cSym)
+                    Picker("Parameter μ", selection: $vm.eulerianParam) {
+                        ForEach(EulerianParameterKind.allCases, id: \.self) { pk in
+                            Text(pk.rawValue).tag(pk)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    if vm.cSym > 0.0 {
+                        LabeledNumberRow(label: "Initial μ₀ (unfolded)", value: $vm.initialMuUnfolded)
+                    }
+                }
+
+                Divider().padding(.vertical, 2)
+
+                HStack {
+                    Text("Elements Nₑ")
+                        .font(.callout)
+                    Spacer()
+                    TextField("", value: $vm.ne, format: .number)
+                        .font(.system(.callout, design: .monospaced))
+                        .multilineTextAlignment(.trailing)
+                        .frame(width: 58)
+                        .textFieldStyle(.roundedBorder)
+                    Stepper("", value: $vm.ne, in: 20...400, step: 20)
+                        .labelsHidden()
+                }
+
+                HStack {
+                    Text("Mesh grading β")
+                        .font(.callout)
+                    Spacer()
+                    Slider(value: $vm.meshBeta, in: 0.0...2.5, step: 0.1)
+                        .frame(width: 90)
+                    Text(String(format: "%.1f", vm.meshBeta))
+                        .font(.system(.caption, design: .monospaced))
+                        .frame(width: 28, alignment: .trailing)
+                }
+
+                if vm.meshBeta > 0.0 {
+                    Picker("Clustering", selection: $vm.meshCenterGraded) {
+                        Text("Boundaries").tag(false)
+                        Text("Center").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                }
+            }
+        }
+    }
+
+    // MARK: - 4. Recursive Bifurcation Tree & Continuation
+
+    private var recursionAndContinuationSection: some View {
+        SidebarCard(title: "Recursive Continuation", icon: "point.3.connected.trianglepath.dotted") {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Recursion Depth")
+                        .font(.callout)
+                    Spacer()
+                    Picker("", selection: $vm.maxDepth) {
+                        Text("1 (Prim)").tag(1)
+                        Text("2 (+Sec)").tag(2)
+                        Text("3 (+Tert)").tag(3)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(width: 175)
+                }
+
+                HStack {
+                    Text("Primary modes")
+                        .font(.callout)
+                    Spacer()
+                    Text("\(vm.maxPrimaryModes)")
+                        .font(.system(.callout, design: .monospaced))
+                    Stepper("", value: $vm.maxPrimaryModes, in: 1...8)
+                        .labelsHidden()
+                }
+
+                HStack {
+                    Text("Max branches")
+                        .font(.callout)
+                    Spacer()
+                    Text("\(vm.maxTotalBranches)")
+                        .font(.system(.callout, design: .monospaced))
+                    Stepper("", value: $vm.maxTotalBranches, in: 2...40, step: 2)
+                        .labelsHidden()
+                }
+
+                HStack(spacing: 6) {
+                    Text("BP scan")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    TextField("min", value: $vm.muScanMin, format: .number)
+                        .font(.system(.caption, design: .monospaced))
+                        .textFieldStyle(.roundedBorder)
+                    Text("–")
+                    TextField("max", value: $vm.muScanMax, format: .number)
+                        .font(.system(.caption, design: .monospaced))
+                        .textFieldStyle(.roundedBorder)
+                }
+
+                HStack(spacing: 6) {
+                    Text("μ bounds")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    TextField("min", value: $vm.muMin, format: .number)
+                        .font(.system(.caption, design: .monospaced))
+                        .textFieldStyle(.roundedBorder)
+                    Text("–")
+                    TextField("max", value: $vm.muMax, format: .number)
+                        .font(.system(.caption, design: .monospaced))
+                        .textFieldStyle(.roundedBorder)
+                }
+
+                Toggle("Trace ±v on even modes", isOn: $vm.traceBothSignsEven)
+                    .font(.caption)
+                Toggle("Trace ±v on secondary BPs", isOn: $vm.traceBothSignsSecondary)
+                    .font(.caption)
+                Toggle("Auto-pin interior Goldstone modes", isOn: $vm.autoPinEvenInterior)
+                    .font(.caption)
+                Toggle("Compute generalized κ_H¹ (slower)", isOn: $vm.computeH1)
+                    .font(.caption)
+
+                DisclosureGroup("Advanced Arclength", isExpanded: $showAdvancedContinuation) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        LabeledNumberRow(label: "Weight θ_μ", value: $vm.thetaMu)
+                        LabeledNumberRow(label: "Initial step ds₀", value: $vm.dsInit)
+                        LabeledNumberRow(label: "Max step ds_max", value: $vm.dsMax)
+                        HStack {
+                            Text("Max steps")
+                                .font(.caption)
+                            Spacer()
+                            TextField("", value: $vm.maxSteps, format: .number)
+                                .font(.system(.caption, design: .monospaced))
+                                .frame(width: 66)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                        Toggle("Deduplicate mirror twins", isOn: $vm.deduplicateMirrorTwins)
+                            .font(.caption)
+                        Toggle("Trace ±v on odd modes", isOn: $vm.traceBothSignsOdd)
+                            .font(.caption)
+                    }
+                    .padding(.top, 4)
+                }
+                .font(.caption.weight(.medium))
+            }
+        }
+    }
+}
+
+/// Isolated footer view so 25 Hz solver progress updates never invalidate the sidebar forms.
+private struct RunFooterBar: View {
+    let vm: StudioViewModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if vm.isSolving {
+                ProgressView(value: vm.progressFraction)
+                    .progressViewStyle(.linear)
+            }
+            HStack(spacing: 8) {
+                Button {
+                    if vm.isSolving {
+                        vm.cancelSolve()
+                    } else {
+                        vm.runContinuation()
+                    }
+                } label: {
+                    HStack {
+                        Image(systemName: vm.isSolving ? "stop.fill" : "play.fill")
+                        Text(vm.isSolving ? "Cancel" : "Run Continuation")
+                            .fontWeight(.semibold)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 5)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(vm.isSolving ? .red : .accentColor)
+                .disabled(vm.formulaError != nil && !vm.isSolving)
+            }
+            Text(vm.statusText)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+        }
+        .padding(12)
+        .background(.ultraThinMaterial)
+    }
+}
+
+private struct SidebarCard<Content: View>: View {
+    let title: String
+    let icon: String
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label(title, systemImage: icon)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .textCase(.uppercase)
+            content
+        }
+        .padding(10)
+        .background(Color(nsColor: .controlBackgroundColor).opacity(0.7))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
+}
+
+private struct LabeledNumberRow: View {
+    let label: String
+    @Binding var value: Double
+
+    private static let sciFormatter: NumberFormatter = {
+        let f = NumberFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.numberStyle = .decimal
+        f.usesGroupingSeparator = false
+        f.maximumSignificantDigits = 8
+        return f
+    }()
+
+    var body: some View {
+        HStack {
+            Text(label)
+                .font(.callout)
+            Spacer()
+            TextField("", value: $value, formatter: Self.sciFormatter)
+                .font(.system(.callout, design: .monospaced))
+                .multilineTextAlignment(.trailing)
+                .frame(width: 86)
+                .textFieldStyle(.roundedBorder)
+        }
+    }
+}
+
+/// Compact live preview of W(x), W'(x), and W''(x) with shaded spinodal zone (W'' < 0).
+private struct PotentialMiniPlotView: View {
+    let preview: PotentialPreviewData
+
+    var body: some View {
+        Canvas { ctx, size in
+            let w = size.width
+            let h = size.height
+            guard preview.xs.count >= 2 else { return }
+
+            let xMin = preview.xs.first!
+            let xMax = preview.xs.last!
+
+            // Shade spinodal region where W''(x) < 0
+            for i in 0..<(preview.xs.count - 1) {
+                let d2 = preview.ddwVals[i]
+                if d2.isFinite && d2 < 0.0 {
+                    let fx0 = (preview.xs[i] - xMin) / max(1e-12, xMax - xMin)
+                    let fx1 = (preview.xs[i + 1] - xMin) / max(1e-12, xMax - xMin)
+                    let rect = CGRect(x: fx0 * w, y: 0, width: max(1, (fx1 - fx0) * w), height: h)
+                    ctx.fill(Path(rect), with: .color(Color.orange.opacity(0.16)))
+                }
+            }
+
+            func drawSeries(_ vals: [Double], color: Color, width: CGFloat, dashed: Bool = false) {
+                let finite = vals.filter(\.isFinite)
+                guard !finite.isEmpty else { return }
+                let lo = finite.min()!
+                let hi = finite.max()!
+                let span = max(1e-6, hi - lo)
+                var path = Path()
+                var started = false
+                for (i, v) in vals.enumerated() where v.isFinite {
+                    let px = ((preview.xs[i] - xMin) / max(1e-12, xMax - xMin)) * w
+                    let py = h - 8 - ((v - lo) / span) * (h - 16)
+                    if !started {
+                        path.move(to: CGPoint(x: px, y: py))
+                        started = true
+                    } else {
+                        path.addLine(to: CGPoint(x: px, y: py))
+                    }
+                }
+                let style = StrokeStyle(lineWidth: width, dash: dashed ? [3, 2] : [])
+                ctx.stroke(path, with: .color(color), style: style)
+            }
+
+            drawSeries(preview.ddwVals, color: .orange.opacity(0.8), width: 1.0, dashed: true)
+            drawSeries(preview.dwVals, color: .teal.opacity(0.8), width: 1.1)
+            drawSeries(preview.wVals, color: .blue, width: 1.6)
+
+            // Tiny legend top-left
+            ctx.draw(Text("W").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(.blue), at: CGPoint(x: 12, y: 9))
+            ctx.draw(Text("W'").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(.teal), at: CGPoint(x: 28, y: 9))
+            ctx.draw(Text("W''<0 spinodal").font(.system(size: 8.5, weight: .medium)).foregroundStyle(.orange), at: CGPoint(x: 78, y: 9))
+        }
+        .background(Color(nsColor: .textBackgroundColor))
+    }
+}
