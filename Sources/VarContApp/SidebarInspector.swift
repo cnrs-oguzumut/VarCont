@@ -32,23 +32,39 @@ public struct SidebarInspector: View {
         .onChange(of: vm.twoWellA) { _, _ in vm.refreshPotentialPreview() }
     }
 
-    // MARK: - 1. Presets
+    // MARK: - 1. Examples & Benchmarks
 
     private var presetSection: some View {
-        SidebarCard(title: "Benchmark Presets", icon: "sparkles") {
+        SidebarCard(title: "Examples & Benchmarks", icon: "sparkles") {
             VStack(alignment: .leading, spacing: 8) {
-                Picker("Preset", selection: Binding(
+                Picker("Example", selection: Binding<BuiltinPreset?>(
                     get: { vm.selectedPreset },
-                    set: { vm.applyPreset($0, autoRun: false) }
+                    set: { newVal in
+                        if let p = newVal {
+                            vm.applyPreset(p, autoRun: false)
+                        }
+                    }
                 )) {
-                    ForEach(BuiltinPreset.allCases) { p in
-                        Text(p.rawValue).tag(p)
+                    if vm.selectedPreset == nil {
+                        Text("Custom Configuration").tag(BuiltinPreset?.none)
+                        Divider()
+                    }
+                    Section("Lagrangian Fracture") {
+                        Text(BuiltinPreset.st21Sec3.rawValue).tag(Optional(BuiltinPreset.st21Sec3))
+                        Text(BuiltinPreset.st21Sec4.rawValue).tag(Optional(BuiltinPreset.st21Sec4))
+                    }
+                    Section("Eulerian Anti-Cracks") {
+                        Text(BuiltinPreset.eulerianBuriedATW.rawValue).tag(Optional(BuiltinPreset.eulerianBuriedATW))
+                        Text(BuiltinPreset.eulerianST21.rawValue).tag(Optional(BuiltinPreset.eulerianST21))
+                        Text(BuiltinPreset.eulerianSignSym.rawValue).tag(Optional(BuiltinPreset.eulerianSignSym))
                     }
                 }
                 .labelsHidden()
                 .pickerStyle(.menu)
 
-                Text(vm.selectedPreset.subtitle)
+                Text(vm.selectedPreset?.subtitle ?? (vm.formulation == .eulerian
+                    ? "Custom Eulerian density-gradient configuration"
+                    : "Custom Lagrangian strain-gradient configuration"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -56,25 +72,33 @@ public struct SidebarInspector: View {
         }
     }
 
-    // MARK: - 2. Formulation & Nonlinear Potential
+    // MARK: - 2. 1D Energy Functional & Local Potential
 
     private var potentialSection: some View {
-        SidebarCard(title: "Variational Model & Potential", icon: "function") {
+        SidebarCard(title: "1D Energy Functional", icon: "function") {
             VStack(alignment: .leading, spacing: 10) {
-                Picker("Formulation", selection: Binding(
+                Picker("Energy Class", selection: Binding(
                     get: { vm.formulation },
                     set: { newVal in
-                        vm.formulation = newVal
-                        vm.handleFormulationChanged()
+                        if vm.formulation != newVal {
+                            vm.formulation = newVal
+                            vm.handleFormulationChanged()
+                        }
                     }
                 )) {
-                    ForEach(FormulationKind.allCases, id: \.self) { kind in
-                        Text(kind == .lagrangian ? "Lagrangian" : "Eulerian").tag(kind)
-                    }
+                    Text("Lagrangian Strain-Gradient").tag(FormulationKind.lagrangian)
+                    Text("Eulerian Density-Gradient").tag(FormulationKind.eulerian)
                 }
-                .pickerStyle(.segmented)
+                .pickerStyle(.menu)
 
-                Picker("Potential W", selection: Binding(
+                EnergyFunctionalFormulaCard(
+                    formulation: vm.formulation,
+                    useElasticFoundation: vm.useElasticFoundation,
+                    cSym: vm.cSym,
+                    eulerianParam: vm.eulerianParam
+                )
+
+                Picker("Local Potential", selection: Binding(
                     get: { vm.potentialSelection },
                     set: { newVal in
                         vm.potentialSelection = newVal
@@ -166,10 +190,10 @@ public struct SidebarInspector: View {
         }
     }
 
-    // MARK: - 3. Physical Parameters & Hermite Mesh
+    // MARK: - 3. Parameters & Hermite Mesh
 
     private var physicsAndMeshSection: some View {
-        SidebarCard(title: "Physics & C¹ Hermite Mesh", icon: "slider.horizontal.3") {
+        SidebarCard(title: "Parameters & C¹ Hermite Mesh", icon: "slider.horizontal.3") {
             VStack(alignment: .leading, spacing: 8) {
                 if vm.formulation == .lagrangian {
                     LabeledNumberRow(label: "Gradient scale λ₁", value: $vm.lam1)
@@ -235,11 +259,15 @@ public struct SidebarInspector: View {
         }
     }
 
-    // MARK: - 4. Recursive Bifurcation Tree & Continuation
+    // MARK: - 4. Unified Continuation Engine
 
     private var recursionAndContinuationSection: some View {
-        SidebarCard(title: "Recursive Continuation", icon: "point.3.connected.trianglepath.dotted") {
+        SidebarCard(title: "Continuation Engine", icon: "point.3.connected.trianglepath.dotted") {
             VStack(alignment: .leading, spacing: 8) {
+                Text("Unified Keller arclength · Exact Morse index")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 HStack {
                     Text("Recursion Depth")
                         .font(.callout)
@@ -476,11 +504,80 @@ private struct PotentialMiniPlotView: View {
             drawSeries(preview.dwVals, color: .teal.opacity(0.8), width: 1.1)
             drawSeries(preview.wVals, color: .blue, width: 1.6)
 
-            // Tiny legend top-left
-            ctx.draw(Text("W").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(.blue), at: CGPoint(x: 12, y: 9))
-            ctx.draw(Text("W'").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(.teal), at: CGPoint(x: 28, y: 9))
-            ctx.draw(Text("W''<0 spinodal").font(.system(size: 8.5, weight: .medium)).foregroundStyle(.orange), at: CGPoint(x: 78, y: 9))
+            // Tiny legend top-left (leading-anchored so labels never overlap)
+            ctx.draw(Text("W").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(.blue), at: CGPoint(x: 6, y: 9), anchor: .leading)
+            ctx.draw(Text("W'").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(.teal), at: CGPoint(x: 20, y: 9), anchor: .leading)
+            ctx.draw(Text("W''<0 spinodal").font(.system(size: 8.5, weight: .medium)).foregroundStyle(.orange), at: CGPoint(x: 36, y: 9), anchor: .leading)
         }
         .background(Color(nsColor: .textBackgroundColor))
+    }
+}
+
+/// Live formula readout showing the exact 1D variational energy functional being minimized
+/// by the unified C¹ Hermite continuation solver.
+struct EnergyFunctionalFormulaCard: View {
+    let formulation: FormulationKind
+    let useElasticFoundation: Bool
+    let cSym: Double
+    let eulerianParam: EulerianParameterKind
+
+    private func base(_ s: String) -> Text {
+        Text(s).font(.system(size: 11, weight: .medium, design: .serif))
+    }
+    private func sub(_ s: String) -> Text {
+        Text(s).font(.system(size: 7.5, weight: .medium, design: .serif)).baselineOffset(-2.5)
+    }
+    private func sup(_ s: String) -> Text {
+        Text(s).font(.system(size: 7.5, weight: .medium, design: .serif)).baselineOffset(4.0)
+    }
+
+    private var equationText: Text {
+        if formulation == .lagrangian {
+            let core = base("E = ∫") + sub("0") + sup("1")
+                + base(" [ f(ε) + ½ λ") + sub("1") + sup("2") + base("(dε/dX)") + sup("2")
+            if useElasticFoundation {
+                return core + base(" + ½ λ") + sub("2") + sup("−2") + base("w") + sup("2") + base(" ] dX")
+            } else {
+                return core + base(" ] dX")
+            }
+        } else {
+            let core = base("J = ∫") + sub("0") + sup("λ")
+                + base(" [ W(η) + ½ α (dη/dy)") + sup("2") + base(" ] dy")
+            if abs(cSym) > 1e-12 {
+                return core + base(" + α c") + sub("sym") + base("[η(0)+η(λ)]")
+            } else {
+                return core
+            }
+        }
+    }
+
+    private var domainSummary: String {
+        if formulation == .lagrangian {
+            return "ε = du/dX · X ∈ [0, 1] · σ = dE/dε̄"
+        } else {
+            let paramText = (eulerianParam == .meanAntiStrainP) ? "μ = 1/λ" : "μ = λ"
+            return "η = dX/dy > 0 · \(paramText) · P = dJ/dλ"
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            equationText
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(domainSummary)
+                .font(.system(size: 9.5, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(Color.accentColor.opacity(0.07))
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .stroke(Color.accentColor.opacity(0.22), lineWidth: 1)
+        )
     }
 }

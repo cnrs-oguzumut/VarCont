@@ -6,6 +6,7 @@
 \usepackage{booktabs}
 \usepackage{array}
 \usepackage{xcolor}
+\usepackage{graphicx}
 \usepackage{tikz}
 \usetikzlibrary{arrows.meta}
 \usepackage{hyperref}
@@ -160,6 +161,19 @@ To treat both formulations with one problem-agnostic continuation engine, \textt
 (i) essential Dirichlet boundary conditions are strictly $w(0) = w(1) = 0$;
 (ii) boundary slopes $w_s(0), w_s(1)$ remain free (automatically enforcing natural moment-free BCs $w_{ss}(0) = w_{ss}(1) = 0$ when $c_{\mathrm{sym}} = 0$);
 (iii) the homogeneous equilibrium is $\vect{w} \equiv \vect{0}$ for every $\mu$.
+
+\begin{remark}[Physical Field Form in the UI vs.\ Computational $w(s)$ Form in the Solver]
+In the \texttt{VarCont} sidebar, both templates are displayed in their \textbf{physical first-gradient field form}---using strain $\eps = \dd u/\dd X$ with $(\dd\eps/\dd X)^2$ for Lagrangian, and density $\eta = \dd X/\dd y$ with $(\dd\eta/\dd y)^2$ for Eulerian. Internally, because $\eps = \ebar + w'$ and $\eta = (1 + w_s)/\lambda$, those first-gradient field terms become \textbf{second-gradient terms in the fluctuation $w(s)$}:
+\[
+  \frac{\lambda_1^2}{2}\!\left(\frac{\dd\eps}{\dd X}\right)^{\!2}\dd X
+  = \frac{\lambda_1^2}{2}\,(w'')^2\,\dd X,
+  \qquad
+  \frac{\alpha}{2}\!\left(\frac{\dd\eta}{\dd y}\right)^{\!2}\dd y
+  = \frac{\alpha}{2\lambda^3}\,(w_{ss})^2\,\dd s
+  \quad (s = y/\lambda \in [0, 1]).
+\]
+Writing the solver in terms of $w(s)$ with $w(0) = w(1) = 0$ enforces mass conservation ($\int_0^\lambda \eta\,\dd y = 1$) identically without Lagrange multipliers, keeps both stiffness matrices strictly banded ($b_w = 3$), and lets a single $C^1$ cubic Hermite engine handle both models identically.
+\end{remark}
 
 \subsection{Model A: Lagrangian Strain-Gradient Continuum (\texttt{LagrangianST21Model})}
 
@@ -594,6 +608,21 @@ Thus the ``$90^\circ$ perpendicular hyperplane $g = 0$'' in Figure~\ref{fig:kell
 \label{fig:circle_vs_pseudo}
 \end{figure}
 
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\textwidth]{circle-vs-hyperplane.png}
+\caption{Why \texttt{VarCont} uses Keller's linear hyperplane instead of the arclength circle on $R(x, \mu) = x^2 - \mu = 0$. \textbf{Left:} Starting from the fold $(0, 0)$ with $\Delta s = 0.50$, both the Keller dot $(0.250, 0.500)$ and the forward circle dot $(0.207, 0.455)$ satisfy $R = 0$ \emph{exactly}, while the circle also introduces a spurious \emph{backward} root ($\times$) and a nonlinear constraint whose Jacobian vanishes at $(0, 0)$. \textbf{Right:} Over 7 consecutive steps ($\Delta s = 0.42$), both methods trace the identical exact curve $R = 0$; only the spacing of sample dots along the branch differs slightly.}
+\label{fig:circle_vs_hyperplane_steps}
+\end{figure}
+
+\paragraph{Why not use the circle?}
+As illustrated in Figure~\ref{fig:circle_vs_hyperplane_steps}, replacing the circle with Keller's linear hyperplane \eqref{eq:pseudo_def} carries three decisive advantages with zero physical loss:
+\begin{enumerate}[leftmargin=1.8em]
+  \item \textbf{No backward root:} A circle centered at $(\mu_k, x_k)$ intersects the branch \emph{twice}---once forward ($+\Delta s$) and once backward ($-\Delta s$), allowing Newton to jump backward and retrace the branch. Keller's hyperplane sits strictly in the forward half-space.
+  \item \textbf{Constant, linear Jacobian:} The circle's constraint derivative $[2(x-x_k),\, 2(\mu-\mu_k)]$ varies at every Newton iteration and collapses to $[0, 0]$ if an iterate drifts near $(\mu_k, x_k)$, whereas Keller's hyperplane has the fixed unit-norm row $[t_x,\, t_\mu]$.
+  \item \textbf{Identical exact physics:} Every converged point satisfies $R = 0$ to machine precision under both constraints; the hyperplane merely spaces consecutive sample points slightly farther apart along the very same curve ($O(\Delta s^3)$ difference).
+\end{enumerate}
+
 \begin{remark}[Spatial $s$ vs.\ Continuation Arclength $s$]
 In Section~\ref{sec:models}, the letter $s = y/\lambda \in [0, 1]$ denotes the normalized Eulerian spatial coordinate along the bar; in Section~\ref{sec:keller} and this appendix, $s$ denotes the continuation arclength along an equilibrium branch in state--parameter space. The two coordinates are independent.
 \end{remark}
@@ -787,5 +816,124 @@ Secondary branches & Manual loop: read BP labels, edit \texttt{IRS}, set \texttt
   \item \textbf{Where AUTO-07p remains broader:}
   AUTO-07p handles general \emph{non-variational} dynamical systems (Hopf bifurcations, limit cycles, homoclinic orbits, two-parameter fold/BP loci) and provides built-in moving-mesh $r$-adaptivity (\texttt{IAD = 3}) for ultra-sharp $\lambda_1 \lesssim 10^{-3}$ boundary layers. For 1D variational continuum problems, however, keeping the physics intact inside the discretization removes most of the numerical tuning burden.
 \end{enumerate}
+
+% ============================================================================
+\section{From Standard Newton--Raphson to Keller Continuation: A Geometric Walkthrough}
+\label{app:newton_to_keller}
+% ============================================================================
+
+Readers trained in computational mechanics already know standard load-controlled Newton--Raphson cold: linearize equilibrium, solve $\mat{K}\,\delta\vect{x} = -\vect{R}$, and update $\vect{x} \leftarrow \vect{x} + \delta\vect{x}$ until $\vect{R} = \vect{0}$. This appendix maps Keller's pseudo-arclength method \emph{one-to-one} onto that familiar loop and clarifies the underlying vector geometry.
+
+\subsection{Promoting the Load \texorpdfstring{$\mu$}{mu} to an Unknown}
+
+In standard Newton--Raphson, the load parameter $\mu$ is held \emph{fixed} while solving $N$ equilibrium equations $\vect{R}(\vect{x}; \mu) = \vect{0}$ for $N$ nodal unknowns $\vect{x}$:
+\[
+  \mat{K}\,\delta\vect{x} = -\vect{R}, \qquad \vect{x} \leftarrow \vect{x} + \delta\vect{x}, \qquad \mat{K} = \frac{\partial\vect{R}}{\partial\vect{x}}.
+\]
+(\emph{If the residual is written with the opposite sign $\vect{R} = \vect{f}_{\mathrm{ext}} - \vect{f}_{\mathrm{int}}$, the right-hand side carries $+\vect{R}$; the structure is identical.}) This fails at a fold (limit point) for two reasons: the tangent stiffness becomes singular ($\det\mat{K} = 0$), and incrementing $\mu$ past the fold enters a load region where no equilibrium exists at all.
+
+The single conceptual step behind continuation is to \textbf{promote $\mu$ into the unknown vector} alongside $\vect{x}$:
+\[
+  \text{unknowns} = \begin{pmatrix}\vect{x} \\ \mu\end{pmatrix} \in \mathbb{R}^{N+1}.
+\]
+Because we now have $N+1$ unknowns and only $N$ force-balance equations $\vect{R}(\vect{x}, \mu) = \vect{0}$, we close the system with \textbf{one extra scalar equation}---Keller's hyperplane:
+\begin{equation}
+  g(\vect{x}, \mu) = \vect{t}_x^\top (\vect{x} - \vect{x}_k) + t_\mu (\mu - \mu_k) - \Delta s = 0.
+  \label{eq:appC_hyperplane}
+\end{equation}
+Applying the \emph{exact same} Newton--Raphson linearization to the stacked residual $\widetilde{\vect{R}} = (\vect{R},\, g)^\top = \vect{0}$ gives one $(N+1)\times(N+1)$ linear system per iteration:
+\begin{equation}
+  \underbrace{\begin{pmatrix} \mat{K} & \vect{R}_\mu \\ \vect{t}_x^\top & t_\mu \end{pmatrix}}_{\widetilde{\mat{K}}\;\text{(bordered tangent)}}
+  \begin{pmatrix} \delta\vect{x} \\ \delta\mu \end{pmatrix}
+  = -\begin{pmatrix} \vect{R} \\ g \end{pmatrix},
+  \qquad
+  \vect{x} \leftarrow \vect{x} + \delta\vect{x},
+  \quad
+  \mu \leftarrow \mu + \delta\mu,
+  \label{eq:appC_bordered}
+\end{equation}
+repeated until \emph{both} $\vect{R} = \vect{0}$ (exact equilibrium) and $g = 0$ (on the hyperplane). Notice that because $g$ is linear, its partial derivatives in the bottom row are simply the constants $\vect{t}_x^\top$ and $t_\mu$.
+
+\begin{table}[ht]
+\centering
+\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+& Standard Newton--Raphson & Bordered (Keller) Newton--Raphson \\
+\midrule
+Unknowns & $\vect{x}$ ($N$) & $(\vect{x}, \mu)$ ($N + 1$) \\
+Equations & $\vect{R}(\vect{x}; \mu) = \vect{0}$ & $\vect{R}(\vect{x}, \mu) = \vect{0}$ \textbf{and} $g(\vect{x}, \mu) = 0$ \\
+Linear solve & $\mat{K}\,\delta\vect{x} = -\vect{R}$ & $\begin{pmatrix}\mat{K} & \vect{R}_\mu \\ \vect{t}_x^\top & t_\mu\end{pmatrix}\begin{pmatrix}\delta\vect{x} \\ \delta\mu\end{pmatrix} = -\begin{pmatrix}\vect{R} \\ g\end{pmatrix}$ \\
+Update & $\vect{x} \leftarrow \vect{x} + \delta\vect{x}$ ($\mu$ frozen) & $\vect{x} \leftarrow \vect{x} + \delta\vect{x}$, \; $\mu \leftarrow \mu + \delta\mu$ \\
+Initial guess & $\vect{x}^{(0)} = \vect{x}_k$ at fixed new $\mu$ & Predictor: $\vect{x}^{(0)} = \vect{x}_k + \Delta s\,\vect{t}_x$, \; $\mu^{(0)} = \mu_k + \Delta s\,t_\mu$ \\
+At a fold ($\det\mat{K}=0$) & \textbf{Singular --- fails} & \textbf{Nonsingular --- passes smoothly} \\
+\bottomrule
+\end{tabular}
+\caption{One-to-one correspondence between standard load-controlled Newton--Raphson and bordered Keller continuation.}
+\label{tab:newton_vs_keller}
+\end{table}
+
+\paragraph{Distinguishing the two ``tangents'' ($\mat{K}$ vs.\ $\vect{t}$).}
+Confusion often arises because mechanics uses the word \emph{tangent} for two distinct objects:
+\begin{itemize}[leftmargin=1.8em]
+  \item \textbf{Tangent stiffness $\mat{K} = \partial\vect{R}/\partial\vect{x}$:} measures how internal forces change with displacement at the \emph{current Newton iterate}. It is recomputed on every Newton iteration, exactly as in standard FEM.
+  \item \textbf{Path tangent $\vect{t} = (t_\mu, \vect{t}_x)$:} the unit compass vector ($\|\vect{t}\| = 1$) pointing along the equilibrium curve $\vect{R} = \vect{0}$ at the \emph{previous converged state} $P_k = (\mu_k, \vect{x}_k)$. Because $\vect{R} = \vect{0}$ holds everywhere along the path, an infinitesimal step along $\vect{t}$ preserves equilibrium:
+  \[
+    \dd\vect{R} = \mat{K}\,\vect{t}_x + \vect{R}_\mu\,t_\mu = \vect{0}.
+  \]
+  Unlike $\mat{K}$, the vector $\vect{t}$ is computed \emph{once} at the start of the continuation step and remains \emph{frozen} throughout the Newton iterations.
+\end{itemize}
+
+\subsection{Two Familiar Limits of Keller's Hyperplane}
+
+Equation~\eqref{eq:appC_hyperplane} is simply an automatic, smooth interpolation between the two standard control modes in mechanics:
+\begin{enumerate}[leftmargin=1.8em]
+  \item \textbf{Far from a fold ($t_\mu = 1,\; \vect{t}_x = \vect{0}$):} Equation~\eqref{eq:appC_hyperplane} reduces to $\mu - \mu_k = \Delta s$, i.e.\ \textbf{pure load control}.
+  \item \textbf{Right at a fold ($t_\mu = 0,\; \vect{t}_x = \vect{v}$, the unit buckling mode):} Equation~\eqref{eq:appC_hyperplane} reduces to $\vect{v}^\top(\vect{x} - \vect{x}_k) = \Delta s$, i.e.\ \textbf{pure displacement / mode-amplitude control}, leaving $\mu$ completely free to reverse direction (snap-back).
+  \item \textbf{Everywhere in between ($0 < |t_\mu| < 1$):} Keller's hyperplane fixes a weighted combination of load increment and displacement increment, seamlessly rotating from load control toward displacement control as the branch approaches a fold and rotating back afterward.
+\end{enumerate}
+
+\subsection{Pure Vector Geometry: The Projection ``Finish Line''}
+
+To see why \eqref{eq:appC_hyperplane} defines a $90^\circ$ perpendicular line (or flat hyperplane in $\mathbb{R}^{N+1}$), introduce compact point notation in state--parameter space:
+\begin{itemize}[leftmargin=1.8em]
+  \item $P = (\mu, \vect{x})$: any candidate point being tested/updated by Newton;
+  \item $P_k = (\mu_k, \vect{x}_k)$: the previous converged equilibrium point (known and fixed);
+  \item $P_{\mathrm{pred}} = P_k + \Delta s\,\vect{t}$: the straight Euler predictor point;
+  \item $P_{k+1} = (\mu_{k+1}, \vect{x}_{k+1})$: the new converged equilibrium point ($\vect{R} = \vect{0}$ and $g = 0$).
+\end{itemize}
+With $P - P_k = (\mu - \mu_k,\, \vect{x} - \vect{x}_k)$, equation~\eqref{eq:appC_hyperplane} is a single dot product:
+\begin{equation}
+  \vect{t} \cdot (P - P_k) = \Delta s.
+  \label{eq:appC_dot}
+\end{equation}
+Because $\vect{t}$ is a unit vector ($\|\vect{t}\| = 1$), the dot product $\vect{t} \cdot (P - P_k) = \|P - P_k\|\cos\theta$ is literally the \textbf{orthogonal projection (``shadow'')} of the vector $P - P_k$ onto the ray along $\vect{t}$ (Figure~\ref{fig:keller_projection_geometry}, left). Every point $P$ whose shadow onto $\vect{t}$ equals $\Delta s$ lies on the straight line passing through $P_{\mathrm{pred}}$ at an exact $90^\circ$ angle to $\vect{t}$---a ``finish line'' painted perpendicular to the road.
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\textwidth]{keller-projection-geometry.png}
+\caption{Geometric meaning of Keller's hyperplane $g = 0$. \textbf{Left (pure geometry):} For unit vector $\vect{t}$, the dot product $\vect{t}\cdot(P - P_k) = \|P - P_k\|\cos\theta$ is the orthogonal projection (``shadow'') of $P - P_k$ onto $\vect{t}$. Every point on the teal $90^\circ$ line---$P_1$, $P_{\mathrm{pred}}$, $P_2$---has the exact same shadow $\Delta s$. \textbf{Right (on the equilibrium curve $\mu = 0.35\,x^2$):} Placing the exact same right triangle on a fold, the predictor $\Delta s\,\vect{t}$ advances forward along $\vect{t}$ to $P_{\mathrm{pred}}$ ($R \neq 0$, $g = 0$), and bordered Newton slides strictly sideways along the $90^\circ$ finish line ($\vect{t}\cdot\delta P = 0$) until piercing $R = 0$ at $P_{k+1}$.}
+\label{fig:keller_projection_geometry}
+\end{figure}
+
+This immediately explains the \textbf{two distinct motions} inside every continuation step (Figure~\ref{fig:keller_projection_geometry}, right):
+\begin{enumerate}[leftmargin=1.8em]
+  \item \textbf{Advance along $\vect{t}$ (Predictor):} To move forward into new territory along the branch, take a straight step $P^{(0)} = P_{\mathrm{pred}} = P_k + \Delta s\,\vect{t}$. Because the equilibrium curve bends, $P_{\mathrm{pred}}$ lands slightly off the curve ($\vect{R} \neq \vect{0}$), yet satisfies $g(P_{\mathrm{pred}}) = \Delta s(\vect{t}\cdot\vect{t}) - \Delta s = 0$ \emph{exactly}.
+  \item \textbf{Return to $\vect{R} = \vect{0}$ perpendicular to $\vect{t}$ (Newton corrector):} Since $g = 0$ already holds at $P^{(0)}$, the bottom row of \eqref{eq:appC_bordered} enforces
+  \[
+    \vect{t}_x^\top\delta\vect{x} + t_\mu\,\delta\mu = \vect{t}\cdot\delta P = 0
+  \]
+  at every Newton iteration. Newton is forbidden from drifting forward or backward along $\vect{t}$ (so it cannot collapse back onto $P_k$); it can \emph{only slide sideways along the $90^\circ$ finish line} until force balance $\vect{R} = \vect{0}$ is restored at $P_{k+1}$.
+\end{enumerate}
+In high-dimensional FEM ($\vect{x} \in \mathbb{R}^N$), the picture is identical: the equilibrium branch ($N$ equations in $N+1$ unknowns) is still a \textbf{1D wire} winding through $\mathbb{R}^{N+1}$, $\vect{t}$ is a single unit arrow tangent to that wire, and $g = 0$ is a flat \textbf{$N$-dimensional wall} perpendicular to $\vect{t}$. The new solution $P_{k+1}$ is the unique point where the 1D wire pierces the flat wall.
+
+\subsection{How Do We Know \texorpdfstring{$g = 0$}{g = 0} Actually Intersects \texorpdfstring{$\vect{R} = \vect{0}$}{R = 0}?}
+
+A natural question is whether the finish line $g = 0$ is guaranteed to intersect the equilibrium curve $\vect{R} = \vect{0}$ at all. The answer has two regimes:
+\begin{itemize}[leftmargin=1.8em]
+  \item \textbf{Sufficiently small $\Delta s$ (guaranteed intersection):} Because $\vect{t}$ is tangent to the smooth curve $\vect{R} = \vect{0}$ at $P_k$, near $P_k$ the branch moves straight along $\vect{t}$ while bending sideways only by $O(\Delta s^2)$ (proportional to local curvature $\kappa$). A curve heading along $\vect{t}$ with $O(\Delta s^2)$ lateral drift must pierce a wall placed perpendicular to $\vect{t}$ at distance $\Delta s$, cleanly at nearly $90^\circ$. Formally, at $\Delta s = 0$ the bordered Jacobian $\widetilde{\mat{K}}$ in \eqref{eq:appC_bordered} is nonsingular ($\det\widetilde{\mat{K}} \neq 0$, even at a fold where $\det\mat{K} = 0$), so the \textbf{Implicit Function Theorem} guarantees a unique smooth intersection $P(\Delta s)$ for all sufficiently small $\Delta s$.
+  \item \textbf{Overly large $\Delta s$ (can miss a sharp turn):} If the branch undergoes a tight hairpin U-turn with radius of curvature $r = 1/\kappa$ and $\Delta s > r$, the curve can bend back \emph{before} reaching the wall $g = 0$. In that case the hyperplane lies in empty space with no intersection, and bordered Newton fails to converge.
+  \item \textbf{Adaptive step-size control in \texttt{VarCont}:} Whenever bordered Newton fails to converge within the allowed iteration count, \texttt{VarCont} treats that as the signal that $g = 0$ overshot a tight bend or left Newton's basin, halves the step ($\Delta s \leftarrow \Delta s / 2$) to pull the wall twice as close to $P_k$, and retries. Once $\Delta s < r$, the Implicit Function Theorem guarantee takes over and Newton converges quadratically. Conversely, on gentle segments where Newton converges in $2\text{--}3$ iterations, \texttt{VarCont} smoothly grows $\Delta s$ back up for speed.
+\end{itemize}
 
 \end{document}

@@ -347,13 +347,40 @@ public enum ContinuationEngine {
         let (vals, _) = AccelerateLA.smallestEigenpairs(K, k: kQuery, computeVectors: false)
         let kappaRaw = vals.first ?? .nan
 
-        let nNeg: Int
+        var nNeg: Int
         if let lastVal = vals.last, lastVal >= -1e-13 {
             nNeg = vals.reduce(0) { $0 + ($1 < -1e-13 ? 1 : 0) }
         } else if !vals.isEmpty {
             nNeg = AccelerateLA.countNegativeEigenvalues(K)
         } else {
             nNeg = 0
+        }
+
+        let ampS = mesh.normS(w)
+
+        // Neutralize exponentially small Goldstone translation noise on interior localized peaks
+        // (e.g., n=2 (-v) when lam2 = inf or c_sym = 0): if the sole negative eigenvalue is tiny
+        // compared to the next mode AND its eigenvector aligns with the exact zero-Dirichlet
+        // translation generator, classify the state as neutrally stable (nNeg = 0).
+        if nNeg == 1,
+           model.supportsGoldstoneTranslation,
+           ampS > 1e-3,
+           let lam0 = vals.first,
+           vals.count >= 2,
+           vals[1] > 1e-10,
+           abs(lam0) < max(1e-5, 1e-3 * vals[1]) {
+            let (_, vecs) = AccelerateLA.smallestEigenpairs(K, k: 1, computeVectors: true)
+            if let v0 = vecs.first {
+                let gTrans = mesh.translationMode(of: w)
+                let normV = mesh.normS(v0)
+                let normG = mesh.normS(gTrans)
+                if normV > 1e-12, normG > 1e-8 {
+                    let cosG = abs(mesh.dotS(v0, gTrans)) / (normV * normG)
+                    if cosG > 0.85 {
+                        nNeg = 0
+                    }
+                }
+            }
         }
 
         let kappaH1 = computeH1
@@ -365,7 +392,7 @@ public enum ContinuationEngine {
             w: w,
             energy: st.energy,
             force: st.force,
-            ampS: mesh.normS(w),
+            ampS: ampS,
             kappaRaw: kappaRaw,
             kappaH1: kappaH1,
             nNeg: nNeg,

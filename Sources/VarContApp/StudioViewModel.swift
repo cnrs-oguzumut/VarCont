@@ -99,7 +99,7 @@ public final class StudioViewModel {
     public let inspection = HoverInspectionState()
 
     // MARK: - Model & Potential Configuration
-    public var selectedPreset: BuiltinPreset = .st21Sec4
+    public var selectedPreset: BuiltinPreset? = .st21Sec4
     public var formulation: FormulationKind = .lagrangian
     public var potentialSelection: PotentialSelection = .st21
     public var customFormula: String = "e^2 / (2 + e^2)"
@@ -383,9 +383,10 @@ public final class StudioViewModel {
         }
     }
 
-    /// Called when the user switches Formulation manually in the sidebar: ensures a compatible potential
-    /// and updates the BP scan window to bracket the potential's spinodal automatically.
+    /// Called when the user switches Energy Class manually in the sidebar: clears active preset label,
+    /// ensures a compatible potential, and updates the BP scan window to bracket the potential's spinodal.
     public func handleFormulationChanged() {
+        selectedPreset = nil
         let compat = PotentialSelection.compatible(with: formulation)
         if !compat.contains(potentialSelection) {
             if formulation == .eulerian {
@@ -398,8 +399,9 @@ public final class StudioViewModel {
         refreshPotentialPreview()
     }
 
-    /// Called when the user switches Potential W manually in the sidebar.
+    /// Called when the user switches Local Potential manually in the sidebar.
     public func handlePotentialChanged() {
+        selectedPreset = nil
         syncScanWindowToPotential()
         refreshPotentialPreview()
     }

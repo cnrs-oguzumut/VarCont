@@ -11,38 +11,46 @@ public struct ProfileInspectorView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                Label("Spatial Profile & Deformed Bar", systemImage: "waveform.path")
+            HStack(spacing: 10) {
+                Label("Profile & Bar", systemImage: "waveform.path")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
+                    .fixedSize()
 
                 if let target = vm.inspection.active {
                     let pt = target.point
-                    HStack(spacing: 10) {
-                        Text(target.branchLabel)
-                            .font(.caption.weight(.semibold))
-                        Text("\(vm.activeParamLabel) = \(String(format: "%.5f", pt.mu))")
-                        Text("E = \(String(format: "%.5f", pt.energy))")
-                        Text("\(vm.activeFormulation == .eulerian ? "P" : "σ") = \(String(format: "%.5f", pt.extra.deviceForceP))")
-                        Text("κ = \(String(format: "%.3e", pt.kappaRaw))")
-                        Text(pt.nNeg == 0 ? "Stable (n₋=0)" : "Unstable (n₋=\(pt.nNeg))")
-                            .foregroundStyle(pt.nNeg == 0 ? .green : .red)
-                            .fontWeight(.semibold)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            Text(target.branchLabel)
+                                .font(.caption.weight(.semibold))
+                            Text("\(vm.activeParamLabel) = \(String(format: "%.5f", pt.mu))")
+                            Text("E = \(String(format: "%.5f", pt.energy))")
+                            Text("\(vm.activeFormulation == .eulerian ? "P" : "σ") = \(String(format: "%.5f", pt.extra.deviceForceP))")
+                            Text("κ = \(String(format: "%.3e", pt.kappaRaw))")
+                            Text(pt.nNeg == 0 ? "Stable (0)" : "Unstable (\(pt.nNeg))")
+                                .foregroundStyle(pt.nNeg == 0 ? .green : .red)
+                                .fontWeight(.semibold)
+                        }
+                        .font(.system(.caption, design: .monospaced))
                     }
-                    .font(.system(.caption, design: .monospaced))
+                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                 } else {
-                    Text("Hover or click any point on a bifurcation curve to inspect its spatial profile")
+                    Text("Hover or click a curve to inspect its spatial profile")
                         .font(.caption)
                         .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                 }
 
-                Spacer()
-
-                Toggle("Overlay Stretch F", isOn: $vm.showStretchFInProfile)
+                Toggle("Overlay F", isOn: $vm.showStretchFInProfile)
                     .font(.caption)
                     .toggleStyle(.checkbox)
+                    .fixedSize()
+                    .help("Overlay deformation gradient F(X) = 1/η on the profile plot")
             }
-            .padding(.horizontal, 12)
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 10)
             .padding(.vertical, 6)
             .background(Color(nsColor: .controlBackgroundColor))
 

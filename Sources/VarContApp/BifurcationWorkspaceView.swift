@@ -27,7 +27,7 @@ public struct BifurcationWorkspaceView: View {
     }
 
     private var diagramToolbar: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             Picker("Layout", selection: $vm.layoutMode) {
                 ForEach(DiagramLayoutMode.allCases) { mode in
                     Text(mode.rawValue).tag(mode)
@@ -35,17 +35,18 @@ public struct BifurcationWorkspaceView: View {
             }
             .labelsHidden()
             .pickerStyle(.segmented)
-            .frame(width: 112)
+            .controlSize(.small)
+            .frame(width: 98)
 
             Menu {
                 Button("ST21 Classic (E, ΔE, σ, κ)") { vm.applyMeasureSuite("ST21 Classic") }
                 Button("Eulerian Classic (φ_L¹, ΔJ_α, P, κ)") { vm.applyMeasureSuite("Eulerian Classic") }
                 Button("Asymmetric Ends (ε/η at 0, 1, 0.5)") { vm.applyMeasureSuite("Asymmetric Ends") }
-                Button("Stability & Spectrum (κ, κ_H¹, n₋)") { vm.applyMeasureSuite("Stability & Spectrum") }
+                Button("Stability & Spectrum (κ, κ_H¹, Morse)") { vm.applyMeasureSuite("Stability & Spectrum") }
                 Button("Eulerian Phase Fractions (β_S, ν_S)") { vm.applyMeasureSuite("Eulerian Phases") }
             } label: {
                 Label("Suites", systemImage: "square.grid.2x2")
-                    .font(.callout)
+                    .font(.caption.weight(.medium))
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
@@ -61,7 +62,7 @@ public struct BifurcationWorkspaceView: View {
                 Toggle("Show Legend", isOn: $vm.showLegend)
             } label: {
                 Label("Overlays", systemImage: "eye")
-                    .font(.callout)
+                    .font(.caption.weight(.medium))
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
@@ -69,20 +70,21 @@ public struct BifurcationWorkspaceView: View {
             Button {
                 vm.resetAllZooms()
             } label: {
-                Label("Reset Zoom", systemImage: "arrow.counterclockwise")
-                    .font(.callout)
+                Image(systemName: "arrow.counterclockwise")
+                    .font(.caption.weight(.medium))
             }
             .buttonStyle(.borderless)
-            .fixedSize()
+            .help("Reset Zoom on All Panels")
 
             Spacer(minLength: 4)
 
-            // Stability key pill: single-stroke dashed line + responsive ViewThatFits (never wraps vertically)
+            // Stability key pill: adapts cleanly to available width without ever crowding toolbar ends
             ViewThatFits(in: .horizontal) {
                 stabilityKeyPill(compact: false)
                 stabilityKeyPill(compact: true)
                 EmptyView()
             }
+            .layoutPriority(-1)
 
             Menu {
                 Button("Export Vector PDF…") { VectorExporter.exportPDF(vm: vm) }
@@ -93,7 +95,7 @@ public struct BifurcationWorkspaceView: View {
                 Button("Copy LaTeX Summary Table") { VectorExporter.copyLaTeXToClipboard(vm: vm) }
             } label: {
                 Label("Export", systemImage: "square.and.arrow.up")
-                    .font(.callout)
+                    .font(.caption.weight(.medium))
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
@@ -105,12 +107,14 @@ public struct BifurcationWorkspaceView: View {
                 }
             } label: {
                 Image(systemName: "sidebar.right")
+                    .font(.caption.weight(.medium))
             }
             .buttonStyle(.borderless)
             .help("Toggle Bifurcation Tree & Receipts Inspector")
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7)
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
         .background(Color(nsColor: .windowBackgroundColor))
     }
 

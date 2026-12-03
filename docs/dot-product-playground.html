@@ -1,0 +1,1566 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Dot Product &amp; Projection Geometry Playground</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    :root {
+      --background: #f8fafc;
+      --card: #ffffff;
+      --foreground: #0f172a;
+      --muted-foreground: #64748b;
+      --border: #cbd5e1;
+      --card-border: #e2e8f0;
+      --primary: #0f766e;
+      --primary-foreground: #ffffff;
+      --accent: #ede9fe;
+      --success: #15803d;
+      --warning: #b45309;
+      --error: #dc2626;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --background: #09090b;
+        --card: #18181b;
+        --foreground: #f4f4f5;
+        --muted-foreground: #a1a1aa;
+        --border: #3f3f46;
+        --card-border: #27272a;
+        --primary: #14b8a6;
+        --primary-foreground: #042f2e;
+        --accent: #3b0764;
+        --success: #4ade80;
+        --warning: #fbbf24;
+        --error: #f87171;
+      }
+    }
+    canvas {
+      touch-action: none;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    .tab-btn {
+      transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+    }
+  </style>
+</head>
+<body class="bg-[var(--background)] text-[var(--foreground)] antialiased m-0 p-0">
+  <div class="max-w-6xl mx-auto p-3 sm:p-5 space-y-4">
+    <!-- Header -->
+    <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 pb-3 border-b border-[var(--border)]">
+      <div>
+        <h1 class="text-lg sm:text-xl font-semibold tracking-tight text-[var(--foreground)]">
+          Dot Product &amp; Projection Playground
+        </h1>
+        <p class="text-xs sm:text-sm text-[var(--muted-foreground)] mt-0.5">
+          Drag the arrowheads directly on the canvas to feel shadows, angles, orthogonality, and Keller's hyperplane.
+        </p>
+      </div>
+      <div class="flex items-center gap-2 shrink-0">
+        <button id="btnReset" class="px-3 py-1.5 rounded-lg text-xs font-medium bg-[var(--card)] border border-[var(--border)] hover:border-[var(--primary)] text-[var(--foreground)] cursor-pointer">
+          Reset View
+        </button>
+      </div>
+    </div>
+
+    <!-- Mode Tabs -->
+    <div class="flex items-center gap-1.5 overflow-x-auto pb-1 whitespace-nowrap" role="tablist">
+      <button data-mode="shadow" class="tab-btn px-3.5 py-2 rounded-lg text-xs sm:text-sm font-medium border cursor-pointer">
+        1. Shadow &amp; Projection
+      </button>
+      <button data-mode="commute" class="tab-btn px-3.5 py-2 rounded-lg text-xs sm:text-sm font-medium border cursor-pointer">
+        2. Why a&middot;b = b&middot;a
+      </button>
+      <button data-mode="keller" class="tab-btn px-3.5 py-2 rounded-lg text-xs sm:text-sm font-medium border cursor-pointer">
+        3. Keller Hyperplane (g = 0)
+      </button>
+      <button data-mode="metric" class="tab-btn px-3.5 py-2 rounded-lg text-xs sm:text-sm font-medium border cursor-pointer">
+        4. Weighted Metric (a&#7488; S b)
+      </button>
+    </div>
+
+    <!-- Main Layout: Interactive Canvas + Inspector -->
+    <div class="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+      <!-- Canvas Card -->
+      <div class="lg:col-span-8 bg-[var(--card)] border border-[var(--border)] rounded-xl overflow-hidden flex flex-col">
+        <!-- Context Toolbar -->
+        <div id="modeToolbar" class="px-3.5 py-2.5 border-b border-[var(--card-border)] flex flex-wrap items-center justify-between gap-2 text-xs">
+          <!-- Populated dynamically per mode -->
+        </div>
+
+        <!-- Canvas Container -->
+        <div id="canvasWrap" class="relative w-full" style="height: 460px;">
+          <canvas id="canvas" class="w-full h-full block"></canvas>
+          <div id="dragHint" class="pointer-events-none absolute top-3 left-3 px-2.5 py-1 rounded-md text-xs font-medium bg-[var(--background)]/85 border border-[var(--border)] text-[var(--muted-foreground)]">
+            Drag the glowing tips!
+          </div>
+        </div>
+
+        <!-- Quick Presets Footer -->
+        <div id="presetBar" class="px-3.5 py-2.5 border-t border-[var(--card-border)] flex flex-wrap items-center gap-1.5 text-xs">
+          <!-- Populated dynamically per mode -->
+        </div>
+      </div>
+
+      <!-- Right Inspector Column -->
+      <div class="lg:col-span-4 space-y-3">
+        <!-- Live Formula & Sign Card -->
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-3">
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">
+              Live Geometry Readout
+            </span>
+            <span id="signBadge" class="px-2 py-0.5 rounded-full text-xs font-semibold">
+              Positive (&theta; &lt; 90&deg;)
+            </span>
+          </div>
+
+          <div id="primaryFormula" class="p-3 rounded-lg bg-[var(--background)] border border-[var(--card-border)] font-mono text-xs sm:text-sm leading-relaxed space-y-1">
+            <!-- Populated dynamically -->
+          </div>
+
+          <div id="metricsGrid" class="grid grid-cols-2 gap-2 text-xs">
+            <!-- Populated dynamically -->
+          </div>
+        </div>
+
+        <!-- Commutativity Area Visualizer (shown only in mode 2) -->
+        <div id="areaCard" class="hidden bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-2.5">
+          <div class="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">
+            Equal Signed-Area Proof
+          </div>
+          <canvas id="areaCanvas" class="w-full rounded-lg border border-[var(--card-border)] block" style="height: 145px;"></canvas>
+          <p class="text-xs text-[var(--muted-foreground)] leading-relaxed">
+            Stretching <strong>a</strong> multiplies <strong>a&middot;b</strong> by the same factor whether you view it as lengthening the base <code>|a|</code> or lengthening <strong>a</strong>'s shadow onto <strong>b</strong>!
+          </p>
+        </div>
+
+        <!-- Plain-Language Geometric Insight Card -->
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-2">
+          <div class="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">
+            What To Notice
+          </div>
+          <div id="insightText" class="text-xs sm:text-sm text-[var(--foreground)] leading-relaxed space-y-2">
+            <!-- Populated dynamically -->
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // =========================================================================
+    // State
+    // =========================================================================
+    const state = {
+      mode: 'shadow', // 'shadow' | 'commute' | 'keller' | 'metric'
+      // Mode 1 & 2 vectors (world coordinates)
+      a: { x: 2.6, y: 1.0 },
+      b: { x: 1.5, y: 2.4 },
+      lockUnitA: false,
+      showRays: true,
+      showDecomp: true,
+
+      // Mode 3: Keller hyperplane
+      Pk: { x: 0.0, y: 0.0 },
+      tAngle: 25 * Math.PI / 180,
+      ds: 2.0,
+      P: { x: 1.25, y: 2.05 },
+      lockPOnHyperplane: false,
+      showFoldCurve: false,
+
+      // Mode 4: S-weighted metric S = R(phi) diag(s1, s2) R(phi)^T
+      ma: { x: 2.2, y: 0.8 },
+      mb: { x: 0.6, y: 2.0 },
+      s1: 2.2,
+      s2: 0.55,
+      sPhi: 15 * Math.PI / 180,
+
+      dragging: null,
+      hoverHandle: null,
+    };
+
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d');
+    const canvasWrap = document.getElementById('canvasWrap');
+    const areaCanvas = document.getElementById('areaCanvas');
+    const areaCtx = areaCanvas.getContext('2d');
+
+    // Coordinate transform parameters (updated on resize / draw)
+    let view = { cx: 0, cy: 0, scale: 80, w: 600, h: 460 };
+
+    // =========================================================================
+    // Theme-Aware Palette
+    // =========================================================================
+    function getThemeColors() {
+      const style = getComputedStyle(document.documentElement);
+      const isLight = !window.matchMedia('(prefers-color-scheme: dark)').matches;
+      const fg = style.getPropertyValue('--foreground').trim() || (isLight ? '#111827' : '#f3f4f6');
+      const muted = style.getPropertyValue('--muted-foreground').trim() || (isLight ? '#6b7280' : '#9ca3af');
+      const card = style.getPropertyValue('--card').trim() || (isLight ? '#ffffff' : '#18181b');
+      const border = style.getPropertyValue('--card-border').trim() || (isLight ? '#e5e7eb' : '#27272a');
+
+      return {
+        isLight,
+        bg: card,
+        fg,
+        muted,
+        grid: isLight ? 'rgba(15, 23, 42, 0.07)' : 'rgba(255, 255, 255, 0.07)',
+        axis: isLight ? 'rgba(15, 23, 42, 0.28)' : 'rgba(255, 255, 255, 0.28)',
+        border,
+        orange: isLight ? '#ea580c' : '#fb923c',
+        blue: isLight ? '#2563eb' : '#60a5fa',
+        teal: isLight ? '#0f766e' : '#2dd4bf',
+        green: isLight ? '#15803d' : '#4ade80',
+        red: isLight ? '#dc2626' : '#f87171',
+        purple: isLight ? '#7c3aed' : '#c084fc',
+        amber: isLight ? '#d97706' : '#fbbf24',
+        rayColor: isLight ? 'rgba(217, 119, 6, 0.26)' : 'rgba(251, 191, 36, 0.24)',
+        triFillPos: isLight ? 'rgba(15, 118, 110, 0.11)' : 'rgba(45, 212, 191, 0.12)',
+        triFillNeg: isLight ? 'rgba(220, 38, 38, 0.10)' : 'rgba(248, 113, 113, 0.12)',
+        labelBg: isLight ? 'rgba(255, 255, 255, 0.88)' : 'rgba(24, 24, 27, 0.86)',
+      };
+    }
+
+    // =========================================================================
+    // Math Helpers
+    // =========================================================================
+    const len = (v) => Math.hypot(v.x, v.y);
+    const dot = (u, v) => u.x * v.x + u.y * v.y;
+    const sub = (u, v) => ({ x: u.x - v.x, y: u.y - v.y });
+    const add = (u, v) => ({ x: u.x + v.x, y: u.y + v.y });
+    const mul = (v, s) => ({ x: v.x * s, y: v.y * s });
+    const unit = (v) => {
+      const l = len(v);
+      return l > 1e-9 ? { x: v.x / l, y: v.y / l } : { x: 1, y: 0 };
+    };
+    const clamp = (x, lo, hi) => Math.max(lo, Math.min(hi, x));
+    const fmt = (x, d = 2) => {
+      const clean = Math.abs(x) < 1e-9 ? 0 : x;
+      return clean.toFixed(d);
+    };
+
+    function getMetricMatrix() {
+      const c = Math.cos(state.sPhi), s = Math.sin(state.sPhi);
+      const s1 = state.s1, s2 = state.s2;
+      // S = R diag(s1, s2) R^T
+      return {
+        m11: c * c * s1 + s * s * s2,
+        m12: c * s * (s1 - s2),
+        m22: s * s * s1 + c * c * s2,
+      };
+    }
+    function applyS(v) {
+      const S = getMetricMatrix();
+      return {
+        x: S.m11 * v.x + S.m12 * v.y,
+        y: S.m12 * v.x + S.m22 * v.y,
+      };
+    }
+    function dotS(u, v) {
+      const Sv = applyS(v);
+      return u.x * Sv.x + u.y * Sv.y;
+    }
+
+    // World <-> Screen conversions
+    function w2s(p) {
+      return { x: view.cx + p.x * view.scale, y: view.cy - p.y * view.scale };
+    }
+    function s2w(p) {
+      return { x: (p.x - view.cx) / view.scale, y: (view.cy - p.y) / view.scale };
+    }
+
+    // =========================================================================
+    // Canvas Drawing Primitives
+    // =========================================================================
+    function drawGrid(C) {
+      ctx.save();
+      ctx.fillStyle = C.bg;
+      ctx.fillRect(0, 0, view.w, view.h);
+
+      const xMin = Math.floor((-view.cx) / view.scale) - 1;
+      const xMax = Math.ceil((view.w - view.cx) / view.scale) + 1;
+      const yMin = Math.floor((view.cy - view.h) / view.scale) - 1;
+      const yMax = Math.ceil((view.cy) / view.scale) + 1;
+
+      ctx.strokeStyle = C.grid;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      for (let gx = xMin; gx <= xMax; gx++) {
+        const sx = view.cx + gx * view.scale;
+        ctx.moveTo(sx, 0);
+        ctx.lineTo(sx, view.h);
+      }
+      for (let gy = yMin; gy <= yMax; gy++) {
+        const sy = view.cy - gy * view.scale;
+        ctx.moveTo(0, sy);
+        ctx.lineTo(view.w, sy);
+      }
+      ctx.stroke();
+
+      // Main axes
+      ctx.strokeStyle = C.axis;
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(0, view.cy);
+      ctx.lineTo(view.w, view.cy);
+      ctx.moveTo(view.cx, 0);
+      ctx.lineTo(view.cx, view.h);
+      ctx.stroke();
+
+      // Axis tick labels
+      ctx.fillStyle = C.muted;
+      ctx.font = '12px ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      for (let gx = xMin; gx <= xMax; gx++) {
+        if (gx === 0) continue;
+        const sx = view.cx + gx * view.scale;
+        if (sx > 18 && sx < view.w - 18) {
+          ctx.fillText(String(gx), sx, clamp(view.cy + 5, 6, view.h - 18));
+        }
+      }
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'middle';
+      for (let gy = yMin; gy <= yMax; gy++) {
+        if (gy === 0) continue;
+        const sy = view.cy - gy * view.scale;
+        if (sy > 16 && sy < view.h - 16) {
+          ctx.fillText(String(gy), clamp(view.cx - 6, 22, view.w - 6), sy);
+        }
+      }
+
+      // Axis names in Keller mode
+      if (state.mode === 'keller') {
+        ctx.fillStyle = C.muted;
+        ctx.font = '600 12px system-ui, -apple-system, sans-serif';
+        ctx.textAlign = 'right';
+        ctx.textBaseline = 'bottom';
+        ctx.fillText('μ (load)', view.w - 10, clamp(view.cy - 6, 20, view.h - 10));
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'top';
+        ctx.fillText('x (amplitude)', clamp(view.cx + 8, 8, view.w - 95), 10);
+      }
+      ctx.restore();
+    }
+
+    function drawArrow(p0, p1, color, lw = 2.8, dashed = false, headSize = 11) {
+      const s0 = w2s(p0), s1 = w2s(p1);
+      const dx = s1.x - s0.x, dy = s1.y - s0.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist < 2) return;
+      const ux = dx / dist, uy = dy / dist;
+
+      ctx.save();
+      ctx.strokeStyle = color;
+      ctx.fillStyle = color;
+      ctx.lineWidth = lw;
+      ctx.lineCap = 'round';
+      if (dashed) ctx.setLineDash([6, 5]);
+
+      ctx.beginPath();
+      ctx.moveTo(s0.x, s0.y);
+      ctx.lineTo(s1.x - ux * (headSize * 0.7), s1.y - uy * (headSize * 0.7));
+      ctx.stroke();
+
+      ctx.setLineDash([]);
+      ctx.beginPath();
+      ctx.moveTo(s1.x, s1.y);
+      ctx.lineTo(s1.x - ux * headSize - uy * (headSize * 0.48), s1.y - uy * headSize + ux * (headSize * 0.48));
+      ctx.lineTo(s1.x - ux * headSize + uy * (headSize * 0.48), s1.y - uy * headSize - ux * (headSize * 0.48));
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+
+    function drawHandle(p, color, isHovered, isDragging) {
+      const s = w2s(p);
+      ctx.save();
+      const r = isDragging ? 10 : (isHovered ? 9 : 7.5);
+      // Halo
+      ctx.beginPath();
+      ctx.arc(s.x, s.y, r + 6, 0, Math.PI * 2);
+      ctx.fillStyle = color + (isDragging ? '44' : (isHovered ? '33' : '22'));
+      ctx.fill();
+
+      ctx.beginPath();
+      ctx.arc(s.x, s.y, r, 0, Math.PI * 2);
+      ctx.fillStyle = color;
+      ctx.fill();
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = '#ffffff';
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    function drawPillLabel(worldPos, text, color, C, offsetPx = { x: 0, y: -18 }) {
+      const s = w2s(worldPos);
+      const x = s.x + offsetPx.x;
+      const y = s.y + offsetPx.y;
+      ctx.save();
+      ctx.font = '600 12px system-ui, -apple-system, sans-serif';
+      const w = ctx.measureText(text).width + 12;
+      const h = 21;
+      const rx = clamp(x - w / 2, 6, view.w - w - 6);
+      const ry = clamp(y - h / 2, 6, view.h - h - 6);
+
+      ctx.fillStyle = C.labelBg;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.roundRect(rx, ry, w, h, 5);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = color;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(text, rx + w / 2, ry + h / 2 + 0.5);
+      ctx.restore();
+    }
+
+    function drawRightAngleWorld(origin, uDir, vDir, sizeWorld, color) {
+      const u = unit(uDir), v = unit(vDir);
+      const p1 = w2s(add(origin, mul(u, sizeWorld)));
+      const p2 = w2s(add(origin, add(mul(u, sizeWorld), mul(v, sizeWorld))));
+      const p3 = w2s(add(origin, mul(v, sizeWorld)));
+      ctx.save();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(p1.x, p1.y);
+      ctx.lineTo(p2.x, p2.y);
+      ctx.lineTo(p3.x, p3.y);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    function drawAngleArc(origin, u, v, radiusPx, color, C) {
+      const o = w2s(origin);
+      const a1 = Math.atan2(-u.y, u.x); // screen angle
+      const a2 = Math.atan2(-v.y, v.x);
+      let diff = a2 - a1;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+
+      ctx.save();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.arc(o.x, o.y, radiusPx, a1, a1 + diff, diff < 0);
+      ctx.stroke();
+
+      const mid = a1 + diff / 2;
+      const deg = Math.abs(diff) * 180 / Math.PI;
+      const lx = o.x + Math.cos(mid) * (radiusPx + 17);
+      const ly = o.y + Math.sin(mid) * (radiusPx + 17);
+      ctx.font = '600 12px ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.fillStyle = color;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(`${deg.toFixed(0)}°`, lx, ly);
+      ctx.restore();
+    }
+
+    function drawLineThrough(p, dir, color, lw = 1.5, dashed = true) {
+      const u = unit(dir);
+      const pA = w2s(add(p, mul(u, -20)));
+      const pB = w2s(add(p, mul(u, 20)));
+      ctx.save();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = lw;
+      if (dashed) ctx.setLineDash([5, 5]);
+      ctx.beginPath();
+      ctx.moveTo(pA.x, pA.y);
+      ctx.lineTo(pB.x, pB.y);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // =========================================================================
+    // Mode 1: Shadow & Projection
+    // =========================================================================
+    function drawShadowMode(C) {
+      const O = { x: 0, y: 0 };
+      const a = state.a, b = state.b;
+      const lenA = Math.max(len(a), 1e-6);
+      const lenB = Math.max(len(b), 1e-6);
+      const aHat = unit(a);
+      const nHat = { x: -aHat.y, y: aHat.x }; // perpendicular to a
+
+      const shadowLen = dot(b, aHat); // signed shadow of b on a
+      const proj = mul(aHat, shadowLen);
+      const perp = sub(b, proj);
+      const dp = dot(a, b);
+      const isZero = Math.abs(dp) < 0.06;
+      const shadowCol = isZero ? C.purple : (shadowLen >= 0 ? C.green : C.red);
+
+      // Infinite line along a
+      drawLineThrough(O, aHat, C.muted + '66', 1.2, true);
+
+      // Optional parallel overhead light rays perpendicular to a!
+      if (state.showRays) {
+        const sideSign = dot(perp, nHat) >= 0 ? 1 : -1;
+        const rayDir = mul(nHat, sideSign);
+        const minS = Math.min(0, shadowLen) - 0.5;
+        const maxS = Math.max(0, shadowLen) + 0.5;
+        const nRays = 9;
+        ctx.save();
+        ctx.strokeStyle = C.rayColor;
+        ctx.lineWidth = 1.4;
+        ctx.setLineDash([4, 4]);
+        for (let i = 0; i <= nRays; i++) {
+          const sVal = minS + (maxS - minS) * (i / nRays);
+          const base = mul(aHat, sVal);
+          const top = add(base, mul(rayDir, 4.2));
+          const sTop = w2s(top), sBase = w2s(base);
+          ctx.beginPath();
+          ctx.moveTo(sTop.x, sTop.y);
+          ctx.lineTo(sBase.x, sBase.y);
+          ctx.stroke();
+          // Tiny ray arrowhead halfway down
+          const mid = w2s(add(base, mul(rayDir, 2.5)));
+          const rdx = sBase.x - sTop.x, rdy = sBase.y - sTop.y;
+          const rdist = Math.hypot(rdx, rdy) || 1;
+          const rux = rdx / rdist, ruy = rdy / rdist;
+          ctx.setLineDash([]);
+          ctx.fillStyle = C.rayColor;
+          ctx.beginPath();
+          ctx.moveTo(mid.x, mid.y);
+          ctx.lineTo(mid.x - rux * 7 - ruy * 3.5, mid.y - ruy * 7 + rux * 3.5);
+          ctx.lineTo(mid.x - rux * 7 + ruy * 3.5, mid.y - ruy * 7 - rux * 3.5);
+          ctx.closePath();
+          ctx.fill();
+          ctx.setLineDash([4, 4]);
+        }
+        ctx.restore();
+      }
+
+      // Shaded right triangle (O, proj, b)
+      if (len(perp) > 0.05 && Math.abs(shadowLen) > 0.05) {
+        const sO = w2s(O), sP = w2s(proj), sB = w2s(b);
+        ctx.save();
+        ctx.fillStyle = shadowLen >= 0 ? C.triFillPos : C.triFillNeg;
+        ctx.beginPath();
+        ctx.moveTo(sO.x, sO.y);
+        ctx.lineTo(sP.x, sP.y);
+        ctx.lineTo(sB.x, sB.y);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      }
+
+      // Unit circle if locked to unit vector
+      if (state.lockUnitA) {
+        const sO = w2s(O);
+        ctx.save();
+        ctx.strokeStyle = C.orange + '44';
+        ctx.lineWidth = 1.3;
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath();
+        ctx.arc(sO.x, sO.y, 1.0 * view.scale, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // Glowing thick shadow bar on the line of a
+      if (Math.abs(shadowLen) > 0.03) {
+        const sO = w2s(O), sP = w2s(proj);
+        ctx.save();
+        ctx.strokeStyle = shadowCol + '55';
+        ctx.lineWidth = 12;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(sO.x, sO.y);
+        ctx.lineTo(sP.x, sP.y);
+        ctx.stroke();
+        ctx.restore();
+        drawArrow(O, proj, shadowCol, 3.4, false, 11);
+      }
+
+      // Orthogonal drop line from b to proj (b_perp)
+      if (len(perp) > 0.03) {
+        if (state.showDecomp) {
+          drawArrow(proj, b, C.purple, 2.2, true, 9);
+        } else {
+          const sB = w2s(b), sP = w2s(proj);
+          ctx.save();
+          ctx.strokeStyle = C.muted;
+          ctx.lineWidth = 1.6;
+          ctx.setLineDash([5, 4]);
+          ctx.beginPath();
+          ctx.moveTo(sB.x, sB.y);
+          ctx.lineTo(sP.x, sP.y);
+          ctx.stroke();
+          ctx.restore();
+        }
+        // Right-angle square at proj
+        const uSq = Math.abs(shadowLen) > 0.08 ? mul(aHat, -Math.sign(shadowLen)) : aHat;
+        drawRightAngleWorld(proj, uSq, perp, 0.22, shadowCol);
+      }
+
+      // Angle arc
+      drawAngleArc(O, a, b, 34, C.muted, C);
+
+      // Main vectors a and b
+      drawArrow(O, a, C.orange, 3.0, false, 12);
+      drawArrow(O, b, C.blue, 3.0, false, 12);
+
+      // Origin dot
+      const sO = w2s(O);
+      ctx.fillStyle = C.fg;
+      ctx.beginPath();
+      ctx.arc(sO.x, sO.y, 4, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Handles
+      drawHandle(a, C.orange, state.hoverHandle === 'a', state.dragging === 'a');
+      drawHandle(b, C.blue, state.hoverHandle === 'b', state.dragging === 'b');
+
+      // Labels
+      drawPillLabel(a, state.lockUnitA ? `â (${fmt(a.x)}, ${fmt(a.y)})` : `a (${fmt(a.x)}, ${fmt(a.y)})`, C.orange, C, { x: 0, y: -22 });
+      drawPillLabel(b, `b (${fmt(b.x)}, ${fmt(b.y)})`, C.blue, C, { x: 0, y: -22 });
+      if (Math.abs(shadowLen) > 0.22) {
+        drawPillLabel(mul(proj, 0.55), `shadow = ${fmt(shadowLen)}`, shadowCol, C, { x: 0, y: 22 });
+      }
+      if (state.showDecomp && len(perp) > 0.35) {
+        drawPillLabel(add(proj, mul(perp, 0.5)), 'b⊥', C.purple, C, { x: 18, y: 0 });
+      }
+    }
+
+    // =========================================================================
+    // Mode 2: Commutativity (a·b = b·a)
+    // =========================================================================
+    function drawCommuteMode(C) {
+      const O = { x: 0, y: 0 };
+      const a = state.a, b = state.b;
+      const aHat = unit(a), bHat = unit(b);
+      const sBonA = dot(b, aHat); // shadow of b on a
+      const sAonB = dot(a, bHat); // shadow of a on b
+      const projB = mul(aHat, sBonA);
+      const projA = mul(bHat, sAonB);
+
+      // Lines through a and b
+      drawLineThrough(O, aHat, C.orange + '44', 1.2, true);
+      drawLineThrough(O, bHat, C.blue + '44', 1.2, true);
+
+      // Shadow of b on a (teal)
+      if (Math.abs(sBonA) > 0.03) {
+        const sO = w2s(O), sP = w2s(projB);
+        ctx.save();
+        ctx.strokeStyle = C.teal + '55';
+        ctx.lineWidth = 10;
+        ctx.lineCap = 'round';
+        ctx.beginPath(); ctx.moveTo(sO.x, sO.y); ctx.lineTo(sP.x, sP.y); ctx.stroke();
+        ctx.restore();
+      }
+      // Perpendicular drop from b to a
+      {
+        const sB = w2s(b), sP = w2s(projB);
+        ctx.save();
+        ctx.strokeStyle = C.teal;
+        ctx.lineWidth = 1.6;
+        ctx.setLineDash([5, 4]);
+        ctx.beginPath(); ctx.moveTo(sB.x, sB.y); ctx.lineTo(sP.x, sP.y); ctx.stroke();
+        ctx.restore();
+        if (len(sub(b, projB)) > 0.08) {
+          drawRightAngleWorld(projB, Math.abs(sBonA) > 0.08 ? mul(aHat, -Math.sign(sBonA)) : aHat, sub(b, projB), 0.18, C.teal);
+        }
+      }
+
+      // Shadow of a on b (purple)
+      if (Math.abs(sAonB) > 0.03) {
+        const sO = w2s(O), sP = w2s(projA);
+        ctx.save();
+        ctx.strokeStyle = C.purple + '55';
+        ctx.lineWidth = 10;
+        ctx.lineCap = 'round';
+        ctx.beginPath(); ctx.moveTo(sO.x, sO.y); ctx.lineTo(sP.x, sP.y); ctx.stroke();
+        ctx.restore();
+      }
+      // Perpendicular drop from a to b
+      {
+        const sA = w2s(a), sP = w2s(projA);
+        ctx.save();
+        ctx.strokeStyle = C.purple;
+        ctx.lineWidth = 1.6;
+        ctx.setLineDash([5, 4]);
+        ctx.beginPath(); ctx.moveTo(sA.x, sA.y); ctx.lineTo(sP.x, sP.y); ctx.stroke();
+        ctx.restore();
+        if (len(sub(a, projA)) > 0.08) {
+          drawRightAngleWorld(projA, Math.abs(sAonB) > 0.08 ? mul(bHat, -Math.sign(sAonB)) : bHat, sub(a, projA), 0.18, C.purple);
+        }
+      }
+
+      drawAngleArc(O, a, b, 30, C.muted, C);
+      drawArrow(O, a, C.orange, 3.0, false, 12);
+      drawArrow(O, b, C.blue, 3.0, false, 12);
+
+      drawHandle(a, C.orange, state.hoverHandle === 'a', state.dragging === 'a');
+      drawHandle(b, C.blue, state.hoverHandle === 'b', state.dragging === 'b');
+
+      drawPillLabel(a, `a (|a|=${fmt(len(a))})`, C.orange, C, { x: 0, y: -22 });
+      drawPillLabel(b, `b (|b|=${fmt(len(b))})`, C.blue, C, { x: 0, y: -22 });
+      if (Math.abs(sBonA) > 0.25) {
+        drawPillLabel(projB, `b on a: ${fmt(sBonA)}`, C.teal, C, { x: 0, y: 20 });
+      }
+      if (Math.abs(sAonB) > 0.25) {
+        drawPillLabel(projA, `a on b: ${fmt(sAonB)}`, C.purple, C, { x: -24, y: -16 });
+      }
+
+      drawCommuteAreaCanvas(C);
+    }
+
+    function drawCommuteAreaCanvas(C) {
+      const rect = areaCanvas.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      const w = Math.max(200, Math.floor(rect.width));
+      const h = 145;
+      if (areaCanvas.width !== Math.floor(w * dpr) || areaCanvas.height !== Math.floor(h * dpr)) {
+        areaCanvas.width = Math.floor(w * dpr);
+        areaCanvas.height = Math.floor(h * dpr);
+      }
+      areaCtx.save();
+      areaCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      areaCtx.fillStyle = C.bg;
+      areaCtx.fillRect(0, 0, w, h);
+
+      const lenA = len(state.a), lenB = len(state.b);
+      const sBonA = dot(state.b, unit(state.a));
+      const sAonB = dot(state.a, unit(state.b));
+      const dp = dot(state.a, state.b);
+
+      const maxDim = Math.max(lenA, lenB, Math.abs(sBonA), Math.abs(sAonB), 3.0);
+      const pxPerUnit = Math.min((w * 0.34) / maxDim, (h - 56) / maxDim);
+
+      const drawBox = (cx, baseW, baseH, fillCol, strokeCol, title, wLbl, hLbl) => {
+        const bw = Math.max(6, Math.abs(baseW) * pxPerUnit);
+        const bh = Math.max(6, Math.abs(baseH) * pxPerUnit);
+        const x = cx - bw / 2;
+        const y = h / 2 + 6 - bh / 2;
+
+        areaCtx.fillStyle = fillCol;
+        areaCtx.strokeStyle = strokeCol;
+        areaCtx.lineWidth = 2;
+        areaCtx.beginPath();
+        areaCtx.roundRect(x, y, bw, bh, 4);
+        areaCtx.fill();
+        areaCtx.stroke();
+
+        areaCtx.fillStyle = C.fg;
+        areaCtx.font = '600 12px system-ui, -apple-system, sans-serif';
+        areaCtx.textAlign = 'center';
+        areaCtx.textBaseline = 'top';
+        areaCtx.fillText(title, cx, 7);
+
+        areaCtx.fillStyle = C.muted;
+        areaCtx.font = '12px ui-monospace, SFMono-Regular, Menlo, monospace';
+        areaCtx.textBaseline = 'bottom';
+        areaCtx.fillText(`${wLbl} × ${hLbl}`, cx, h - 6);
+      };
+
+      const signFill1 = dp >= 0 ? C.teal + '33' : C.red + '33';
+      const signStroke1 = dp >= 0 ? C.teal : C.red;
+      const signFill2 = dp >= 0 ? C.purple + '33' : C.red + '33';
+      const signStroke2 = dp >= 0 ? C.purple : C.red;
+
+      drawBox(w * 0.25, lenA, sBonA, signFill1, signStroke1, '|a| · (b on a)', fmt(lenA), fmt(sBonA));
+      drawBox(w * 0.75, lenB, sAonB, signFill2, signStroke2, '|b| · (a on b)', fmt(lenB), fmt(sAonB));
+
+      areaCtx.fillStyle = C.fg;
+      areaCtx.font = '700 16px system-ui, -apple-system, sans-serif';
+      areaCtx.textAlign = 'center';
+      areaCtx.textBaseline = 'middle';
+      areaCtx.fillText('=', w * 0.5, h / 2 + 6);
+
+      areaCtx.restore();
+    }
+
+    // =========================================================================
+    // Mode 3: Keller Hyperplane g = t · (P - Pk) - Δs = 0
+    // =========================================================================
+    function drawKellerMode(C) {
+      const Pk = state.Pk;
+      const t = { x: Math.cos(state.tAngle), y: Math.sin(state.tAngle) };
+      const n = { x: -t.y, y: t.x };
+      const Ppred = add(Pk, mul(t, state.ds));
+      const P = state.P;
+      const dP = sub(P, Pk);
+      const projVal = dot(t, dP);
+      const foot = add(Pk, mul(t, projVal));
+      const gVal = projVal - state.ds;
+      const onLine = Math.abs(gVal) < 0.04;
+
+      // Optional fold curve μ = 0.35 * x^2 passing through Pk if enabled
+      if (state.showFoldCurve) {
+        const c = 0.35;
+        ctx.save();
+        // Stable branch (x >= 0)
+        ctx.strokeStyle = C.blue;
+        ctx.lineWidth = 2.6;
+        ctx.beginPath();
+        for (let i = 0; i <= 120; i++) {
+          const x = (i / 120) * 3.4;
+          const mu = c * x * x;
+          const s = w2s({ x: mu, y: x });
+          if (i === 0) ctx.moveTo(s.x, s.y); else ctx.lineTo(s.x, s.y);
+        }
+        ctx.stroke();
+
+        // Unstable branch (x <= 0)
+        ctx.setLineDash([6, 5]);
+        ctx.beginPath();
+        for (let i = 0; i <= 120; i++) {
+          const x = -(i / 120) * 3.0;
+          const mu = c * x * x;
+          const s = w2s({ x: mu, y: x });
+          if (i === 0) ctx.moveTo(s.x, s.y); else ctx.lineTo(s.x, s.y);
+        }
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Fold diamond at (0, 0)
+        const sF = w2s({ x: 0, y: 0 });
+        ctx.fillStyle = C.amber;
+        ctx.beginPath();
+        ctx.moveTo(sF.x, sF.y - 6);
+        ctx.lineTo(sF.x + 6, sF.y);
+        ctx.lineTo(sF.x, sF.y + 6);
+        ctx.lineTo(sF.x - 6, sF.y);
+        ctx.closePath();
+        ctx.fill();
+
+        // Exact intersections of g = 0 with μ = c x^2:
+        // t.x (c x^2 - Pk.x) + t.y (x - Pk.y) - ds = 0
+        // (c t.x) x^2 + t.y x - (t.x Pk.x + t.y Pk.y + ds) = 0
+        const A = c * t.x;
+        const B = t.y;
+        const CC = -(t.x * Pk.x + t.y * Pk.y + state.ds);
+        const roots = [];
+        if (Math.abs(A) < 1e-8) {
+          if (Math.abs(B) > 1e-8) roots.push(-CC / B);
+        } else {
+          const disc = B * B - 4 * A * CC;
+          if (disc >= 0) {
+            roots.push((-B + Math.sqrt(disc)) / (2 * A));
+            roots.push((-B - Math.sqrt(disc)) / (2 * A));
+          }
+        }
+        for (const rx of roots) {
+          const rmu = c * rx * rx;
+          if (Math.abs(rmu) < 8 && Math.abs(rx) < 8) {
+            const sr = w2s({ x: rmu, y: rx });
+            ctx.beginPath();
+            ctx.arc(sr.x, sr.y, 6, 0, Math.PI * 2);
+            ctx.fillStyle = C.teal;
+            ctx.fill();
+            ctx.lineWidth = 2;
+            ctx.strokeStyle = '#ffffff';
+            ctx.stroke();
+          }
+        }
+        ctx.restore();
+      }
+
+      // Tangent ray through Pk
+      drawLineThrough(Pk, t, C.muted + '66', 1.2, true);
+
+      // Shaded right triangle (Pk, foot, P)
+      if (len(sub(P, foot)) > 0.04 && Math.abs(projVal) > 0.04) {
+        const s0 = w2s(Pk), s1 = w2s(foot), s2 = w2s(P);
+        ctx.save();
+        ctx.fillStyle = onLine ? C.triFillPos : (gVal > 0 ? 'rgba(217, 119, 6, 0.09)' : C.triFillNeg);
+        ctx.beginPath();
+        ctx.moveTo(s0.x, s0.y);
+        ctx.lineTo(s1.x, s1.y);
+        ctx.lineTo(s2.x, s2.y);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      }
+
+      // Keller hyperplane g = 0 through Ppred (90° to t)
+      drawLineThrough(Ppred, n, C.teal, 3.0, false);
+      drawRightAngleWorld(Ppred, mul(t, -1), n, 0.20, C.teal);
+
+      // Live shadow of (P - Pk) along t
+      const shadowCol = onLine ? C.green : (gVal > 0 ? C.amber : C.red);
+      if (Math.abs(projVal) > 0.03) {
+        const s0 = w2s(Pk), sF = w2s(foot);
+        ctx.save();
+        ctx.strokeStyle = shadowCol + '55';
+        ctx.lineWidth = 11;
+        ctx.lineCap = 'round';
+        ctx.beginPath(); ctx.moveTo(s0.x, s0.y); ctx.lineTo(sF.x, sF.y); ctx.stroke();
+        ctx.restore();
+      }
+
+      // Drop line from P to foot on t-ray
+      if (len(sub(P, foot)) > 0.04) {
+        const sP = w2s(P), sF = w2s(foot);
+        ctx.save();
+        ctx.strokeStyle = shadowCol;
+        ctx.lineWidth = 1.6;
+        ctx.setLineDash([5, 4]);
+        ctx.beginPath(); ctx.moveTo(sP.x, sP.y); ctx.lineTo(sF.x, sF.y); ctx.stroke();
+        ctx.restore();
+        drawRightAngleWorld(foot, mul(t, -Math.sign(projVal || 1)), sub(P, foot), 0.16, shadowCol);
+      }
+
+      // Predictor arrow Δs * t
+      drawArrow(Pk, Ppred, C.red, 2.5, false, 11);
+      // Unit tangent arrow t
+      const tTip = add(Pk, t);
+      drawArrow(Pk, tTip, C.orange, 3.2, false, 12);
+      // Vector P - Pk
+      drawArrow(Pk, P, C.blue, 2.4, false, 11);
+
+      // Pk dot & Ppred dot
+      const sPk = w2s(Pk), sPred = w2s(Ppred);
+      ctx.fillStyle = C.fg;
+      ctx.beginPath(); ctx.arc(sPk.x, sPk.y, 5, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = C.red;
+      ctx.beginPath(); ctx.arc(sPred.x, sPred.y, 5.5, 0, Math.PI * 2); ctx.fill();
+
+      // Draggable handles: tTip (rotates t) and P (moves point P)
+      drawHandle(tTip, C.orange, state.hoverHandle === 't', state.dragging === 't');
+      drawHandle(P, C.blue, state.hoverHandle === 'P', state.dragging === 'P');
+
+      // Labels
+      drawPillLabel(Pk, 'Pk', C.fg, C, { x: -18, y: 18 });
+      drawPillLabel(tTip, 't (unit)', C.orange, C, { x: 0, y: 22 });
+      drawPillLabel(Ppred, 'P_pred', C.red, C, { x: 26, y: -16 });
+      drawPillLabel(P, onLine ? 'P (on g = 0!)' : `P (g = ${gVal >= 0 ? '+' : ''}${fmt(gVal)})`, onLine ? C.teal : C.blue, C, { x: 0, y: -22 });
+      drawPillLabel(add(Ppred, mul(n, 1.55)), 'g = 0 (90° to t)', C.teal, C, { x: 0, y: 0 });
+    }
+
+    // =========================================================================
+    // Mode 4: S-Weighted Inner Product (aᵀ S b)
+    // =========================================================================
+    function drawMetricMode(C) {
+      const O = { x: 0, y: 0 };
+      const a = state.ma, b = state.mb;
+      const Sa = applyS(a);
+      const aSa = Math.max(dotS(a, a), 1e-6);
+      const alpha = dotS(a, b) / aSa; // S-orthogonal projection coefficient!
+      const projS = mul(a, alpha);
+      const perpS = sub(b, projS); // satisfies a^T S perpS = 0!
+      const dpS = dotS(a, b);
+      const isOrtho = Math.abs(dpS) < 0.08;
+
+      // Draw S-unit ellipse: v^T S v = 1  =>  r(θ) = 1 / sqrt(u^T S u)
+      ctx.save();
+      ctx.strokeStyle = C.teal + '66';
+      ctx.fillStyle = C.teal + '11';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      for (let i = 0; i <= 140; i++) {
+        const ang = (i / 140) * Math.PI * 2;
+        const u = { x: Math.cos(ang), y: Math.sin(ang) };
+        const r = 1 / Math.sqrt(Math.max(dotS(u, u), 1e-6));
+        const s = w2s({ x: u.x * r, y: u.y * r });
+        if (i === 0) ctx.moveTo(s.x, s.y); else ctx.lineTo(s.x, s.y);
+      }
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // Faint Euclidean unit circle for comparison
+      const sO = w2s(O);
+      ctx.strokeStyle = C.muted + '44';
+      ctx.lineWidth = 1.2;
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      ctx.arc(sO.x, sO.y, 1.0 * view.scale, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+
+      // Line of a and S-orthogonal hyperplane {v : a^T S v = 0} (normal to S a!)
+      drawLineThrough(O, a, C.orange + '44', 1.2, true);
+      const sOrthoDir = { x: -Sa.y, y: Sa.x };
+      drawLineThrough(O, sOrthoDir, C.purple + '88', 1.8, true);
+
+      // S-projection shadow along a
+      if (Math.abs(alpha) > 0.02) {
+        const sP = w2s(projS);
+        ctx.save();
+        ctx.strokeStyle = (dpS >= 0 ? C.green : C.red) + '55';
+        ctx.lineWidth = 10;
+        ctx.lineCap = 'round';
+        ctx.beginPath(); ctx.moveTo(sO.x, sO.y); ctx.lineTo(sP.x, sP.y); ctx.stroke();
+        ctx.restore();
+      }
+      // S-orthogonal drop from b to projS (parallel to sOrthoDir!)
+      {
+        const sB = w2s(b), sP = w2s(projS);
+        ctx.save();
+        ctx.strokeStyle = C.purple;
+        ctx.lineWidth = 1.7;
+        ctx.setLineDash([5, 4]);
+        ctx.beginPath(); ctx.moveTo(sB.x, sB.y); ctx.lineTo(sP.x, sP.y); ctx.stroke();
+        ctx.restore();
+      }
+
+      // Draw vectors a, b, and faint Sa (showing why S-ortho is Euclidean-ortho to Sa!)
+      drawArrow(O, mul(unit(Sa), 1.6), C.amber + '99', 1.8, true, 9);
+      drawArrow(O, a, C.orange, 3.0, false, 12);
+      drawArrow(O, b, C.blue, 3.0, false, 12);
+
+      drawHandle(a, C.orange, state.hoverHandle === 'ma', state.dragging === 'ma');
+      drawHandle(b, C.blue, state.hoverHandle === 'mb', state.dragging === 'mb');
+
+      drawPillLabel(a, `a`, C.orange, C, { x: 0, y: -22 });
+      drawPillLabel(b, isOrtho ? 'b (S-orthogonal!)' : 'b', isOrtho ? C.purple : C.blue, C, { x: 0, y: -22 });
+      drawPillLabel(mul(unit(Sa), 1.6), 'S·a', C.amber, C, { x: 18, y: 0 });
+      drawPillLabel(mul(unit(sOrthoDir), 2.3), 'aᵀSb = 0 line', C.purple, C, { x: 0, y: -14 });
+    }
+
+    // =========================================================================
+    // Main Render + Readout Sync
+    // =========================================================================
+    function resizeCanvas() {
+      const rect = canvasWrap.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      view.w = Math.max(260, Math.floor(rect.width));
+      view.h = Math.max(320, Math.floor(rect.height));
+      if (canvas.width !== Math.floor(view.w * dpr) || canvas.height !== Math.floor(view.h * dpr)) {
+        canvas.width = Math.floor(view.w * dpr);
+        canvas.height = Math.floor(view.h * dpr);
+      }
+      view.scale = Math.min(view.w, view.h) / 6.8;
+      if (state.mode === 'keller') {
+        view.cx = view.w * 0.34;
+        view.cy = view.h * 0.62;
+      } else {
+        view.cx = view.w * 0.45;
+        view.cy = view.h * 0.56;
+      }
+    }
+
+    function updateReadout() {
+      const signBadge = document.getElementById('signBadge');
+      const primaryFormula = document.getElementById('primaryFormula');
+      const metricsGrid = document.getElementById('metricsGrid');
+      const insightText = document.getElementById('insightText');
+      const areaCard = document.getElementById('areaCard');
+
+      areaCard.classList.toggle('hidden', state.mode !== 'commute');
+
+      const makeMetric = (label, val) => `
+        <div class="p-2.5 rounded-lg bg-[var(--background)] border border-[var(--card-border)]">
+          <div class="text-[var(--muted-foreground)]">${label}</div>
+          <div class="font-mono font-semibold text-sm text-[var(--foreground)] mt-0.5 tabular-nums">${val}</div>
+        </div>
+      `;
+
+      if (state.mode === 'shadow') {
+        const lenA = len(state.a), lenB = len(state.b);
+        const dp = dot(state.a, state.b);
+        const cosT = clamp(dp / Math.max(lenA * lenB, 1e-9), -1, 1);
+        const deg = Math.acos(cosT) * 180 / Math.PI;
+        const shadowLen = dp / Math.max(lenA, 1e-9);
+        const perpLen = len(sub(state.b, mul(unit(state.a), shadowLen)));
+
+        if (Math.abs(dp) < 0.06) {
+          signBadge.textContent = 'Zero (Orthogonal 90°)';
+          signBadge.className = 'px-2.5 py-0.5 rounded-full text-xs font-semibold bg-[var(--accent)] text-[var(--foreground)]';
+        } else if (dp > 0) {
+          signBadge.textContent = `Positive (${deg.toFixed(0)}° < 90°)`;
+          signBadge.className = 'px-2.5 py-0.5 rounded-full text-xs font-semibold bg-[var(--success)]/15 text-[var(--success)]';
+        } else {
+          signBadge.textContent = `Negative (${deg.toFixed(0)}° > 90°)`;
+          signBadge.className = 'px-2.5 py-0.5 rounded-full text-xs font-semibold bg-[var(--error)]/15 text-[var(--error)]';
+        }
+
+        primaryFormula.innerHTML = `
+          <div><span class="text-[var(--muted-foreground)]">a &middot; b =</span> <strong>${fmt(dp, 3)}</strong></div>
+          <div class="text-[var(--muted-foreground)]">= a<sub>x</sub>b<sub>x</sub> + a<sub>y</sub>b<sub>y</sub> = (${fmt(state.a.x)})(${fmt(state.b.x)}) + (${fmt(state.a.y)})(${fmt(state.b.y)})</div>
+          <div class="text-[var(--muted-foreground)]">= |a| &middot; (shadow of b) = ${fmt(lenA)} &times; (${fmt(shadowLen)})</div>
+        `;
+
+        metricsGrid.innerHTML =
+          makeMetric('Angle θ', `${deg.toFixed(1)}°`) +
+          makeMetric('cos(θ)', fmt(cosT, 3)) +
+          makeMetric('Shadow (b on â)', fmt(shadowLen, 3)) +
+          makeMetric('Perpendicular |b⊥|', fmt(perpLen, 3));
+
+        insightText.innerHTML = state.lockUnitA
+          ? `<p>With <strong>|â| = 1</strong> locked, the dot product <code>â &middot; b</code> is <em>literally</em> the signed length of <strong>b</strong>'s shadow onto <strong>â</strong>.</p>
+             <p>Swing <strong>b</strong> past 90° and watch the shadow flip behind the origin — that is all a negative dot product means!</p>`
+          : `<p>The parallel yellow rays shine at <strong>90°</strong> onto the line of <strong>a</strong>. The colored bar is <strong>b</strong>'s shadow, with length <code>|b| cos θ</code>.</p>
+             <p>Try toggling <strong>Lock |a| = 1</strong>: when <strong>a</strong> is a unit vector (like Keller's tangent <strong>t</strong>), <code>a &middot; b</code> equals the shadow directly!</p>`;
+      } else if (state.mode === 'commute') {
+        const lenA = len(state.a), lenB = len(state.b);
+        const dpAB = dot(state.a, state.b);
+        const sBonA = dpAB / Math.max(lenA, 1e-9);
+        const sAonB = dpAB / Math.max(lenB, 1e-9);
+        const cosT = clamp(dpAB / Math.max(lenA * lenB, 1e-9), -1, 1);
+        const deg = Math.acos(cosT) * 180 / Math.PI;
+
+        signBadge.textContent = 'a · b = b · a Always!';
+        signBadge.className = 'px-2.5 py-0.5 rounded-full text-xs font-semibold bg-[var(--success)]/15 text-[var(--success)]';
+
+        primaryFormula.innerHTML = `
+          <div><span class="text-[var(--muted-foreground)]">a &middot; b = |a| &times; (b on a) =</span> ${fmt(lenA)} &times; ${fmt(sBonA)} = <strong>${fmt(dpAB, 3)}</strong></div>
+          <div><span class="text-[var(--muted-foreground)]">b &middot; a = |b| &times; (a on b) =</span> ${fmt(lenB)} &times; ${fmt(sAonB)} = <strong>${fmt(dpAB, 3)}</strong></div>
+        `;
+
+        metricsGrid.innerHTML =
+          makeMetric('Shadow of b on a', fmt(sBonA, 3)) +
+          makeMetric('Shadow of a on b', fmt(sAonB, 3)) +
+          makeMetric('Lengths |a|, |b|', `${fmt(lenA)}, ${fmt(lenB)}`) +
+          makeMetric('Angle θ', `${deg.toFixed(1)}°`);
+
+        insightText.innerHTML = `
+          <p>The two shadows have <strong>different lengths</strong> whenever <code>|a| &ne; |b|</code>, yet multiplying each shadow by its host vector always produces the <strong>exact same number</strong>.</p>
+          <p>Because both right triangles share the same angle <code>θ</code>, they are similar: <code>|a|(|b| cos θ) = |b|(|a| cos θ)</code>.</p>`;
+      } else if (state.mode === 'keller') {
+        const t = { x: Math.cos(state.tAngle), y: Math.sin(state.tAngle) };
+        const dP = sub(state.P, state.Pk);
+        const projVal = dot(t, dP);
+        const gVal = projVal - state.ds;
+        const onLine = Math.abs(gVal) < 0.04;
+
+        if (onLine) {
+          signBadge.textContent = 'On g = 0! (Exact)';
+          signBadge.className = 'px-2.5 py-0.5 rounded-full text-xs font-semibold bg-[var(--success)]/15 text-[var(--success)]';
+        } else if (gVal > 0) {
+          signBadge.textContent = `Ahead of g = 0 (+${fmt(gVal)})`;
+          signBadge.className = 'px-2.5 py-0.5 rounded-full text-xs font-semibold bg-[var(--warning)]/20 text-[var(--warning)]';
+        } else {
+          signBadge.textContent = `Behind g = 0 (${fmt(gVal)})`;
+          signBadge.className = 'px-2.5 py-0.5 rounded-full text-xs font-semibold bg-[var(--error)]/15 text-[var(--error)]';
+        }
+
+        primaryFormula.innerHTML = `
+          <div><span class="text-[var(--muted-foreground)]">t &middot; (P &minus; P<sub>k</sub>) =</span> <strong>${fmt(projVal, 3)}</strong></div>
+          <div><span class="text-[var(--muted-foreground)]">Target &Delta;s =</span> <strong>${fmt(state.ds, 2)}</strong></div>
+          <div><span class="text-[var(--muted-foreground)]">g(P) = t&middot;(P&minus;P<sub>k</sub>) &minus; &Delta;s =</span> <strong>${gVal >= 0 ? '+' : ''}${fmt(gVal, 3)}</strong></div>
+        `;
+
+        metricsGrid.innerHTML =
+          makeMetric('Tangent t = (tμ, tx)', `(${fmt(t.x)}, ${fmt(t.y)})`) +
+          makeMetric('Point P = (μ, x)', `(${fmt(state.P.x)}, ${fmt(state.P.y)})`) +
+          makeMetric('Distance |P − Pk|', fmt(len(dP), 3)) +
+          makeMetric('Shadow on t', fmt(projVal, 3));
+
+        insightText.innerHTML = `
+          <p>Drag <strong>P</strong> freely to see <code>g(P)</code> change, then turn on <strong>Lock P on g = 0</strong> (Newton's <code>t &middot; &delta;P = 0</code> rule) and drag <strong>P</strong> up and down the teal line: the distance <code>|P &minus; P<sub>k</sub>|</code> changes wildly, yet the shadow stays frozen at <code>&Delta;s = ${fmt(state.ds)}</code>!</p>
+          <p>Toggle <strong>Show Fold Curve R = 0</strong> and rotate <strong>t</strong> or increase <strong>&Delta;s</strong> to see when the hyperplane pierces the fold cleanly vs. overshoots a tight bend.</p>`;
+      } else if (state.mode === 'metric') {
+        const dpS = dotS(state.ma, state.mb);
+        const dpSRev = dotS(state.mb, state.ma);
+        const dpEuc = dot(state.ma, state.mb);
+        const normA = Math.sqrt(Math.max(dotS(state.ma, state.ma), 1e-9));
+        const normB = Math.sqrt(Math.max(dotS(state.mb, state.mb), 1e-9));
+        const cosS = clamp(dpS / (normA * normB), -1, 1);
+        const degS = Math.acos(cosS) * 180 / Math.PI;
+        const degEuc = Math.acos(clamp(dpEuc / Math.max(len(state.ma) * len(state.mb), 1e-9), -1, 1)) * 180 / Math.PI;
+
+        if (Math.abs(dpS) < 0.08) {
+          signBadge.textContent = 'S-Orthogonal (aᵀSb = 0)';
+          signBadge.className = 'px-2.5 py-0.5 rounded-full text-xs font-semibold bg-[var(--accent)] text-[var(--foreground)]';
+        } else if (dpS > 0) {
+          signBadge.textContent = `S-Positive (${degS.toFixed(0)}°)`;
+          signBadge.className = 'px-2.5 py-0.5 rounded-full text-xs font-semibold bg-[var(--success)]/15 text-[var(--success)]';
+        } else {
+          signBadge.textContent = `S-Negative (${degS.toFixed(0)}°)`;
+          signBadge.className = 'px-2.5 py-0.5 rounded-full text-xs font-semibold bg-[var(--error)]/15 text-[var(--error)]';
+        }
+
+        primaryFormula.innerHTML = `
+          <div><span class="text-[var(--muted-foreground)]">a<sup>T</sup> S b =</span> <strong>${fmt(dpS, 3)}</strong></div>
+          <div><span class="text-[var(--muted-foreground)]">b<sup>T</sup> S a =</span> <strong>${fmt(dpSRev, 3)}</strong> <span class="text-[var(--muted-foreground)]">(S = S<sup>T</sup>)</span></div>
+          <div class="text-[var(--muted-foreground)]">Euclidean a&middot;b = ${fmt(dpEuc, 3)} (${degEuc.toFixed(0)}°)</div>
+        `;
+
+        metricsGrid.innerHTML =
+          makeMetric('S-angle θ_S', `${degS.toFixed(1)}°`) +
+          makeMetric('Euclidean angle', `${degEuc.toFixed(1)}°`) +
+          makeMetric('‖a‖_S', fmt(normA, 3)) +
+          makeMetric('‖b‖_S', fmt(normB, 3));
+
+        insightText.innerHTML = `
+          <p>In FEM continuation (like <code>VarCont</code>'s strain metric <code>S</code>), the unit circle stretches into an <strong>ellipse</strong> <code>v<sup>T</sup> S v = 1</code>.</p>
+          <p>Notice that the <strong>S-orthogonal line</strong> (<code>a<sup>T</sup> S b = 0</code>, purple) is <em>not</em> 90° to <code>a</code> on screen — it is 90° to <code>S&middot;a</code> (amber)! Yet <code>a<sup>T</sup> S b = b<sup>T</sup> S a</code> still holds because <code>S</code> is symmetric.</p>`;
+      }
+    }
+
+    function draw() {
+      resizeCanvas();
+      const dpr = window.devicePixelRatio || 1;
+      ctx.save();
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+      const C = getThemeColors();
+      drawGrid(C);
+
+      if (state.mode === 'shadow') drawShadowMode(C);
+      else if (state.mode === 'commute') drawCommuteMode(C);
+      else if (state.mode === 'keller') drawKellerMode(C);
+      else if (state.mode === 'metric') drawMetricMode(C);
+
+      ctx.restore();
+      updateReadout();
+    }
+
+    // =========================================================================
+    // Dynamic Mode Controls & Presets
+    // =========================================================================
+    function buildModeChrome() {
+      // Update active tab styling
+      document.querySelectorAll('.tab-btn').forEach((btn) => {
+        const active = btn.dataset.mode === state.mode;
+        btn.className = active
+          ? 'tab-btn px-3.5 py-2 rounded-lg text-xs sm:text-sm font-semibold border cursor-pointer bg-[var(--primary)] text-[var(--primary-foreground)] border-[var(--primary)]'
+          : 'tab-btn px-3.5 py-2 rounded-lg text-xs sm:text-sm font-medium border cursor-pointer bg-[var(--card)] text-[var(--foreground)] border-[var(--border)] hover:border-[var(--primary)]';
+      });
+
+      const tb = document.getElementById('modeToolbar');
+      const pb = document.getElementById('presetBar');
+      const hint = document.getElementById('dragHint');
+
+      if (state.mode === 'shadow') {
+        hint.textContent = 'Drag orange tip (a) or blue tip (b)';
+        tb.innerHTML = `
+          <div class="flex flex-wrap items-center gap-4">
+            <label class="flex items-center gap-1.5 cursor-pointer text-[var(--foreground)]">
+              <input id="chkUnitA" type="checkbox" ${state.lockUnitA ? 'checked' : ''} class="accent-[var(--primary)]" />
+              Lock |a| = 1 (unit vector)
+            </label>
+            <label class="flex items-center gap-1.5 cursor-pointer text-[var(--foreground)]">
+              <input id="chkRays" type="checkbox" ${state.showRays ? 'checked' : ''} class="accent-[var(--primary)]" />
+              Light rays
+            </label>
+            <label class="flex items-center gap-1.5 cursor-pointer text-[var(--foreground)]">
+              <input id="chkDecomp" type="checkbox" ${state.showDecomp ? 'checked' : ''} class="accent-[var(--primary)]" />
+              Show b⊥ component
+            </label>
+          </div>
+        `;
+        document.getElementById('chkUnitA').onchange = (e) => {
+          state.lockUnitA = e.target.checked;
+          if (state.lockUnitA) state.a = unit(state.a);
+          draw();
+        };
+        document.getElementById('chkRays').onchange = (e) => { state.showRays = e.target.checked; draw(); };
+        document.getElementById('chkDecomp').onchange = (e) => { state.showDecomp = e.target.checked; draw(); };
+
+        pb.innerHTML = `
+          <span class="text-[var(--muted-foreground)] mr-1">Try angle:</span>
+          <button data-preset="0" class="preset px-2.5 py-1 rounded-md bg-[var(--background)] border border-[var(--border)] hover:border-[var(--primary)] cursor-pointer">0° Parallel</button>
+          <button data-preset="45" class="preset px-2.5 py-1 rounded-md bg-[var(--background)] border border-[var(--border)] hover:border-[var(--primary)] cursor-pointer">45° Acute</button>
+          <button data-preset="90" class="preset px-2.5 py-1 rounded-md bg-[var(--background)] border border-[var(--border)] hover:border-[var(--primary)] cursor-pointer">90° Orthogonal</button>
+          <button data-preset="135" class="preset px-2.5 py-1 rounded-md bg-[var(--background)] border border-[var(--border)] hover:border-[var(--primary)] cursor-pointer">135° Obtuse</button>
+          <button data-preset="180" class="preset px-2.5 py-1 rounded-md bg-[var(--background)] border border-[var(--border)] hover:border-[var(--primary)] cursor-pointer">180° Opposite</button>
+        `;
+        pb.querySelectorAll('.preset').forEach((btn) => {
+          btn.onclick = () => {
+            const deg = Number(btn.dataset.preset);
+            const angA = Math.atan2(state.a.y, state.a.x);
+            const rB = Math.max(len(state.b), 2.2);
+            const angB = angA + (deg * Math.PI / 180);
+            state.b = { x: Math.cos(angB) * rB, y: Math.sin(angB) * rB };
+            draw();
+          };
+        });
+      } else if (state.mode === 'commute') {
+        hint.textContent = 'Drag a or b — watch both rectangles keep equal area';
+        tb.innerHTML = `
+          <span class="text-[var(--muted-foreground)]">
+            Both shadows shown simultaneously: <strong class="text-[var(--foreground)]">b onto a</strong> (teal) &amp; <strong class="text-[var(--foreground)]">a onto b</strong> (purple).
+          </span>
+        `;
+        pb.innerHTML = `
+          <span class="text-[var(--muted-foreground)] mr-1">Examples:</span>
+          <button data-cp="longA" class="preset px-2.5 py-1 rounded-md bg-[var(--background)] border border-[var(--border)] hover:border-[var(--primary)] cursor-pointer">Long a, Short b</button>
+          <button data-cp="longB" class="preset px-2.5 py-1 rounded-md bg-[var(--background)] border border-[var(--border)] hover:border-[var(--primary)] cursor-pointer">Short a, Long b</button>
+          <button data-cp="neg" class="preset px-2.5 py-1 rounded-md bg-[var(--background)] border border-[var(--border)] hover:border-[var(--primary)] cursor-pointer">Negative (125°)</button>
+        `;
+        pb.querySelectorAll('.preset').forEach((btn) => {
+          btn.onclick = () => {
+            const p = btn.dataset.cp;
+            if (p === 'longA') { state.a = { x: 3.1, y: 0.7 }; state.b = { x: 0.7, y: 1.3 }; }
+            else if (p === 'longB') { state.a = { x: 1.2, y: 0.3 }; state.b = { x: 1.6, y: 2.7 }; }
+            else if (p === 'neg') { state.a = { x: 2.5, y: 0.5 }; state.b = { x: -1.4, y: 1.9 }; }
+            draw();
+          };
+        });
+      } else if (state.mode === 'keller') {
+        hint.textContent = 'Drag blue dot P or rotate orange unit tangent t';
+        tb.innerHTML = `
+          <div class="flex flex-wrap items-center gap-4 w-full justify-between">
+            <label class="flex items-center gap-2 text-[var(--foreground)]">
+              <span>&Delta;s</span>
+              <input id="sldDs" type="range" min="0.4" max="3.0" step="0.05" value="${state.ds}" class="w-24 sm:w-32 accent-[var(--primary)]" />
+              <span id="dsVal" class="font-mono tabular-nums w-9">${fmt(state.ds)}</span>
+            </label>
+            <div class="flex flex-wrap items-center gap-3">
+              <label class="flex items-center gap-1.5 cursor-pointer text-[var(--foreground)]">
+                <input id="chkLockG" type="checkbox" ${state.lockPOnHyperplane ? 'checked' : ''} class="accent-[var(--primary)]" />
+                Lock P on g = 0 (Newton slide)
+              </label>
+              <label class="flex items-center gap-1.5 cursor-pointer text-[var(--foreground)]">
+                <input id="chkFold" type="checkbox" ${state.showFoldCurve ? 'checked' : ''} class="accent-[var(--primary)]" />
+                Show Fold Curve R = 0
+              </label>
+            </div>
+          </div>
+        `;
+        document.getElementById('sldDs').oninput = (e) => {
+          state.ds = Number(e.target.value);
+          document.getElementById('dsVal').textContent = fmt(state.ds);
+          if (state.lockPOnHyperplane) snapPOntoHyperplane();
+          draw();
+        };
+        document.getElementById('chkLockG').onchange = (e) => {
+          state.lockPOnHyperplane = e.target.checked;
+          if (state.lockPOnHyperplane) snapPOntoHyperplane();
+          draw();
+        };
+        document.getElementById('chkFold').onchange = (e) => {
+          state.showFoldCurve = e.target.checked;
+          if (state.showFoldCurve) {
+            // Place Pk nicely on the fold curve μ = 0.35 x^2 just below the fold!
+            const xk = -0.55;
+            const muk = 0.35 * xk * xk;
+            state.Pk = { x: muk, y: xk };
+            state.tAngle = Math.atan2(1.0, 2 * 0.35 * xk);
+            state.ds = 1.45;
+            document.getElementById('sldDs').value = state.ds;
+            document.getElementById('dsVal').textContent = fmt(state.ds);
+            snapPOntoHyperplane();
+          } else {
+            state.Pk = { x: 0, y: 0 };
+            state.tAngle = 25 * Math.PI / 180;
+            state.ds = 2.0;
+            document.getElementById('sldDs').value = state.ds;
+            document.getElementById('dsVal').textContent = fmt(state.ds);
+            snapPOntoHyperplane();
+          }
+          draw();
+        };
+
+        pb.innerHTML = `
+          <button id="btnSnapG" class="px-2.5 py-1 rounded-md bg-[var(--primary)] text-[var(--primary-foreground)] font-medium cursor-pointer">Snap P onto g = 0</button>
+          <button data-kp="load" class="preset px-2.5 py-1 rounded-md bg-[var(--background)] border border-[var(--border)] hover:border-[var(--primary)] cursor-pointer">Load control (tμ=1, tx=0)</button>
+          <button data-kp="disp" class="preset px-2.5 py-1 rounded-md bg-[var(--background)] border border-[var(--border)] hover:border-[var(--primary)] cursor-pointer">Fold / Disp. control (tμ=0, tx=1)</button>
+        `;
+        document.getElementById('btnSnapG').onclick = () => { snapPOntoHyperplane(); draw(); };
+        pb.querySelectorAll('.preset').forEach((btn) => {
+          btn.onclick = () => {
+            if (btn.dataset.kp === 'load') state.tAngle = 0;
+            else if (btn.dataset.kp === 'disp') state.tAngle = Math.PI / 2;
+            if (state.lockPOnHyperplane) snapPOntoHyperplane();
+            draw();
+          };
+        });
+      } else if (state.mode === 'metric') {
+        hint.textContent = 'Drag a or b — compare Euclidean 90° vs S-orthogonal (purple line)';
+        tb.innerHTML = `
+          <div class="flex flex-wrap items-center gap-4">
+            <label class="flex items-center gap-2 text-[var(--foreground)]">
+              <span>s₁</span>
+              <input id="sldS1" type="range" min="0.3" max="3.5" step="0.05" value="${state.s1}" class="w-20 accent-[var(--primary)]" />
+              <span id="vS1" class="font-mono tabular-nums w-8">${fmt(state.s1)}</span>
+            </label>
+            <label class="flex items-center gap-2 text-[var(--foreground)]">
+              <span>s₂</span>
+              <input id="sldS2" type="range" min="0.3" max="3.5" step="0.05" value="${state.s2}" class="w-20 accent-[var(--primary)]" />
+              <span id="vS2" class="font-mono tabular-nums w-8">${fmt(state.s2)}</span>
+            </label>
+            <label class="flex items-center gap-2 text-[var(--foreground)]">
+              <span>Tilt</span>
+              <input id="sldPhi" type="range" min="0" max="180" step="5" value="${Math.round(state.sPhi * 180 / Math.PI)}" class="w-20 accent-[var(--primary)]" />
+              <span id="vPhi" class="font-mono tabular-nums w-9">${Math.round(state.sPhi * 180 / Math.PI)}°</span>
+            </label>
+          </div>
+        `;
+        document.getElementById('sldS1').oninput = (e) => { state.s1 = Number(e.target.value); document.getElementById('vS1').textContent = fmt(state.s1); draw(); };
+        document.getElementById('sldS2').oninput = (e) => { state.s2 = Number(e.target.value); document.getElementById('vS2').textContent = fmt(state.s2); draw(); };
+        document.getElementById('sldPhi').oninput = (e) => { state.sPhi = Number(e.target.value) * Math.PI / 180; document.getElementById('vPhi').textContent = `${e.target.value}°`; draw(); };
+
+        pb.innerHTML = `
+          <button data-mp="euc" class="preset px-2.5 py-1 rounded-md bg-[var(--background)] border border-[var(--border)] hover:border-[var(--primary)] cursor-pointer">Identity S = I (Euclidean)</button>
+          <button data-mp="ortho" class="preset px-2.5 py-1 rounded-md bg-[var(--background)] border border-[var(--border)] hover:border-[var(--primary)] cursor-pointer">Snap b to S-orthogonal</button>
+        `;
+        pb.querySelectorAll('.preset').forEach((btn) => {
+          btn.onclick = () => {
+            if (btn.dataset.mp === 'euc') {
+              state.s1 = 1; state.s2 = 1; state.sPhi = 0;
+              buildModeChrome();
+            } else if (btn.dataset.mp === 'ortho') {
+              const Sa = applyS(state.ma);
+              const dir = unit({ x: -Sa.y, y: Sa.x });
+              state.mb = mul(dir, Math.max(len(state.mb), 2.0));
+            }
+            draw();
+          };
+        });
+      }
+    }
+
+    function snapPOntoHyperplane() {
+      const t = { x: Math.cos(state.tAngle), y: Math.sin(state.tAngle) };
+      const dP = sub(state.P, state.Pk);
+      const curProj = dot(t, dP);
+      // Shift strictly along t so new projection = ds
+      state.P = add(state.P, mul(t, state.ds - curProj));
+    }
+
+    // =========================================================================
+    // Pointer Interaction (Mouse + Touch)
+    // =========================================================================
+    function getHandles() {
+      if (state.mode === 'shadow' || state.mode === 'commute') {
+        return [
+          { id: 'b', pos: state.b },
+          { id: 'a', pos: state.a },
+        ];
+      }
+      if (state.mode === 'keller') {
+        const t = { x: Math.cos(state.tAngle), y: Math.sin(state.tAngle) };
+        return [
+          { id: 'P', pos: state.P },
+          { id: 't', pos: add(state.Pk, t) },
+        ];
+      }
+      if (state.mode === 'metric') {
+        return [
+          { id: 'mb', pos: state.mb },
+          { id: 'ma', pos: state.ma },
+        ];
+      }
+      return [];
+    }
+
+    function pointerPos(e) {
+      const rect = canvas.getBoundingClientRect();
+      return { x: e.clientX - rect.left, y: e.clientY - rect.top };
+    }
+
+    function hitTest(screenPt) {
+      const handles = getHandles();
+      let best = null, bestDist = 26;
+      for (const h of handles) {
+        const hs = w2s(h.pos);
+        const d = Math.hypot(hs.x - screenPt.x, hs.y - screenPt.y);
+        if (d < bestDist) { bestDist = d; best = h.id; }
+      }
+      return best;
+    }
+
+    canvas.addEventListener('pointerdown', (e) => {
+      const sp = pointerPos(e);
+      const hit = hitTest(sp);
+      if (hit) {
+        state.dragging = hit;
+        canvas.setPointerCapture(e.pointerId);
+        canvas.style.cursor = 'grabbing';
+        draw();
+      }
+    });
+
+    canvas.addEventListener('pointermove', (e) => {
+      const sp = pointerPos(e);
+      if (!state.dragging) {
+        const h = hitTest(sp);
+        if (h !== state.hoverHandle) {
+          state.hoverHandle = h;
+          canvas.style.cursor = h ? 'grab' : 'default';
+          draw();
+        }
+        return;
+      }
+
+      const wp = s2w(sp);
+      // Soft clamp within visible world
+      const maxX = (view.w - view.cx) / view.scale - 0.15;
+      const minX = (-view.cx) / view.scale + 0.15;
+      const maxY = (view.cy) / view.scale - 0.15;
+      const minY = (view.cy - view.h) / view.scale + 0.15;
+      const clamped = { x: clamp(wp.x, minX, maxX), y: clamp(wp.y, minY, maxY) };
+
+      if (state.dragging === 'a') {
+        if (state.lockUnitA) {
+          state.a = unit(clamped);
+        } else {
+          state.a = len(clamped) < 0.2 ? mul(unit(clamped), 0.2) : clamped;
+        }
+      } else if (state.dragging === 'b') {
+        state.b = len(clamped) < 0.15 ? mul(unit(clamped), 0.15) : clamped;
+      } else if (state.dragging === 't') {
+        const d = sub(clamped, state.Pk);
+        if (len(d) > 0.08) {
+          state.tAngle = Math.atan2(d.y, d.x);
+          if (state.lockPOnHyperplane) snapPOntoHyperplane();
+        }
+      } else if (state.dragging === 'P') {
+        state.P = clamped;
+        if (state.lockPOnHyperplane) snapPOntoHyperplane();
+      } else if (state.dragging === 'ma') {
+        state.ma = len(clamped) < 0.2 ? mul(unit(clamped), 0.2) : clamped;
+      } else if (state.dragging === 'mb') {
+        state.mb = len(clamped) < 0.2 ? mul(unit(clamped), 0.2) : clamped;
+      }
+
+      draw();
+    });
+
+    function endDrag(e) {
+      if (state.dragging) {
+        state.dragging = null;
+        canvas.style.cursor = state.hoverHandle ? 'grab' : 'default';
+        try { canvas.releasePointerCapture(e.pointerId); } catch (_) {}
+        draw();
+      }
+    }
+    canvas.addEventListener('pointerup', endDrag);
+    canvas.addEventListener('pointercancel', endDrag);
+
+    // =========================================================================
+    // Tabs, Reset, Resize & Live Theme Sync
+    // =========================================================================
+    document.querySelectorAll('.tab-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.mode = btn.dataset.mode;
+        state.dragging = null;
+        state.hoverHandle = null;
+        buildModeChrome();
+        draw();
+      });
+    });
+
+    document.getElementById('btnReset').addEventListener('click', () => {
+      state.a = { x: 2.6, y: 1.0 };
+      state.b = { x: 1.5, y: 2.4 };
+      state.lockUnitA = false;
+      state.showRays = true;
+      state.showDecomp = true;
+      state.Pk = { x: 0, y: 0 };
+      state.tAngle = 25 * Math.PI / 180;
+      state.ds = 2.0;
+      state.P = { x: 1.25, y: 2.05 };
+      state.lockPOnHyperplane = false;
+      state.showFoldCurve = false;
+      state.ma = { x: 2.2, y: 0.8 };
+      state.mb = { x: 0.6, y: 2.0 };
+      state.s1 = 2.2;
+      state.s2 = 0.55;
+      state.sPhi = 15 * Math.PI / 180;
+      buildModeChrome();
+      draw();
+    });
+
+    new ResizeObserver(() => draw()).observe(canvasWrap);
+    window.addEventListener('themechange', draw);
+    window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', draw);
+
+    // Boot
+    buildModeChrome();
+    draw();
+  </script>
+</body>
+</html>

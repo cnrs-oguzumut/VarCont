@@ -301,6 +301,30 @@ struct VarContCoreTests {
         #expect(midPt.extra.betaS.isFinite && midPt.extra.betaS > 0.0 && midPt.extra.betaS < 1.0)
         #expect(midPt.extra.nuS.isFinite && midPt.extra.nuS > 0.0 && midPt.extra.nuS < 1.0)
 
+        // Verify interior peak n=2 (-v): Goldstone neutral-mode check classifies upper arch as stable
+        // and recovers both Maxwell (ΔE = 0) points, while lower barrier legs remain unstable.
+        let n2 = bifs.filter { $0.modeN == 2 }
+        #expect(n2.count == 2)
+        let midPin = [mesh.midpointDisplacementFreeDOF!]
+        let sw2 = ContinuationEngine.branchSwitchFromTrivial(
+            model: model, bif: n2[0], sign: -1, delta: 0.03, thetaMu: 1.0, pinDOFs: midPin
+        )!
+        var opts2 = opts
+        opts2.pinDOFs = midPin
+        opts2.muBifStart = n2[0].muC
+        let br2 = ContinuationEngine.continueBranch(
+            model: model, wStart: sw2.w, muStart: sw2.mu, tWStart: sw2.tW, tMuStart: sw2.tMu,
+            label: "ATW n=2 (-v)", modeN: 2, sign: -1, options: opts2
+        )
+        #expect(br2.reconnected)
+        #expect(br2.folds.count == 2)
+        let stableCount2 = br2.points.filter { $0.nNeg == 0 }.count
+        let unstableCount2 = br2.points.filter { $0.nNeg > 0 }.count
+        #expect(stableCount2 >= 8, "Narrow interior peak arch of n=2 (-v) should be neutrally stable")
+        #expect(unstableCount2 >= 4, "Lower barrier legs and boundary-attracted wide peak must remain unstable")
+        #expect(br2.maxwells.count == 1, "Left Maxwell crossing on neutrally-stable narrow interior peak must be detected")
+        #expect(abs(br2.maxwells[0].mu - 1.368) < 0.01)
+
         // Fine mesh Ne = 320 (nFree = 640 > 260, exercises macOS 15.5+ SparseFactorizationLUTPP path!)
         let fineMesh = HermiteMesh1D(ne: 320)
         let fineModel = EulerianAntiCrackModel(
