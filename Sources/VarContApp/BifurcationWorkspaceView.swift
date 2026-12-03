@@ -73,30 +73,16 @@ public struct BifurcationWorkspaceView: View {
                     .font(.callout)
             }
             .buttonStyle(.borderless)
+            .fixedSize()
 
-            Spacer()
+            Spacer(minLength: 4)
 
-            // Stability key pill
-            HStack(spacing: 10) {
-                HStack(spacing: 4) {
-                    Rectangle().fill(Color.primary).frame(width: 14, height: 2)
-                    Text("Stable").font(.caption2).foregroundStyle(.secondary)
-                }
-                HStack(spacing: 4) {
-                    Rectangle()
-                        .stroke(style: StrokeStyle(lineWidth: 1.8, dash: [3, 2]))
-                        .frame(width: 14, height: 1)
-                    Text("Unstable").font(.caption2).foregroundStyle(.secondary)
-                }
-                HStack(spacing: 3) {
-                    Rectangle().fill(Color.orange).frame(width: 7, height: 7)
-                    Text("2° BP").font(.caption2).foregroundStyle(.secondary)
-                }
+            // Stability key pill: single-stroke dashed line + responsive ViewThatFits (never wraps vertically)
+            ViewThatFits(in: .horizontal) {
+                stabilityKeyPill(compact: false)
+                stabilityKeyPill(compact: true)
+                EmptyView()
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(Color.primary.opacity(0.05))
-            .clipShape(Capsule())
 
             Menu {
                 Button("Export Vector PDF…") { VectorExporter.exportPDF(vm: vm) }
@@ -126,6 +112,43 @@ public struct BifurcationWorkspaceView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
         .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    private func stabilityKeyPill(compact: Bool) -> some View {
+        HStack(spacing: compact ? 6 : 10) {
+            HStack(spacing: 4) {
+                HorizontalLineShape()
+                    .stroke(Color.primary, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                    .frame(width: 14, height: 4)
+                Text(compact ? "Stab." : "Stable")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            HStack(spacing: 4) {
+                HorizontalLineShape()
+                    .stroke(Color.primary, style: StrokeStyle(lineWidth: 2, lineCap: .butt, dash: [3.5, 2.5]))
+                    .frame(width: 16, height: 4)
+                Text(compact ? "Unst." : "Unstable")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            HStack(spacing: 3) {
+                Rectangle()
+                    .fill(Color.orange)
+                    .frame(width: 7, height: 7)
+                Text("2° BP")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        }
+        .fixedSize()
+        .padding(.horizontal, 9)
+        .padding(.vertical, 3)
+        .background(Color.primary.opacity(0.05))
+        .clipShape(Capsule())
     }
 
     @ViewBuilder
@@ -180,6 +203,15 @@ public struct BifurcationWorkspaceView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+private struct HorizontalLineShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        var p = Path()
+        p.move(to: CGPoint(x: rect.minX, y: rect.midY))
+        p.addLine(to: CGPoint(x: rect.maxX, y: rect.midY))
+        return p
     }
 }
 
