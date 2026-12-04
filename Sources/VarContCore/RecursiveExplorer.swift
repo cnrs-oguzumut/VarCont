@@ -174,10 +174,9 @@ public enum RecursiveExplorer {
         thetaMu: Double = 1.0,
         computeH1: Bool = false
     ) -> [SecondaryBifurcation] {
-        let mesh = model.mesh
         let pts = branch.points
         guard pts.count >= 3 else { return [] }
-        let active = ContinuationEngine.activeIndices(n: mesh.nFree, pinDOFs: branch.pinnedDOFs)
+        let active = ContinuationEngine.activeIndices(n: model.nFreeDOFs, pinDOFs: branch.pinnedDOFs)
 
         var detected: [SecondaryBifurcation] = []
 
@@ -197,7 +196,7 @@ public enum RecursiveExplorer {
 
             let dwSeg = zip(p1.w, p0.w).map(-)
             let dmuSeg = p1.mu - p0.mu
-            let segLen = sqrt(max(1e-30, mesh.dotS(dwSeg, dwSeg) + thetaMu * dmuSeg * dmuSeg))
+            let segLen = sqrt(max(1e-30, model.dotS(dwSeg, dwSeg) + thetaMu * dmuSeg * dmuSeg))
             guard segLen > 1e-10 else { continue }
             let secW = dwSeg.map { $0 / segLen }
             let secMu = dmuSeg / segLen
@@ -209,11 +208,11 @@ public enum RecursiveExplorer {
                 // Reject only true numerical zero noise (do NOT drop small-step crossings near folds or fine meshes)
                 if max(abs(l0), abs(l1)) < 1e-11 { continue }
                 let eigSlope = abs(l1 - l0) / segLen
-                let minSlope = 1e-4 * min(1.0, 100.0 / Double(max(1, mesh.ne)))
+                let minSlope = 1e-4 * min(1.0, 100.0 / Double(max(1, model.referenceElementCount)))
                 if eigSlope < minSlope { continue }
 
                 var lastGood: (w: [Double], mu: Double, st: EvalState)? = nil
-                let kReq = min(max(m + 3, 6), mesh.nFree)
+                let kReq = min(max(m + 3, 6), model.nFreeDOFs)
 
                 func evalEigM(_ sFrac: Double) -> Double {
                     let wp = zip(p0.w, dwSeg).map { $0 + sFrac * $1 }
@@ -270,27 +269,22 @@ public enum RecursiveExplorer {
 
                 // S-normalize v0 with deterministic sign
                 var v0 = vRaw
-                let vNormS = mesh.normS(v0)
+                let vNormS = model.normS(v0)
                 guard vNormS > 1e-12 else { continue }
                 for j in 0..<v0.count { v0[j] /= vNormS }
 
-                // Exact Goldstone translation-mode guard on translation-invariant models (lam2 = inf or c_sym = 0):
-                // Compare both v0 and its parent-orthogonal component against the exact Dirichlet translation
-                // generator delta_w(s) = w'(s) - ((1 - s) w'(0) + s w'(1)).
-                let transVec = model.supportsGoldstoneTranslation ? mesh.translationMode(of: g.w) : []
-                let transNorm = model.supportsGoldstoneTranslation ? mesh.normS(transVec) : 0.0
-                if transNorm > 1e-8 {
-                    let cosDirect = abs(mesh.dotS(v0, transVec)) / transNorm
-                    if cosDirect > 0.90 {
-                        continue
+                // Exact Goldstone translation-mode guard on translation-invariant models:
+                let transModes: [([Double], Double)] = model.supportsGoldstoneTranslation
+                    ? model.translationModes(of: g.w).compactMap { tv in
+                        let tn = model.normS(tv)
+                        return tn > 1e-8 ? (tv, tn) : nil
                     }
+                    : []
+                if transModes.contains(where: { abs(model.dotS(v0, $0.0)) / $0.1 > 0.90 }) {
+                    continue
                 }
 
-                let dFull = mesh.toFull(v0)
-                let maxAbs = dFull.reduce(0.0) { max($0, abs($1)) }
-                if let firstSig = dFull.first(where: { abs($0) > 1e-3 * maxAbs }), firstSig < 0.0 {
-                    for j in 0..<v0.count { v0[j] = -v0[j] }
-                }
+                model.canonicalizeEigenvectorSign(&v0)
 
                 // Compute unit parent tangent at (w_b, mu_b) using secant direction as guide
                 let parentTW: [Double]
@@ -307,36 +301,30 @@ public enum RecursiveExplorer {
                 }
 
                 // Exact mesh-independent fold rejection:
-                // At a fold, t_mu = 0 and the nullvector v0 IS the parent tangent t_w (|v0^T S t_w| = 1),
-                // so the orthogonal bifurcation component has norm sqrt(1 - c^2) = 0.
-                // At a fold with a co-located Goldstone translation zero mode, check both |c| and whether
-                // the remaining orthogonal component aligns with the exact translation generator.
-                let cPar = mesh.dotS(v0, parentTW)
+                let cPar = model.dotS(v0, parentTW)
                 let orthNorm = sqrt(max(0.0, 1.0 - cPar * cPar))
                 guard orthNorm >= 0.15 else { continue }
                 if abs(parentTMu) < 0.05 && abs(cPar) > 0.25 { continue }
 
-                if transNorm > 1e-8 {
+                if !transModes.isEmpty {
                     let rawPerp = zip(v0, parentTW).map { $0 - cPar * $1 }
-                    let perpS = mesh.normS(rawPerp)
-                    if perpS > 1e-12 {
-                        let cosShift = abs(mesh.dotS(rawPerp, transVec)) / (perpS * transNorm)
-                        if cosShift > 0.90 {
-                            continue
-                        }
+                    let perpS = model.normS(rawPerp)
+                    if perpS > 1e-12 &&
+                       transModes.contains(where: { abs(model.dotS(rawPerp, $0.0)) / (perpS * $0.1) > 0.90 }) {
+                        continue
                     }
                 }
 
                 // Deduplicate against already-detected BPs on this branch
                 let isDup = detected.contains { existing in
                     abs(existing.mu - g.mu) < 1e-3 &&
-                    mesh.normS(zip(existing.w, g.w).map(-)) < 1e-2
+                    model.normS(zip(existing.w, g.w).map(-)) < 1e-2
                 }
                 if isDup { continue }
 
                 let kappaRawBP = vals[0]
                 let kappaH1BP = computeH1
-                    ? AccelerateLA.smallestGeneralizedEigenvalue(Kb, metric: mesh.S)
+                    ? AccelerateLA.smallestGeneralizedEigenvalue(Kb, metric: model.metricMatrix)
                     : kappaRawBP
                 detected.append(SecondaryBifurcation(
                     parentBranchID: branch.id,
@@ -346,7 +334,7 @@ public enum RecursiveExplorer {
                     w: g.w,
                     energy: g.st.energy,
                     force: g.st.force,
-                    ampS: mesh.normS(g.w),
+                    ampS: model.normS(g.w),
                     kappaRaw: kappaRawBP,
                     kappaH1: kappaH1BP,
                     eigIndex: idxZero,
@@ -355,7 +343,7 @@ public enum RecursiveExplorer {
                     parentTangentMu: parentTMu,
                     fredholmRatio: fredholmRatio,
                     eigSlope: eigSlope,
-                    modeN: mesh.modeNumberEstimate(v0),
+                    modeN: model.modeNumberEstimate(v0),
                     extra: g.st.extra
                 ))
             }
@@ -376,17 +364,16 @@ public enum RecursiveExplorer {
         sign: Int = 1,
         thetaMu: Double = 1.0
     ) -> (w: [Double], mu: Double, state: EvalState, tW: [Double], tMu: Double)? {
-        let mesh = model.mesh
         let v0 = bp.nullVector
         let twPar = bp.parentTangentW
         let tmuPar = bp.parentTangentMu
 
         // Full-space orthogonalization of (v0, 0) against unit parent tangent (twPar, tmuPar)
-        let c = mesh.dotS(v0, twPar)
+        let c = model.dotS(v0, twPar)
         var tSecW = zip(v0, twPar).map { $0 - c * $1 }
         var tSecMu = -c * tmuPar
 
-        let secNorm = sqrt(max(1e-30, mesh.dotS(tSecW, tSecW) + thetaMu * tSecMu * tSecMu))
+        let secNorm = sqrt(max(1e-30, model.dotS(tSecW, tSecW) + thetaMu * tSecMu * tSecMu))
         guard secNorm > 1e-6 else { return nil }
         let sgn = Double(sign) / secNorm
         for i in 0..<tSecW.count { tSecW[i] *= sgn }
@@ -412,10 +399,10 @@ public enum RecursiveExplorer {
             // Snap-back guard: ensure converged point moved orthogonally off the parent branch
             let dW = zip(res.w, bp.w).map(-)
             let dMu = res.mu - bp.mu
-            let projPar = mesh.dotS(dW, twPar) + thetaMu * dMu * tmuPar
+            let projPar = model.dotS(dW, twPar) + thetaMu * dMu * tmuPar
             let perpW = zip(dW, twPar).map { $0 - projPar * $1 }
             let perpMu = dMu - projPar * tmuPar
-            let perpNorm = sqrt(max(0.0, mesh.dotS(perpW, perpW) + thetaMu * perpMu * perpMu))
+            let perpNorm = sqrt(max(0.0, model.dotS(perpW, perpW) + thetaMu * perpMu * perpMu))
 
             guard perpNorm >= 0.5 * delta else { continue }
 
@@ -424,7 +411,7 @@ public enum RecursiveExplorer {
                 thetaMu: thetaMu, active: nil
             ) else { continue }
 
-            if mesh.dotS(twNew, dW) + thetaMu * tmuNew * dMu < 0.0 {
+            if model.dotS(twNew, dW) + thetaMu * tmuNew * dMu < 0.0 {
                 twNew = twNew.map { -$0 }
                 tmuNew = -tmuNew
             }
@@ -436,6 +423,72 @@ public enum RecursiveExplorer {
     /// Check if a newly traced candidate branch duplicates an already stored branch
     /// (either exact bridge traversed from opposite end, or optional spatial mirror twin).
     /// Tests 3 interior quantiles (25%, 50%, 75%) so crossing branches never false-positive.
+    public static func isDuplicateBranch(
+        candidate: Branch,
+        existing: [Branch],
+        model: any VariationalModel,
+        thetaMu: Double,
+        deduplicateMirrors: Bool
+    ) -> Bool {
+        let count = candidate.points.count
+        guard count >= 5 else { return false }
+        let sampleIndices = [count / 4, count / 2, (3 * count) / 4]
+        let samples = sampleIndices.map { candidate.points[$0] }
+        let mirroredSamples: [[Double]?] = samples.map { deduplicateMirrors ? model.reflect($0.w) : nil }
+
+        func dist(_ wa: [Double], _ mua: Double, _ wb: [Double], _ mub: Double) -> Double {
+            let dw = zip(wa, wb).map(-)
+            let dmu = mua - mub
+            return sqrt(max(0.0, model.dotS(dw, dw) + thetaMu * dmu * dmu))
+        }
+
+        for br in existing {
+            var directHits = 0
+            var mirrorHits = 0
+            let brPts = br.points
+            guard !brPts.isEmpty else { continue }
+            for (sIdx, sp) in samples.enumerated() {
+                var hitDirect = false
+                var hitMirror = false
+                let mw = mirroredSamples[sIdx]
+                if brPts.count >= 2 {
+                    for k in 0..<(brPts.count - 1) {
+                        let pA = brPts[k]
+                        let pB = brPts[k + 1]
+                        let muLoSeg = min(pA.mu, pB.mu) - 0.15
+                        let muHiSeg = max(pA.mu, pB.mu) + 0.15
+                        if sp.mu < muLoSeg || sp.mu > muHiSeg { continue }
+                        if !hitDirect && ContinuationEngine.pointToSegmentDistance(
+                            w: sp.w, mu: sp.mu, wA: pA.w, muA: pA.mu, wB: pB.w, muB: pB.mu,
+                            model: model, thetaMu: thetaMu
+                        ) < 0.04 {
+                            hitDirect = true
+                        }
+                        if let mw, !hitMirror && ContinuationEngine.pointToSegmentDistance(
+                            w: mw, mu: sp.mu, wA: pA.w, muA: pA.mu, wB: pB.w, muB: pB.mu,
+                            model: model, thetaMu: thetaMu
+                        ) < 0.04 {
+                            hitMirror = true
+                        }
+                        if hitDirect && (mw == nil || hitMirror) { break }
+                    }
+                } else if let pt = brPts.first {
+                    if abs(pt.mu - sp.mu) <= 0.15 {
+                        if dist(pt.w, pt.mu, sp.w, sp.mu) < 0.04 { hitDirect = true }
+                        if let mw, dist(pt.w, pt.mu, mw, sp.mu) < 0.04 { hitMirror = true }
+                    }
+                }
+                if hitDirect { directHits += 1 }
+                if hitMirror { mirrorHits += 1 }
+            }
+            if directHits >= 2 || (deduplicateMirrors && mirrorHits >= 2) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// 1D convenience overload preserving exact API compatibility.
     public static func isDuplicateBranch(
         candidate: Branch,
         existing: [Branch],
@@ -509,12 +562,12 @@ public enum RecursiveExplorer {
     ) -> BifurcationTree {
         let t0 = Date()
         var tree = BifurcationTree()
-        let mesh = model.mesh
+        let nFree = model.nFreeDOFs
 
         // 1. Sample trivial branch (or solve fixed-mu initial branch when c_sym > 0)
         if model.hasTrivialBranch {
             onProgress?(ExplorationProgress(fraction: 0.05, statusText: "Scanning trivial branch spectrum...", branchesFound: 0, secondaryBPsFound: 0))
-            let w0 = Array(repeating: 0.0, count: mesh.nFree)
+            let w0 = Array(repeating: 0.0, count: nFree)
             let nTriv = 120
             let muLo = options.continuation.muMin
             let muHi = options.continuation.muMax
@@ -585,8 +638,8 @@ public enum RecursiveExplorer {
                     let sLabel = sgn > 0 ? "+v" : "−v"
                     var pinDOFs: [Int] = []
                     if options.autoPinEvenInteriorModes && isEven && sgn < 0 && model.supportsGoldstoneTranslation,
-                       let midDOF = mesh.midpointDisplacementFreeDOF {
-                        pinDOFs = [midDOF]
+                       !model.defaultGoldstonePinDOFs.isEmpty {
+                        pinDOFs = model.defaultGoldstonePinDOFs
                     }
 
                     onProgress?(ExplorationProgress(
@@ -618,7 +671,7 @@ public enum RecursiveExplorer {
                         options: contOpts
                     )
                     if !isDuplicateBranch(
-                        candidate: br, existing: tree.branches, mesh: mesh,
+                        candidate: br, existing: tree.branches, model: model,
                         thetaMu: options.continuation.thetaMu,
                         deduplicateMirrors: options.deduplicateMirrorTwins
                     ) {
@@ -647,7 +700,7 @@ public enum RecursiveExplorer {
                 statusText: "Solving unfolded equilibrium at \(model.parameterLabel) = \(String(format: "%.3f", muInit))...",
                 branchesFound: 0, secondaryBPsFound: 0
             ))
-            let wZero = Array(repeating: 0.0, count: mesh.nFree)
+            let wZero = Array(repeating: 0.0, count: nFree)
             let initSol = ContinuationEngine.solveEquilibriumFixedMu(model: model, wInit: wZero, mu: muInit)
             if initSol.ok,
                let (twPlus, tmuPlus) = ContinuationEngine.computeTangent(
@@ -723,7 +776,6 @@ public enum RecursiveExplorer {
         options: ExplorerOptions,
         onProgress: (@Sendable (ExplorationProgress) -> Void)?
     ) {
-        let mesh = model.mesh
         while !frontier.isEmpty && !Task.isCancelled {
             let parent = frontier.removeFirst()
 
@@ -785,7 +837,7 @@ public enum RecursiveExplorer {
                     )
 
                     if child.points.count >= 4 && !isDuplicateBranch(
-                        candidate: child, existing: tree.branches, mesh: mesh,
+                        candidate: child, existing: tree.branches, model: model,
                         thetaMu: options.continuation.thetaMu,
                         deduplicateMirrors: options.deduplicateMirrorTwins
                     ) {

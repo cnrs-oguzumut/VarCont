@@ -215,11 +215,11 @@ public enum ContinuationEngine {
         maxEigsCheck: Int = 20,
         tol: Double = 1e-11
     ) -> [BifurcationPoint] {
-        let mesh = model.mesh
+        let nFree = model.nFreeDOFs
         let loMu = min(muMin, muMax)
         let hiMu = max(muMin, muMax)
         guard loMu.isFinite, hiMu.isFinite, hiMu > loMu else { return [] }
-        let w0 = Array(repeating: 0.0, count: mesh.nFree)
+        let w0 = Array(repeating: 0.0, count: nFree)
 
         func inertiaOf(_ mu: Double) -> Int? {
             let st = model.evalState(wFree: w0, mu: mu, needJac: true)
@@ -273,8 +273,14 @@ public enum ContinuationEngine {
                     }
                 }
             } else {
-                for mIdx in min(na, nb)..<max(na, nb) {
+                if model.hasPeriodicTransverseSymmetry && abs(nb - na) == 2 {
+                    // Exact O(2) periodic multiplicity-2 pair: keep one canonical representative
+                    let mIdx = min(na, nb)
                     isolated.append(nb > na ? (a, b, mIdx, mIdx + 1) : (a, b, mIdx + 1, mIdx))
+                } else {
+                    for mIdx in min(na, nb)..<max(na, nb) {
+                        isolated.append(nb > na ? (a, b, mIdx, mIdx + 1) : (a, b, mIdx + 1, mIdx))
+                    }
                 }
             }
         }
@@ -283,7 +289,7 @@ public enum ContinuationEngine {
         for (a, b, na, nb) in isolated {
             if Task.isCancelled { break }
             let m = min(na, nb)
-            let kReq = min(max(m + 3, 4), mesh.nFree)
+            let kReq = min(max(m + 3, 4), nFree)
 
             func eigM(_ mu: Double) -> Double {
                 let st = model.evalState(wFree: w0, mu: mu, needJac: true)
@@ -305,7 +311,7 @@ public enum ContinuationEngine {
 
             let stC = model.evalState(wFree: w0, mu: muC, needJac: true)
             guard stC.valid, let Kc = stC.stiffness else { continue }
-            let kVec = min(max(maxEigsCheck, m + 3), mesh.nFree)
+            let kVec = min(max(maxEigsCheck, m + 3), nFree)
             let (vals, vecs) = AccelerateLA.smallestEigenpairs(Kc, k: kVec, computeVectors: true)
             guard !vals.isEmpty, vals.count == vecs.count else { continue }
 
@@ -321,21 +327,15 @@ public enum ContinuationEngine {
                 }
             }
             var v = vecs[idxZero]
-            let vNormS = mesh.normS(v)
+            let vNormS = model.normS(v)
             if vNormS > 0.0 {
                 let inv = 1.0 / vNormS
                 for i in 0..<v.count { v[i] *= inv }
             }
 
-            // Deterministic sign: first entry exceeding 1e-3 * max(|d_full|) is positive
-            let dFull = mesh.toFull(v)
-            let maxAbs = dFull.reduce(0.0) { max($0, abs($1)) }
-            let thresh = 1e-3 * maxAbs
-            if let firstSig = dFull.first(where: { abs($0) > thresh }), firstSig < 0.0 {
-                for i in 0..<v.count { v[i] = -v[i] }
-            }
+            model.canonicalizeEigenvectorSign(&v)
 
-            let modeN = mesh.modeNumberEstimate(v)
+            let modeN = model.modeNumberEstimate(v)
             let dir = nb > na ? 1 : -1
             bifs.append(BifurcationPoint(muC: muC, eigIndex: m, modeN: modeN, vC: v, direction: dir))
         }
@@ -355,8 +355,7 @@ public enum ContinuationEngine {
         isFold: Bool = false,
         trackedEigsCount: Int = 8
     ) -> BranchPoint {
-        let mesh = model.mesh
-        let ampS = mesh.normS(w)
+        let ampS = model.normS(w)
         let resolvedSt: EvalState = (st.valid && st.stiffness != nil)
             ? st
             : model.evalState(wFree: w, mu: mu, needJac: true)
@@ -367,12 +366,22 @@ public enum ContinuationEngine {
                 tMu: tMu, isFold: isFold, lowestEigs: [], extra: resolvedSt.extra
             )
         }
-        let kQuery = min(max(trackedEigsCount, 4), mesh.nFree)
+        let kQuery = min(max(trackedEigsCount, 4), model.nFreeDOFs)
         let (vals, _) = AccelerateLA.smallestEigenpairs(K, k: kQuery, computeVectors: false)
         let kappaRaw = vals.first ?? .nan
 
         var nNeg: Int
-        if let lastVal = vals.last, lastVal >= -1e-13 {
+        if case .sparse = K {
+            // For 2D sparse stiffness, always trust exact Sylvester inertia (`SparseGetInertia`)
+            // so degenerate multiplicity >= 2 modes can never skew Morse index counts.
+            if let exactNeg = AccelerateLA.countNegativeEigenvalues(K) {
+                nNeg = exactNeg
+            } else if let lastVal = vals.last, lastVal >= -1e-13 {
+                nNeg = vals.reduce(0) { $0 + ($1 < -1e-13 ? 1 : 0) }
+            } else {
+                nNeg = -1
+            }
+        } else if let lastVal = vals.last, lastVal >= -1e-13 {
             nNeg = vals.reduce(0) { $0 + ($1 < -1e-13 ? 1 : 0) }
         } else if !vals.isEmpty, let exactNeg = AccelerateLA.countNegativeEigenvalues(K) {
             nNeg = exactNeg
@@ -383,8 +392,8 @@ public enum ContinuationEngine {
 
         // Neutralize exponentially small Goldstone translation noise on interior localized peaks
         // (e.g., n=2 (-v) when lam2 = inf or c_sym = 0): if the sole negative eigenvalue is tiny
-        // compared to the next mode AND its eigenvector aligns with the exact zero-Dirichlet
-        // translation generator, classify the state as neutrally stable (nNeg = 0).
+        // compared to the next mode AND its eigenvector aligns with a translation generator,
+        // classify the state as neutrally stable (nNeg = 0).
         if nNeg == 1,
            model.supportsGoldstoneTranslation,
            ampS > 1e-3,
@@ -394,20 +403,24 @@ public enum ContinuationEngine {
            abs(lam0) < max(1e-5, 1e-3 * vals[1]) {
             let (_, vecs) = AccelerateLA.smallestEigenpairs(K, k: 1, computeVectors: true)
             if let v0 = vecs.first {
-                let gTrans = mesh.translationMode(of: w)
-                let normV = mesh.normS(v0)
-                let normG = mesh.normS(gTrans)
-                if normV > 1e-12, normG > 1e-8 {
-                    let cosG = abs(mesh.dotS(v0, gTrans)) / (normV * normG)
-                    if cosG > 0.85 {
-                        nNeg = 0
+                let normV = model.normS(v0)
+                if normV > 1e-12 {
+                    for gTrans in model.translationModes(of: w) {
+                        let normG = model.normS(gTrans)
+                        if normG > 1e-8 {
+                            let cosG = abs(model.dotS(v0, gTrans)) / (normV * normG)
+                            if cosG > 0.85 {
+                                nNeg = 0
+                                break
+                            }
+                        }
                     }
                 }
             }
         }
 
         let kappaH1 = computeH1
-            ? AccelerateLA.smallestGeneralizedEigenvalue(K, metric: mesh.S)
+            ? AccelerateLA.smallestGeneralizedEigenvalue(K, metric: model.metricMatrix)
             : kappaRaw
 
         return BranchPoint(
@@ -442,7 +455,6 @@ public enum ContinuationEngine {
         tolG: Double = 1e-10,
         active: [Int]? = nil
     ) -> (ok: Bool, w: [Double], mu: Double, state: EvalState, iters: Int) {
-        let mesh = model.mesh
         var w = wInit
         var mu = muInit
         var st = model.evalState(wFree: w, mu: mu, needJac: true)
@@ -486,7 +498,7 @@ public enum ContinuationEngine {
             }
             let R = st.residual
             let resR = maxAbsResidual(R)
-            let gArc = mesh.dotS(tW, diffVec(w, wPred)) + thetaMu * tMu * (mu - muPred)
+            let gArc = model.dotS(tW, diffVec(w, wPred)) + thetaMu * tMu * (mu - muPred)
 
             let diagMax = K.maxAbsDiagonal()
             let tolREff = max(tolR, 1e-13 * diagMax * (1.0 + maxAbsVec(w)))
@@ -497,12 +509,12 @@ public enum ContinuationEngine {
             let negR = R.map { -$0 }
             guard let (dw, dmu) = AccelerateLA.solveBordered(
                 K: K, Rmu: Rmu, rowW: tW, rowMu: thetaMu * tMu,
-                rhsW: negR, rhsArc: -gArc, metricS: mesh.S, active: active
+                rhsW: negR, rhsArc: -gArc, metricS: model.metricMatrix, active: active
             ) else {
                 return (false, w, mu, st, it)
             }
 
-            let stepNorm = max(mesh.normS(dw), abs(dmu))
+            let stepNorm = max(model.normS(dw), abs(dmu))
 
             // Admissibility backtracking
             var alphaLS = 1.0
@@ -532,7 +544,7 @@ public enum ContinuationEngine {
             st = stNext
             if stepNorm < 1e-11 {
                 let resN = maxAbsResidual(st.residual)
-                let gN = mesh.dotS(tW, diffVec(w, wPred)) + thetaMu * tMu * (mu - muPred)
+                let gN = model.dotS(tW, diffVec(w, wPred)) + thetaMu * tMu * (mu - muPred)
                 if resN < max(1e-7, 1e-11 * diagMax) && abs(gN) < tolG * 10.0 {
                     return (true, w, mu, st, it + 1)
                 }
@@ -542,7 +554,7 @@ public enum ContinuationEngine {
         guard let K = st.stiffness else { return (false, w, mu, st, maxNewton) }
         let diagMax = K.maxAbsDiagonal()
         let tolREff = max(tolR * 10.0, 1e-12 * diagMax * (1.0 + maxAbsVec(w)))
-        let gArc = mesh.dotS(tW, diffVec(w, wPred)) + thetaMu * tMu * (mu - muPred)
+        let gArc = model.dotS(tW, diffVec(w, wPred)) + thetaMu * tMu * (mu - muPred)
         let ok = maxAbsResidual(st.residual) < tolREff && abs(gArc) < tolG * 10.0
         return (ok, w, mu, st, maxNewton)
     }
@@ -557,26 +569,25 @@ public enum ContinuationEngine {
         active: [Int]? = nil
     ) -> (tW: [Double], tMu: Double)? {
         guard let K = st.stiffness, let Rmu = st.residualMu else { return nil }
-        let mesh = model.mesh
-        let zeros = Array(repeating: 0.0, count: mesh.nFree)
+        let zeros = Array(repeating: 0.0, count: model.nFreeDOFs)
         guard var (tw, tmu) = AccelerateLA.solveBordered(
             K: K, Rmu: Rmu, rowW: prevTW, rowMu: thetaMu * prevTMu,
-            rhsW: zeros, rhsArc: 1.0, metricS: mesh.S, active: active
+            rhsW: zeros, rhsArc: 1.0, metricS: model.metricMatrix, active: active
         ) else {
             return nil
         }
-        let norm = sqrt(max(1e-30, mesh.dotS(tw, tw) + thetaMu * tmu * tmu))
+        let norm = sqrt(max(1e-30, model.dotS(tw, tw) + thetaMu * tmu * tmu))
         let inv = 1.0 / norm
         for i in 0..<tw.count { tw[i] *= inv }
         tmu *= inv
-        if mesh.dotS(tw, prevTW) + thetaMu * tmu * prevTMu < 0.0 {
+        if model.dotS(tw, prevTW) + thetaMu * tmu * prevTMu < 0.0 {
             for i in 0..<tw.count { tw[i] = -tw[i] }
             tmu = -tmu
         }
         return (tw, tmu)
     }
 
-    /// Solve R(w, mu) = 0 at fixed mu via fast O(n) banded damped Newton.
+    /// Solve R(w, mu) = 0 at fixed mu via fast banded/sparse damped Newton.
     public static func solveEquilibriumFixedMu(
         model: any VariationalModel,
         wInit: [Double],
@@ -585,8 +596,7 @@ public enum ContinuationEngine {
         tolR: Double = 1e-10,
         pinDOFs: [Int] = []
     ) -> (ok: Bool, w: [Double], state: EvalState) {
-        let mesh = model.mesh
-        let active = activeIndices(n: mesh.nFree, pinDOFs: pinDOFs)
+        let active = activeIndices(n: model.nFreeDOFs, pinDOFs: pinDOFs)
         var w = wInit
         var st = model.evalState(wFree: w, mu: mu, needJac: true)
         guard st.valid else { return (false, w, st) }
@@ -604,7 +614,7 @@ public enum ContinuationEngine {
                 return (true, w, st)
             }
             let negR = st.residual.map { -$0 }
-            guard let dw = AccelerateLA.solveBanded(K, rhs: negR, active: active) else {
+            guard let dw = AccelerateLA.solveSymmetric(K, rhs: negR, active: active) else {
                 return (false, w, st)
             }
             var alphaLS = 1.0
@@ -644,13 +654,12 @@ public enum ContinuationEngine {
         trackedEigsCount: Int = 8
     ) -> BranchPoint? {
         guard tmu0 * tmu1 < 0.0 else { return nil }
-        let mesh = model.mesh
         let dwSeg = zip(w1, w0).map(-)
         let dmuSeg = mu1 - mu0
-        let segLen = sqrt(max(1e-30, mesh.dotS(dwSeg, dwSeg) + thetaMu * dmuSeg * dmuSeg))
+        let segLen = sqrt(max(1e-30, model.dotS(dwSeg, dwSeg) + thetaMu * dmuSeg * dmuSeg))
         let secW = dwSeg.map { $0 / segLen }
         let secMu = dmuSeg / segLen
-        let secAlign = mesh.dotS(secW, tw0) + thetaMu * secMu * tmu0
+        let secAlign = model.dotS(secW, tw0) + thetaMu * secMu * tmu0
         let refW = secAlign >= 0.0 ? secW : secW.map { -$0 }
         let refMu = secAlign >= 0.0 ? secMu : -secMu
 
@@ -694,8 +703,7 @@ public enum ContinuationEngine {
         computeH1: Bool = false,
         trackedEigsCount: Int = 8
     ) -> [BranchPoint] {
-        let mesh = model.mesh
-        let active = activeIndices(n: mesh.nFree, pinDOFs: pinDOFs)
+        let active = activeIndices(n: model.nFreeDOFs, pinDOFs: pinDOFs)
         let pts = branch.points
         guard pts.count >= 2 else { return [] }
         var refined: [BranchPoint] = []
@@ -709,7 +717,7 @@ public enum ContinuationEngine {
             if (p0.nNeg == 0 || p1.nNeg == 0) && d0 * d1 <= 0.0 && p0.ampS > 0.05 && p1.ampS > 0.05 {
                 let dwSeg = zip(p1.w, p0.w).map(-)
                 let dmuSeg = p1.mu - p0.mu
-                let segLen = sqrt(max(1e-30, mesh.dotS(dwSeg, dwSeg) + thetaMu * dmuSeg * dmuSeg))
+                let segLen = sqrt(max(1e-30, model.dotS(dwSeg, dwSeg) + thetaMu * dmuSeg * dmuSeg))
                 let secW = dwSeg.map { $0 / segLen }
                 let secMu = dmuSeg / segLen
 
@@ -737,7 +745,7 @@ public enum ContinuationEngine {
                         )
                         let isDup = refined.contains {
                             abs($0.mu - bp.mu) < 1e-6 &&
-                            mesh.normS(zip($0.w, bp.w).map(-)) < 1e-3
+                            model.normS(zip($0.w, bp.w).map(-)) < 1e-3
                         }
                         if bp.nNeg == 0 && !isDup {
                             refined.append(bp)
@@ -750,6 +758,32 @@ public enum ContinuationEngine {
     }
 
     /// Distance from `(w, mu)` to the line segment `[(wA, muA), (wB, muB)]` in the `(S, thetaMu)` metric.
+    public static func pointToSegmentDistance(
+        w: [Double],
+        mu: Double,
+        wA: [Double],
+        muA: Double,
+        wB: [Double],
+        muB: Double,
+        model: any VariationalModel,
+        thetaMu: Double
+    ) -> Double {
+        let dW = zip(wB, wA).map(-)
+        let dMu = muB - muA
+        let pW = zip(w, wA).map(-)
+        let pMu = mu - muA
+        let segLenSq = model.dotS(dW, dW) + thetaMu * dMu * dMu
+        if segLenSq <= 1e-24 {
+            return sqrt(max(0.0, model.dotS(pW, pW) + thetaMu * pMu * pMu))
+        }
+        let proj = (model.dotS(pW, dW) + thetaMu * pMu * dMu) / segLenSq
+        let t = min(1.0, max(0.0, proj))
+        let rW = zip(pW, dW).map { $0 - t * $1 }
+        let rMu = pMu - t * dMu
+        return sqrt(max(0.0, model.dotS(rW, rW) + thetaMu * rMu * rMu))
+    }
+
+    /// 1D convenience overload preserving exact API compatibility.
     public static func pointToSegmentDistance(
         w: [Double],
         mu: Double,
@@ -784,13 +818,12 @@ public enum ContinuationEngine {
         thetaMu: Double = 1.0,
         pinDOFs: [Int] = []
     ) -> (w: [Double], mu: Double, state: EvalState, tW: [Double], tMu: Double)? {
-        let mesh = model.mesh
-        let active = activeIndices(n: mesh.nFree, pinDOFs: pinDOFs)
+        let active = activeIndices(n: model.nFreeDOFs, pinDOFs: pinDOFs)
         var v = bif.vC.map { Double(sign) * $0 }
         for idx in pinDOFs where idx >= 0 && idx < v.count {
             v[idx] = 0.0
         }
-        let vNorm = mesh.normS(v)
+        let vNorm = model.normS(v)
         guard vNorm > 0.0 else { return nil }
         let invV = 1.0 / vNorm
         for i in 0..<v.count { v[i] *= invV }
@@ -805,14 +838,14 @@ public enum ContinuationEngine {
                 thetaMu: thetaMu, maxNewton: 14, active: active
             )
             if res.ok {
-                let amp = mesh.normS(res.w)
-                let align = abs(mesh.dotS(v, res.w)) / max(amp, 1e-15)
+                let amp = model.normS(res.w)
+                let align = abs(model.dotS(v, res.w)) / max(amp, 1e-15)
                 if amp > 0.25 * dCur && align > 0.85,
                    var (tw, tmu) = computeTangent(
                        model: model, state: res.state, prevTW: v, prevTMu: 0.0,
                        thetaMu: thetaMu, active: active
                    ) {
-                    if mesh.dotS(tw, res.w) < 0.0 {
+                    if model.dotS(tw, res.w) < 0.0 {
                         tw = tw.map { -$0 }
                         tmu = -tmu
                     }
@@ -843,8 +876,8 @@ public enum ContinuationEngine {
         existingPointsForConnectCheck: [(w: [Double], mu: Double)] = [],
         existingBranchesForConnectCheck: [Branch] = []
     ) -> Branch {
-        let mesh = model.mesh
-        let active = activeIndices(n: mesh.nFree, pinDOFs: options.pinDOFs)
+        let nFree = model.nFreeDOFs
+        let active = activeIndices(n: nFree, pinDOFs: options.pinDOFs)
         let muLoBound = min(options.muMin, options.muMax)
         let muHiBound = max(options.muMin, options.muMax)
 
@@ -863,7 +896,7 @@ public enum ContinuationEngine {
         var mu = muStart
         var tw = tWStart
         var tmu = tMuStart
-        let tnorm = sqrt(max(1e-30, mesh.dotS(tw, tw) + options.thetaMu * tmu * tmu))
+        let tnorm = sqrt(max(1e-30, model.dotS(tw, tw) + options.thetaMu * tmu * tmu))
         for i in 0..<tw.count { tw[i] /= tnorm }
         tmu /= tnorm
 
@@ -879,7 +912,7 @@ public enum ContinuationEngine {
                 ))
             }
         } else if let muBif = options.muBifStart {
-            let w0 = Array(repeating: 0.0, count: mesh.nFree)
+            let w0 = Array(repeating: 0.0, count: nFree)
             let st0 = model.evalState(wFree: w0, mu: muBif, needJac: true)
             if st0.valid {
                 branch.points.append(makeBranchPoint(
@@ -902,7 +935,7 @@ public enum ContinuationEngine {
         let dsMin = max(1e-10, options.dsMin)
         let dsMax = max(dsMin, options.dsMax)
         var ds = min(dsMax, max(dsMin, options.dsInit))
-        let ampInit = mesh.normS(w)
+        let ampInit = model.normS(w)
         var maxAmpSeen = ampInit
         var leftTrivial = false
         var leftParent = (depth <= 1)
@@ -913,7 +946,7 @@ public enum ContinuationEngine {
         func metricDist(_ wa: [Double], _ mua: Double, _ wb: [Double], _ mub: Double) -> Double {
             let dw = zip(wa, wb).map(-)
             let dmu = mua - mub
-            return sqrt(max(0.0, mesh.dotS(dw, dw) + options.thetaMu * dmu * dmu))
+            return sqrt(max(0.0, model.dotS(dw, dw) + options.thetaMu * dmu * dmu))
         }
 
         func extrapMuReconnect(_ fallbackMu: Double) -> Double {
@@ -985,8 +1018,8 @@ public enum ContinuationEngine {
                 let stNew = res.state
                 let nIt = res.iters
 
-                let ampPrev = mesh.normS(w)
-                let ampNew = mesh.normS(wNew)
+                let ampPrev = model.normS(w)
+                let ampNew = model.normS(wNew)
 
                 if options.stopOnReconnect && model.hasTrivialBranch && leftTrivial && ampNew < 1e-6 && ampPrev > 0.20 {
                     ds *= 0.5
@@ -995,7 +1028,7 @@ public enum ContinuationEngine {
 
                 // Check reconnection via sign flip across w = 0 onto -w twin
                 if options.stopOnReconnect && model.hasTrivialBranch && leftTrivial && ampPrev > 1e-9 && ampNew > 1e-9 {
-                    let cosW = mesh.dotS(w, wNew) / (ampPrev * ampNew)
+                    let cosW = model.dotS(w, wNew) / (ampPrev * ampNew)
                     if cosW < -0.25 && min(ampPrev, ampNew) < 2.0 {
                         if ampPrev > 0.05 && ds > dsMin * 4.0 {
                             ds *= 0.4
@@ -1003,7 +1036,7 @@ public enum ContinuationEngine {
                         }
                         let frac = ampPrev / (ampPrev + ampNew)
                         let muRec = extrapMuReconnect(mu + frac * (muNew - mu))
-                        let w0 = Array(repeating: 0.0, count: mesh.nFree)
+                        let w0 = Array(repeating: 0.0, count: nFree)
                         let st0 = model.evalState(wFree: w0, mu: muRec, needJac: true)
                         if st0.valid {
                             branch.points.append(makeBranchPoint(
@@ -1026,7 +1059,7 @@ public enum ContinuationEngine {
                 // Check clean reconnection directly onto w = 0
                 if options.stopOnReconnect && model.hasTrivialBranch && leftTrivial && ampNew < 5e-4 {
                     let muRec = extrapMuReconnect(muNew)
-                    let w0 = Array(repeating: 0.0, count: mesh.nFree)
+                    let w0 = Array(repeating: 0.0, count: nFree)
                     let st0 = model.evalState(wFree: w0, mu: muRec, needJac: true)
                     if st0.valid {
                         branch.points.append(makeBranchPoint(
@@ -1053,7 +1086,7 @@ public enum ContinuationEngine {
                     continue
                 }
 
-                let cosAng = mesh.dotS(tw, twNew) + options.thetaMu * tmu * tmuNew
+                let cosAng = model.dotS(tw, twNew) + options.thetaMu * tmu * tmuNew
                 if !cosAng.isFinite || (cosAng < 0.50 && ds > dsMin * 2.0) {
                     ds *= 0.5
                     continue
@@ -1110,7 +1143,7 @@ public enum ContinuationEngine {
                 let distStart = metricDist(w, mu, wStart, muStart)
                 if distStart > maxDistFromStart { maxDistFromStart = distStart }
                 if stepCount > 12 && maxDistFromStart > 0.20 {
-                    let alignStart = mesh.dotS(tw, twInitial) + options.thetaMu * tmu * tmuInitial
+                    let alignStart = model.dotS(tw, twInitial) + options.thetaMu * tmu * tmuInitial
                     let isolaTol = min(0.10, max(ds * 1.2, 0.04))
                     if distStart < isolaTol && alignStart > 0.7 {
                         branch.reconnected = true
@@ -1141,7 +1174,7 @@ public enum ContinuationEngine {
                                     if mu < muLoSeg || mu > muHiSeg { continue }
                                     let d = pointToSegmentDistance(
                                         w: w, mu: mu, wA: pA.w, muA: pA.mu, wB: pB.w, muB: pB.mu,
-                                        mesh: mesh, thetaMu: options.thetaMu
+                                        model: model, thetaMu: options.thetaMu
                                     )
                                     if d < connectTol {
                                         connected = true

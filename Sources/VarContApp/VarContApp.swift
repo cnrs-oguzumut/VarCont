@@ -42,9 +42,19 @@ struct VarContApp: App {
                 Divider()
 
                 Menu("Load Preset") {
-                    ForEach(BuiltinPreset.allCases) { preset in
-                        Button(preset.rawValue) {
-                            vm.applyPreset(preset, autoRun: true)
+                    Section("1D Benchmarks") {
+                        ForEach(BuiltinPreset.allCases.filter { !$0.is2D }) { preset in
+                            Button(preset.rawValue) {
+                                vm.applyPreset(preset, autoRun: true)
+                            }
+                        }
+                    }
+                    Divider()
+                    Section("2D Scalar (C¹ B-Spline)") {
+                        ForEach(BuiltinPreset.allCases.filter(\.is2D)) { preset in
+                            Button(preset.rawValue) {
+                                vm.applyPreset(preset, autoRun: true)
+                            }
                         }
                     }
                 }
@@ -149,7 +159,11 @@ struct VarContRootView: View {
                     .layoutPriority(1)
 
                 ProfileInspectorView(vm: vm)
-                    .frame(minHeight: 195, idealHeight: 220, maxHeight: 300)
+                    .frame(
+                        minHeight: 195,
+                        idealHeight: vm.activeFormulation == .lagrangian2D ? 300 : 220,
+                        maxHeight: 520
+                    )
             }
             .frame(minWidth: 540, maxWidth: .infinity, maxHeight: .infinity)
             .layoutPriority(1)

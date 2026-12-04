@@ -50,6 +50,7 @@ public struct BifurcationWorkspaceView: View {
 
             Menu {
                 Button("ST21 Classic (E, ΔE, σ, κ)") { vm.applyMeasureSuite("ST21 Classic") }
+                Button("2D Scalar Classic (E, ΔE, σ, ‖u_{,2}‖_L²)") { vm.applyMeasureSuite("2D Scalar Classic") }
                 Button("Eulerian Classic (φ_L¹, ΔJ_α, P, κ)") { vm.applyMeasureSuite("Eulerian Classic") }
                 Button("Asymmetric Ends (ε/η at 0, 1, 0.5)") { vm.applyMeasureSuite("Asymmetric Ends") }
                 Button("Stability & Spectrum (κ, κ_H¹, Morse)") { vm.applyMeasureSuite("Stability & Spectrum") }
@@ -214,12 +215,12 @@ public struct BifurcationWorkspaceView: View {
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 460)
             HStack(spacing: 10) {
-                Button("Run ST21 §4 (with Secondary BPs)") {
+                Button("Run ST21 §4 (1D)") {
                     vm.applyPreset(.st21Sec4, autoRun: true)
                 }
                 .buttonStyle(.borderedProminent)
-                Button("Run ST21 §3") {
-                    vm.applyPreset(.st21Sec3, autoRun: true)
+                Button("Run 2D Square 4-Well") {
+                    vm.applyPreset(.scalar2DSquare4Well, autoRun: true)
                 }
                 .buttonStyle(.bordered)
                 Button("Quick Start Guide") {

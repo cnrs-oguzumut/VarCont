@@ -14,9 +14,15 @@ public struct SidebarInspector: View {
         VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
+                    dimensionModeBar
                     presetSection
-                    potentialSection
-                    physicsAndMeshSection
+                    if vm.is2DMode {
+                        potential2DSection
+                        physicsAndMesh2DSection
+                    } else {
+                        potentialSection
+                        physicsAndMeshSection
+                    }
                     recursionAndContinuationSection
                 }
                 .padding(14)
@@ -31,6 +37,28 @@ public struct SidebarInspector: View {
             vm.refreshPotentialPreview()
         }
         .onChange(of: vm.customParameters) { _, _ in vm.refreshPotentialPreview() }
+        .onChange(of: vm.customFormula2D) { _, _ in
+            vm.noteUserConfigEdit()
+            vm.refreshPotentialPreview()
+        }
+        .onChange(of: vm.customParameters2D) { _, _ in vm.refreshPotentialPreview() }
+        .onChange(of: vm.muY2D) { _, _ in
+            vm.noteUserConfigEdit()
+            vm.refreshPotentialPreview()
+        }
+        .onChange(of: vm.couplingC2D) { _, _ in
+            vm.noteUserConfigEdit()
+            vm.refreshPotentialPreview()
+        }
+        .onChange(of: vm.loadingThetaDeg2D) { _, _ in
+            vm.noteUserConfigEdit()
+            vm.refreshPotentialPreview()
+        }
+        .onChange(of: vm.lx2D) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.ly2D) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.nx2D) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.ny2D) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.transverseBC2D) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.twoWellA) { _, _ in
             vm.noteUserConfigEdit()
             vm.syncScanWindowToPotential()
@@ -44,6 +72,23 @@ public struct SidebarInspector: View {
         .onChange(of: vm.ne) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.meshBeta) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.meshCenterGraded) { _, _ in vm.noteUserConfigEdit() }
+    }
+
+    // MARK: - 0. Dimension Mode Switcher
+
+    private var dimensionModeBar: some View {
+        Picker("Dimension", selection: Binding<DimensionMode>(
+            get: { vm.dimensionMode },
+            set: { vm.setDimensionMode($0) }
+        )) {
+            ForEach(DimensionMode.allCases) { mode in
+                Text(mode.rawValue).tag(mode)
+            }
+        }
+        .labelsHidden()
+        .pickerStyle(.segmented)
+        .controlSize(.regular)
+        .help("Switch between 1D C¹ Hermite and 2D Scalar C¹ Quadratic B-Spline continuation")
     }
 
     // MARK: - 1. Examples & Benchmarks
@@ -63,25 +108,258 @@ public struct SidebarInspector: View {
                         Text("Custom Configuration").tag(BuiltinPreset?.none)
                         Divider()
                     }
-                    Section("Lagrangian Strain-Gradient") {
-                        Text(BuiltinPreset.st21Sec3.rawValue).tag(Optional(BuiltinPreset.st21Sec3))
-                        Text(BuiltinPreset.st21Sec4.rawValue).tag(Optional(BuiltinPreset.st21Sec4))
-                    }
-                    Section("Eulerian Density-Gradient") {
-                        Text(BuiltinPreset.eulerianBuriedATW.rawValue).tag(Optional(BuiltinPreset.eulerianBuriedATW))
-                        Text(BuiltinPreset.eulerianST21.rawValue).tag(Optional(BuiltinPreset.eulerianST21))
-                        Text(BuiltinPreset.eulerianSignSym.rawValue).tag(Optional(BuiltinPreset.eulerianSignSym))
+                    if vm.is2DMode {
+                        Section("2D Scalar Strain-Gradient (C¹ B-Spline)") {
+                            Text(BuiltinPreset.scalar2DSquare4Well.rawValue).tag(Optional(BuiltinPreset.scalar2DSquare4Well))
+                            Text(BuiltinPreset.scalar2DST21Strip.rawValue).tag(Optional(BuiltinPreset.scalar2DST21Strip))
+                            Text(BuiltinPreset.scalar2DPeriodicSlip.rawValue).tag(Optional(BuiltinPreset.scalar2DPeriodicSlip))
+                            Text(BuiltinPreset.scalar2DUniaxialShear.rawValue).tag(Optional(BuiltinPreset.scalar2DUniaxialShear))
+                        }
+                    } else {
+                        Section("Lagrangian Strain-Gradient") {
+                            Text(BuiltinPreset.st21Sec3.rawValue).tag(Optional(BuiltinPreset.st21Sec3))
+                            Text(BuiltinPreset.st21Sec4.rawValue).tag(Optional(BuiltinPreset.st21Sec4))
+                        }
+                        Section("Eulerian Density-Gradient") {
+                            Text(BuiltinPreset.eulerianBuriedATW.rawValue).tag(Optional(BuiltinPreset.eulerianBuriedATW))
+                            Text(BuiltinPreset.eulerianST21.rawValue).tag(Optional(BuiltinPreset.eulerianST21))
+                            Text(BuiltinPreset.eulerianSignSym.rawValue).tag(Optional(BuiltinPreset.eulerianSignSym))
+                        }
                     }
                 }
                 .labelsHidden()
                 .pickerStyle(.menu)
 
-                Text(vm.selectedPreset?.subtitle ?? (vm.formulation == .eulerian
-                    ? "Custom Eulerian density-gradient configuration"
-                    : "Custom Lagrangian strain-gradient configuration"))
+                Text(vm.selectedPreset?.subtitle ?? (vm.is2DMode
+                    ? "Custom 2D scalar strain-gradient configuration"
+                    : (vm.formulation == .eulerian
+                        ? "Custom Eulerian density-gradient configuration"
+                        : "Custom Lagrangian strain-gradient configuration")))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    // MARK: - 2B. 2D Scalar Energy Functional & Local Potential
+
+    private var potential2DSection: some View {
+        SidebarCard(title: "2D Energy Functional", icon: "square.grid.3x3") {
+            VStack(alignment: .leading, spacing: 10) {
+                EnergyFunctionalFormulaCard(
+                    formulation: .lagrangian2D,
+                    useElasticFoundation: vm.useElasticFoundation,
+                    cSym: 0.0,
+                    eulerianParam: vm.eulerianParam,
+                    transverseBC2D: vm.transverseBC2D,
+                    loadingThetaDeg2D: vm.loadingThetaDeg2D
+                )
+
+                Picker("Local Potential", selection: Binding(
+                    get: { vm.potential2DSelection },
+                    set: { newVal in
+                        vm.potential2DSelection = newVal
+                        vm.handlePotential2DChanged()
+                    }
+                )) {
+                    ForEach(Potential2DSelection.allCases) { pot in
+                        Text(pot.rawValue).tag(pot)
+                    }
+                }
+                .pickerStyle(.menu)
+
+                if vm.potential2DSelection == .squareFourWell {
+                    LabeledNumberRow(label: "Coupling c", value: $vm.couplingC2D)
+                } else if vm.potential2DSelection == .uniaxialDoubleWell || vm.potential2DSelection == .periodicSlip {
+                    LabeledNumberRow(label: "Transverse shear μ_y", value: $vm.muY2D)
+                }
+
+                if vm.potential2DSelection == .custom {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 4) {
+                            Text("f(gx, gy)  ·  s = gx² + gy²")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Menu {
+                                Button("2D ST21 Isotropic: s / (2 + s)") {
+                                    applyCustom2DExample("s / (2 + s)")
+                                }
+                                Button("Square 4-Well: 0.25*(gx^2-1)^2 + 0.25*(gy^2-1)^2 + c*gx^2*gy^2") {
+                                    applyCustom2DExample(
+                                        "0.25*(gx^2 - 1)^2 + 0.25*(gy^2 - 1)^2 + c*gx^2*gy^2",
+                                        params: [("c", 0.25)]
+                                    )
+                                }
+                                Button("Uniaxial 2-Well: 0.25*(gx^2 - 1)^2 + 0.5*mu_y*gy^2") {
+                                    applyCustom2DExample(
+                                        "0.25*(gx^2 - 1)^2 + 0.5*mu_y*gy^2",
+                                        params: [("mu_y", 0.8)]
+                                    )
+                                }
+                                Button("Periodic Slip: (1 - cos(2*pi*gx))/(4*pi^2) + 0.5*mu_y*gy^2") {
+                                    applyCustom2DExample(
+                                        "(1 - cos(2*pi*gx)) / (4*pi^2) + 0.5*mu_y*gy^2",
+                                        params: [("mu_y", 0.8)]
+                                    )
+                                }
+                            } label: {
+                                Text("Examples")
+                                    .font(.caption2.weight(.medium))
+                            }
+                            .menuStyle(.borderlessButton)
+                            .fixedSize()
+                        }
+
+                        TextField("e.g. s / (2 + s)", text: $vm.customFormula2D)
+                            .font(.system(.callout, design: .monospaced))
+                            .textFieldStyle(.roundedBorder)
+
+                        Text("Variables: gx, gy, s (= gx²+gy²) · Exact Jet2D AutoDiff gradient & 2×2 Hessian · Fns: exp, log, sqrt, sin, cos, tanh")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        if let err = vm.formulaError {
+                            Label(err, systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                        }
+
+                        ForEach(vm.formulaWarnings, id: \.self) { warn in
+                            Label(warn, systemImage: "info.circle.fill")
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("Named Parameters")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Button {
+                                    let nextChar = ["a", "b", "c", "d", "k", "m"].first { ch in
+                                        !vm.customParameters2D.contains { $0.name == ch }
+                                    } ?? "p\(vm.customParameters2D.count + 1)"
+                                    vm.customParameters2D.append(NamedParameterItem(name: nextChar, value: 1.0))
+                                    vm.noteUserConfigEdit()
+                                } label: {
+                                    Image(systemName: "plus.circle")
+                                }
+                                .buttonStyle(.plain)
+                                .help("Add named parameter")
+                            }
+
+                            ForEach(vm.customParameters2D) { item in
+                                HStack(spacing: 6) {
+                                    TextField("name", text: vm.bindingForCustomParam2DName(id: item.id))
+                                        .font(.system(.caption, design: .monospaced))
+                                        .frame(width: 50)
+                                        .textFieldStyle(.roundedBorder)
+                                    Text("=")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    TextField("val", value: vm.bindingForCustomParam2DValue(id: item.id), formatter: POSIXFormatters.decimal)
+                                        .font(.system(.caption, design: .monospaced))
+                                        .textFieldStyle(.roundedBorder)
+                                    Button {
+                                        vm.customParameters2D.removeAll { $0.id == item.id }
+                                        vm.noteUserConfigEdit()
+                                    } label: {
+                                        Image(systemName: "minus.circle")
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Live 2D spinodal mini-map in (gx, gy) space
+                if let map2D = vm.spinodalMap2D {
+                    SpinodalMiniMap2DView(data: map2D)
+                        .frame(height: 112)
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.primary.opacity(0.10), lineWidth: 1))
+                }
+            }
+        }
+    }
+
+    // MARK: - 3B. 2D Parameters & C¹ Quadratic B-Spline Mesh
+
+    private var physicsAndMesh2DSection: some View {
+        let clampedNx = max(6, min(48, vm.nx2D))
+        let minNy = (vm.transverseBC2D == .periodic) ? 3 : 4
+        let clampedNy = max(minNy, min(48, vm.ny2D))
+        let nyFreeEst = (vm.transverseBC2D == .natural) ? (clampedNy + 2) : clampedNy
+        let estDOFs = clampedNx * nyFreeEst
+
+        return SidebarCard(title: "Parameters & C¹ B-Spline Mesh", icon: "slider.horizontal.3") {
+            VStack(alignment: .leading, spacing: 8) {
+                LabeledNumberRow(label: "Gradient scale λ₁", value: $vm.lam1)
+                Toggle("Winkler foundation (λ₂ < ∞)", isOn: $vm.useElasticFoundation)
+                    .font(.callout)
+                if vm.useElasticFoundation {
+                    LabeledNumberRow(label: "Foundation scale λ₂", value: $vm.lam2)
+                }
+                LabeledNumberRow(label: "Loading angle θ (°)", value: $vm.loadingThetaDeg2D)
+
+                Divider().padding(.vertical, 2)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Transverse BC (X₂ = 0, Ly)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Picker("Transverse BC", selection: $vm.transverseBC2D) {
+                        Text("Natural").tag(TransverseBC2D.natural)
+                        Text("Periodic").tag(TransverseBC2D.periodic)
+                        Text("Dirichlet").tag(TransverseBC2D.dirichlet)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .controlSize(.small)
+                }
+
+                HStack(spacing: 6) {
+                    Text("Domain Lx × Ly")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    TextField("Lx", value: $vm.lx2D, formatter: POSIXFormatters.decimal)
+                        .font(.system(.caption, design: .monospaced))
+                        .frame(width: 52)
+                        .textFieldStyle(.roundedBorder)
+                    Text("×").font(.caption).foregroundStyle(.secondary)
+                    TextField("Ly", value: $vm.ly2D, formatter: POSIXFormatters.decimal)
+                        .font(.system(.caption, design: .monospaced))
+                        .frame(width: 52)
+                        .textFieldStyle(.roundedBorder)
+                }
+
+                HStack(spacing: 6) {
+                    Text("Mesh Nx × Ny")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    TextField("Nx", value: $vm.nx2D, formatter: POSIXFormatters.integer)
+                        .font(.system(.caption, design: .monospaced))
+                        .frame(width: 44)
+                        .textFieldStyle(.roundedBorder)
+                    Text("×").font(.caption).foregroundStyle(.secondary)
+                    TextField("Ny", value: $vm.ny2D, formatter: POSIXFormatters.integer)
+                        .font(.system(.caption, design: .monospaced))
+                        .frame(width: 44)
+                        .textFieldStyle(.roundedBorder)
+                }
+
+                Text("p=2 C¹ B-splines · \(estDOFs) free DOFs · Sparse LDLᵀ + Metal")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
             }
         }
     }
@@ -440,6 +718,21 @@ public struct SidebarInspector: View {
         vm.syncScanWindowToPotential()
         vm.refreshPotentialPreview()
     }
+
+    private func applyCustom2DExample(_ formula: String, params: [(String, Double)] = []) {
+        vm.customFormula2D = formula
+        for (pName, pVal) in params {
+            if let idx = vm.customParameters2D.firstIndex(where: { $0.name.trimmingCharacters(in: .whitespaces) == pName }) {
+                vm.customParameters2D[idx].name = pName
+                vm.customParameters2D[idx].value = pVal
+            } else {
+                vm.customParameters2D.append(NamedParameterItem(name: pName, value: pVal))
+            }
+        }
+        vm.noteUserConfigEdit()
+        vm.syncScanWindowTo2DPotential()
+        vm.refreshPotentialPreview()
+    }
 }
 
 /// Isolated footer view so 25 Hz solver progress updates never invalidate the sidebar forms.
@@ -652,13 +945,80 @@ private struct PotentialMiniPlotView: View {
     }
 }
 
-/// Live formula readout showing the exact 1D variational energy functional being minimized
-/// by the unified C¹ Hermite continuation solver.
+/// Compact 2D spinodal / ellipticity map in (gx, gy) space with loading ray θ.
+private struct SpinodalMiniMap2DView: View {
+    let data: SpinodalMap2DData
+
+    var body: some View {
+        Canvas { ctx, size in
+            let n = data.gridN
+            guard n >= 2, data.minEllipticity.count == n * n else { return }
+
+            let padL: CGFloat = 18
+            let padB: CGFloat = 14
+            let padT: CGFloat = 16
+            let padR: CGFloat = 8
+            let plotW = max(20, size.width - padL - padR)
+            let plotH = max(20, size.height - padT - padB)
+            let plotRect = CGRect(x: padL, y: padT, width: plotW, height: plotH)
+
+            let cellW = plotW / CGFloat(n)
+            let cellH = plotH / CGFloat(n)
+            for iy in 0..<n {
+                for ix in 0..<n {
+                    let v = data.minEllipticity[iy * n + ix]
+                    guard v.isFinite else { continue }
+                    let col: Color
+                    if v < 0.0 {
+                        let intensity = min(1.0, max(0.18, -v / 1.5))
+                        col = Color.orange.opacity(0.25 + 0.55 * intensity)
+                    } else {
+                        let intensity = min(1.0, v / 3.0)
+                        col = Color.teal.opacity(0.06 + 0.16 * intensity)
+                    }
+                    let rx = plotRect.minX + CGFloat(ix) * cellW
+                    let ry = plotRect.maxY - CGFloat(iy + 1) * cellH
+                    ctx.fill(Path(CGRect(x: rx, y: ry, width: cellW + 0.5, height: cellH + 0.5)), with: .color(col))
+                }
+            }
+
+            // Cross axes gx=0, gy=0
+            let span = max(1e-9, data.gMax - data.gMin)
+            let ox = plotRect.minX + CGFloat((0.0 - data.gMin) / span) * plotW
+            let oy = plotRect.maxY - CGFloat((0.0 - data.gMin) / span) * plotH
+            var axes = Path()
+            axes.move(to: CGPoint(x: plotRect.minX, y: oy))
+            axes.addLine(to: CGPoint(x: plotRect.maxX, y: oy))
+            axes.move(to: CGPoint(x: ox, y: plotRect.minY))
+            axes.addLine(to: CGPoint(x: ox, y: plotRect.maxY))
+            ctx.stroke(axes, with: .color(Color.primary.opacity(0.22)), style: StrokeStyle(lineWidth: 0.7, dash: [2, 2]))
+
+            // Loading direction ray in data-space (gx, gy) = r * (cos θ, sin θ)
+            let ct = cos(data.thetaRad)
+            let st = sin(data.thetaRad)
+            var ray = Path()
+            ray.move(to: CGPoint(x: ox, y: oy))
+            ray.addLine(to: CGPoint(x: ox + CGFloat(ct) * 0.45 * plotW, y: oy - CGFloat(st) * 0.45 * plotH))
+            ctx.stroke(ray, with: .color(.blue), lineWidth: 1.8)
+
+            ctx.stroke(Path(plotRect), with: .color(Color.primary.opacity(0.20)), lineWidth: 0.8)
+            ctx.draw(Text("λ_min(∇²f)<0 spinodal").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(.orange), at: CGPoint(x: padL, y: 8), anchor: .leading)
+            ctx.draw(Text("ray θ").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(.blue), at: CGPoint(x: size.width - padR, y: 8), anchor: .trailing)
+            ctx.draw(Text("gx ∈ [-2,2]").font(.system(size: 8, design: .monospaced)).foregroundStyle(.secondary), at: CGPoint(x: plotRect.midX, y: size.height - 6))
+            ctx.draw(Text("gy").font(.system(size: 8, design: .monospaced)).foregroundStyle(.secondary), at: CGPoint(x: 9, y: plotRect.midY))
+        }
+        .background(Color(nsColor: .textBackgroundColor))
+    }
+}
+
+/// Live formula readout showing the exact 1D/2D variational energy functional being minimized.
 struct EnergyFunctionalFormulaCard: View {
     let formulation: FormulationKind
     let useElasticFoundation: Bool
     let cSym: Double
     let eulerianParam: EulerianParameterKind
+    var transverseBC2D: TransverseBC2D = .natural
+    var loadingThetaDeg2D: Double = 0.0
 
     private func base(_ s: String) -> Text {
         Text(s).font(.system(size: 11, weight: .medium, design: .serif))
@@ -671,7 +1031,8 @@ struct EnergyFunctionalFormulaCard: View {
     }
 
     private var equationText: Text {
-        if formulation == .lagrangian {
+        switch formulation {
+        case .lagrangian:
             let core = base("E[u] = ∫") + sub("0") + sup("1")
                 + base(" [ f(u') + ½ λ") + sub("1") + sup("2") + base("(u'')") + sup("2")
             if useElasticFoundation {
@@ -679,7 +1040,16 @@ struct EnergyFunctionalFormulaCard: View {
             } else {
                 return core + base(" ] dX")
             }
-        } else {
+        case .lagrangian2D:
+            let core = base("E[u] = (L") + sub("x") + base("L") + sub("y") + base(")") + sup("−1")
+                + base("∫") + sub("Ω")
+                + base(" [ f(∇u) + ½ λ") + sub("1") + sup("2") + base("|∇") + sup("2") + base("u|") + sup("2")
+            if useElasticFoundation {
+                return core + base(" + ½ λ") + sub("2") + sup("−2") + base("w") + sup("2") + base(" ] dX")
+            } else {
+                return core + base(" ] dX")
+            }
+        case .eulerian:
             var core = base("J[X] = ∫") + sub("0") + sup("λ")
                 + base(" [ W(X') + ½ α (X'')") + sup("2")
             if useElasticFoundation {
@@ -695,9 +1065,13 @@ struct EnergyFunctionalFormulaCard: View {
     }
 
     private var domainSummary: String {
-        if formulation == .lagrangian {
+        switch formulation {
+        case .lagrangian:
             return "u(0)=−ε̄/2, u(1)=+ε̄/2 · ε=u' · σ=dE/dε̄"
-        } else {
+        case .lagrangian2D:
+            let th = String(format: "%.0f°", loadingThetaDeg2D)
+            return "X₁: hard w=0 · X₂: \(transverseBC2D.rawValue) · γ̄=(cos \(th), sin \(th)) · σ=dE/dγ̄"
+        case .eulerian:
             let paramText = (eulerianParam == .meanAntiStrainP) ? "μ=1/λ" : "μ=λ"
             return "X(0)=0, X(λ)=1 · η=X'>0 · \(paramText) · P=dJ/dλ"
         }

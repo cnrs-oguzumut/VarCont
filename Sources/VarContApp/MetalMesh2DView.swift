@@ -1,0 +1,971 @@
+import SwiftUI
+import AppKit
+import MetalKit
+import simd
+import VarContCore
+
+// MARK: - Scientific Colormaps (256-entry GPU RGBA8 LUT, adapted from MTM LatticeLauncher)
+
+public enum MeshColormap: String, CaseIterable, Identifiable, Sendable {
+    case coolwarm = "Cool–Warm"
+    case viridis = "Viridis"
+    case plasma = "Plasma"
+    case inferno = "Inferno"
+    case turbo = "Turbo"
+    case grayscale = "Grayscale"
+    case cyclic = "Cyclic"
+
+    public var id: String { rawValue }
+    public var isCyclic: Bool { self == .cyclic }
+
+    private var stops: [(Float, UInt32)] {
+        switch self {
+        case .coolwarm:
+            return [(0, 0x3B4CC0), (0.25, 0x7B9FF9), (0.5, 0xDDDDDD), (0.75, 0xF49A7B), (1, 0xB40426)]
+        case .viridis:
+            return [(0, 0x440154), (0.1, 0x482475), (0.2, 0x414487), (0.3, 0x355F8D), (0.4, 0x2A788E),
+                    (0.5, 0x21918C), (0.6, 0x22A884), (0.7, 0x44BF70), (0.8, 0x7AD151), (0.9, 0xBDDF26), (1, 0xFDE725)]
+        case .plasma:
+            return [(0, 0x0D0887), (0.1, 0x41049D), (0.2, 0x6A00A8), (0.3, 0x8F0DA4), (0.4, 0xB12A90),
+                    (0.5, 0xCC4778), (0.6, 0xE16462), (0.7, 0xF2844B), (0.8, 0xFCA636), (0.9, 0xFCCE25), (1, 0xF0F921)]
+        case .inferno:
+            return [(0, 0x000004), (0.1, 0x160B39), (0.2, 0x420A68), (0.3, 0x6A176E), (0.4, 0x932667),
+                    (0.5, 0xBC3754), (0.6, 0xDD513A), (0.7, 0xF37819), (0.8, 0xFCA50A), (0.9, 0xF6D746), (1, 0xFCFFA4)]
+        case .turbo:
+            return [(0, 0x30123B), (0.13, 0x4662D7), (0.25, 0x36AAF9), (0.38, 0x1AE4B6), (0.5, 0x72FE5E),
+                    (0.63, 0xC8EF34), (0.75, 0xFABA39), (0.88, 0xF66B19), (1, 0x7A0403)]
+        case .grayscale:
+            return [(0, 0x000000), (1, 0xFFFFFF)]
+        case .cyclic:
+            return [(0, 0xD8473C), (1.0 / 6, 0xE3B23C), (2.0 / 6, 0x5DB84E), (3.0 / 6, 0x3AB7C4),
+                    (4.0 / 6, 0x4A66D8), (5.0 / 6, 0xB04FC6), (1, 0xD8473C)]
+        }
+    }
+
+    private static func rgb(_ hex: UInt32) -> SIMD3<Float> {
+        SIMD3(Float((hex >> 16) & 0xFF), Float((hex >> 8) & 0xFF), Float(hex & 0xFF)) / 255
+    }
+
+    public func sample(_ t: Float) -> SIMD3<Float> {
+        let u = min(1, max(0, t.isFinite ? t : 0))
+        let s = stops
+        for k in 1..<s.count where u <= s[k].0 {
+            let (t0, c0) = s[k - 1], (t1, c1) = s[k]
+            let f = (u - t0) / max(1e-6, t1 - t0)
+            return MeshColormap.rgb(c0) * (1 - f) + MeshColormap.rgb(c1) * f
+        }
+        return MeshColormap.rgb(s.last!.1)
+    }
+
+    func lut() -> [UInt8] {
+        var out = [UInt8](repeating: 255, count: 256 * 4)
+        for i in 0..<256 {
+            let c = sample(Float(i) / 255)
+            out[4 * i] = UInt8(min(255, max(0, c.x * 255)))
+            out[4 * i + 1] = UInt8(min(255, max(0, c.y * 255)))
+            out[4 * i + 2] = UInt8(min(255, max(0, c.z * 255)))
+        }
+        return out
+    }
+
+    public func gradientColors(_ n: Int = 16) -> [Color] {
+        (0...n).map { i in
+            let c = sample(Float(i) / Float(n))
+            return Color(red: Double(c.x), green: Double(c.y), blue: Double(c.z))
+        }
+    }
+}
+
+// MARK: - GPU Geometry, Values, Quiver & Appearance Models
+
+public struct MeshGeometry: Sendable {
+    public let id: String
+    public var triPositions: [SIMD2<Float>]
+    public var edgePositions: [SIMD2<Float>]
+    public var outlineSegments: [SIMD2<Float>]
+    public let bounds: (min: SIMD2<Float>, max: SIMD2<Float>)
+
+    public var triangleCount: Int { triPositions.count / 3 }
+
+    public init(
+        id: String,
+        triPositions: [SIMD2<Float>],
+        edgePositions: [SIMD2<Float>],
+        outlineSegments: [SIMD2<Float>]
+    ) {
+        self.id = id
+        self.triPositions = triPositions
+        self.edgePositions = edgePositions
+        self.outlineSegments = outlineSegments
+
+        let all = triPositions.isEmpty ? outlineSegments : triPositions
+        if var lo = all.first {
+            var hi = lo
+            for p in all { lo = simd_min(lo, p); hi = simd_max(hi, p) }
+            for p in outlineSegments { lo = simd_min(lo, p); hi = simd_max(hi, p) }
+            self.bounds = (lo, hi)
+        } else {
+            self.bounds = (.zero, SIMD2(1, 1))
+        }
+    }
+}
+
+public struct MeshValues: Sendable {
+    public let version: Int
+    public let perVertex: [Float]
+}
+
+public struct MeshQuiver: Sendable {
+    public let version: Int
+    public let arrowCount: Int
+    public let haloTriangles: [SIMD2<Float>]
+    public let arrowTriangles: [SIMD2<Float>]
+    public var arrowColor: SIMD4<Float>
+    public var haloColor: SIMD4<Float>
+
+    public init(
+        version: Int,
+        arrowCount: Int,
+        haloTriangles: [SIMD2<Float>],
+        arrowTriangles: [SIMD2<Float>],
+        arrowColor: SIMD4<Float> = SIMD4(0.99, 0.99, 1.0, 0.94),
+        haloColor: SIMD4<Float> = SIMD4(0.02, 0.04, 0.09, 0.78)
+    ) {
+        self.version = version
+        self.arrowCount = arrowCount
+        self.haloTriangles = haloTriangles
+        self.arrowTriangles = arrowTriangles
+        self.arrowColor = arrowColor
+        self.haloColor = haloColor
+    }
+}
+
+public struct MeshAppearance: Equatable, Sendable {
+    public var colormap: MeshColormap = .viridis
+    public var rangeMin: Float = 0
+    public var rangeMax: Float = 1
+    public var showFill = true
+    public var showEdges = true
+    public var showOutline = true
+    public var showArrows = false
+    public var solidFill = SIMD4<Float>(0.31, 0.55, 0.85, 0.30)
+    public var edgeColor = SIMD4<Float>(1.0, 1.0, 1.0, 0.22)
+    public var outlineColor = SIMD4<Float>(0.45, 0.78, 1.0, 0.92)
+    public var background = SIMD4<Float>(0.055, 0.072, 0.106, 1.0)
+
+    public init() {}
+}
+
+// MARK: - Selectable 2D Scalar Field Modes
+
+public enum Field2DDisplayMode: String, CaseIterable, Identifiable, Sendable {
+    case gradNorm = "|∇u| (Strain Mag)"
+    case gx = "gₓ = u_{,1}"
+    case gy = "gᵧ = u_{,2}"
+    case perturbationW = "Perturbation w"
+    case totalU = "Displacement u"
+    case ellipticity = "Ellipticity λ_min"
+
+    public var id: String { rawValue }
+
+    public var shortLabel: String {
+        switch self {
+        case .gradNorm: return "|∇u|"
+        case .gx: return "gₓ"
+        case .gy: return "gᵧ"
+        case .perturbationW: return "w"
+        case .totalU: return "u"
+        case .ellipticity: return "λ_min(∇²f)"
+        }
+    }
+
+    public var defaultColormap: MeshColormap {
+        switch self {
+        case .gradNorm: return .viridis
+        case .gx, .gy, .perturbationW, .totalU, .ellipticity: return .coolwarm
+        }
+    }
+
+    public var prefersSymmetricRange: Bool {
+        switch self {
+        case .gy, .perturbationW, .ellipticity: return true
+        default: return false
+        }
+    }
+
+    public func values(from snap: FieldSnapshot2D) -> [Double] {
+        switch self {
+        case .gradNorm: return snap.gradNorm
+        case .gx: return snap.gx
+        case .gy: return snap.gy
+        case .perturbationW: return snap.w
+        case .totalU: return snap.u
+        case .ellipticity: return snap.minEllipticity
+        }
+    }
+}
+
+// MARK: - Fast Builder: FieldSnapshot2D -> Metal Geometry, Values & Quiver
+
+public enum Field2DMeshBuilder {
+
+    /// Builds cached triangle-soup geometry + clean B-spline element grid lines + domain outline.
+    public static func buildGeometry(for snap: FieldSnapshot2D) -> MeshGeometry {
+        let gnx = snap.gridNx
+        let gny = snap.gridNy
+        let cellCount = max(0, (gnx - 1) * (gny - 1))
+
+        var tri: [SIMD2<Float>] = []
+        tri.reserveCapacity(cellCount * 6)
+        for iy in 0..<(gny - 1) {
+            let y0 = Float(snap.ys[iy])
+            let y1 = Float(snap.ys[iy + 1])
+            for ix in 0..<(gnx - 1) {
+                let x0 = Float(snap.xs[ix])
+                let x1 = Float(snap.xs[ix + 1])
+                let p00 = SIMD2<Float>(x0, y0)
+                let p10 = SIMD2<Float>(x1, y0)
+                let p11 = SIMD2<Float>(x1, y1)
+                let p01 = SIMD2<Float>(x0, y1)
+                tri.append(contentsOf: [p00, p10, p11, p00, p11, p01])
+            }
+        }
+
+        // B-spline element grid lines (nx x ny macro-elements rather than dense sub-triangles)
+        var edges: [SIMD2<Float>] = []
+        let lxF = Float(snap.lx)
+        let lyF = Float(snap.ly)
+        edges.reserveCapacity((snap.nx + snap.ny + 2) * 2)
+        for ex in 1..<snap.nx {
+            let x = lxF * Float(ex) / Float(snap.nx)
+            edges.append(SIMD2<Float>(x, 0))
+            edges.append(SIMD2<Float>(x, lyF))
+        }
+        for ey in 1..<snap.ny {
+            let y = lyF * Float(ey) / Float(snap.ny)
+            edges.append(SIMD2<Float>(0, y))
+            edges.append(SIMD2<Float>(lxF, y))
+        }
+
+        let outline: [SIMD2<Float>] = [
+            SIMD2(0, 0), SIMD2(lxF, 0),
+            SIMD2(lxF, 0), SIMD2(lxF, lyF),
+            SIMD2(lxF, lyF), SIMD2(0, lyF),
+            SIMD2(0, lyF), SIMD2(0, 0)
+        ]
+
+        let geomID = "\(snap.nx)x\(snap.ny)s\(snap.subdivisions)_\(snap.lx)_\(snap.ly)"
+        return MeshGeometry(id: geomID, triPositions: tri, edgePositions: edges, outlineSegments: outline)
+    }
+
+    /// Maps vertex field values to triangle-soup vertex buffer + auto-range `(vmin, vmax)`.
+    public static func buildValues(
+        for snap: FieldSnapshot2D,
+        mode: Field2DDisplayMode,
+        version: Int
+    ) -> (values: MeshValues, vmin: Float, vmax: Float) {
+        let gnx = snap.gridNx
+        let gny = snap.gridNy
+        let raw = mode.values(from: snap)
+        guard gnx >= 2, gny >= 2, raw.count >= gnx * gny else {
+            return (MeshValues(version: version, perVertex: []), 0, 1)
+        }
+
+        var lo = Float.infinity
+        var hi = -Float.infinity
+        for v in raw where v.isFinite {
+            let fv = Float(v)
+            guard fv.isFinite else { continue }
+            if fv < lo { lo = fv }
+            if fv > hi { hi = fv }
+        }
+        if !lo.isFinite || !hi.isFinite {
+            lo = 0; hi = 1
+        }
+        if mode.prefersSymmetricRange {
+            let m = max(abs(lo), abs(hi), 1e-4)
+            lo = -m
+            hi = m
+        } else if hi - lo < 1e-6 {
+            let mid = 0.5 * (lo + hi)
+            lo = mid - 0.5
+            hi = mid + 0.5
+        }
+
+        var perV: [Float] = []
+        perV.reserveCapacity(max(0, (gnx - 1) * (gny - 1) * 6))
+        for iy in 0..<(gny - 1) {
+            let r0 = iy * gnx
+            let r1 = (iy + 1) * gnx
+            for ix in 0..<(gnx - 1) {
+                let v00 = Float(raw[r0 + ix])
+                let v10 = Float(raw[r0 + ix + 1])
+                let v11 = Float(raw[r1 + ix + 1])
+                let v01 = Float(raw[r1 + ix])
+                perV.append(contentsOf: [v00, v10, v11, v00, v11, v01])
+            }
+        }
+        return (MeshValues(version: version, perVertex: perV), lo, hi)
+    }
+
+    /// Pre-tessellates MTM-style halo + foreground 2D quiver arrows representing strain vector `nabla u = (gx, gy)`.
+    public static func buildStrainQuiver(for snap: FieldSnapshot2D, version: Int) -> MeshQuiver {
+        let gnx = snap.gridNx
+        let gny = snap.gridNy
+        let strideX = max(1, gnx / 14)
+        let strideY = max(1, gny / 10)
+
+        var maxMag: Double = 1e-8
+        for idx in 0..<snap.gradNorm.count {
+            let m = snap.gradNorm[idx]
+            if m.isFinite && m > maxMag { maxMag = m }
+        }
+        let maxArrowLen = Float(min(snap.lx / 14.0, snap.ly / 10.0)) * 0.85
+
+        var haloTris: [SIMD2<Float>] = []
+        var arrowTris: [SIMD2<Float>] = []
+        var count = 0
+
+        func emitArrow(
+            origin: SIMD2<Float>,
+            dir: SIMD2<Float>,
+            length: Float,
+            shaftHalfW: Float,
+            headLen: Float,
+            headHalfW: Float,
+            into out: inout [SIMD2<Float>]
+        ) {
+            let perp = SIMD2<Float>(-dir.y, dir.x)
+            let shaftLen = max(0, length - headLen)
+            let p0 = origin - perp * shaftHalfW
+            let p1 = origin + perp * shaftHalfW
+            let p2 = origin + dir * shaftLen + perp * shaftHalfW
+            let p3 = origin + dir * shaftLen - perp * shaftHalfW
+            out.append(contentsOf: [p0, p1, p2, p0, p2, p3])
+
+            let hBase = origin + dir * shaftLen
+            let hL = hBase + perp * headHalfW
+            let hR = hBase - perp * headHalfW
+            let tip = origin + dir * length
+            out.append(contentsOf: [hL, hR, tip])
+        }
+
+        for iy in stride(from: strideY / 2, to: gny, by: strideY) {
+            let y = Float(snap.ys[iy])
+            for ix in stride(from: strideX / 2, to: gnx, by: strideX) {
+                let idx = iy * gnx + ix
+                let gx = snap.gx[idx]
+                let gy = snap.gy[idx]
+                let mag = hypot(gx, gy)
+                guard mag.isFinite && mag > 1e-6 * maxMag else { continue }
+                let len = max(0.22 * maxArrowLen, Float(mag / maxMag) * maxArrowLen)
+                let dir = SIMD2<Float>(Float(gx / mag), Float(gy / mag))
+                let center = SIMD2<Float>(Float(snap.xs[ix]), y)
+                let origin = center - dir * (0.5 * len)
+                let sw = maxArrowLen * 0.065
+                let hl = len * 0.34
+                let hw = maxArrowLen * 0.165
+
+                emitArrow(
+                    origin: origin - dir * (sw * 0.6),
+                    dir: dir,
+                    length: len + sw * 1.4,
+                    shaftHalfW: sw * 1.65,
+                    headLen: hl * 1.15,
+                    headHalfW: hw * 1.38,
+                    into: &haloTris
+                )
+                emitArrow(
+                    origin: origin,
+                    dir: dir,
+                    length: len,
+                    shaftHalfW: sw,
+                    headLen: hl,
+                    headHalfW: hw,
+                    into: &arrowTris
+                )
+                count += 1
+            }
+        }
+        return MeshQuiver(version: version, arrowCount: count, haloTriangles: haloTris, arrowTriangles: arrowTris)
+    }
+
+    /// Bilinear interpolation of any scalar field at hovered world coordinate `(wx, wy)`.
+    public static func sample(snap: FieldSnapshot2D, field: [Double], at world: SIMD2<Float>) -> Double? {
+        guard snap.gridNx >= 2, snap.gridNy >= 2, field.count >= snap.gridNx * snap.gridNy else { return nil }
+        let x = Double(world.x)
+        let y = Double(world.y)
+        guard x.isFinite && y.isFinite, x >= 0.0 && x <= snap.lx && y >= 0.0 && y <= snap.ly else { return nil }
+        let fx = (x / max(1e-12, snap.lx)) * Double(snap.gridNx - 1)
+        let fy = (y / max(1e-12, snap.ly)) * Double(snap.gridNy - 1)
+        let ix = min(snap.gridNx - 2, max(0, Int(floor(fx))))
+        let iy = min(snap.gridNy - 2, max(0, Int(floor(fy))))
+        let tx = fx - Double(ix)
+        let ty = fy - Double(iy)
+
+        let r0 = iy * snap.gridNx
+        let r1 = (iy + 1) * snap.gridNx
+        let v00 = field[r0 + ix]
+        let v10 = field[r0 + ix + 1]
+        let v01 = field[r1 + ix]
+        let v11 = field[r1 + ix + 1]
+        let a = v00 * (1.0 - tx) + v10 * tx
+        let b = v01 * (1.0 - tx) + v11 * tx
+        return a * (1.0 - ty) + b * ty
+    }
+}
+
+// MARK: - SwiftUI Metal Mesh View (Event-Driven, Zero Idle GPU)
+
+public struct MetalMesh2DView: NSViewRepresentable {
+    public var geometry: MeshGeometry?
+    public var values: MeshValues?
+    public var quiver: MeshQuiver? = nil
+    public var appearance: MeshAppearance
+    public var fitToken: Int = 0
+    public var zoomInToken: Int = 0
+    public var zoomOutToken: Int = 0
+    public var boxZoomActive: Bool = false
+    public var onHover: ((SIMD2<Float>?) -> Void)? = nil
+    public var onZoomChange: ((Float) -> Void)? = nil
+    public var onBoxZoomChange: ((CGRect?) -> Void)? = nil
+    public var onBoxZoomComplete: (() -> Void)? = nil
+
+    public func makeCoordinator() -> MetalMesh2DRenderer { MetalMesh2DRenderer() }
+
+    public func makeNSView(context: Context) -> NSView {
+        guard let device = MTLCreateSystemDefaultDevice(), context.coordinator.setup(device: device) else {
+            let label = NSTextField(labelWithString: "Metal is not available on this Mac — 2D mesh view disabled.")
+            label.textColor = .secondaryLabelColor
+            return label
+        }
+        let view = InteractiveMTKView2D(frame: .zero, device: device)
+        view.renderer = context.coordinator
+        view.delegate = context.coordinator
+        view.colorPixelFormat = .bgra8Unorm
+        view.sampleCount = context.coordinator.sampleCount
+        view.isPaused = true
+        view.enableSetNeedsDisplay = true
+        view.framebufferOnly = true
+        context.coordinator.view = view
+        return view
+    }
+
+    public func updateNSView(_ nsView: NSView, context: Context) {
+        let r = context.coordinator
+        r.onHover = onHover
+        r.onZoomChange = onZoomChange
+        r.onBoxZoomChange = onBoxZoomChange
+        r.onBoxZoomComplete = onBoxZoomComplete
+        if let v = nsView as? InteractiveMTKView2D {
+            v.boxZoomActive = boxZoomActive
+        }
+        r.update(
+            geometry: geometry,
+            values: values,
+            quiver: quiver,
+            appearance: appearance,
+            fitToken: fitToken,
+            zoomInToken: zoomInToken,
+            zoomOutToken: zoomOutToken
+        )
+    }
+}
+
+// MARK: - Interactive MTKView (ParaView / MTM Controls)
+
+final class InteractiveMTKView2D: MTKView {
+    weak var renderer: MetalMesh2DRenderer?
+    var boxZoomActive: Bool = false
+    private var lastDrag: CGPoint?
+    private var rightDragAnchor: CGPoint?
+    private var lastRightY: CGFloat?
+    private var boxStart: CGPoint?
+    private var tracking: NSTrackingArea?
+
+    override var acceptsFirstResponder: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let t = tracking { removeTrackingArea(t) }
+        let t = NSTrackingArea(rect: bounds, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self)
+        addTrackingArea(t)
+        tracking = t
+    }
+
+    private func local(_ e: NSEvent) -> CGPoint { convert(e.locationInWindow, from: nil) }
+
+    private func swiftUIRect(from a: CGPoint, to b: CGPoint) -> CGRect {
+        let minX = min(a.x, b.x)
+        let maxX = max(a.x, b.x)
+        let minY = min(a.y, b.y)
+        let maxY = max(a.y, b.y)
+        let h = bounds.height
+        return CGRect(x: minX, y: h - maxY, width: maxX - minX, height: maxY - minY)
+    }
+
+    override func mouseDown(with e: NSEvent) {
+        if e.clickCount == 2 {
+            boxStart = nil
+            renderer?.onBoxZoomChange?(nil)
+            renderer?.fit()
+            return
+        }
+        let p = local(e)
+        if e.modifierFlags.contains(.control) {
+            rightDragAnchor = p
+            lastRightY = p.y
+            return
+        }
+        if boxZoomActive || e.modifierFlags.contains(.shift) {
+            boxStart = p
+            renderer?.onBoxZoomChange?(CGRect(x: p.x, y: bounds.height - p.y, width: 0, height: 0))
+            return
+        }
+        lastDrag = p
+    }
+
+    override func mouseDragged(with e: NSEvent) {
+        let p = local(e)
+        if let anchor = rightDragAnchor, let ly = lastRightY {
+            let dy = Float(p.y - ly) * 0.015
+            renderer?.zoom(by: exp(dy), around: anchor)
+            lastRightY = p.y
+            return
+        }
+        if let start = boxStart {
+            renderer?.onBoxZoomChange?(swiftUIRect(from: start, to: p))
+            return
+        }
+        if let l = lastDrag { renderer?.pan(dx: Float(p.x - l.x), dy: Float(p.y - l.y)) }
+        lastDrag = p
+    }
+
+    override func mouseUp(with e: NSEvent) {
+        let p = local(e)
+        if let start = boxStart {
+            boxStart = nil
+            renderer?.onBoxZoomChange?(nil)
+            let rect = CGRect(
+                x: min(start.x, p.x),
+                y: min(start.y, p.y),
+                width: abs(p.x - start.x),
+                height: abs(p.y - start.y)
+            )
+            if rect.width >= 6 && rect.height >= 6 {
+                renderer?.zoomToViewRect(rect)
+                renderer?.onBoxZoomComplete?()
+            }
+            return
+        }
+        lastDrag = nil
+        rightDragAnchor = nil
+        lastRightY = nil
+    }
+
+    override func rightMouseDown(with e: NSEvent) {
+        let p = local(e)
+        rightDragAnchor = p
+        lastRightY = p.y
+    }
+
+    override func rightMouseDragged(with e: NSEvent) {
+        let p = local(e)
+        if let anchor = rightDragAnchor, let ly = lastRightY {
+            let dy = Float(p.y - ly) * 0.015
+            renderer?.zoom(by: exp(dy), around: anchor)
+            lastRightY = p.y
+        }
+    }
+
+    override func rightMouseUp(with e: NSEvent) {
+        rightDragAnchor = nil
+        lastRightY = nil
+    }
+
+    override func mouseMoved(with e: NSEvent) { renderer?.hover(at: local(e)) }
+    override func mouseExited(with e: NSEvent) { renderer?.onHover?(nil) }
+
+    override func scrollWheel(with e: NSEvent) {
+        if e.modifierFlags.contains(.option) {
+            renderer?.pan(dx: Float(e.scrollingDeltaX), dy: Float(-e.scrollingDeltaY))
+        } else {
+            let dy = e.hasPreciseScrollingDeltas ? e.scrollingDeltaY * 0.012 : e.scrollingDeltaY * 0.12
+            guard abs(dy) > 1e-6 else { return }
+            renderer?.zoom(by: Float(exp(dy)), around: local(e))
+        }
+    }
+
+    override func magnify(with e: NSEvent) {
+        renderer?.zoom(by: Float(1 + e.magnification), around: local(e))
+    }
+}
+
+// MARK: - GPU Metal Renderer
+
+@MainActor
+public final class MetalMesh2DRenderer: NSObject, MTKViewDelegate {
+    struct Uniforms {
+        var center: SIMD2<Float>
+        var scale: SIMD2<Float>
+        var vmin: Float
+        var vmax: Float
+        var pad0: Float
+        var useValues: Int32
+        var color: SIMD4<Float>
+    }
+
+    weak var view: MTKView?
+    var onHover: ((SIMD2<Float>?) -> Void)?
+    var onZoomChange: ((Float) -> Void)?
+    var onBoxZoomChange: ((CGRect?) -> Void)?
+    var onBoxZoomComplete: (() -> Void)?
+    private(set) var sampleCount = 4
+
+    private var device: MTLDevice!
+    private var queue: MTLCommandQueue!
+    private var fillPipeline: MTLRenderPipelineState!
+    private var solidPipeline: MTLRenderPipelineState!
+    private var lutTexture: MTLTexture?
+    private var lutColormap: MeshColormap?
+
+    private var triBuffer: MTLBuffer?, triCount = 0
+    private var edgeBuffer: MTLBuffer?, edgeCount = 0
+    private var outlineBuffer: MTLBuffer?, outlineCount = 0
+    private var valueBuffer: MTLBuffer?
+    private var quiverHaloBuffer: MTLBuffer?, quiverHaloCount = 0
+    private var quiverArrowBuffer: MTLBuffer?, quiverArrowCount = 0
+    private var quiverArrowColor = SIMD4<Float>(0.99, 0.99, 1.0, 0.94)
+    private var quiverHaloColor = SIMD4<Float>(0.02, 0.04, 0.09, 0.78)
+
+    private var geometryID: String?
+    private var valuesVersion: Int?
+    private var quiverVersion: Int?
+    private var appearance = MeshAppearance()
+    private var fitToken = -1
+    private var zoomInToken = 0
+    private var zoomOutToken = 0
+    private var bounds: (min: SIMD2<Float>, max: SIMD2<Float>) = (.zero, SIMD2(1, 0.7))
+
+    private var center = SIMD2<Float>(0.5, 0.35)
+    private var zoom: Float = 100
+    private var lastReportedZoomPct: Int = -1
+    private var needsFit = true
+
+    func setup(device: MTLDevice) -> Bool {
+        self.device = device
+        self.sampleCount = device.supportsTextureSampleCount(4) ? 4 : 1
+        guard let q = device.makeCommandQueue() else { return false }
+        queue = q
+        do {
+            let lib = try device.makeLibrary(source: Self.shaderSource, options: nil)
+            func pipe(_ v: String, _ f: String) throws -> MTLRenderPipelineState {
+                let d = MTLRenderPipelineDescriptor()
+                d.vertexFunction = lib.makeFunction(name: v)
+                d.fragmentFunction = lib.makeFunction(name: f)
+                d.rasterSampleCount = sampleCount
+                let ca = d.colorAttachments[0]!
+                ca.pixelFormat = .bgra8Unorm
+                ca.isBlendingEnabled = true
+                ca.rgbBlendOperation = .add
+                ca.alphaBlendOperation = .add
+                ca.sourceRGBBlendFactor = .sourceAlpha
+                ca.sourceAlphaBlendFactor = .one
+                ca.destinationRGBBlendFactor = .oneMinusSourceAlpha
+                ca.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+                return try device.makeRenderPipelineState(descriptor: d)
+            }
+            fillPipeline = try pipe("fill_vertex", "fill_fragment")
+            solidPipeline = try pipe("solid_vertex", "solid_fragment")
+        } catch {
+            NSLog("MetalMesh2DRenderer shader compile error: \(error)")
+            return false
+        }
+        return true
+    }
+
+    private func makeBuffer<T>(_ array: [T]) -> MTLBuffer? {
+        guard !array.isEmpty else { return nil }
+        return array.withUnsafeBytes { device.makeBuffer(bytes: $0.baseAddress!, length: $0.count, options: .storageModeShared) }
+    }
+
+    func update(
+        geometry: MeshGeometry?,
+        values: MeshValues?,
+        quiver: MeshQuiver?,
+        appearance newAppearance: MeshAppearance,
+        fitToken newFit: Int,
+        zoomInToken newZoomIn: Int,
+        zoomOutToken newZoomOut: Int
+    ) {
+        var dirty = false
+        if geometry?.id != geometryID {
+            geometryID = geometry?.id
+            upload(geometry)
+            valuesVersion = nil
+            dirty = true
+        }
+        if values?.version != valuesVersion {
+            valuesVersion = values?.version
+            if let v = values, v.perVertex.count == triCount {
+                valueBuffer = makeBuffer(v.perVertex)
+            } else {
+                valueBuffer = nil
+            }
+            dirty = true
+        }
+        if quiver?.version != quiverVersion {
+            quiverVersion = quiver?.version
+            if let q = quiver {
+                quiverHaloBuffer = makeBuffer(q.haloTriangles)
+                quiverHaloCount = q.haloTriangles.count
+                quiverArrowBuffer = makeBuffer(q.arrowTriangles)
+                quiverArrowCount = q.arrowTriangles.count
+                quiverArrowColor = q.arrowColor
+                quiverHaloColor = q.haloColor
+            } else {
+                quiverHaloBuffer = nil; quiverHaloCount = 0
+                quiverArrowBuffer = nil; quiverArrowCount = 0
+            }
+            dirty = true
+        }
+        if newAppearance != appearance { appearance = newAppearance; dirty = true }
+        if newFit != fitToken { fitToken = newFit; needsFit = true; dirty = true }
+        if newZoomIn != zoomInToken {
+            zoomInToken = newZoomIn
+            let s = viewSize
+            zoom(by: 1.35, around: CGPoint(x: CGFloat(s.x * 0.5), y: CGFloat(s.y * 0.5)))
+        }
+        if newZoomOut != zoomOutToken {
+            zoomOutToken = newZoomOut
+            let s = viewSize
+            zoom(by: 1.0 / 1.35, around: CGPoint(x: CGFloat(s.x * 0.5), y: CGFloat(s.y * 0.5)))
+        }
+        if dirty { view?.needsDisplay = true }
+    }
+
+    private func upload(_ g: MeshGeometry?) {
+        guard let g else {
+            triBuffer = nil; edgeBuffer = nil; outlineBuffer = nil
+            triCount = 0; edgeCount = 0; outlineCount = 0
+            return
+        }
+        triBuffer = makeBuffer(g.triPositions)
+        triCount = g.triPositions.count
+        edgeBuffer = makeBuffer(g.edgePositions)
+        edgeCount = g.edgePositions.count
+        outlineBuffer = makeBuffer(g.outlineSegments)
+        outlineCount = g.outlineSegments.count
+        let newBounds = g.bounds
+        let ext = newBounds.max - newBounds.min
+        let oldExt = bounds.max - bounds.min
+        if simd_length(ext - oldExt) > 0.05 * max(1e-6, simd_length(oldExt)) ||
+           simd_length(newBounds.min - bounds.min) > 0.05 * max(1e-6, simd_length(oldExt)) {
+            needsFit = true
+        }
+        bounds = newBounds
+    }
+
+    private var viewSize: SIMD2<Float> {
+        guard let v = view else { return SIMD2(1, 1) }
+        return SIMD2(Float(max(1, v.bounds.width)), Float(max(1, v.bounds.height)))
+    }
+
+    private var fitZoomValue: Float {
+        let size = viewSize
+        let ext = simd_max(bounds.max - bounds.min, SIMD2(1e-6, 1e-6))
+        return max(1e-6, min(size.x / ext.x, size.y / ext.y) * 0.90)
+    }
+
+    private func notifyZoom() {
+        let rel = zoom / fitZoomValue
+        let pct = Int(round(rel * 100))
+        guard pct != lastReportedZoomPct else { return }
+        lastReportedZoomPct = pct
+        let cb = onZoomChange
+        Task { @MainActor in
+            cb?(rel)
+        }
+    }
+
+    func fit(redraw: Bool = true) {
+        zoom = fitZoomValue
+        center = (bounds.min + bounds.max) * 0.5
+        needsFit = false
+        if redraw {
+            view?.needsDisplay = true
+        }
+        notifyZoom()
+    }
+
+    func pan(dx: Float, dy: Float) {
+        center -= SIMD2(dx, dy) / zoom
+        view?.needsDisplay = true
+    }
+
+    func zoom(by factor: Float, around p: CGPoint) {
+        guard factor.isFinite, factor > 0 else { return }
+        let size = viewSize
+        let offset = SIMD2(Float(p.x), Float(p.y)) - size * 0.5
+        let world = center + offset / zoom
+        let fz = fitZoomValue
+        zoom = min(fz * 250.0, max(fz * 0.1, zoom * factor))
+        center = world - offset / zoom
+        view?.needsDisplay = true
+        notifyZoom()
+    }
+
+    func zoomToViewRect(_ r: CGRect) {
+        let size = viewSize
+        guard r.width >= 6, r.height >= 6 else { return }
+        let mid = SIMD2(Float(r.midX), Float(r.midY))
+        let offset = mid - size * 0.5
+        let newCenter = center + offset / zoom
+        let factor = min(size.x / Float(r.width), size.y / Float(r.height)) * 0.95
+        let fz = fitZoomValue
+        zoom = min(fz * 250.0, max(fz * 0.1, zoom * factor))
+        center = newCenter
+        needsFit = false
+        view?.needsDisplay = true
+        notifyZoom()
+    }
+
+    func hover(at p: CGPoint) {
+        guard let cb = onHover else { return }
+        let offset = SIMD2(Float(p.x), Float(p.y)) - viewSize * 0.5
+        cb(center + offset / zoom)
+    }
+
+    public func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+        view.needsDisplay = true
+    }
+
+    public func draw(in view: MTKView) {
+        guard view.drawableSize.width >= 1, view.drawableSize.height >= 1 else { return }
+        if needsFit && view.bounds.width > 2 && view.bounds.height > 2 && triCount + outlineCount > 0 {
+            fit(redraw: false)
+        }
+        guard let pass = view.currentRenderPassDescriptor,
+              let drawable = view.currentDrawable,
+              let cmd = queue.makeCommandBuffer() else { return }
+        let bg = appearance.background
+        pass.colorAttachments[0].clearColor = MTLClearColor(
+            red: Double(bg.x), green: Double(bg.y), blue: Double(bg.z), alpha: Double(bg.w)
+        )
+        pass.colorAttachments[0].loadAction = .clear
+        guard let enc = cmd.makeRenderCommandEncoder(descriptor: pass) else { return }
+
+        let size = viewSize
+        let scale = SIMD2(2 * zoom / size.x, 2 * zoom / size.y)
+        func uniforms(_ color: SIMD4<Float>, useValues: Bool = false) -> Uniforms {
+            Uniforms(
+                center: center, scale: scale,
+                vmin: appearance.rangeMin, vmax: appearance.rangeMax,
+                pad0: 0, useValues: useValues ? 1 : 0, color: color
+            )
+        }
+        func setU(_ u: Uniforms) {
+            var u = u
+            enc.setVertexBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 2)
+            enc.setFragmentBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 0)
+        }
+
+        // 1. Filled smooth C^1 B-spline triangles
+        if appearance.showFill, let tb = triBuffer, triCount > 0 {
+            if let vb = valueBuffer {
+                if lutColormap != appearance.colormap { makeLUT(appearance.colormap) }
+                if let lut = lutTexture {
+                    enc.setRenderPipelineState(fillPipeline)
+                    enc.setVertexBuffer(tb, offset: 0, index: 0)
+                    enc.setVertexBuffer(vb, offset: 0, index: 1)
+                    enc.setFragmentTexture(lut, index: 0)
+                    setU(uniforms(SIMD4(1, 1, 1, 1), useValues: true))
+                } else {
+                    enc.setRenderPipelineState(solidPipeline)
+                    enc.setVertexBuffer(tb, offset: 0, index: 0)
+                    setU(uniforms(appearance.solidFill))
+                }
+            } else {
+                enc.setRenderPipelineState(solidPipeline)
+                enc.setVertexBuffer(tb, offset: 0, index: 0)
+                setU(uniforms(appearance.solidFill))
+            }
+            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: triCount)
+        }
+
+        // 2. B-spline element wireframe overlay
+        if appearance.showEdges, let eb = edgeBuffer, edgeCount > 0 {
+            enc.setRenderPipelineState(solidPipeline)
+            enc.setVertexBuffer(eb, offset: 0, index: 0)
+            setU(uniforms(appearance.edgeColor))
+            enc.drawPrimitives(type: .line, vertexStart: 0, vertexCount: edgeCount)
+        }
+
+        // 3. Domain border outline
+        if appearance.showOutline, let ob = outlineBuffer, outlineCount > 0 {
+            enc.setRenderPipelineState(solidPipeline)
+            enc.setVertexBuffer(ob, offset: 0, index: 0)
+            setU(uniforms(appearance.outlineColor))
+            enc.drawPrimitives(type: .line, vertexStart: 0, vertexCount: outlineCount)
+        }
+
+        // 4. Strain vector quiver arrows (contrast halo + foreground arrow)
+        if appearance.showArrows, let ab = quiverArrowBuffer, quiverArrowCount > 0 {
+            enc.setRenderPipelineState(solidPipeline)
+            if let hb = quiverHaloBuffer, quiverHaloCount > 0, quiverHaloColor.w > 0.001 {
+                enc.setVertexBuffer(hb, offset: 0, index: 0)
+                setU(uniforms(quiverHaloColor))
+                enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: quiverHaloCount)
+            }
+            enc.setVertexBuffer(ab, offset: 0, index: 0)
+            setU(uniforms(quiverArrowColor))
+            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: quiverArrowCount)
+        }
+
+        enc.endEncoding()
+        cmd.present(drawable)
+        cmd.commit()
+    }
+
+    private func makeLUT(_ cmap: MeshColormap) {
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: 256, height: 1, mipmapped: false)
+        d.usage = .shaderRead
+        guard let tex = device.makeTexture(descriptor: d) else { return }
+        let bytes = cmap.lut()
+        bytes.withUnsafeBytes {
+            tex.replace(region: MTLRegionMake2D(0, 0, 256, 1), mipmapLevel: 0, withBytes: $0.baseAddress!, bytesPerRow: 256 * 4)
+        }
+        lutTexture = tex
+        lutColormap = cmap
+    }
+
+    static let shaderSource = """
+    #include <metal_stdlib>
+    using namespace metal;
+    struct Uniforms { float2 center; float2 scale; float vmin; float vmax; float pad0; int useValues; float4 color; };
+    struct VOut { float4 pos [[position]]; float t; float4 color; };
+
+    vertex VOut fill_vertex(uint vid [[vertex_id]], const device float2* pos [[buffer(0)]],
+                            const device float* val [[buffer(1)]], constant Uniforms& u [[buffer(2)]]) {
+        VOut o;
+        o.pos = float4((pos[vid] - u.center) * u.scale, 0.0, 1.0);
+        float v = val[vid];
+        o.t = isfinite(v) ? clamp((v - u.vmin) / max(u.vmax - u.vmin, 1e-20), 0.0, 1.0) : 0.0;
+        o.color = u.color;
+        return o;
+    }
+    fragment float4 fill_fragment(VOut in [[stage_in]], texture2d<float> lut [[texture(0)]]) {
+        constexpr sampler s(filter::linear, address::clamp_to_edge);
+        return lut.sample(s, float2(in.t, 0.5));
+    }
+    vertex VOut solid_vertex(uint vid [[vertex_id]], const device float2* pos [[buffer(0)]], constant Uniforms& u [[buffer(2)]]) {
+        VOut o;
+        o.pos = float4((pos[vid] - u.center) * u.scale, 0.0, 1.0);
+        o.t = 0.0;
+        o.color = u.color;
+        return o;
+    }
+    fragment float4 solid_fragment(VOut in [[stage_in]]) { return in.color; }
+    """
+}

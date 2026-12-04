@@ -40,7 +40,7 @@ public enum PotentialSelection: String, CaseIterable, Identifiable, Sendable {
 
     public static func compatible(with formulation: FormulationKind) -> [PotentialSelection] {
         switch formulation {
-        case .lagrangian:
+        case .lagrangian, .lagrangian2D:
             return [.st21, .custom]
         case .eulerian:
             return [.buriedATWReduced, .buriedATWOriginal, .st21Eulerian, .smooth2Well, .custom]
@@ -83,6 +83,33 @@ public struct PanelConfig: Identifiable, Equatable, Sendable {
     public var yZoom: ClosedRange<Double>? = nil
 }
 
+public enum DimensionMode: String, CaseIterable, Identifiable, Sendable {
+    case oneD = "1D"
+    case twoD = "2D Scalar"
+
+    public var id: String { rawValue }
+}
+
+public enum Potential2DSelection: String, CaseIterable, Identifiable, Sendable {
+    case st21Isotropic = "2D ST21 Isotropic"
+    case squareFourWell = "Square 4-Well Crystal"
+    case uniaxialDoubleWell = "Uniaxial Double-Well + Shear"
+    case periodicSlip = "Periodic Slip (Frenkel–Kontorova)"
+    case custom = "Custom Formula f(gx, gy)"
+
+    public var id: String { rawValue }
+}
+
+public struct SpinodalMap2DData: Sendable {
+    public let gridN: Int
+    public let gMin: Double
+    public let gMax: Double
+    /// Row-major `gridN * gridN` values of `lambda_min(nabla_g^2 f(gx, gy))`.
+    public let minEllipticity: [Double]
+    public let thetaRad: Double
+    public let spinodalAlongRay: (Double, Double)?
+}
+
 public struct PotentialPreviewData: Sendable {
     public let xs: [Double]
     public let wVals: [Double]
@@ -114,6 +141,28 @@ public final class StudioViewModel {
     public var lam1: Double = 0.0167
     public var useElasticFoundation: Bool = true
     public var lam2: Double = 0.45
+
+    // 2D Scalar Lagrangian parameters
+    public var potential2DSelection: Potential2DSelection = .st21Isotropic
+    public var customFormula2D: String = "s / (2 + s)"
+    public var customParameters2D: [NamedParameterItem] = [
+        NamedParameterItem(name: "c", value: 0.25),
+        NamedParameterItem(name: "mu_y", value: 1.0)
+    ]
+    public var muY2D: Double = 1.0
+    public var couplingC2D: Double = 0.25
+    public var lx2D: Double = 1.0
+    public var ly2D: Double = 0.7
+    public var nx2D: Int = 20
+    public var ny2D: Int = 14
+    public var transverseBC2D: TransverseBC2D = .natural
+    public var loadingThetaDeg2D: Double = 0.0
+
+    public var is2DMode: Bool { formulation == .lagrangian2D }
+
+    public var dimensionMode: DimensionMode {
+        formulation == .lagrangian2D ? .twoD : .oneD
+    }
 
     // Eulerian parameters
     public var alpha: Double = 1.2e-3
@@ -191,6 +240,7 @@ public final class StudioViewModel {
     public var activeParamLabel: String = "ε̄"
     public var activeNe: Int = 140
     public private(set) var potentialPreview: PotentialPreviewData? = nil
+    public private(set) var spinodalMap2D: SpinodalMap2DData? = nil
 
     private var solveTask: Task<Void, Never>? = nil
     private var solveGeneration: UInt64 = 0
@@ -228,6 +278,40 @@ public final class StudioViewModel {
                 }
             }
         )
+    }
+
+    public func bindingForCustomParam2DName(id: UUID) -> Binding<String> {
+        Binding(
+            get: { self.customParameters2D.first(where: { $0.id == id })?.name ?? "" },
+            set: { newValue in
+                if let idx = self.customParameters2D.firstIndex(where: { $0.id == id }) {
+                    self.customParameters2D[idx].name = newValue
+                    self.noteUserConfigEdit()
+                }
+            }
+        )
+    }
+
+    public func bindingForCustomParam2DValue(id: UUID) -> Binding<Double> {
+        Binding(
+            get: { self.customParameters2D.first(where: { $0.id == id })?.value ?? 0.0 },
+            set: { newValue in
+                if let idx = self.customParameters2D.firstIndex(where: { $0.id == id }) {
+                    self.customParameters2D[idx].value = newValue
+                    self.noteUserConfigEdit()
+                }
+            }
+        )
+    }
+
+    public func setDimensionMode(_ mode: DimensionMode) {
+        guard mode != dimensionMode else { return }
+        switch mode {
+        case .oneD:
+            applyPreset(.st21Sec4, autoRun: false)
+        case .twoD:
+            applyPreset(.scalar2DSquare4Well, autoRun: false)
+        }
     }
 
     public init() {
@@ -398,6 +482,149 @@ public final class StudioViewModel {
                 PanelConfig(id: 2, xMeasure: .mu, yMeasure: .force),
                 PanelConfig(id: 3, xMeasure: .mu, yMeasure: .maxField)
             ]
+
+        case .scalar2DST21Strip:
+            formulation = .lagrangian2D
+            potential2DSelection = .st21Isotropic
+            customFormula2D = "s / (2 + s)"
+            lam1 = 0.055
+            useElasticFoundation = true
+            lam2 = 0.65
+            lx2D = 1.0
+            ly2D = 0.7
+            nx2D = 20
+            ny2D = 14
+            transverseBC2D = .natural
+            loadingThetaDeg2D = 0.0
+            muScanMin = 0.85
+            muScanMax = 1.25
+            muMin = 0.5
+            muMax = 2.8
+            maxPrimaryModes = 3
+            maxDepth = 2
+            maxTotalBranches = 10
+            traceBothSignsEven = true
+            traceBothSignsOdd = false
+            traceBothSignsSecondary = true
+            autoPinEvenInterior = false
+            thetaMu = 0.5
+            dsInit = 0.05
+            dsMax = 0.14
+            maxSteps = 420
+            panels = [
+                PanelConfig(id: 0, xMeasure: .mu, yMeasure: .deltaEnergy),
+                PanelConfig(id: 1, xMeasure: .mu, yMeasure: .force),
+                PanelConfig(id: 2, xMeasure: .mu, yMeasure: .transverseNorm),
+                PanelConfig(id: 3, xMeasure: .mu, yMeasure: .maxField)
+            ]
+
+        case .scalar2DSquare4Well:
+            formulation = .lagrangian2D
+            potential2DSelection = .squareFourWell
+            customFormula2D = "0.25*(gx^2 - 1)^2 + 0.25*(gy^2 - 1)^2 + c*gx^2*gy^2"
+            couplingC2D = 0.25
+            lam1 = 0.08
+            useElasticFoundation = false
+            lam2 = 0.6
+            lx2D = 1.0
+            ly2D = 0.85
+            nx2D = 18
+            ny2D = 16
+            transverseBC2D = .natural
+            loadingThetaDeg2D = 0.0
+            muScanMin = -0.05
+            muScanMax = 0.75
+            muMin = -0.25
+            muMax = 1.35
+            maxPrimaryModes = 4
+            maxDepth = 2
+            maxTotalBranches = 10
+            traceBothSignsEven = true
+            traceBothSignsOdd = false
+            traceBothSignsSecondary = true
+            autoPinEvenInterior = false
+            thetaMu = 0.5
+            dsInit = 0.045
+            dsMax = 0.12
+            maxSteps = 380
+            panels = [
+                PanelConfig(id: 0, xMeasure: .mu, yMeasure: .deltaEnergy),
+                PanelConfig(id: 1, xMeasure: .mu, yMeasure: .force),
+                PanelConfig(id: 2, xMeasure: .mu, yMeasure: .transverseNorm),
+                PanelConfig(id: 3, xMeasure: .mu, yMeasure: .maxField)
+            ]
+
+        case .scalar2DPeriodicSlip:
+            formulation = .lagrangian2D
+            potential2DSelection = .periodicSlip
+            customFormula2D = "(1 - cos(2*pi*gx)) / (4*pi^2) + 0.5 * mu_y * gy^2"
+            muY2D = 0.8
+            lam1 = 0.045
+            useElasticFoundation = true
+            lam2 = 0.55
+            lx2D = 1.0
+            ly2D = 0.7
+            nx2D = 20
+            ny2D = 12
+            transverseBC2D = .periodic
+            loadingThetaDeg2D = 0.0
+            muScanMin = 0.24
+            muScanMax = 0.76
+            muMin = 0.05
+            muMax = 1.05
+            maxPrimaryModes = 3
+            maxDepth = 2
+            maxTotalBranches = 10
+            traceBothSignsEven = true
+            traceBothSignsOdd = false
+            traceBothSignsSecondary = true
+            autoPinEvenInterior = false
+            thetaMu = 0.5
+            dsInit = 0.04
+            dsMax = 0.10
+            maxSteps = 380
+            panels = [
+                PanelConfig(id: 0, xMeasure: .mu, yMeasure: .deltaEnergy),
+                PanelConfig(id: 1, xMeasure: .mu, yMeasure: .force),
+                PanelConfig(id: 2, xMeasure: .mu, yMeasure: .transverseNorm),
+                PanelConfig(id: 3, xMeasure: .mu, yMeasure: .maxField)
+            ]
+
+        case .scalar2DUniaxialShear:
+            formulation = .lagrangian2D
+            potential2DSelection = .uniaxialDoubleWell
+            customFormula2D = "0.25*(gx^2 - 1)^2 + 0.5*mu_y*gy^2"
+            muY2D = 0.6
+            lam1 = 0.075
+            useElasticFoundation = false
+            lam2 = 0.6
+            lx2D = 1.0
+            ly2D = 0.8
+            nx2D = 18
+            ny2D = 14
+            transverseBC2D = .dirichlet
+            loadingThetaDeg2D = 20.0
+            muScanMin = -0.05
+            muScanMax = 0.70
+            muMin = -0.25
+            muMax = 1.25
+            maxPrimaryModes = 3
+            maxDepth = 2
+            maxTotalBranches = 8
+            traceBothSignsEven = true
+            traceBothSignsOdd = false
+            traceBothSignsSecondary = true
+            autoPinEvenInterior = false
+            thetaMu = 0.5
+            dsInit = 0.045
+            dsMax = 0.12
+            maxSteps = 380
+            panels = [
+                PanelConfig(id: 0, xMeasure: .mu, yMeasure: .deltaEnergy),
+                PanelConfig(id: 1, xMeasure: .mu, yMeasure: .force),
+                PanelConfig(id: 2, xMeasure: .mu, yMeasure: .transverseNorm),
+                PanelConfig(id: 3, xMeasure: .mu, yMeasure: .maxField)
+            ]
         }
 
         refreshPotentialPreview()
@@ -442,6 +669,13 @@ public final class StudioViewModel {
                 PanelConfig(id: 1, xMeasure: .mu, yMeasure: .nuS),
                 PanelConfig(id: 2, xMeasure: .mu, yMeasure: .maxField),
                 PanelConfig(id: 3, xMeasure: .mu, yMeasure: .minField)
+            ]
+        case "2D Scalar Classic":
+            panels = [
+                PanelConfig(id: 0, xMeasure: .mu, yMeasure: .energy),
+                PanelConfig(id: 1, xMeasure: .mu, yMeasure: .deltaEnergy),
+                PanelConfig(id: 2, xMeasure: .mu, yMeasure: .force),
+                PanelConfig(id: 3, xMeasure: .mu, yMeasure: .transverseNorm)
             ]
         default:
             break
@@ -590,8 +824,81 @@ public final class StudioViewModel {
         }
     }
 
-    /// Recomputes `formulaError`, `formulaWarnings`, and cached `potentialPreview` outside `View.body`.
+    /// Called when the user switches 2D Local Potential manually in the sidebar.
+    public func handlePotential2DChanged() {
+        selectedPreset = nil
+        syncScanWindowTo2DPotential()
+        refreshPotentialPreview()
+    }
+
+    public func syncScanWindowTo2DPotential() {
+        let thetaRad = loadingThetaDeg2D * Double.pi / 180.0
+        switch potential2DSelection {
+        case .st21Isotropic:
+            muScanMin = 0.80
+            muScanMax = 1.30
+            muMin = 0.40
+            muMax = 3.0
+        case .squareFourWell:
+            muScanMin = -0.05
+            muScanMax = 0.75
+            muMin = -0.25
+            muMax = 1.35
+        case .uniaxialDoubleWell:
+            muScanMin = -0.05
+            muScanMax = 0.70
+            muMin = -0.25
+            muMax = 1.25
+        case .periodicSlip:
+            muScanMin = 0.24
+            muScanMax = 0.76
+            muMin = 0.05
+            muMax = 1.05
+        case .custom:
+            if case .success(let pot) = resolvePotential2D(),
+               let (sM, sP) = pot.spinodalInterval(alongTheta: thetaRad, scanRange: -2.0...4.0) {
+                muScanMin = sM - 0.08
+                muScanMax = min(sM + 1.8, sP + 0.12)
+                let span = max(0.5, muScanMax - muScanMin)
+                muMin = muScanMin - 0.4 * span
+                muMax = muScanMax + 1.2 * span
+            }
+        }
+    }
+
+    /// Pure, non-mutating 2D potential resolver safe to call anywhere.
+    public func resolvePotential2D() -> Result<any Potential2DFunction, Error> {
+        switch potential2DSelection {
+        case .st21Isotropic:
+            return .success(ST21Isotropic2DPotential())
+        case .uniaxialDoubleWell:
+            return .success(UniaxialDoubleWell2DPotential(muY: muY2D.isFinite ? muY2D : 1.0))
+        case .squareFourWell:
+            return .success(SquareFourWell2DPotential(couplingC: couplingC2D.isFinite ? couplingC2D : 0.25))
+        case .periodicSlip:
+            return .success(PeriodicSlip2DPotential(muY: muY2D.isFinite ? muY2D : 1.0))
+        case .custom:
+            var dict: [String: Double] = [:]
+            for item in customParameters2D {
+                let k = item.name.trimmingCharacters(in: .whitespaces)
+                if !k.isEmpty { dict[k] = item.value }
+            }
+            do {
+                let pot = try CustomExpression2DPotential(formula: customFormula2D, parameters: dict)
+                return .success(pot)
+            } catch {
+                return .failure(error)
+            }
+        }
+    }
+
+    /// Recomputes `formulaError`, `formulaWarnings`, and cached preview data outside `View.body`.
     public func refreshPotentialPreview() {
+        if formulation == .lagrangian2D {
+            refreshPotential2DPreview()
+            return
+        }
+        spinodalMap2D = nil
         var warnings: [String] = []
         if potentialSelection == .custom {
             var seenNames: Set<String> = []
@@ -645,8 +952,90 @@ public final class StudioViewModel {
         }
     }
 
+    private func refreshPotential2DPreview() {
+        potentialPreview = nil
+        var warnings: [String] = []
+        if potential2DSelection == .custom {
+            var seenNames: Set<String> = []
+            for item in customParameters2D {
+                let k = item.name.trimmingCharacters(in: .whitespaces)
+                if !k.isEmpty && !seenNames.insert(k).inserted {
+                    warnings.append("Duplicate parameter name '\(k)' — last value wins.")
+                }
+            }
+        }
+
+        switch resolvePotential2D() {
+        case .failure(let error):
+            formulaError = error.localizedDescription
+            formulaWarnings = warnings
+            spinodalMap2D = nil
+        case .success(let pot):
+            formulaError = nil
+            if let customPot = pot as? CustomExpression2DPotential {
+                warnings.append(contentsOf: customPot.expression.warnings)
+            }
+            formulaWarnings = warnings
+            let gridN = 44
+            let gMin = -2.0
+            let gMax = 2.0
+            var ell = [Double](repeating: 0.0, count: gridN * gridN)
+            let denom = Double(gridN - 1)
+            for iy in 0..<gridN {
+                let gy = gMin + (gMax - gMin) * Double(iy) / denom
+                for ix in 0..<gridN {
+                    let gx = gMin + (gMax - gMin) * Double(ix) / denom
+                    ell[iy * gridN + ix] = pot.minEllipticity(gx, gy)
+                }
+            }
+            let thetaRad = (loadingThetaDeg2D.isFinite ? loadingThetaDeg2D : 0.0) * Double.pi / 180.0
+            let raySpin = pot.spinodalInterval(alongTheta: thetaRad, scanRange: -2.0...4.0)
+            spinodalMap2D = SpinodalMap2DData(
+                gridN: gridN,
+                gMin: gMin,
+                gMax: gMax,
+                minEllipticity: ell,
+                thetaRad: thetaRad,
+                spinodalAlongRay: raySpin
+            )
+        }
+    }
+
     public func buildModel() -> (any VariationalModel)? {
         refreshPotentialPreview()
+        if formulation == .lagrangian2D {
+            guard case .success(let pot2D) = resolvePotential2D() else { return nil }
+            let clampedNx = max(6, min(48, nx2D))
+            if clampedNx != nx2D { nx2D = clampedNx }
+            let minNy = (transverseBC2D == .periodic) ? 3 : 4
+            let clampedNy = max(minNy, min(48, ny2D))
+            if clampedNy != ny2D { ny2D = clampedNy }
+            let safeLx = max(0.1, lx2D.isFinite ? lx2D : 1.0)
+            if safeLx != lx2D { lx2D = safeLx }
+            let safeLy = max(0.1, ly2D.isFinite ? ly2D : 0.7)
+            if safeLy != ly2D { ly2D = safeLy }
+            let safeLam1 = max(1e-4, lam1.isFinite ? lam1 : 0.06)
+            if safeLam1 != lam1 { lam1 = safeLam1 }
+            let safeLam2 = max(1e-4, lam2.isFinite ? lam2 : 0.65)
+            if useElasticFoundation && safeLam2 != lam2 { lam2 = safeLam2 }
+            let effectiveLam2 = useElasticFoundation ? safeLam2 : .infinity
+            let safeThetaDeg = loadingThetaDeg2D.isFinite ? loadingThetaDeg2D : 0.0
+            let mesh2D = BSplineMesh2D(
+                nx: clampedNx,
+                ny: clampedNy,
+                lx: safeLx,
+                ly: safeLy,
+                transverseBC: transverseBC2D
+            )
+            return ScalarElasticity2DModel(
+                lam1: safeLam1,
+                lam2: effectiveLam2,
+                loadingTheta: safeThetaDeg * Double.pi / 180.0,
+                mesh: mesh2D,
+                potential2D: pot2D
+            )
+        }
+
         guard case .success(let pot) = resolvePotential() else { return nil }
         let clampedNe = max(20, min(400, ne))
         if clampedNe != ne { ne = clampedNe }
@@ -654,7 +1043,7 @@ public final class StudioViewModel {
         if safeBeta != meshBeta { meshBeta = safeBeta }
         let mesh = HermiteMesh1D(ne: clampedNe, beta: safeBeta, center: meshCenterGraded)
         switch formulation {
-        case .lagrangian:
+        case .lagrangian, .lagrangian2D:
             let safeLam1 = max(1e-5, lam1.isFinite ? lam1 : 0.0167)
             if safeLam1 != lam1 { lam1 = safeLam1 }
             let safeLam2 = max(1e-4, lam2.isFinite ? lam2 : 0.45)
@@ -792,7 +1181,7 @@ public final class StudioViewModel {
                 self.activeContinuationOptions = expOpts.continuation
                 self.activeFormulation = model.formulation
                 self.activeParamLabel = model.parameterLabel
-                self.activeNe = model.mesh.ne
+                self.activeNe = model.referenceElementCount
                 self.hiddenBranchIDs.removeAll()
                 self.inspection.hovered = nil
                 self.inspection.pinned = nil
@@ -854,7 +1243,7 @@ public final class StudioViewModel {
             var newSec: [SecondaryBifurcation] = []
             if let child, child.points.count >= 3, !Task.isCancelled {
                 isDup = RecursiveExplorer.isDuplicateBranch(
-                    candidate: child, existing: existing, mesh: model.mesh,
+                    candidate: child, existing: existing, model: model,
                     thetaMu: contOpts.thetaMu, deduplicateMirrors: dedupMirrors
                 )
                 if !isDup {
@@ -899,8 +1288,8 @@ public final class StudioViewModel {
         #endif
         var contOpts = activeContinuationOptions ?? buildExplorerOptions().continuation
         var pinDOFs: [Int] = []
-        if pinMidpoint, let mid = model.mesh.midpointDisplacementFreeDOF {
-            pinDOFs = [mid]
+        if pinMidpoint {
+            pinDOFs = model.defaultGoldstonePinDOFs
         }
         contOpts.pinDOFs = pinDOFs
         contOpts.muBifStart = bif.muC
@@ -929,7 +1318,7 @@ public final class StudioViewModel {
             var newSec: [SecondaryBifurcation] = []
             if let traced, traced.points.count >= 3, !Task.isCancelled {
                 isDup = RecursiveExplorer.isDuplicateBranch(
-                    candidate: traced, existing: existing, mesh: model.mesh,
+                    candidate: traced, existing: existing, model: model,
                     thetaMu: contOpts.thetaMu, deduplicateMirrors: dedupMirrors
                 )
                 if !isDup {

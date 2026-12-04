@@ -21,31 +21,34 @@ public enum BifurcationMeasure: String, CaseIterable, Identifiable, Sendable, Co
     case midField = "Midpoint Field (s=0.5)"
     case betaS = "Dense Fraction β_S"
     case nuS = "Light Mass ν_S"
+    case transverseNorm = "Transverse Variation ‖u_{,2}‖_L²"
 
     public var id: String { rawValue }
 
     public func shortLabel(for formulation: FormulationKind, paramLabel: String) -> String {
         let isEul = (formulation == .eulerian)
+        let is2D = (formulation == .lagrangian2D)
         switch self {
         case .mu: return paramLabel
         case .energy: return isEul ? "J_α" : "E"
         case .deltaEnergy: return isEul ? "ΔJ_α" : "ΔE"
         case .force: return isEul ? "P" : "σ"
-        case .ampS: return "‖w'‖_L²"
+        case .ampS: return is2D ? "‖∇w‖_L²" : "‖w'‖_L²"
         case .phiL1: return "φ_L¹"
         case .normL2: return "‖w‖_L²"
         case .kappaRaw: return "κ_raw"
         case .kappaST21: return "κ (ST21)"
         case .kappaH1: return "κ_H¹"
         case .morseIndex: return "n₋"
-        case .maxField: return isEul ? "max η" : "max ε"
-        case .minField: return isEul ? "min η" : "min ε"
-        case .contrast: return isEul ? "max η − min η" : "max ε − min ε"
-        case .leftField: return isEul ? "η(0)" : "ε(0)"
-        case .rightField: return isEul ? "η(λ)" : "ε(1)"
-        case .midField: return isEul ? "η(λ/2)" : "ε(1/2)"
+        case .maxField: return isEul ? "max η" : (is2D ? "max |∇u|" : "max ε")
+        case .minField: return isEul ? "min η" : (is2D ? "min |∇u|" : "min ε")
+        case .contrast: return isEul ? "max η − min η" : (is2D ? "max|∇u|−min|∇u|" : "max ε − min ε")
+        case .leftField: return isEul ? "η(0)" : (is2D ? "|∇u|(0)" : "ε(0)")
+        case .rightField: return isEul ? "η(λ)" : (is2D ? "|∇u|(L)" : "ε(1)")
+        case .midField: return isEul ? "η(λ/2)" : (is2D ? "|∇u|(mid)" : "ε(1/2)")
         case .betaS: return "β_S"
         case .nuS: return "ν_S"
+        case .transverseNorm: return "‖u_{,2}‖_L²"
         }
     }
 
@@ -70,6 +73,7 @@ public enum BifurcationMeasure: String, CaseIterable, Identifiable, Sendable, Co
         case .midField: return pt.extra.fieldMid
         case .betaS: return pt.extra.betaS
         case .nuS: return pt.extra.nuS
+        case .transverseNorm: return pt.extra.transverseNormL2
         }
     }
 
@@ -94,6 +98,7 @@ public enum BifurcationMeasure: String, CaseIterable, Identifiable, Sendable, Co
         case .midField: return bp.extra.fieldMid
         case .betaS: return bp.extra.betaS
         case .nuS: return bp.extra.nuS
+        case .transverseNorm: return bp.extra.transverseNormL2
         }
     }
 
@@ -135,7 +140,7 @@ public enum BranchExporter {
 
     public static func exportCSV(tree: BifurcationTree, ne: Int) -> String {
         var lines: [String] = [
-            "branch_label,depth,mode_n,sign,mu,energy,dE,force,amp_S,phi_L1,norm_L2,kappa_raw,kappa_ST21,kappa_H1,n_neg,is_fold,max_field,min_field,field_left,field_right,field_mid,beta_S,nu_S"
+            "branch_label,depth,mode_n,sign,mu,energy,dE,force,amp_S,phi_L1,norm_L2,kappa_raw,kappa_ST21,kappa_H1,n_neg,is_fold,max_field,min_field,field_left,field_right,field_mid,beta_S,nu_S,transverse_norm_L2"
         ]
         for br in tree.branches {
             let safeLabel = br.label.replacingOccurrences(of: ",", with: ";")
@@ -163,7 +168,8 @@ public enum BranchExporter {
                     fmtCSV(pt.extra.fieldRight),
                     fmtCSV(pt.extra.fieldMid),
                     fmtCSV(pt.extra.betaS),
-                    fmtCSV(pt.extra.nuS)
+                    fmtCSV(pt.extra.nuS),
+                    fmtCSV(pt.extra.transverseNormL2)
                 ].joined(separator: ",")
                 lines.append(row)
             }

@@ -16,22 +16,23 @@ public struct StateExtra: Sendable, Equatable, Codable {
     public var deviceForceP: Double
     public var betaS: Double
     public var nuS: Double
+    public var transverseNormL2: Double
 
     public static let zero = StateExtra(
         eHom: 0, dE: 0, maxField: 0, minField: 0, phiL1: 0, normL2: 0,
         fieldLeft: 0, fieldRight: 0, fieldMid: 0, lam: 1, p: 0,
-        deviceForceP: 0, betaS: .nan, nuS: .nan
+        deviceForceP: 0, betaS: .nan, nuS: .nan, transverseNormL2: 0.0
     )
 
     private enum CodingKeys: String, CodingKey {
         case eHom, dE, maxField, minField, phiL1, normL2
-        case fieldLeft, fieldRight, fieldMid, lam, p, deviceForceP, betaS, nuS
+        case fieldLeft, fieldRight, fieldMid, lam, p, deviceForceP, betaS, nuS, transverseNormL2
     }
 
     public init(
         eHom: Double, dE: Double, maxField: Double, minField: Double, phiL1: Double, normL2: Double,
         fieldLeft: Double, fieldRight: Double, fieldMid: Double, lam: Double, p: Double,
-        deviceForceP: Double, betaS: Double, nuS: Double
+        deviceForceP: Double, betaS: Double, nuS: Double, transverseNormL2: Double = 0.0
     ) {
         self.eHom = eHom
         self.dE = dE
@@ -47,6 +48,7 @@ public struct StateExtra: Sendable, Equatable, Codable {
         self.deviceForceP = deviceForceP
         self.betaS = betaS
         self.nuS = nuS
+        self.transverseNormL2 = transverseNormL2
     }
 
     public init(from decoder: Decoder) throws {
@@ -65,6 +67,7 @@ public struct StateExtra: Sendable, Equatable, Codable {
         deviceForceP = try c.decodeIfPresent(Double.self, forKey: .deviceForceP) ?? .nan
         betaS = try c.decodeIfPresent(Double.self, forKey: .betaS) ?? .nan
         nuS = try c.decodeIfPresent(Double.self, forKey: .nuS) ?? .nan
+        transverseNormL2 = try c.decodeIfPresent(Double.self, forKey: .transverseNormL2) ?? .nan
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -83,6 +86,7 @@ public struct StateExtra: Sendable, Equatable, Codable {
         try c.encode(deviceForceP.isFinite ? deviceForceP : nil, forKey: .deviceForceP)
         try c.encode(betaS.isFinite ? betaS : nil, forKey: .betaS)
         try c.encode(nuS.isFinite ? nuS : nil, forKey: .nuS)
+        try c.encode(transverseNormL2.isFinite ? transverseNormL2 : nil, forKey: .transverseNormL2)
     }
 }
 
@@ -92,7 +96,7 @@ public struct EvalState: Sendable {
     public let energy: Double
     public let force: Double
     public let residual: [Double]
-    public let stiffness: UpperBandedMatrix?
+    public let stiffness: SymmetricStiffness?
     public let residualMu: [Double]?
     public let extra: StateExtra
 
@@ -107,7 +111,7 @@ public struct EvalState: Sendable {
     )
 }
 
-/// Spatial nodal profile reconstructed on demand for inspection and plotting.
+/// Spatial nodal profile reconstructed on demand for 1D inspection and plotting.
 public struct NodalProfile: Sendable, Equatable {
     public let coordX: [Double]      // Reference coordinate X in [0, 1]
     public let coordY: [Double]      // Deformed coordinate y in [0, L]
@@ -117,9 +121,61 @@ public struct NodalProfile: Sendable, Equatable {
     public let isEulerian: Bool
 }
 
+/// Sampled 2D scalar field on a regular sub-element grid for GPU Metal FEM rendering & inspection.
+public struct FieldSnapshot2D: Sendable, Equatable {
+    public let nx: Int          // Number of B-spline elements in X
+    public let ny: Int          // Number of B-spline elements in Y
+    public let subdivisions: Int // Sub-cells per B-spline element (e.g. 2)
+    public let gridNx: Int      // Vertex count in X (= nx * subdivisions + 1)
+    public let gridNy: Int      // Vertex count in Y (= ny * subdivisions + 1)
+    public let lx: Double
+    public let ly: Double
+    public let xs: [Double]              // Length gridNx
+    public let ys: [Double]              // Length gridNy
+    // Flattened row-major (iy * gridNx + ix) arrays of length gridNx * gridNy:
+    public let w: [Double]               // Perturbation w(X1, X2)
+    public let u: [Double]               // Total anti-plane displacement u(X1, X2)
+    public let gx: [Double]              // Shear strain u_{,1}
+    public let gy: [Double]              // Shear strain u_{,2}
+    public let gradNorm: [Double]        // |∇u| = sqrt(gx^2 + gy^2)
+    public let minEllipticity: [Double]  // lambda_min(∇^2_g f) (< 0 inside spinodal zone)
+
+    public init(
+        nx: Int, ny: Int, subdivisions: Int,
+        lx: Double, ly: Double,
+        xs: [Double], ys: [Double],
+        w: [Double], u: [Double],
+        gx: [Double], gy: [Double],
+        gradNorm: [Double], minEllipticity: [Double]
+    ) {
+        self.nx = nx
+        self.ny = ny
+        self.subdivisions = subdivisions
+        self.gridNx = xs.count
+        self.gridNy = ys.count
+        self.lx = lx
+        self.ly = ly
+        self.xs = xs
+        self.ys = ys
+        self.w = w
+        self.u = u
+        self.gx = gx
+        self.gy = gy
+        self.gradNorm = gradNorm
+        self.minEllipticity = minEllipticity
+    }
+}
+
+/// Unified spatial state snapshot returned by any 1D or 2D variational model.
+public enum SpatialSnapshot: Sendable, Equatable {
+    case profile1D(NodalProfile)
+    case field2D(FieldSnapshot2D)
+}
+
 public enum FormulationKind: String, Sendable, CaseIterable, Codable {
     case lagrangian = "Lagrangian (ST21)"
     case eulerian = "Eulerian (Anti-Crack)"
+    case lagrangian2D = "2D Scalar Elasticity"
 }
 
 public enum EulerianParameterKind: String, Sendable, CaseIterable, Codable {
@@ -127,19 +183,98 @@ public enum EulerianParameterKind: String, Sendable, CaseIterable, Codable {
     case lengthLam = "λ"
 }
 
-/// Problem-agnostic interface for 1D C^1 cubic Hermite variational continuation models.
+/// Problem-agnostic interface for 1D and 2D variational continuation models.
 public protocol VariationalModel: Sendable {
-    var mesh: HermiteMesh1D { get }
+    var spatialDimension: Int { get }
+    var nFreeDOFs: Int { get }
+    var referenceElementCount: Int { get }
+    var metricMatrix: SymmetricStiffness { get }
     var formulation: FormulationKind { get }
     var parameterLabel: String { get }
     var fieldLabel: String { get }
     var forceLabel: String { get }
     var hasTrivialBranch: Bool { get }
     var supportsGoldstoneTranslation: Bool { get }
-    var potential: any PotentialFunction { get }
+    var hasPeriodicTransverseSymmetry: Bool { get }
+    var spinodalInterval1D: (Double, Double)? { get }
+    var defaultGoldstonePinDOFs: [Int] { get }
 
     func evalState(wFree: [Double], mu: Double, needJac: Bool) -> EvalState
+    func spatialSnapshot(wFree: [Double], mu: Double) -> SpatialSnapshot
+
+    func dotS(_ a: [Double], _ b: [Double]) -> Double
+    func normS(_ a: [Double]) -> Double
+    func canonicalizeEigenvectorSign(_ v: inout [Double])
+    func modeNumberEstimate(_ v: [Double]) -> Int
+    func translationModes(of wFree: [Double]) -> [[Double]]
+    func reflect(_ wFree: [Double]) -> [Double]?
+}
+
+extension VariationalModel {
+    public var spatialDimension: Int { 1 }
+    public var hasPeriodicTransverseSymmetry: Bool { false }
+    public var spinodalInterval1D: (Double, Double)? { nil }
+    public var defaultGoldstonePinDOFs: [Int] { [] }
+
+    public func dotS(_ a: [Double], _ b: [Double]) -> Double {
+        metricMatrix.bilinear(a, b)
+    }
+
+    public func normS(_ a: [Double]) -> Double {
+        sqrt(max(0.0, dotS(a, a)))
+    }
+}
+
+/// Specialized protocol for 1D C^1 cubic Hermite variational models (preserves exact 1D APIs).
+public protocol VariationalModel1D: VariationalModel {
+    var mesh: HermiteMesh1D { get }
+    var potential: any PotentialFunction { get }
     func nodalProfile(wFree: [Double], mu: Double) -> NodalProfile
+}
+
+extension VariationalModel1D {
+    public var spatialDimension: Int { 1 }
+    public var nFreeDOFs: Int { mesh.nFree }
+    public var referenceElementCount: Int { mesh.ne }
+    public var metricMatrix: SymmetricStiffness { .banded(mesh.S) }
+    public var spinodalInterval1D: (Double, Double)? { potential.spinodalInterval }
+    public var defaultGoldstonePinDOFs: [Int] {
+        if let mid = mesh.midpointDisplacementFreeDOF { return [mid] }
+        return []
+    }
+
+    public func spatialSnapshot(wFree: [Double], mu: Double) -> SpatialSnapshot {
+        .profile1D(nodalProfile(wFree: wFree, mu: mu))
+    }
+
+    public func dotS(_ a: [Double], _ b: [Double]) -> Double {
+        mesh.dotS(a, b)
+    }
+
+    public func normS(_ a: [Double]) -> Double {
+        mesh.normS(a)
+    }
+
+    public func canonicalizeEigenvectorSign(_ v: inout [Double]) {
+        let dFull = mesh.toFull(v)
+        let maxAbs = dFull.reduce(0.0) { max($0, abs($1)) }
+        let thresh = 1e-3 * maxAbs
+        if let firstSig = dFull.first(where: { abs($0) > thresh }), firstSig < 0.0 {
+            for k in 0..<v.count { v[k] = -v[k] }
+        }
+    }
+
+    public func modeNumberEstimate(_ v: [Double]) -> Int {
+        mesh.modeNumberEstimate(v)
+    }
+
+    public func translationModes(of wFree: [Double]) -> [[Double]] {
+        [mesh.translationMode(of: wFree)]
+    }
+
+    public func reflect(_ wFree: [Double]) -> [Double]? {
+        mesh.reflect(wFree)
+    }
 }
 
 /// Lagrangian Strain-Gradient Continuum Model of Salman & Truskinovsky (JMPS 154, 2021):
@@ -148,7 +283,7 @@ public protocol VariationalModel: Sendable {
 ///
 /// with homogeneous-shift decomposition u(X) = epsBar * (X - 0.5) + w(X), w(0) = w(1) = 0,
 /// and moment-free natural BCs w''(0) = w''(1) = 0.
-public struct LagrangianST21Model: VariationalModel {
+public struct LagrangianST21Model: VariationalModel1D {
     public let lam1: Double
     public let lam2: Double
     public let kFound: Double
@@ -327,7 +462,7 @@ public struct LagrangianST21Model: VariationalModel {
             energy: energy,
             force: sigma,
             residual: rFree,
-            stiffness: K,
+            stiffness: K.map { .banded($0) },
             residualMu: rMuFree,
             extra: extra
         )
@@ -410,7 +545,7 @@ public struct LagrangianST21Model: VariationalModel {
 ///   (1 / (2 lam2^2)) int_0^1 (y(X) - lam * X)^2 dX
 ///     = (lam^2 / (2 lam2^2)) int_0^1 w(s)^2 (1 + w_s(s)) ds
 ///     = (lam^2 / (2 lam2^2)) int_0^1 w(s)^2 ds   (since int_0^1 w^2 w_s ds = [w^3 / 3]_0^1 = 0).
-public struct EulerianAntiCrackModel: VariationalModel {
+public struct EulerianAntiCrackModel: VariationalModel1D {
     public let alpha: Double
     public let cSym: Double
     public let lam2: Double
@@ -673,7 +808,7 @@ public struct EulerianAntiCrackModel: VariationalModel {
             energy: J,
             force: force,
             residual: rFree,
-            stiffness: K,
+            stiffness: K.map { .banded($0) },
             residualMu: rMuFree,
             extra: extra
         )
@@ -717,7 +852,21 @@ public enum BuiltinPreset: String, CaseIterable, Identifiable, Sendable {
     case eulerianST21 = "Eulerian Anti-Crack — ST21 f(η−1)"
     case eulerianSignSym = "Eulerian Sign-Symmetric BC (c = 0.5)"
 
+    case scalar2DST21Strip = "2D ST21 Softening Strip (Natural BC)"
+    case scalar2DSquare4Well = "2D Square 4-Well Crystal (2D Modes)"
+    case scalar2DPeriodicSlip = "2D Periodic Slip Strip (Periodic BC)"
+    case scalar2DUniaxialShear = "2D Uniaxial Double-Well (θ = 20°)"
+
     public var id: String { rawValue }
+
+    public var is2D: Bool {
+        switch self {
+        case .scalar2DST21Strip, .scalar2DSquare4Well, .scalar2DPeriodicSlip, .scalar2DUniaxialShear:
+            return true
+        default:
+            return false
+        }
+    }
 
     public var subtitle: String {
         switch self {
@@ -726,6 +875,10 @@ public enum BuiltinPreset: String, CaseIterable, Identifiable, Sendable {
         case .eulerianBuriedATW: return "Reduced Buried ATW · α̂ = 1.2×10⁻³, p = 1/Λ"
         case .eulerianST21: return "Eulerian ST21 Potential · α = 10⁻³, p = 1/λ"
         case .eulerianSignSym: return "Unfolded Sign-Symmetric BC · α̂ = 5×10⁻³, c = 0.5"
+        case .scalar2DST21Strip: return "2D C¹ B-spline lift of ST21 · 20×14, λ₁ = 0.055, λ₂ = 0.65"
+        case .scalar2DSquare4Well: return "4-well crystal f(gx,gy) · c = 0.25, 18×16, transverse 2D branches"
+        case .scalar2DPeriodicSlip: return "2D Frenkel–Kontorova · Periodic X₂ seam, 20×12, λ₁ = 0.045"
+        case .scalar2DUniaxialShear: return "Landau double-well + shear · Dirichlet X₂, θ = 20°, 18×14"
         }
     }
 }

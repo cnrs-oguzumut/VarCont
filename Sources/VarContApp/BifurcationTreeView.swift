@@ -246,7 +246,7 @@ public struct BifurcationTreeView: View {
                 .controlSize(.mini)
                 .buttonStyle(.bordered)
                 .disabled(vm.isSolving)
-            if bif.modeN % 2 == 0 && vm.activeModel?.mesh.midpointDisplacementFreeDOF != nil {
+            if bif.modeN % 2 == 0 && !(vm.activeModel?.defaultGoldstonePinDOFs.isEmpty ?? true) {
                 Button("Pin") { vm.traceTrivialBP(bif, sign: -1, pinMidpoint: true) }
                     .controlSize(.mini)
                     .buttonStyle(.bordered)

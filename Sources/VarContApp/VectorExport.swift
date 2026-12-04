@@ -229,9 +229,15 @@ public enum VectorExporter {
 
     public static func copyLaTeXToClipboard(vm: StudioViewModel) {
         guard !vm.isSolving, !vm.tree.branches.isEmpty else { return }
-        let sym = vm.activeFormulation == .lagrangian
-            ? "\\bar{\\varepsilon}"
-            : (vm.activeParamLabel.hasPrefix("p") ? "p" : "\\lambda")
+        let sym: String
+        switch vm.activeFormulation {
+        case .lagrangian:
+            sym = "\\bar{\\varepsilon}"
+        case .lagrangian2D:
+            sym = "\\bar{\\gamma}"
+        case .eulerian:
+            sym = vm.activeParamLabel.hasPrefix("p") ? "p" : "\\lambda"
+        }
         let tex = BranchExporter.exportLaTeXSummary(tree: vm.tree, paramSymbol: sym)
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(tex, forType: .string)

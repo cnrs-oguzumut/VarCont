@@ -11,8 +11,9 @@ public struct ProfileInspectorView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
+            let is2DActive = vm.activeFormulation == .lagrangian2D
             HStack(spacing: 10) {
-                Label("Profile & Bar", systemImage: "waveform.path")
+                Label(is2DActive ? "2D Field" : "Profile & Bar", systemImage: is2DActive ? "square.grid.3x3.fill" : "waveform.path")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                     .fixedSize()
@@ -26,6 +27,9 @@ public struct ProfileInspectorView: View {
                             Text("\(vm.activeParamLabel) = \(String(format: "%.5f", pt.mu))")
                             Text("\(vm.activeFormulation == .eulerian ? "J_α" : "E") = \(pt.energy.isFinite ? String(format: "%.5f", pt.energy) : "—")")
                             Text("\(vm.activeFormulation == .eulerian ? "P" : "σ") = \(pt.extra.deviceForceP.isFinite ? String(format: "%.5f", pt.extra.deviceForceP) : "—")")
+                            if is2DActive {
+                                Text("‖u_{,2}‖ = \(pt.extra.transverseNormL2.isFinite ? String(format: "%.3e", pt.extra.transverseNormL2) : "—")")
+                            }
                             Text("κ = \(pt.kappaRaw.isFinite ? String(format: "%.3e", pt.kappaRaw) : "—")")
                             Text(pt.nNeg == 0 ? "Stable (0)" : (pt.nNeg < 0 ? "Unknown (?)" : "Unstable (\(pt.nNeg))"))
                                 .foregroundStyle(pt.nNeg == 0 ? .green : (pt.nNeg < 0 ? .orange : .red))
@@ -35,7 +39,9 @@ public struct ProfileInspectorView: View {
                     }
                     .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                 } else {
-                    Text("Hover or click a curve to inspect its spatial profile")
+                    Text(is2DActive
+                        ? "Hover or click a curve to inspect its 2D GPU strain/displacement field"
+                        : "Hover or click a curve to inspect its spatial profile")
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                         .lineLimit(1)
@@ -43,11 +49,13 @@ public struct ProfileInspectorView: View {
                         .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                 }
 
-                Toggle("Overlay F", isOn: $vm.showStretchFInProfile)
-                    .font(.caption)
-                    .toggleStyle(.checkbox)
-                    .fixedSize()
-                    .help("Overlay deformation gradient F(X) = 1/η on the profile plot")
+                if !is2DActive {
+                    Toggle("Overlay F", isOn: $vm.showStretchFInProfile)
+                        .font(.caption)
+                        .toggleStyle(.checkbox)
+                        .fixedSize()
+                        .help("Overlay deformation gradient F(X) = 1/η on the profile plot")
+                }
             }
             .frame(maxWidth: .infinity)
             .padding(.horizontal, 10)
@@ -58,25 +66,41 @@ public struct ProfileInspectorView: View {
 
             if let target = vm.inspection.active,
                let model = vm.activeModel,
-               target.point.w.count == model.mesh.nFree {
-                let profile = model.nodalProfile(wFree: target.point.w, mu: target.point.mu)
-                let spinodal = model.potential.spinodalInterval
+               target.point.w.count == model.nFreeDOFs {
+                let snapshot = model.spatialSnapshot(wFree: target.point.w, mu: target.point.mu)
+                let spinodal = model.spinodalInterval1D
 
-                VStack(spacing: 4) {
-                    ProfileCurveCanvas(
-                        profile: profile,
-                        spinodal: spinodal,
-                        showStretchF: vm.showStretchFInProfile,
-                        fieldLabel: model.fieldLabel
-                    )
-                    .frame(minHeight: 112)
+                switch snapshot {
+                case .profile1D(let profile):
+                    VStack(spacing: 4) {
+                        ProfileCurveCanvas(
+                            profile: profile,
+                            spinodal: spinodal,
+                            showStretchF: vm.showStretchFInProfile,
+                            fieldLabel: model.fieldLabel
+                        )
+                        .frame(minHeight: 112)
 
-                    DeformedBarStripView(profile: profile)
-                        .frame(height: 30)
-                        .padding(.horizontal, 48)
-                        .padding(.bottom, 6)
+                        DeformedBarStripView(profile: profile)
+                            .frame(height: 30)
+                            .padding(.horizontal, 48)
+                            .padding(.bottom, 6)
+                    }
+                    .background(Color(nsColor: .textBackgroundColor))
+                case .field2D(let snap):
+                    let snapKey: Int = {
+                        var hasher = Hasher()
+                        hasher.combine(target.point.id)
+                        hasher.combine(target.branchID)
+                        hasher.combine(snap.nx)
+                        hasher.combine(snap.ny)
+                        hasher.combine(snap.subdivisions)
+                        hasher.combine(snap.lx.bitPattern)
+                        hasher.combine(snap.ly.bitPattern)
+                        return hasher.finalize()
+                    }()
+                    Field2DInspectorView(snapshot: snap, snapshotKey: snapKey)
                 }
-                .background(Color(nsColor: .textBackgroundColor))
             } else {
                 Text("No active equilibrium state selected.")
                     .font(.caption)
