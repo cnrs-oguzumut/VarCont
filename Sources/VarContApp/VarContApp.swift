@@ -108,13 +108,13 @@ struct VarContApp: App {
 
                 Divider()
 
-                Button("VarCont Website") {
-                    if let url = URL(string: "https://cnrs-oguzumut.github.io/VarCont/") {
+                Button("VarCont Support") {
+                    if let url = URL(string: "https://cnrs-oguzumut.github.io/VarCont/support.html") {
                         NSWorkspace.shared.open(url)
                     }
                 }
-                Button("Report an Issue on GitHub") {
-                    if let url = URL(string: "https://github.com/cnrs-oguzumut/VarCont/issues") {
+                Button("Privacy Policy") {
+                    if let url = URL(string: "https://cnrs-oguzumut.github.io/VarCont/privacy.html") {
                         NSWorkspace.shared.open(url)
                     }
                 }
