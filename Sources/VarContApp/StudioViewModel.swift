@@ -103,9 +103,6 @@ public final class StudioViewModel {
     public var formulation: FormulationKind = .lagrangian
     public var potentialSelection: PotentialSelection = .st21
     public var customFormula: String = "e^2 / (2 + e^2)"
-    public var useGradientWeight: Bool = false
-    public var gradientWeightFormula: String = "0.5 * e / (1 + e)^3"
-    public var gradientWeightError: String? = nil
     public var customParameters: [NamedParameterItem] = [
         NamedParameterItem(name: "a", value: 5.0),
         NamedParameterItem(name: "b", value: 2.0)
@@ -188,14 +185,11 @@ public final class StudioViewModel {
     public func applyPreset(_ preset: BuiltinPreset, autoRun: Bool = false) {
         selectedPreset = preset
         formulaError = nil
-        gradientWeightError = nil
-        useGradientWeight = false
         switch preset {
         case .st21Sec3:
             formulation = .lagrangian
             potentialSelection = .st21
             customFormula = "e^2 / (2 + e^2)"
-            gradientWeightFormula = "1"
             lam1 = 0.02236
             useElasticFoundation = false
             lam2 = 1.0
@@ -226,7 +220,6 @@ public final class StudioViewModel {
             formulation = .lagrangian
             potentialSelection = .st21
             customFormula = "e^2 / (2 + e^2)"
-            gradientWeightFormula = "1"
             lam1 = 0.0167
             useElasticFoundation = true
             lam2 = 0.45
@@ -252,38 +245,6 @@ public final class StudioViewModel {
                 PanelConfig(id: 1, xMeasure: .mu, yMeasure: .ampS),
                 PanelConfig(id: 2, xMeasure: .mu, yMeasure: .force),
                 PanelConfig(id: 3, xMeasure: .mu, yMeasure: .kappaST21)
-            ]
-
-        case .tb93TypeB:
-            formulation = .lagrangian
-            potentialSelection = .custom
-            customFormula = "6 * (ln(1 + e) - e / (1 + e))"
-            useGradientWeight = true
-            gradientWeightFormula = "0.5 * e / (1 + e)^3"
-            lam1 = 1.0 / 96.0
-            useElasticFoundation = false
-            lam2 = 1.0
-            ne = 140
-            meshBeta = 0.0
-            muScanMin = 0.99
-            muScanMax = 1.01
-            muMin = 0.15
-            muMax = 1.6
-            maxPrimaryModes = 2
-            maxDepth = 1
-            maxTotalBranches = 6
-            traceBothSignsEven = true
-            traceBothSignsOdd = false
-            autoPinEvenInterior = true
-            thetaMu = 0.5
-            dsInit = 0.03
-            dsMax = 0.08
-            maxSteps = 800
-            panels = [
-                PanelConfig(id: 0, xMeasure: .mu, yMeasure: .force),
-                PanelConfig(id: 1, xMeasure: .mu, yMeasure: .energy),
-                PanelConfig(id: 2, xMeasure: .mu, yMeasure: .maxField),
-                PanelConfig(id: 3, xMeasure: .mu, yMeasure: .kappaRaw)
             ]
 
         case .eulerianBuriedATW:
@@ -554,39 +515,8 @@ public final class StudioViewModel {
         }
     }
 
-    /// Pure, non-mutating gradient-weight resolver (`h(eps)` or `h(eta)`); returns `nil` when disabled.
-    public func resolveGradientWeight() -> Result<(any PotentialFunction)?, Error> {
-        guard useGradientWeight else { return .success(nil) }
-        var dict: [String: Double] = [:]
-        for item in customParameters {
-            let k = item.name.trimmingCharacters(in: .whitespaces)
-            if !k.isEmpty { dict[k] = item.value }
-        }
-        let lowerBound = (formulation == .eulerian) ? 0.0 : -Double.infinity
-        let varNames = (formulation == .eulerian) ? ["eta", "u", "e", "x"] : ["e", "eps", "x", "eta", "u"]
-        do {
-            let hw = try CustomExpressionPotential(
-                formula: gradientWeightFormula,
-                variableNames: varNames,
-                parameters: dict,
-                lowerDomainBound: lowerBound,
-                scanRange: (formulation == .eulerian ? 0.05 : -0.9)...max(6.0, muMax)
-            )
-            return .success(hw)
-        } catch {
-            return .failure(error)
-        }
-    }
-
-    /// Recomputes `formulaError`, `gradientWeightError`, and cached `potentialPreview` outside `View.body`.
+    /// Recomputes `formulaError` and cached `potentialPreview` outside `View.body`.
     public func refreshPotentialPreview() {
-        switch resolveGradientWeight() {
-        case .failure(let error):
-            gradientWeightError = error.localizedDescription
-        case .success:
-            gradientWeightError = nil
-        }
-
         switch resolvePotential() {
         case .failure(let error):
             formulaError = error.localizedDescription
@@ -624,28 +554,20 @@ public final class StudioViewModel {
 
     public func buildModel() -> (any VariationalModel)? {
         refreshPotentialPreview()
-        guard case .success(let pot) = resolvePotential(),
-              case .success(let gradWeight) = resolveGradientWeight() else { return nil }
+        guard case .success(let pot) = resolvePotential() else { return nil }
         let clampedNe = max(20, min(400, ne))
         let mesh = HermiteMesh1D(ne: clampedNe, beta: max(0.0, meshBeta), center: meshCenterGraded)
         switch formulation {
         case .lagrangian:
             let effectiveLam2 = useElasticFoundation ? max(1e-4, lam2) : .infinity
-            return LagrangianST21Model(
-                lam1: max(1e-5, lam1),
-                lam2: effectiveLam2,
-                mesh: mesh,
-                potential: pot,
-                gradientWeight: gradWeight
-            )
+            return LagrangianST21Model(lam1: max(1e-5, lam1), lam2: effectiveLam2, mesh: mesh, potential: pot)
         case .eulerian:
             return EulerianAntiCrackModel(
                 alpha: max(1e-8, alpha),
                 cSym: max(0.0, cSym),
                 paramKind: eulerianParam,
                 mesh: mesh,
-                potential: pot,
-                gradientWeight: gradWeight
+                potential: pot
             )
         }
     }
