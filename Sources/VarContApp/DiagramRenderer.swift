@@ -175,11 +175,14 @@ public enum DiagramRenderer {
             }
         }
         if input.showTrivialBranch {
-            let hasVisibleBranchBounds = xMin.isFinite && xMax.isFinite
+            let branchXMin = xMin
+            let branchXMax = xMax
+            let hasVisibleBranchBounds = branchXMin.isFinite && branchXMax.isFinite
+            let xPad = hasVisibleBranchBounds ? max(0.05, 0.25 * (branchXMax - branchXMin)) : 0.0
             for pt in input.tree.trivialSamples {
                 let x = xm.value(for: pt, ne: input.ne)
                 let y = ym.value(for: pt, ne: input.ne)
-                if !hasVisibleBranchBounds || (x >= xMin - 0.5 && x <= xMax + 0.5) {
+                if !hasVisibleBranchBounds || (x >= branchXMin - xPad && x <= branchXMax + xPad) {
                     include(x, y)
                 }
             }
@@ -192,8 +195,8 @@ public enum DiagramRenderer {
             yMin = -1.0; yMax = 1.0
         }
 
-        let dx = max(1e-6, xMax - xMin)
-        let dy = max(1e-6, yMax - yMin)
+        let dx = max(1e-6, max(xMax - xMin, max(abs(xMin), abs(xMax)) * 1e-9))
+        let dy = max(1e-6, max(yMax - yMin, max(abs(yMin), abs(yMax)) * 1e-9))
         let autoXMin = xMin - 0.045 * dx
         let autoXMax = xMax + 0.045 * dx
         let autoYMin = yMin - 0.08 * dy
@@ -231,11 +234,19 @@ public enum DiagramRenderer {
         return ticks
     }
 
-    public static func formatTick(_ v: Double) -> String {
-        if abs(v) < 1e-12 { return "0" }
+    public static func formatTick(_ v: Double, step: Double? = nil) -> String {
+        if abs(v) < 1e-12 * max(1.0, step ?? 1.0) { return "0" }
         let av = abs(v)
-        if av >= 1e4 || av < 1e-3 {
+        if av >= 1e4 || (av < 1e-3 && (step ?? av) < 1e-3) {
+            if let step, step > 0 {
+                let sig = max(1, min(5, Int(ceil(log10(av / step))) + 1))
+                return String(format: "%.\(sig)e", v)
+            }
             return String(format: "%.1e", v)
+        }
+        if let step, step > 0, step.isFinite {
+            let decimals = max(0, min(6, Int(ceil(-log10(step) - 1e-9))))
+            return String(format: "%.\(decimals)f", v)
         }
         if abs(v - v.rounded()) < 1e-9 {
             return String(format: "%.0f", v)
@@ -326,22 +337,42 @@ public enum DiagramRenderer {
             )
         }
 
-        // 3. Trivial Bifurcation Points (hollow circles)
-        if input.showTrivialBPs && !input.tree.trivialBifurcations.isEmpty {
-            for bif in input.tree.trivialBifurcations {
-                // Find closest trivial sample to plot on non-mu axes cleanly
-                if let sample = input.tree.trivialSamples.min(by: { abs($0.mu - bif.muC) < abs($1.mu - bif.muC) }) {
-                    let xv = xm == .mu ? bif.muC : xm.value(for: sample, ne: input.ne)
-                    let yv = ym == .mu ? bif.muC : ym.value(for: sample, ne: input.ne)
-                    guard xv.isFinite && yv.isFinite else { continue }
-                    let p = bounds.toScreen(x: xv, y: yv)
-                    cg.setFillColor(style.plotBackground)
-                    cg.setStrokeColor(style.axisColor)
-                    cg.setLineWidth(1.5)
-                    let r: CGFloat = 3.8
-                    cg.addEllipse(in: CGRect(x: p.x - r, y: p.y - r, width: 2 * r, height: 2 * r))
-                    cg.drawPath(using: .fillStroke)
+        // 3. Trivial Bifurcation Points (hollow circles, linearly interpolated onto trivialSamples)
+        if input.showTrivialBPs && !input.tree.trivialBifurcations.isEmpty && !input.tree.trivialSamples.isEmpty {
+            let triv = input.tree.trivialSamples
+            func interpTrivial(_ measure: BifurcationMeasure, at muC: Double) -> Double {
+                if measure == .mu { return muC }
+                if triv.count == 1 { return measure.value(for: triv[0], ne: input.ne) }
+                // Find bracketing pair in sorted trivialSamples
+                var lo = 0
+                var hi = triv.count - 2
+                while lo < hi {
+                    let mid = (lo + hi) / 2
+                    if triv[mid + 1].mu < muC { lo = mid + 1 } else { hi = mid }
                 }
+                let p0 = triv[lo]
+                let p1 = triv[lo + 1]
+                let v0 = measure.value(for: p0, ne: input.ne)
+                let v1 = measure.value(for: p1, ne: input.ne)
+                let dm = p1.mu - p0.mu
+                if abs(dm) > 1e-12, v0.isFinite, v1.isFinite {
+                    let t = min(1.0, max(0.0, (muC - p0.mu) / dm))
+                    return v0 + t * (v1 - v0)
+                }
+                return abs(muC - p0.mu) <= abs(muC - p1.mu) ? v0 : v1
+            }
+
+            for bif in input.tree.trivialBifurcations {
+                let xv = interpTrivial(xm, at: bif.muC)
+                let yv = interpTrivial(ym, at: bif.muC)
+                guard xv.isFinite && yv.isFinite else { continue }
+                let p = bounds.toScreen(x: xv, y: yv)
+                cg.setFillColor(style.plotBackground)
+                cg.setStrokeColor(style.axisColor)
+                cg.setLineWidth(1.5)
+                let r: CGFloat = 3.8
+                cg.addEllipse(in: CGRect(x: p.x - r, y: p.y - r, width: 2 * r, height: 2 * r))
+                cg.drawPath(using: .fillStroke)
             }
         }
 
@@ -407,6 +438,9 @@ public enum DiagramRenderer {
         let nsCtx = NSGraphicsContext(cgContext: cg, flipped: true)
         NSGraphicsContext.current = nsCtx
 
+        let xStep: Double? = xTicks.count >= 2 ? abs(xTicks[1] - xTicks[0]) : nil
+        let yStep: Double? = yTicks.count >= 2 ? abs(yTicks[1] - yTicks[0]) : nil
+
         for xt in xTicks {
             let px = bounds.toScreen(x: xt, y: bounds.yMin).x
             cg.setStrokeColor(style.axisColor)
@@ -415,9 +449,10 @@ public enum DiagramRenderer {
             cg.addLine(to: CGPoint(x: px, y: rect.maxY + 4))
             cg.strokePath()
 
-            let str = formatTick(xt) as NSString
+            let str = formatTick(xt, step: xStep) as NSString
             let sz = str.size(withAttributes: tickAttrs)
-            str.draw(at: CGPoint(x: px - sz.width * 0.5, y: rect.maxY + 5), withAttributes: tickAttrs)
+            let drawX = min(size.width - sz.width - 2, max(rect.minX - 10, px - sz.width * 0.5))
+            str.draw(at: CGPoint(x: drawX, y: rect.maxY + 5), withAttributes: tickAttrs)
         }
 
         for yt in yTicks {
@@ -428,9 +463,10 @@ public enum DiagramRenderer {
             cg.addLine(to: CGPoint(x: rect.minX, y: py))
             cg.strokePath()
 
-            let str = formatTick(yt) as NSString
+            let str = formatTick(yt, step: yStep) as NSString
             let sz = str.size(withAttributes: tickAttrs)
-            str.draw(at: CGPoint(x: rect.minX - sz.width - 7, y: py - sz.height * 0.5), withAttributes: tickAttrs)
+            let drawX = max(18, rect.minX - sz.width - 7)
+            str.draw(at: CGPoint(x: drawX, y: py - sz.height * 0.5), withAttributes: tickAttrs)
         }
 
         // X Axis Title
@@ -442,28 +478,31 @@ public enum DiagramRenderer {
         let yTitle = ym.shortLabel(for: input.formulation, paramLabel: input.paramLabel) as NSString
         let ySz = yTitle.size(withAttributes: axisAttrs)
         cg.saveGState()
-        cg.translateBy(x: 6, y: rect.midY + ySz.width * 0.5)
+        cg.translateBy(x: 4, y: rect.midY + ySz.width * 0.5)
         cg.rotate(by: -.pi / 2)
         yTitle.draw(at: .zero, withAttributes: axisAttrs)
         cg.restoreGState()
 
-        // Compact Legend (top-right inside plot)
-        if input.showLegend && !input.tree.branches.isEmpty {
+        // Compact Legend (top-right inside plot, clipped safely to plotRect)
+        if input.showLegend && !input.tree.branches.isEmpty && rect.width > 120 && rect.height > 70 {
             let visible = input.tree.branches.enumerated().filter { !input.hiddenBranchIDs.contains($0.element.id) }
-            let shown = Array(visible.prefix(7))
+            let rowH: CGFloat = 13.0
+            let maxRows = max(1, min(7, Int((rect.height - 26) / rowH)))
+            let shown = Array(visible.prefix(maxRows))
             if !shown.isEmpty {
                 let legFont = NSFont.systemFont(ofSize: 9.0, weight: .medium)
                 let legAttrs: [NSAttributedString.Key: Any] = [.font: legFont, .foregroundColor: style.labelNSColor]
-                let rowH: CGFloat = 13.0
-                var maxW: CGFloat = 60.0
+                var maxW: CGFloat = 56.0
                 for (_, br) in shown {
                     let w = (br.label as NSString).size(withAttributes: legAttrs).width
                     if w > maxW { maxW = w }
                 }
-                let boxW = maxW + 28
+                let boxW = min(rect.width - 16, maxW + 28)
                 let boxH = CGFloat(shown.count) * rowH + 10
                 let boxRect = CGRect(x: rect.maxX - boxW - 8, y: rect.minY + 8, width: boxW, height: boxH)
 
+                cg.saveGState()
+                cg.clip(to: rect)
                 cg.setFillColor(style.background.copy(alpha: 0.86) ?? style.background)
                 cg.setStrokeColor(style.gridColor)
                 cg.setLineWidth(0.8)
@@ -471,6 +510,7 @@ public enum DiagramRenderer {
                 cg.addPath(path)
                 cg.drawPath(using: .fillStroke)
 
+                cg.clip(to: boxRect)
                 for (rIdx, (bIdx, br)) in shown.enumerated() {
                     let cy = boxRect.minY + 5 + (CGFloat(rIdx) + 0.5) * rowH
                     let col = ScientificPalette.cgColor(branchIndex: bIdx, depth: br.depth, colorByDepth: input.colorByDepth)
@@ -481,6 +521,7 @@ public enum DiagramRenderer {
                     cg.strokePath()
                     (br.label as NSString).draw(at: CGPoint(x: boxRect.minX + 23, y: cy - 6.0), withAttributes: legAttrs)
                 }
+                cg.restoreGState()
             }
         }
 
@@ -514,6 +555,7 @@ public enum DiagramRenderer {
             cg.setLineDash(phase: 0, lengths: stable ? [] : dashPattern)
             cg.beginPath()
             var started = false
+            var hasSegments = false
             while i < points.count - 1 {
                 let segStable = (points[i].nNeg == 0 && points[i + 1].nNeg == 0)
                 if segStable != stable { break }
@@ -529,12 +571,13 @@ public enum DiagramRenderer {
                         started = true
                     }
                     cg.addLine(to: p1)
+                    hasSegments = true
                 } else {
                     started = false
                 }
                 i += 1
             }
-            if started { cg.strokePath() }
+            if hasSegments { cg.strokePath() }
         }
         cg.restoreGState()
     }

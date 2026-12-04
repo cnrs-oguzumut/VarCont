@@ -108,6 +108,7 @@ public final class StudioViewModel {
         NamedParameterItem(name: "b", value: 2.0)
     ]
     public var formulaError: String? = nil
+    public var formulaWarnings: [String] = []
 
     // Lagrangian parameters
     public var lam1: Double = 0.0167
@@ -162,7 +163,10 @@ public final class StudioViewModel {
     public var colorByDepth: Bool = false
     public var hiddenBranchIDs: Set<UUID> = []
     public var showStretchFInProfile: Bool = false
+    public var showLeftInspector: Bool = true
     public var showRightInspector: Bool = true
+    public var showAdvancedContinuation: Bool = false
+    public var rightInspectorTab: Int = 0
 
     // MARK: - Live Solver State & Results
     public var isSolving: Bool = false
@@ -170,6 +174,7 @@ public final class StudioViewModel {
     public var statusText: String = "Ready — press Run Continuation (⌘R)"
     public var tree: BifurcationTree = BifurcationTree()
     public var activeModel: (any VariationalModel)? = nil
+    public var activeContinuationOptions: ContinuationOptions? = nil
     public var activeFormulation: FormulationKind = .lagrangian
     public var activeParamLabel: String = "ε̄"
     public var activeNe: Int = 140
@@ -177,14 +182,61 @@ public final class StudioViewModel {
 
     private var solveTask: Task<Void, Never>? = nil
     private var solveGeneration: UInt64 = 0
+    private var isApplyingPreset: Bool = false
+
+    public var hasExportableData: Bool {
+        !tree.branches.isEmpty || !tree.trivialSamples.isEmpty
+    }
+
+    public func noteUserConfigEdit() {
+        if !isApplyingPreset && selectedPreset != nil {
+            selectedPreset = nil
+        }
+    }
+
+    public func bindingForCustomParamName(id: UUID) -> Binding<String> {
+        Binding(
+            get: { self.customParameters.first(where: { $0.id == id })?.name ?? "" },
+            set: { newValue in
+                if let idx = self.customParameters.firstIndex(where: { $0.id == id }) {
+                    self.customParameters[idx].name = newValue
+                    self.noteUserConfigEdit()
+                }
+            }
+        )
+    }
+
+    public func bindingForCustomParamValue(id: UUID) -> Binding<Double> {
+        Binding(
+            get: { self.customParameters.first(where: { $0.id == id })?.value ?? 0.0 },
+            set: { newValue in
+                if let idx = self.customParameters.firstIndex(where: { $0.id == id }) {
+                    self.customParameters[idx].value = newValue
+                    self.noteUserConfigEdit()
+                }
+            }
+        )
+    }
 
     public init() {
         applyPreset(.st21Sec4, autoRun: false)
     }
 
     public func applyPreset(_ preset: BuiltinPreset, autoRun: Bool = false) {
+        isApplyingPreset = true
+        defer { isApplyingPreset = false }
+
         selectedPreset = preset
         formulaError = nil
+        formulaWarnings = []
+        // Reset shared flags so no stale settings leak from a prior preset
+        meshCenterGraded = false
+        deduplicateMirrorTwins = false
+        computeH1 = false
+        cSym = 0.0
+        twoWellA = 5.0
+        traceBothSignsSecondary = true
+        eulerianParam = .meanAntiStrainP
         switch preset {
         case .st21Sec3:
             formulation = .lagrangian
@@ -406,20 +458,20 @@ public final class StudioViewModel {
         refreshPotentialPreview()
     }
 
-    /// Keeps `muScanMin..muScanMax` bracketing the spinodal of the active potential when switching models.
+    /// Keeps `muScanMin..muScanMax`, `muMin..muMax`, and `initialMuUnfolded` aligned with the active potential.
     public func syncScanWindowToPotential() {
         switch potentialSelection {
         case .st21:
             muScanMin = 0.75
             muScanMax = useElasticFoundation ? 1.15 : 1.3
-            if muMin >= muScanMin { muMin = 0.1 }
-            if muMax <= muScanMax { muMax = 10.0 }
+            muMin = 0.1
+            muMax = useElasticFoundation ? 4.0 : 12.0
         case .st21Eulerian:
             if eulerianParam == .meanAntiStrainP {
                 muScanMin = 1.65
                 muScanMax = 3.8
-                muMin = min(muMin, 1.2)
-                muMax = max(muMax, 4.5)
+                muMin = 1.2
+                muMax = 4.5
             } else {
                 muScanMin = 0.25
                 muScanMax = 0.60
@@ -430,8 +482,8 @@ public final class StudioViewModel {
             if eulerianParam == .meanAntiStrainP {
                 muScanMin = 1.1
                 muScanMax = 2.9
-                muMin = min(muMin, 0.8)
-                muMax = max(muMax, 3.4)
+                muMin = 0.8
+                muMax = 3.4
             } else {
                 muScanMin = 0.34
                 muScanMax = 0.90
@@ -451,7 +503,8 @@ public final class StudioViewModel {
                 muMax = 1.0
             }
         case .smooth2Well:
-            if let (sM, sP) = Smooth2WellPotential(a: twoWellA).spinodalInterval {
+            let safeA = max(1.5, twoWellA)
+            if let (sM, sP) = Smooth2WellPotential(a: safeA).spinodalInterval {
                 if eulerianParam == .meanAntiStrainP {
                     muScanMin = max(0.2, sM - 0.1)
                     muScanMax = sP + 0.2
@@ -470,11 +523,20 @@ public final class StudioViewModel {
                     let hi = sP.isFinite ? sP : max(sM + 2.0, 4.0)
                     muScanMin = max(0.05, 1.0 / hi)
                     muScanMax = min(2.0, 1.0 / max(0.1, sM))
+                    muMin = max(0.02, muScanMin * 0.7)
+                    muMax = muScanMax * 1.4
                 } else {
                     muScanMin = sM - 0.05
                     muScanMax = sP.isFinite ? (sP + 0.1) : (sM + 1.5)
+                    let span = max(0.5, muScanMax - muScanMin)
+                    muMin = formulation == .eulerian ? max(0.05, muScanMin - 0.4 * span) : (muScanMin - 0.5 * span)
+                    muMax = muScanMax + 1.5 * span
                 }
             }
+        }
+        // Keep unfolded starting point safely inside the new window
+        if initialMuUnfolded < muMin || initialMuUnfolded > muMax {
+            initialMuUnfolded = 0.5 * (muScanMin + muScanMax)
         }
     }
 
@@ -515,14 +577,32 @@ public final class StudioViewModel {
         }
     }
 
-    /// Recomputes `formulaError` and cached `potentialPreview` outside `View.body`.
+    /// Recomputes `formulaError`, `formulaWarnings`, and cached `potentialPreview` outside `View.body`.
     public func refreshPotentialPreview() {
+        var warnings: [String] = []
+        if potentialSelection == .custom {
+            var seenNames: Set<String> = []
+            for item in customParameters {
+                let k = item.name.trimmingCharacters(in: .whitespaces)
+                if !k.isEmpty {
+                    if !seenNames.insert(k).inserted {
+                        warnings.append("Duplicate parameter name '\(k)' — last value wins.")
+                    }
+                }
+            }
+        }
+
         switch resolvePotential() {
         case .failure(let error):
             formulaError = error.localizedDescription
+            formulaWarnings = warnings
             potentialPreview = nil
         case .success(let pot):
             formulaError = nil
+            if let customPot = pot as? CustomExpressionPotential {
+                warnings.append(contentsOf: customPot.expression.warnings)
+            }
+            formulaWarnings = warnings
             let xLo: Double
             let xHi: Double
             if formulation == .eulerian {
@@ -556,15 +636,26 @@ public final class StudioViewModel {
         refreshPotentialPreview()
         guard case .success(let pot) = resolvePotential() else { return nil }
         let clampedNe = max(20, min(400, ne))
-        let mesh = HermiteMesh1D(ne: clampedNe, beta: max(0.0, meshBeta), center: meshCenterGraded)
+        if clampedNe != ne { ne = clampedNe }
+        let safeBeta = max(0.0, min(12.0, meshBeta.isFinite ? meshBeta : 0.0))
+        if safeBeta != meshBeta { meshBeta = safeBeta }
+        let mesh = HermiteMesh1D(ne: clampedNe, beta: safeBeta, center: meshCenterGraded)
         switch formulation {
         case .lagrangian:
-            let effectiveLam2 = useElasticFoundation ? max(1e-4, lam2) : .infinity
-            return LagrangianST21Model(lam1: max(1e-5, lam1), lam2: effectiveLam2, mesh: mesh, potential: pot)
+            let safeLam1 = max(1e-5, lam1.isFinite ? lam1 : 0.0167)
+            if safeLam1 != lam1 { lam1 = safeLam1 }
+            let safeLam2 = max(1e-4, lam2.isFinite ? lam2 : 0.45)
+            if useElasticFoundation && safeLam2 != lam2 { lam2 = safeLam2 }
+            let effectiveLam2 = useElasticFoundation ? safeLam2 : .infinity
+            return LagrangianST21Model(lam1: safeLam1, lam2: effectiveLam2, mesh: mesh, potential: pot)
         case .eulerian:
+            let safeAlpha = max(1e-8, alpha.isFinite ? alpha : 1.2e-3)
+            if safeAlpha != alpha { alpha = safeAlpha }
+            let safeCSym = max(0.0, cSym.isFinite ? cSym : 0.0)
+            if safeCSym != cSym { cSym = safeCSym }
             return EulerianAntiCrackModel(
-                alpha: max(1e-8, alpha),
-                cSym: max(0.0, cSym),
+                alpha: safeAlpha,
+                cSym: safeCSym,
                 paramKind: eulerianParam,
                 mesh: mesh,
                 potential: pot
@@ -573,14 +664,45 @@ public final class StudioViewModel {
     }
 
     public func buildExplorerOptions() -> ExplorerOptions {
+        var lo = min(muMin, muMax)
+        var hi = max(muMin, muMax)
+        if !lo.isFinite { lo = formulation == .eulerian ? 0.1 : -1.0 }
+        if !hi.isFinite { hi = lo + 2.0 }
+        if formulation == .eulerian {
+            lo = max(1e-6, lo)
+        }
+        if hi <= lo + 1e-6 {
+            hi = lo + max(0.5, abs(lo) * 0.5)
+        }
+
+        var scanLo = min(muScanMin, muScanMax)
+        var scanHi = max(muScanMin, muScanMax)
+        if !scanLo.isFinite { scanLo = lo }
+        if !scanHi.isFinite { scanHi = hi }
+        if formulation == .eulerian {
+            scanLo = max(1e-6, scanLo)
+        }
+        if scanHi <= scanLo + 1e-6 {
+            scanLo = lo
+            scanHi = hi
+        }
+
+        let safeMaxSteps = max(50, min(20_000, maxSteps))
+        let safeDsInit = max(1e-4, dsInit.isFinite ? dsInit : 0.05)
+        let safeDsMax = max(safeDsInit, max(1e-3, dsMax.isFinite ? dsMax : 0.25))
+        let safeTheta = max(1e-4, thetaMu.isFinite ? thetaMu : 0.5)
+        let safeInitMu = (initialMuUnfolded.isFinite && initialMuUnfolded >= lo && initialMuUnfolded <= hi)
+            ? initialMuUnfolded
+            : 0.5 * (scanLo + scanHi)
+
         let cont = ContinuationOptions(
-            muMin: muMin,
-            muMax: muMax,
-            dsInit: max(1e-4, dsInit),
+            muMin: lo,
+            muMax: hi,
+            dsInit: safeDsInit,
             dsMin: 1e-5,
-            dsMax: max(1e-3, dsMax),
-            maxSteps: max(50, maxSteps),
-            thetaMu: max(1e-4, thetaMu),
+            dsMax: safeDsMax,
+            maxSteps: safeMaxSteps,
+            thetaMu: safeTheta,
             stopOnReconnect: true,
             computeH1: computeH1,
             refineFolds: true,
@@ -588,19 +710,19 @@ public final class StudioViewModel {
             trackedEigsCount: 10
         )
         return ExplorerOptions(
-            muScanMin: min(muScanMin, muScanMax),
-            muScanMax: max(muScanMin, muScanMax),
+            muScanMin: scanLo,
+            muScanMax: scanHi,
             nScanTrivial: 220,
-            maxPrimaryModes: max(1, maxPrimaryModes),
+            maxPrimaryModes: max(1, min(16, maxPrimaryModes)),
             maxDepth: max(1, min(3, maxDepth)),
-            maxTotalBranches: max(1, maxTotalBranches),
+            maxTotalBranches: max(1, min(60, maxTotalBranches)),
             traceBothSignsForEvenModes: traceBothSignsEven,
             traceBothSignsForOddModes: traceBothSignsOdd,
             traceBothSignsForSecondary: traceBothSignsSecondary,
             deduplicateMirrorTwins: deduplicateMirrorTwins,
             autoPinEvenInteriorModes: autoPinEvenInterior,
             continuation: cont,
-            initialMuForNoTrivial: initialMuUnfolded
+            initialMuForNoTrivial: safeInitMu
         )
     }
 
@@ -628,7 +750,7 @@ public final class StudioViewModel {
             throttleLock.unlock()
             if shouldPush {
                 Task { @MainActor [weak self] in
-                    guard let self, self.solveGeneration == gen else { return }
+                    guard let self, self.solveGeneration == gen, self.isSolving else { return }
                     self.progressFraction = prog.fraction
                     self.statusText = prog.statusText
                 }
@@ -643,6 +765,7 @@ public final class StudioViewModel {
                 guard let self, self.solveGeneration == gen else { return }
                 // Commit model metadata, tree, and inspection state atomically so mesh DOFs always match!
                 self.activeModel = model
+                self.activeContinuationOptions = expOpts.continuation
                 self.activeFormulation = model.formulation
                 self.activeParamLabel = model.parameterLabel
                 self.activeNe = model.mesh.ne
@@ -683,36 +806,51 @@ public final class StudioViewModel {
     /// 1-click trace from a detected SecondaryBifurcation in the tree inspector.
     public func traceSecondaryBP(_ bp: SecondaryBifurcation, sign: Int) {
         guard !isSolving, let model = activeModel ?? buildModel() else { return }
-        let contOpts = buildExplorerOptions().continuation
+        let contOpts = activeContinuationOptions ?? buildExplorerOptions().continuation
         let existing = tree.branches
+        let dedupMirrors = deduplicateMirrorTwins
         solveGeneration &+= 1
         let gen = solveGeneration
         isSolving = true
-        statusText = "Tracing secondary branch from \(bp.parentBranchLabel) (μ = \(String(format: "%.4f", bp.mu)))..."
+        progressFraction = 0.25
+        statusText = "Tracing secondary branch from \(bp.parentBranchLabel) (\(activeParamLabel) = \(String(format: "%.4f", bp.mu)))..."
 
         solveTask = Task.detached(priority: .userInitiated) { [weak self] in
             let child = RecursiveExplorer.traceSingleSecondaryBranch(
                 model: model, bp: bp, sign: sign, existingBranches: existing, options: contOpts
             )
+            var isDup = false
             var newSec: [SecondaryBifurcation] = []
             if let child, child.points.count >= 3, !Task.isCancelled {
-                newSec = RecursiveExplorer.detectSecondaryBifurcations(
-                    model: model, branch: child, thetaMu: contOpts.thetaMu
+                isDup = RecursiveExplorer.isDuplicateBranch(
+                    candidate: child, existing: existing, mesh: model.mesh,
+                    thetaMu: contOpts.thetaMu, deduplicateMirrors: dedupMirrors
                 )
+                if !isDup {
+                    newSec = RecursiveExplorer.detectSecondaryBifurcations(
+                        model: model, branch: child, thetaMu: contOpts.thetaMu,
+                        computeH1: contOpts.computeH1
+                    )
+                }
             }
             guard !Task.isCancelled else { return }
             await MainActor.run { [weak self] in
                 guard let self, self.solveGeneration == gen else { return }
                 self.isSolving = false
+                self.progressFraction = 1.0
                 if let child, child.points.count >= 3 {
-                    self.tree.branches.append(child)
-                    self.tree.secondaryBifurcations.append(contentsOf: newSec)
-                    if let idx = self.tree.secondaryBifurcations.firstIndex(where: { $0.id == bp.id }) {
-                        self.tree.secondaryBifurcations[idx].tracedChildBranchIDs.append(child.id)
+                    if isDup {
+                        self.statusText = "Secondary branch at \(self.activeParamLabel) = \(String(format: "%.4f", bp.mu)) is already traced."
+                    } else {
+                        self.tree.branches.append(child)
+                        self.tree.secondaryBifurcations.append(contentsOf: newSec)
+                        if let idx = self.tree.secondaryBifurcations.firstIndex(where: { $0.id == bp.id }) {
+                            self.tree.secondaryBifurcations[idx].tracedChildBranchIDs.append(child.id)
+                        }
+                        self.statusText = "Added \(child.label) (\(child.points.count) pts, \(newSec.count) child BPs)"
                     }
-                    self.statusText = "Added \(child.label) (\(child.points.count) pts, \(newSec.count) child BPs)"
                 } else {
-                    self.statusText = "Could not switch onto secondary branch at μ = \(String(format: "%.4f", bp.mu))"
+                    self.statusText = "Could not switch onto secondary branch at \(self.activeParamLabel) = \(String(format: "%.4f", bp.mu))"
                 }
             }
         }
@@ -721,16 +859,19 @@ public final class StudioViewModel {
     /// 1-click trace from a trivial BifurcationPoint in the tree inspector.
     public func traceTrivialBP(_ bif: BifurcationPoint, sign: Int, pinMidpoint: Bool) {
         guard !isSolving, let model = activeModel ?? buildModel() else { return }
-        var contOpts = buildExplorerOptions().continuation
+        var contOpts = activeContinuationOptions ?? buildExplorerOptions().continuation
         var pinDOFs: [Int] = []
         if pinMidpoint, let mid = model.mesh.midpointDisplacementFreeDOF {
             pinDOFs = [mid]
         }
         contOpts.pinDOFs = pinDOFs
         contOpts.muBifStart = bif.muC
+        let existing = tree.branches
+        let dedupMirrors = deduplicateMirrorTwins
         solveGeneration &+= 1
         let gen = solveGeneration
         isSolving = true
+        progressFraction = 0.25
         let sLabel = sign > 0 ? "+v" : "−v"
         statusText = "Tracing trivial bifurcation n=\(bif.modeN) (\(sLabel))..."
 
@@ -741,25 +882,38 @@ public final class StudioViewModel {
             ) {
                 traced = ContinuationEngine.continueBranch(
                     model: model, wStart: sw.w, muStart: sw.mu, tWStart: sw.tW, tMuStart: sw.tMu,
-                    label: "n=\(bif.modeN) (\(sLabel))\(pinMidpoint ? " [pin]" : "")",
+                    label: "n=\(bif.modeN) (\(sLabel))\(!pinDOFs.isEmpty ? " [pin]" : "")",
                     depth: 1, parentBranchID: nil, parentBifurcationID: bif.id,
                     modeN: bif.modeN, sign: sign, options: contOpts
                 )
             }
+            var isDup = false
             var newSec: [SecondaryBifurcation] = []
-            if let traced, !Task.isCancelled {
-                newSec = RecursiveExplorer.detectSecondaryBifurcations(
-                    model: model, branch: traced, thetaMu: contOpts.thetaMu
+            if let traced, traced.points.count >= 3, !Task.isCancelled {
+                isDup = RecursiveExplorer.isDuplicateBranch(
+                    candidate: traced, existing: existing, mesh: model.mesh,
+                    thetaMu: contOpts.thetaMu, deduplicateMirrors: dedupMirrors
                 )
+                if !isDup {
+                    newSec = RecursiveExplorer.detectSecondaryBifurcations(
+                        model: model, branch: traced, thetaMu: contOpts.thetaMu,
+                        computeH1: contOpts.computeH1
+                    )
+                }
             }
             guard !Task.isCancelled else { return }
             await MainActor.run { [weak self] in
                 guard let self, self.solveGeneration == gen else { return }
                 self.isSolving = false
-                if let traced {
-                    self.tree.branches.append(traced)
-                    self.tree.secondaryBifurcations.append(contentsOf: newSec)
-                    self.statusText = "Added \(traced.label) (\(traced.points.count) pts, \(newSec.count) secondary BPs)"
+                self.progressFraction = 1.0
+                if let traced, traced.points.count >= 3 {
+                    if isDup {
+                        self.statusText = "Branch n=\(bif.modeN) (\(sLabel)) is already traced."
+                    } else {
+                        self.tree.branches.append(traced)
+                        self.tree.secondaryBifurcations.append(contentsOf: newSec)
+                        self.statusText = "Added \(traced.label) (\(traced.points.count) pts, \(newSec.count) secondary BPs)"
+                    }
                 } else {
                     self.statusText = "Branch switching failed for n=\(bif.modeN) (\(sLabel))"
                 }

@@ -5,7 +5,6 @@ import VarContCore
 /// with 1-click Trace + / Trace - / Pin controls; Tab 2 = Exact Fold, Maxwell & Secondary BP Receipts.
 public struct BifurcationTreeView: View {
     @Bindable var vm: StudioViewModel
-    @State private var selectedTab: Int = 0
 
     public init(vm: StudioViewModel) {
         self.vm = vm
@@ -13,7 +12,7 @@ public struct BifurcationTreeView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            Picker("", selection: $selectedTab) {
+            Picker("", selection: $vm.rightInspectorTab) {
                 Text("Bifurcation Tree").tag(0)
                 Text("Exact Receipts").tag(1)
             }
@@ -23,7 +22,7 @@ public struct BifurcationTreeView: View {
 
             Divider()
 
-            if selectedTab == 0 {
+            if vm.rightInspectorTab == 0 {
                 treeTab
             } else {
                 receiptsTab
@@ -159,6 +158,7 @@ public struct BifurcationTreeView: View {
                 : Color(nsColor: .controlBackgroundColor).opacity(0.45)
         )
         .clipShape(RoundedRectangle(cornerRadius: 6))
+        .contentShape(Rectangle())
         .onTapGesture {
             if !br.points.isEmpty {
                 let mid = br.points.count / 2
@@ -222,6 +222,7 @@ public struct BifurcationTreeView: View {
         .background(Color.orange.opacity(0.07))
         .clipShape(RoundedRectangle(cornerRadius: 6))
         .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.orange.opacity(0.22), lineWidth: 0.8))
+        .contentShape(Rectangle())
         .onTapGesture {
             vm.focusOnSecondaryBP(bp, index: index)
         }
@@ -245,7 +246,7 @@ public struct BifurcationTreeView: View {
                 .controlSize(.mini)
                 .buttonStyle(.bordered)
                 .disabled(vm.isSolving)
-            if bif.modeN % 2 == 0 {
+            if bif.modeN % 2 == 0 && vm.activeModel?.mesh.midpointDisplacementFreeDOF != nil {
                 Button("Pin") { vm.traceTrivialBP(bif, sign: -1, pinMidpoint: true) }
                     .controlSize(.mini)
                     .buttonStyle(.bordered)

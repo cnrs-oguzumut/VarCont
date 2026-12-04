@@ -28,6 +28,16 @@ public struct BifurcationWorkspaceView: View {
 
     private var diagramToolbar: some View {
         HStack(spacing: 6) {
+            Button {
+                vm.showLeftInspector.toggle()
+            } label: {
+                Image(systemName: "sidebar.left")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(vm.showLeftInspector ? .primary : .secondary)
+            }
+            .buttonStyle(.borderless)
+            .help("Toggle Left Controls Sidebar (⌥⌘S)")
+
             Picker("Layout", selection: $vm.layoutMode) {
                 ForEach(DiagramLayoutMode.allCases) { mode in
                     Text(mode.rawValue).tag(mode)
@@ -91,26 +101,27 @@ public struct BifurcationWorkspaceView: View {
                 Button("Export High-Res PNG (3×)…") { VectorExporter.exportPNG(vm: vm) }
                 Divider()
                 Button("Export CSV Data…") { VectorExporter.exportCSV(vm: vm) }
+                    .disabled(vm.tree.branches.isEmpty)
                 Button("Export JSON Receipt…") { VectorExporter.exportJSON(vm: vm) }
                 Button("Copy LaTeX Summary Table") { VectorExporter.copyLaTeXToClipboard(vm: vm) }
+                    .disabled(vm.tree.branches.isEmpty)
             } label: {
                 Label("Export", systemImage: "square.and.arrow.up")
                     .font(.caption.weight(.medium))
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
-            .disabled(vm.tree.branches.isEmpty)
+            .disabled(!vm.hasExportableData || vm.isSolving)
 
             Button {
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    vm.showRightInspector.toggle()
-                }
+                vm.showRightInspector.toggle()
             } label: {
                 Image(systemName: "sidebar.right")
                     .font(.caption.weight(.medium))
+                    .foregroundStyle(vm.showRightInspector ? .primary : .secondary)
             }
             .buttonStyle(.borderless)
-            .help("Toggle Bifurcation Tree & Receipts Inspector")
+            .help("Toggle Right Bifurcation Tree Inspector (⌥⌘I)")
         }
         .frame(maxWidth: .infinity)
         .padding(.horizontal, 10)
@@ -228,9 +239,18 @@ private struct BifurcationPanelView: View {
 
     @State private var dragStart: CGPoint? = nil
     @State private var dragCurrent: CGPoint? = nil
+    @State private var lastClickTime: Date = .distantPast
+    @State private var lastClickLoc: CGPoint = .zero
 
     private var panel: PanelConfig {
         vm.panels[panelIndex]
+    }
+
+    private func clampToPlot(_ pt: CGPoint, rect: CGRect) -> CGPoint {
+        CGPoint(
+            x: min(rect.maxX, max(rect.minX, pt.x)),
+            y: min(rect.maxY, max(rect.minY, pt.y))
+        )
     }
 
     private var renderInput: DiagramRenderInput {
@@ -259,7 +279,15 @@ private struct BifurcationPanelView: View {
                 Text("Y:")
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.secondary)
-                Picker("Y", selection: $vm.panels[panelIndex].yMeasure) {
+                Picker("Y", selection: Binding(
+                    get: { vm.panels[panelIndex].yMeasure },
+                    set: { newVal in
+                        if vm.panels[panelIndex].yMeasure != newVal {
+                            vm.panels[panelIndex].yMeasure = newVal
+                            vm.panels[panelIndex].yZoom = nil
+                        }
+                    }
+                )) {
                     ForEach(BifurcationMeasure.allCases) { m in
                         Text(m.rawValue).tag(m)
                     }
@@ -271,7 +299,15 @@ private struct BifurcationPanelView: View {
                 Text("vs X:")
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.secondary)
-                Picker("X", selection: $vm.panels[panelIndex].xMeasure) {
+                Picker("X", selection: Binding(
+                    get: { vm.panels[panelIndex].xMeasure },
+                    set: { newVal in
+                        if vm.panels[panelIndex].xMeasure != newVal {
+                            vm.panels[panelIndex].xMeasure = newVal
+                            vm.panels[panelIndex].xZoom = nil
+                        }
+                    }
+                )) {
                     ForEach(BifurcationMeasure.allCases) { m in
                         Text(m.rawValue).tag(m)
                     }
@@ -354,10 +390,11 @@ private struct BifurcationPanelView: View {
                 .gesture(
                     DragGesture(minimumDistance: 0)
                         .onChanged { value in
+                            guard bounds.plotRect.contains(value.startLocation) else { return }
                             let dist = hypot(value.translation.width, value.translation.height)
                             if dist > 6 {
-                                dragStart = value.startLocation
-                                dragCurrent = value.location
+                                dragStart = clampToPlot(value.startLocation, rect: bounds.plotRect)
+                                dragCurrent = clampToPlot(value.location, rect: bounds.plotRect)
                             }
                         }
                         .onEnded { value in
@@ -367,23 +404,25 @@ private struct BifurcationPanelView: View {
                             }
                             let dist = hypot(value.translation.width, value.translation.height)
                             if dist > 10, let s = dragStart {
-                                let p1 = bounds.toData(point: CGPoint(x: min(s.x, value.location.x), y: max(s.y, value.location.y)))
-                                let p2 = bounds.toData(point: CGPoint(x: max(s.x, value.location.x), y: min(s.y, value.location.y)))
+                                let endClamped = clampToPlot(value.location, rect: bounds.plotRect)
+                                let p1 = bounds.toData(point: CGPoint(x: min(s.x, endClamped.x), y: max(s.y, endClamped.y)))
+                                let p2 = bounds.toData(point: CGPoint(x: max(s.x, endClamped.x), y: min(s.y, endClamped.y)))
                                 if p2.x > p1.x && p2.y > p1.y {
                                     vm.panels[panelIndex].xZoom = p1.x...p2.x
                                     vm.panels[panelIndex].yZoom = p1.y...p2.y
                                 }
                             } else if bounds.plotRect.contains(value.location) {
-                                if let hit = nearestPoint(to: value.location, bounds: bounds, input: input) {
+                                let now = Date()
+                                let isDoubleClick = now.timeIntervalSince(lastClickTime) < 0.32 &&
+                                    hypot(value.location.x - lastClickLoc.x, value.location.y - lastClickLoc.y) < 8
+                                lastClickTime = now
+                                lastClickLoc = value.location
+                                if isDoubleClick {
+                                    vm.resetZoom(panelID: panel.id)
+                                } else if let hit = nearestPoint(to: value.location, bounds: bounds, input: input) {
                                     vm.inspection.pinned = hit
                                 }
                             }
-                        }
-                )
-                .highPriorityGesture(
-                    TapGesture(count: 2)
-                        .onEnded {
-                            vm.resetZoom(panelID: panel.id)
                         }
                 )
             }
@@ -411,6 +450,7 @@ private struct BifurcationPanelView: View {
                 let yv = ym.value(for: pt, ne: input.ne)
                 guard xv.isFinite && yv.isFinite else { continue }
                 let sp = bounds.toScreen(x: xv, y: yv)
+                guard bounds.plotRect.contains(sp) else { continue }
                 let dx = sp.x - screenPt.x
                 let dy = sp.y - screenPt.y
                 let d2 = dx * dx + dy * dy
@@ -433,6 +473,7 @@ private struct BifurcationPanelView: View {
                 let yv = ym.value(for: pt, ne: input.ne)
                 guard xv.isFinite && yv.isFinite else { continue }
                 let sp = bounds.toScreen(x: xv, y: yv)
+                guard bounds.plotRect.contains(sp) else { continue }
                 let dx = sp.x - screenPt.x
                 let dy = sp.y - screenPt.y
                 let d2 = dx * dx + dy * dy
@@ -483,33 +524,40 @@ private struct CrosshairOverlayView: View {
                             ctx.stroke(hLine, with: .color(Color.accentColor.opacity(0.65)), style: dash)
 
                             let ring = CGRect(x: sp.x - 5.5, y: sp.y - 5.5, width: 11, height: 11)
-                            ctx.fill(Path(ellipseIn: ring), with: .color(target.point.nNeg == 0 ? Color.green : Color.red))
+                            let dotColor: Color = target.point.nNeg == 0 ? .green : (target.point.nNeg < 0 ? .orange : .red)
+                            ctx.fill(Path(ellipseIn: ring), with: .color(dotColor))
                             ctx.stroke(Path(ellipseIn: ring), with: .color(.white), lineWidth: 1.8)
                         }
                         .allowsHitTesting(false)
                     }
 
-                    if showReadout {
+                    if showReadout && bounds.plotRect.width > 120 {
                         let pt = target.point
-                        HStack(spacing: 8) {
+                        let dELabel = (formulation == .eulerian) ? "ΔJ" : "ΔE"
+                        let stabColor: Color = pt.nNeg == 0 ? .green : (pt.nNeg < 0 ? .orange : .red)
+                        let stabText = pt.nNeg == 0 ? "STABLE" : (pt.nNeg < 0 ? "UNKNOWN" : "UNSTABLE")
+                        HStack(spacing: 7) {
                             Circle()
-                                .fill(pt.nNeg == 0 ? Color.green : Color.red)
+                                .fill(stabColor)
                                 .frame(width: 7, height: 7)
                             Text(target.branchLabel)
                                 .font(.caption2.weight(.semibold))
                             Text("\(paramLabel)=\(String(format: "%.5f", pt.mu))")
-                            Text("ΔE=\(String(format: "%.5f", pt.extra.dE))")
-                            Text("n₋=\(pt.nNeg)")
-                            Text(pt.nNeg == 0 ? "STABLE" : "UNSTABLE")
+                            Text("\(dELabel)=\(String(format: "%.5f", pt.extra.dE))")
+                            Text("n₋=\(pt.nNeg < 0 ? "?" : "\(pt.nNeg)")")
+                            Text(stabText)
                                 .fontWeight(.semibold)
-                                .foregroundStyle(pt.nNeg == 0 ? .green : .red)
+                                .foregroundStyle(stabColor)
                         }
                         .font(.system(.caption2, design: .monospaced))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
                         .background(.ultraThinMaterial)
                         .clipShape(RoundedRectangle(cornerRadius: 5))
                         .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.primary.opacity(0.12), lineWidth: 0.7))
+                        .frame(maxWidth: max(80, bounds.plotRect.width - 16), alignment: .leading)
                         .offset(x: bounds.plotRect.minX + 8, y: bounds.plotRect.minY + 8)
                         .allowsHitTesting(false)
                     }

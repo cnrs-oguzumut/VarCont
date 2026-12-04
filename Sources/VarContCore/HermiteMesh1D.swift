@@ -54,26 +54,34 @@ public struct HermiteMesh1D: Sendable, Equatable {
         precondition(ne >= 2)
         var s = Array(repeating: 0.0, count: ne + 1)
         let invNe = 1.0 / Double(ne)
-        if beta <= 0.0 {
+        if !beta.isFinite || beta <= 0.0 {
             for i in 0...ne { s[i] = Double(i) * invNe }
             s[ne] = 1.0
             return s
         }
+        // Clamp extreme grading exponents to prevent IEEE-754 tanh/sinh saturation and collapsed elements.
+        let safeBeta = center ? min(beta, 20.0) : min(beta, 12.0)
         if !center {
-            let denom = tanh(beta)
+            let denom = tanh(safeBeta)
             for i in 0...ne {
                 let u = 2.0 * Double(i) * invNe - 1.0
-                s[i] = 0.5 * (1.0 + tanh(beta * u) / denom)
+                s[i] = 0.5 * (1.0 + tanh(safeBeta * u) / denom)
             }
         } else {
-            let denom = sinh(beta)
+            let denom = sinh(safeBeta)
             for i in 0...ne {
                 let u = 2.0 * Double(i) * invNe - 1.0
-                s[i] = 0.5 * (1.0 + sinh(beta * u) / denom)
+                s[i] = 0.5 * (1.0 + sinh(safeBeta * u) / denom)
             }
         }
         s[0] = 0.0
         s[ne] = 1.0
+        // Guard against any collapsed spacing at extreme ne + beta combinations.
+        let strictlyMonotone = (0..<ne).allSatisfy { s[$0 + 1] - s[$0] > 1e-14 }
+        if !strictlyMonotone {
+            for i in 0...ne { s[i] = Double(i) * invNe }
+            s[ne] = 1.0
+        }
         return s
     }
 
@@ -242,9 +250,9 @@ public struct HermiteMesh1D: Sendable, Equatable {
         return dFull[2 * e] * b10 + dFull[2 * e + 1] * b11 + dFull[2 * e + 2] * b12 + dFull[2 * e + 3] * b13
     }
 
-    /// Free-DOF index of midpoint displacement w(0.5) (for pinning interior Goldstone modes on even meshes).
+    /// Free-DOF index of midpoint displacement w(0.5) (for pinning interior Goldstone modes on symmetric even meshes).
     public var midpointDisplacementFreeDOF: Int? {
-        guard ne % 2 == 0 else { return nil }
+        guard ne % 2 == 0, abs(nodes[ne / 2] - 0.5) < 1e-12 else { return nil }
         let fullIdx = 2 * (ne / 2)
         let f = invFree[fullIdx]
         return f >= 0 ? f : nil

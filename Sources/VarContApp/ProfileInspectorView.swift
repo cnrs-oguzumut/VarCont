@@ -24,11 +24,11 @@ public struct ProfileInspectorView: View {
                             Text(target.branchLabel)
                                 .font(.caption.weight(.semibold))
                             Text("\(vm.activeParamLabel) = \(String(format: "%.5f", pt.mu))")
-                            Text("E = \(String(format: "%.5f", pt.energy))")
-                            Text("\(vm.activeFormulation == .eulerian ? "P" : "σ") = \(String(format: "%.5f", pt.extra.deviceForceP))")
-                            Text("κ = \(String(format: "%.3e", pt.kappaRaw))")
-                            Text(pt.nNeg == 0 ? "Stable (0)" : "Unstable (\(pt.nNeg))")
-                                .foregroundStyle(pt.nNeg == 0 ? .green : .red)
+                            Text("\(vm.activeFormulation == .eulerian ? "J_α" : "E") = \(pt.energy.isFinite ? String(format: "%.5f", pt.energy) : "—")")
+                            Text("\(vm.activeFormulation == .eulerian ? "P" : "σ") = \(pt.extra.deviceForceP.isFinite ? String(format: "%.5f", pt.extra.deviceForceP) : "—")")
+                            Text("κ = \(pt.kappaRaw.isFinite ? String(format: "%.3e", pt.kappaRaw) : "—")")
+                            Text(pt.nNeg == 0 ? "Stable (0)" : (pt.nNeg < 0 ? "Unknown (?)" : "Unstable (\(pt.nNeg))"))
+                                .foregroundStyle(pt.nNeg == 0 ? .green : (pt.nNeg < 0 ? .orange : .red))
                                 .fontWeight(.semibold)
                         }
                         .font(.system(.caption, design: .monospaced))
@@ -107,15 +107,16 @@ private struct ProfileCurveCanvas: View {
                 height: max(30, size.height - padT - padB)
             )
 
-            let xMin = xs.first!
-            let xMax = max(xMin + 1e-6, xs.last!)
-            var yLo = ys.min() ?? 0.0
-            var yHi = ys.max() ?? 1.0
+            let finiteXs = xs.filter(\.isFinite)
+            guard let xMin = finiteXs.min(), let xMaxRaw = finiteXs.max() else { return }
+            let xMax = max(xMin + 1e-6, xMaxRaw)
+
+            var finiteYs = ys.filter(\.isFinite)
             if showStretchF {
-                yLo = min(yLo, profile.stretchF.min() ?? yLo)
-                yHi = max(yHi, profile.stretchF.max() ?? yHi)
+                finiteYs.append(contentsOf: profile.stretchF.filter(\.isFinite))
             }
-            let dy = max(0.2, yHi - yLo)
+            guard var yLo = finiteYs.min(), var yHi = finiteYs.max() else { return }
+            let dy = max(0.2, max(yHi - yLo, max(abs(yLo), abs(yHi)) * 1e-6))
             yLo -= 0.1 * dy
             yHi += 0.1 * dy
 
@@ -126,7 +127,7 @@ private struct ProfileCurveCanvas: View {
             }
 
             // Spinodal horizontal band (W'' < 0)
-            if let (sM, sP) = spinodal {
+            if let (sM, sP) = spinodal, sM.isFinite {
                 let bandLo = max(yLo, sM)
                 let bandHi = min(yHi, sP.isFinite ? sP : yHi)
                 if bandHi > bandLo {
@@ -142,20 +143,41 @@ private struct ProfileCurveCanvas: View {
             // Frame & subtle midline
             ctx.stroke(Path(rect), with: .color(Color.primary.opacity(0.20)), lineWidth: 0.9)
 
-            // Primary field curve eps(X) or eta(y)
+            // Primary field curve eps(X) or eta(y) (breaks cleanly across any non-finite samples)
             var path = Path()
+            var started = false
             for i in 0..<xs.count {
+                guard xs[i].isFinite && ys[i].isFinite else {
+                    started = false
+                    continue
+                }
                 let p = pt(xs[i], ys[i])
-                if i == 0 { path.move(to: p) } else { path.addLine(to: p) }
+                if !started {
+                    path.move(to: p)
+                    started = true
+                } else {
+                    path.addLine(to: p)
+                }
             }
             ctx.stroke(path, with: .color(.blue), lineWidth: 2.0)
 
             // Optional stretch F overlay
             if showStretchF {
                 var fPath = Path()
-                for i in 0..<xs.count {
-                    let p = pt(xs[i], profile.stretchF[i])
-                    if i == 0 { fPath.move(to: p) } else { fPath.addLine(to: p) }
+                var fStarted = false
+                for i in 0..<min(xs.count, profile.stretchF.count) {
+                    let fv = profile.stretchF[i]
+                    guard xs[i].isFinite && fv.isFinite else {
+                        fStarted = false
+                        continue
+                    }
+                    let p = pt(xs[i], fv)
+                    if !fStarted {
+                        fPath.move(to: p)
+                        fStarted = true
+                    } else {
+                        fPath.addLine(to: p)
+                    }
                 }
                 ctx.stroke(fPath, with: .color(.teal), style: StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
             }
@@ -186,19 +208,23 @@ private struct DeformedBarStripView: View {
             let ys = profile.coordY
             let xs = profile.coordX
             let field = profile.primaryField
-            guard ys.count >= 2, xs.count == ys.count else { return }
+            guard ys.count >= 2, xs.count == ys.count, field.count == ys.count else { return }
 
-            let yLo = ys.min() ?? 0.0
-            let yHi = max(yLo + 1e-6, ys.max() ?? 1.0)
-            let fLo = field.min() ?? 0.0
-            let fHi = max(fLo + 1e-6, field.max() ?? 1.0)
+            let finiteYs = ys.filter(\.isFinite)
+            let finiteField = field.filter(\.isFinite)
+            guard let yLo = finiteYs.min(), let yHiRaw = finiteYs.max(),
+                  let fLo = finiteField.min(), let fHiRaw = finiteField.max() else { return }
+            let ySpan = max(1e-6, yHiRaw - yLo)
+            let fSpan = fHiRaw - fLo
             let midY = size.height * 0.5
 
             // Draw bar body colored piecewise by local field intensity
             for i in 0..<(ys.count - 1) {
-                let x0 = CGFloat((ys[i] - yLo) / (yHi - yLo)) * size.width
-                let x1 = CGFloat((ys[i + 1] - yLo) / (yHi - yLo)) * size.width
-                let t = min(1.0, max(0.0, (0.5 * (field[i] + field[i + 1]) - fLo) / (fHi - fLo)))
+                guard ys[i].isFinite, ys[i + 1].isFinite, field[i].isFinite, field[i + 1].isFinite else { continue }
+                let x0 = CGFloat((ys[i] - yLo) / ySpan) * size.width
+                let x1 = CGFloat((ys[i + 1] - yLo) / ySpan) * size.width
+                let fMid = 0.5 * (field[i] + field[i + 1])
+                let t = fSpan > 1e-12 ? min(1.0, max(0.0, (fMid - fLo) / fSpan)) : 0.5
                 let col = Color(
                     red: 0.12 + 0.80 * t,
                     green: 0.45 - 0.18 * t,
@@ -209,27 +235,22 @@ private struct DeformedBarStripView: View {
             }
 
             // Material marker beads spaced uniformly in reference coordinate X in [0, 1]
-            // (In Eulerian mode where y is uniform, interpolate y(X_target) so dense anti-cracks visibly bunch the beads!)
+            // Uses exact monotone binary-search interpolation on profile.coordX for BOTH Lagrangian
+            // (including graded meshes beta > 0) and Eulerian formulations.
             let nBeads = 28
             for b in 0...nBeads {
                 let xTarget = Double(b) / Double(nBeads)
-                var yBead = yLo
-                if !profile.isEulerian {
-                    let idx = min(ys.count - 1, Int((xTarget * Double(ys.count - 1)).rounded()))
-                    yBead = ys[idx]
-                } else {
-                    // X(s) is strictly increasing from 0 to 1; find segment bracketing xTarget
-                    var lo = 0
-                    var hi = xs.count - 2
-                    while lo < hi {
-                        let mid = (lo + hi) / 2
-                        if xs[mid + 1] < xTarget { lo = mid + 1 } else { hi = mid }
-                    }
-                    let denom = max(1e-12, xs[lo + 1] - xs[lo])
-                    let frac = min(1.0, max(0.0, (xTarget - xs[lo]) / denom))
-                    yBead = ys[lo] + frac * (ys[lo + 1] - ys[lo])
+                var lo = 0
+                var hi = xs.count - 2
+                while lo < hi {
+                    let mid = (lo + hi) / 2
+                    if xs[mid + 1] < xTarget { lo = mid + 1 } else { hi = mid }
                 }
-                let px = CGFloat((yBead - yLo) / (yHi - yLo)) * size.width
+                guard xs[lo].isFinite, xs[lo + 1].isFinite, ys[lo].isFinite, ys[lo + 1].isFinite else { continue }
+                let denom = max(1e-12, xs[lo + 1] - xs[lo])
+                let frac = min(1.0, max(0.0, (xTarget - xs[lo]) / denom))
+                let yBead = ys[lo] + frac * (ys[lo + 1] - ys[lo])
+                let px = CGFloat((yBead - yLo) / ySpan) * size.width
                 let bead = CGRect(x: px - 2.3, y: midY - 2.3, width: 4.6, height: 4.6)
                 ctx.fill(Path(ellipseIn: bead), with: .color(.white.opacity(0.92)))
                 ctx.stroke(Path(ellipseIn: bead), with: .color(.black.opacity(0.45)), lineWidth: 0.7)

@@ -72,6 +72,9 @@ public struct Jet2: Sendable, Equatable {
     /// Exact power u^p for a literal constant exponent p (handles u <= 0 cleanly for integers).
     @inlinable
     public static func powConst(_ u: Jet2, _ p: Double) -> Jet2 {
+        guard u.isFinite, p.isFinite else {
+            return Jet2(.nan, .nan, .nan)
+        }
         if p == 0.0 {
             return Jet2(1.0, 0.0, 0.0)
         }
@@ -106,7 +109,7 @@ public struct Jet2: Sendable, Equatable {
         if abs(p - rounded) < 1e-13 && abs(rounded) <= 1000.0 {
             let n = Int(rounded)
             if u.v == 0.0 {
-                if n > 2 {
+                if n > 2 || (n > 0 && u.d1 == 0.0 && u.d2 == 0.0) {
                     return Jet2(0.0, 0.0, 0.0)
                 } else {
                     return Jet2(.nan, .nan, .nan)
@@ -126,7 +129,7 @@ public struct Jet2: Sendable, Equatable {
             let f2 = (p - 1.0) * f1 * inv
             return compose(u, fv: fv, f1: f1, f2: f2)
         } else if u.v == 0.0 {
-            if p > 2.0 {
+            if p > 2.0 || (p > 0.0 && u.d1 == 0.0 && u.d2 == 0.0) {
                 return Jet2(0.0, 0.0, 0.0)
             } else {
                 return Jet2(.nan, .nan, .nan)
@@ -235,6 +238,9 @@ public struct Jet2: Sendable, Equatable {
 
     @inlinable
     public static func absSmooth(_ u: Jet2) -> Jet2 {
+        guard u.v.isFinite, !u.d1.isNaN, !u.d2.isNaN else {
+            return Jet2(.nan, .nan, .nan)
+        }
         if u.v > 0.0 { return u }
         if u.v < 0.0 { return -u }
         if u.d1 != 0.0 { return Jet2(0.0, .nan, .nan) }
@@ -299,6 +305,7 @@ public struct CompiledExpression: Sendable, Equatable {
     public let source: String
     public let variableNames: [String]
     public let parameters: [String: Double]
+    public let warnings: [String]
     internal let ops: [ExprOp]
     internal let maxStackDepth: Int
 
@@ -324,16 +331,16 @@ public struct CompiledExpression: Sendable, Equatable {
             }
         }
 
-        let tokens = try Self.tokenize(trimmed)
+        let (tokens, lexWarnings) = try Self.tokenize(trimmed, variableNames: Set(variableNames))
         var parser = Parser(tokens: tokens, variableNames: Set(variableNames), parameters: parameters)
-        let ast = try parser.parseExpression()
+        let rootIdx = try parser.parseExpression()
         if !parser.isAtEnd {
             let tok = parser.current
             throw ExpressionError("Unexpected token '\(tok.text)'.", position: tok.pos)
         }
 
         var ops: [ExprOp] = []
-        Self.emit(ast, into: &ops)
+        Self.emitIterative(root: rootIdx, nodes: parser.nodes, into: &ops)
 
         var depth = 0
         var maxDepth = 1
@@ -352,6 +359,7 @@ public struct CompiledExpression: Sendable, Equatable {
         self.source = trimmed
         self.variableNames = variableNames
         self.parameters = parameters
+        self.warnings = lexWarnings
         self.ops = ops
         self.maxStackDepth = max(1, maxDepth)
     }
@@ -438,11 +446,13 @@ public struct CompiledExpression: Sendable, Equatable {
         let pos: Int
     }
 
-    private static func tokenize(_ src: String) throws -> [Token] {
+    private static func tokenize(_ src: String, variableNames: Set<String>) throws -> ([Token], [String]) {
         let chars = Array(src)
         let n = chars.count
         var i = 0
         var raw: [Token] = []
+        var warnings: [String] = []
+        let hasLowercaseEVar = variableNames.contains("e")
 
         while i < n {
             let c = chars[i]
@@ -459,17 +469,23 @@ public struct CompiledExpression: Sendable, Equatable {
                     i += 1
                 }
                 // Scientific notation e.g. 1e-3, 2.5E+4 (only if followed by digits or +/-digits)
+                var usedLowercaseESci = false
                 if i < n && (chars[i] == "e" || chars[i] == "E") {
+                    let isLowerE = (chars[i] == "e")
                     var j = i + 1
                     if j < n && (chars[j] == "+" || chars[j] == "-") { j += 1 }
                     if j < n && chars[j].isNumber {
                         i = j
                         while i < n && chars[i].isNumber { i += 1 }
+                        usedLowercaseESci = isLowerE
                     }
                 }
                 let text = String(chars[start..<i])
                 guard let val = Double(text) else {
                     throw ExpressionError("Invalid numeric literal '\(text)'.", position: start)
+                }
+                if usedLowercaseESci && hasLowercaseEVar {
+                    warnings.append("'\(text)' parsed as scientific notation (\(val)); write explicit '*' if you meant variable 'e'.")
                 }
                 raw.append(Token(kind: .number(val), text: text, pos: start))
                 continue
@@ -524,39 +540,35 @@ public struct CompiledExpression: Sendable, Equatable {
                     }
                 }()
                 if prevEndsValue && curStartsValue {
-                    // Note: if prev is ident and cur is lparen, prev is already non-function so `a(x+1)` -> `a*(x+1)`
                     out.append(Token(kind: .star, text: "*", pos: cur.pos))
                 }
             }
             out.append(cur)
         }
         out.append(Token(kind: .eof, text: "", pos: n))
-        return out
+        return (out, warnings)
     }
 
-    private indirect enum AST {
+    /// Arena-backed AST node (zero recursive deinit; safe for arbitrarily wide expressions).
+    private enum ASTNode {
         case constant(Double)
         case variable
-        case unaryNeg(AST)
-        case binary(BinOp, AST, AST)
-        case call(String, AST)
+        case unaryNeg(Int)
+        case binary(BinOp, Int, Int)
+        case call(String, Int)
 
         enum BinOp { case add, sub, mul, div, pow }
-
-        var constantValue: Double? {
-            switch self {
-            case .constant(let v): return v
-            case .unaryNeg(let a): return a.constantValue.map { -$0 }
-            default: return nil
-            }
-        }
     }
 
     private struct Parser {
+        static let maxRecursionDepth = 256
+
         let tokens: [Token]
         let variableNames: Set<String>
         let parameters: [String: Double]
         var index: Int = 0
+        var depth: Int = 0
+        var nodes: [ASTNode] = []
 
         var current: Token { tokens[index] }
         var isAtEnd: Bool { current.kind == .eof }
@@ -567,17 +579,66 @@ public struct CompiledExpression: Sendable, Equatable {
             return t
         }
 
+        mutating func push(_ node: ASTNode) -> Int {
+            let idx = nodes.count
+            nodes.append(node)
+            return idx
+        }
+
+        func constantValue(_ idx: Int) -> Double? {
+            if case .constant(let v) = nodes[idx] { return v }
+            return nil
+        }
+
+        mutating func makeNeg(_ a: Int) -> Int {
+            if let c = constantValue(a) {
+                return push(.constant(-c))
+            }
+            return push(.unaryNeg(a))
+        }
+
+        mutating func makeBinary(_ op: ASTNode.BinOp, _ lhs: Int, _ rhs: Int) -> Int {
+            if let cl = constantValue(lhs), let cr = constantValue(rhs) {
+                switch op {
+                case .add: return push(.constant(cl + cr))
+                case .sub: return push(.constant(cl - cr))
+                case .mul: return push(.constant(cl * cr))
+                case .div where cr != 0.0: return push(.constant(cl / cr))
+                case .pow:
+                    let folded = Jet2.powConst(Jet2.constant(cl), cr)
+                    if folded.v.isFinite {
+                        return push(.constant(folded.v))
+                    }
+                default: break
+                }
+            }
+            return push(.binary(op, lhs, rhs))
+        }
+
+        mutating func enterDepth(pos: Int) throws {
+            depth += 1
+            if depth > Self.maxRecursionDepth {
+                throw ExpressionError("Expression nesting depth exceeds limit (\(Self.maxRecursionDepth)).", position: pos)
+            }
+        }
+
+        mutating func leaveDepth() {
+            depth -= 1
+        }
+
         // expr -> term (('+' | '-') term)*
-        mutating func parseExpression() throws -> AST {
+        mutating func parseExpression() throws -> Int {
+            try enterDepth(pos: current.pos)
+            defer { leaveDepth() }
             var lhs = try parseTerm()
             while true {
                 switch current.kind {
                 case .plus:
                     _ = advance()
-                    lhs = .binary(.add, lhs, try parseTerm())
+                    lhs = makeBinary(.add, lhs, try parseTerm())
                 case .minus:
                     _ = advance()
-                    lhs = .binary(.sub, lhs, try parseTerm())
+                    lhs = makeBinary(.sub, lhs, try parseTerm())
                 default:
                     return lhs
                 }
@@ -585,54 +646,59 @@ public struct CompiledExpression: Sendable, Equatable {
         }
 
         // term -> unary (('*' | '/') unary)*
-        mutating func parseTerm() throws -> AST {
+        mutating func parseTerm() throws -> Int {
             var lhs = try parseUnary()
             while true {
                 switch current.kind {
                 case .star:
                     _ = advance()
-                    lhs = .binary(.mul, lhs, try parseUnary())
+                    lhs = makeBinary(.mul, lhs, try parseUnary())
                 case .slash:
                     _ = advance()
-                    lhs = .binary(.div, lhs, try parseUnary())
+                    lhs = makeBinary(.div, lhs, try parseUnary())
                 default:
                     return lhs
                 }
             }
         }
 
-        // unary -> ('+' | '-') unary | power
-        // Because unary wraps power, `-x^2` parses as `-(x^2)` and `x^-2` parses as `x^(-2)`!
-        mutating func parseUnary() throws -> AST {
-            switch current.kind {
-            case .plus:
-                _ = advance()
-                return try parseUnary()
-            case .minus:
-                _ = advance()
-                return .unaryNeg(try parseUnary())
-            default:
-                return try parsePower()
+        // unary -> ('+' | '-')* power  (iterative over leading unary signs to prevent stack overflow)
+        mutating func parseUnary() throws -> Int {
+            var negate = false
+            while true {
+                switch current.kind {
+                case .plus:
+                    _ = advance()
+                case .minus:
+                    _ = advance()
+                    negate.toggle()
+                default:
+                    let inner = try parsePower()
+                    return negate ? makeNeg(inner) : inner
+                }
             }
         }
 
         // power -> primary ('^' unary)?  (right-associative, allows negative exponent `x^-2`)
-        mutating func parsePower() throws -> AST {
+        mutating func parsePower() throws -> Int {
             let base = try parsePrimary()
             if current.kind == .caret {
+                let pos = current.pos
                 _ = advance()
+                try enterDepth(pos: pos)
+                defer { leaveDepth() }
                 let exp = try parseUnary()
-                return .binary(.pow, base, exp)
+                return makeBinary(.pow, base, exp)
             }
             return base
         }
 
-        mutating func parsePrimary() throws -> AST {
+        mutating func parsePrimary() throws -> Int {
             let tok = current
             switch tok.kind {
             case .number(let v):
                 _ = advance()
-                return .constant(v)
+                return push(.constant(v))
             case .ident(let name):
                 _ = advance()
                 if CompiledExpression.builtinFunctions.contains(name) {
@@ -645,16 +711,16 @@ public struct CompiledExpression: Sendable, Equatable {
                         throw ExpressionError("Expected ')' closing '\(name)(...)'.", position: current.pos)
                     }
                     _ = advance()
-                    return .call(name, arg)
+                    return push(.call(name, arg))
                 }
                 if name == "pi" {
-                    return .constant(Double.pi)
+                    return push(.constant(Double.pi))
                 }
                 if variableNames.contains(name) {
-                    return .variable
+                    return push(.variable)
                 }
                 if let pVal = parameters[name] {
-                    return .constant(pVal)
+                    return push(.constant(pVal))
                 }
                 throw ExpressionError("Unknown identifier '\(name)'. Define it as a parameter or use variable \(variableNames.sorted().joined(separator: "/")).", position: tok.pos)
             case .lparen:
@@ -671,65 +737,64 @@ public struct CompiledExpression: Sendable, Equatable {
         }
     }
 
-    private static func emit(_ node: AST, into ops: inout [ExprOp]) {
-        switch node {
-        case .constant(let c):
-            ops.append(.pushConst(c))
-        case .variable:
-            ops.append(.pushVar)
-        case .unaryNeg(let a):
-            if let c = a.constantValue {
-                ops.append(.pushConst(-c))
-            } else {
-                emit(a, into: &ops)
-                ops.append(.neg)
-            }
-        case .binary(let op, let lhs, let rhs):
-            // Constant folding where safe
-            if let cl = lhs.constantValue, let cr = rhs.constantValue {
-                switch op {
-                case .add: ops.append(.pushConst(cl + cr)); return
-                case .sub: ops.append(.pushConst(cl - cr)); return
-                case .mul: ops.append(.pushConst(cl * cr)); return
-                case .div where cr != 0.0: ops.append(.pushConst(cl / cr)); return
-                case .pow:
-                    let folded = Jet2.powConst(Jet2.constant(cl), cr)
-                    if folded.v.isFinite {
-                        ops.append(.pushConst(folded.v))
-                        return
+    /// Iterative post-order bytecode emitter over the arena AST (zero recursion).
+    private static func emitIterative(root: Int, nodes: [ASTNode], into ops: inout [ExprOp]) {
+        enum WorkItem {
+            case visit(Int)
+            case emitOp(ExprOp)
+        }
+        var stack: [WorkItem] = [.visit(root)]
+        stack.reserveCapacity(64)
+
+        while let item = stack.popLast() {
+            switch item {
+            case .emitOp(let op):
+                ops.append(op)
+            case .visit(let idx):
+                switch nodes[idx] {
+                case .constant(let c):
+                    ops.append(.pushConst(c))
+                case .variable:
+                    ops.append(.pushVar)
+                case .unaryNeg(let a):
+                    stack.append(.emitOp(.neg))
+                    stack.append(.visit(a))
+                case .binary(let op, let lhs, let rhs):
+                    if op == .pow, case .constant(let p) = nodes[rhs] {
+                        stack.append(.emitOp(.powConst(p)))
+                        stack.append(.visit(lhs))
+                    } else {
+                        let byteOp: ExprOp = switch op {
+                        case .add: .add
+                        case .sub: .sub
+                        case .mul: .mul
+                        case .div: .div
+                        case .pow: .powVar
+                        }
+                        stack.append(.emitOp(byteOp))
+                        stack.append(.visit(rhs))
+                        stack.append(.visit(lhs))
                     }
-                default: break
+                case .call(let name, let arg):
+                    let fnOp: ExprOp? = switch name {
+                    case "exp": .fnExp
+                    case "log", "ln": .fnLog
+                    case "sqrt": .fnSqrt
+                    case "sin": .fnSin
+                    case "cos": .fnCos
+                    case "tan": .fnTan
+                    case "sinh": .fnSinh
+                    case "cosh": .fnCosh
+                    case "tanh": .fnTanh
+                    case "atan": .fnAtan
+                    case "abs": .fnAbs
+                    default: nil
+                    }
+                    if let fnOp {
+                        stack.append(.emitOp(fnOp))
+                    }
+                    stack.append(.visit(arg))
                 }
-            }
-            if op == .pow, let p = rhs.constantValue {
-                emit(lhs, into: &ops)
-                ops.append(.powConst(p))
-                return
-            }
-            emit(lhs, into: &ops)
-            emit(rhs, into: &ops)
-            switch op {
-            case .add: ops.append(.add)
-            case .sub: ops.append(.sub)
-            case .mul: ops.append(.mul)
-            case .div: ops.append(.div)
-            case .pow: ops.append(.powVar)
-            }
-        case .call(let name, let arg):
-            emit(arg, into: &ops)
-            switch name {
-            case "exp": ops.append(.fnExp)
-            case "log", "ln": ops.append(.fnLog)
-            case "sqrt": ops.append(.fnSqrt)
-            case "sin": ops.append(.fnSin)
-            case "cos": ops.append(.fnCos)
-            case "tan": ops.append(.fnTan)
-            case "sinh": ops.append(.fnSinh)
-            case "cosh": ops.append(.fnCosh)
-            case "tanh": ops.append(.fnTanh)
-            case "atan": ops.append(.fnAtan)
-            case "abs": ops.append(.fnAbs)
-            default: break
             }
         }
     }

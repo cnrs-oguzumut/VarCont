@@ -22,6 +22,68 @@ public struct StateExtra: Sendable, Equatable, Codable {
         fieldLeft: 0, fieldRight: 0, fieldMid: 0, lam: 1, p: 0,
         deviceForceP: 0, betaS: .nan, nuS: .nan
     )
+
+    private enum CodingKeys: String, CodingKey {
+        case eHom, dE, maxField, minField, phiL1, normL2
+        case fieldLeft, fieldRight, fieldMid, lam, p, deviceForceP, betaS, nuS
+    }
+
+    public init(
+        eHom: Double, dE: Double, maxField: Double, minField: Double, phiL1: Double, normL2: Double,
+        fieldLeft: Double, fieldRight: Double, fieldMid: Double, lam: Double, p: Double,
+        deviceForceP: Double, betaS: Double, nuS: Double
+    ) {
+        self.eHom = eHom
+        self.dE = dE
+        self.maxField = maxField
+        self.minField = minField
+        self.phiL1 = phiL1
+        self.normL2 = normL2
+        self.fieldLeft = fieldLeft
+        self.fieldRight = fieldRight
+        self.fieldMid = fieldMid
+        self.lam = lam
+        self.p = p
+        self.deviceForceP = deviceForceP
+        self.betaS = betaS
+        self.nuS = nuS
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        eHom = try c.decodeIfPresent(Double.self, forKey: .eHom) ?? .nan
+        dE = try c.decodeIfPresent(Double.self, forKey: .dE) ?? .nan
+        maxField = try c.decodeIfPresent(Double.self, forKey: .maxField) ?? .nan
+        minField = try c.decodeIfPresent(Double.self, forKey: .minField) ?? .nan
+        phiL1 = try c.decodeIfPresent(Double.self, forKey: .phiL1) ?? .nan
+        normL2 = try c.decodeIfPresent(Double.self, forKey: .normL2) ?? .nan
+        fieldLeft = try c.decodeIfPresent(Double.self, forKey: .fieldLeft) ?? .nan
+        fieldRight = try c.decodeIfPresent(Double.self, forKey: .fieldRight) ?? .nan
+        fieldMid = try c.decodeIfPresent(Double.self, forKey: .fieldMid) ?? .nan
+        lam = try c.decodeIfPresent(Double.self, forKey: .lam) ?? .nan
+        p = try c.decodeIfPresent(Double.self, forKey: .p) ?? .nan
+        deviceForceP = try c.decodeIfPresent(Double.self, forKey: .deviceForceP) ?? .nan
+        betaS = try c.decodeIfPresent(Double.self, forKey: .betaS) ?? .nan
+        nuS = try c.decodeIfPresent(Double.self, forKey: .nuS) ?? .nan
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(eHom.isFinite ? eHom : nil, forKey: .eHom)
+        try c.encode(dE.isFinite ? dE : nil, forKey: .dE)
+        try c.encode(maxField.isFinite ? maxField : nil, forKey: .maxField)
+        try c.encode(minField.isFinite ? minField : nil, forKey: .minField)
+        try c.encode(phiL1.isFinite ? phiL1 : nil, forKey: .phiL1)
+        try c.encode(normL2.isFinite ? normL2 : nil, forKey: .normL2)
+        try c.encode(fieldLeft.isFinite ? fieldLeft : nil, forKey: .fieldLeft)
+        try c.encode(fieldRight.isFinite ? fieldRight : nil, forKey: .fieldRight)
+        try c.encode(fieldMid.isFinite ? fieldMid : nil, forKey: .fieldMid)
+        try c.encode(lam.isFinite ? lam : nil, forKey: .lam)
+        try c.encode(p.isFinite ? p : nil, forKey: .p)
+        try c.encode(deviceForceP.isFinite ? deviceForceP : nil, forKey: .deviceForceP)
+        try c.encode(betaS.isFinite ? betaS : nil, forKey: .betaS)
+        try c.encode(nuS.isFinite ? nuS : nil, forKey: .nuS)
+    }
 }
 
 /// Output of evaluating energy, residual, tangent stiffness, and parameter derivative.
@@ -168,7 +230,7 @@ public struct LagrangianST21Model: VariationalModel {
                 let wss = d0 * b20 + d1 * b21 + d2 * b22 + d3 * b23
                 let eps = epsBar + ws
 
-                if eps <= potential.lowerDomainBound {
+                if !eps.isFinite || eps <= potential.lowerDomainBound {
                     return .invalid
                 }
 

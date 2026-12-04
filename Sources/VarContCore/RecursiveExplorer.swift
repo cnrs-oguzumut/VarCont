@@ -171,7 +171,8 @@ public enum RecursiveExplorer {
     public static func detectSecondaryBifurcations(
         model: any VariationalModel,
         branch: Branch,
-        thetaMu: Double = 1.0
+        thetaMu: Double = 1.0,
+        computeH1: Bool = false
     ) -> [SecondaryBifurcation] {
         let mesh = model.mesh
         let pts = branch.points
@@ -205,10 +206,11 @@ public enum RecursiveExplorer {
                 let l0 = p0.lowestEigs[m]
                 let l1 = p1.lowestEigs[m]
                 guard (l0 > 0.0 && l1 < 0.0) || (l0 < 0.0 && l1 > 0.0) else { continue }
-                // Reject Goldstone numerical noise near zero
-                if max(abs(l0), abs(l1)) < 1e-6 || abs(l1 - l0) < 1e-6 { continue }
+                // Reject only true numerical zero noise (do NOT drop small-step crossings near folds or fine meshes)
+                if max(abs(l0), abs(l1)) < 1e-11 { continue }
                 let eigSlope = abs(l1 - l0) / segLen
-                if eigSlope < 1e-4 { continue }
+                let minSlope = 1e-4 * min(1.0, 100.0 / Double(max(1, mesh.ne)))
+                if eigSlope < minSlope { continue }
 
                 var lastGood: (w: [Double], mu: Double, st: EvalState)? = nil
                 let kReq = min(max(m + 3, 6), mesh.nFree)
@@ -231,8 +233,9 @@ public enum RecursiveExplorer {
                 guard let sStar = AccelerateLA.brentq(evalEigM, a: 0.0, b: 1.0, xtol: 1e-8, maxIter: 24) else {
                     continue
                 }
-                _ = evalEigM(sStar)
-                guard let g = lastGood, let Kb = g.st.stiffness, let Rmu = g.st.residualMu else {
+                let finalEig = evalEigM(sStar)
+                guard finalEig.isFinite, abs(finalEig) < 1e-3,
+                      let g = lastGood, let Kb = g.st.stiffness, let Rmu = g.st.residualMu else {
                     continue
                 }
 
@@ -250,6 +253,7 @@ public enum RecursiveExplorer {
                         }
                     }
                 }
+                guard abs(vals[idxZero]) < 1e-3 else { continue }
                 let vRaw = vecs[idxZero]
 
                 // Exact Fredholm bifurcation criterion: |v_0^T R_mu| / (||v_0||_2 ||R_mu||_2) << 1
@@ -313,10 +317,13 @@ public enum RecursiveExplorer {
                 if abs(parentTMu) < 0.05 && abs(cPar) > 0.25 { continue }
 
                 if transNorm > 1e-8 {
-                    let vPerp = zip(v0, parentTW).map { ($0 - cPar * $1) / orthNorm }
-                    let cosShift = abs(mesh.dotS(vPerp, transVec)) / transNorm
-                    if cosShift > 0.90 {
-                        continue
+                    let rawPerp = zip(v0, parentTW).map { $0 - cPar * $1 }
+                    let perpS = mesh.normS(rawPerp)
+                    if perpS > 1e-12 {
+                        let cosShift = abs(mesh.dotS(rawPerp, transVec)) / (perpS * transNorm)
+                        if cosShift > 0.90 {
+                            continue
+                        }
                     }
                 }
 
@@ -328,6 +335,9 @@ public enum RecursiveExplorer {
                 if isDup { continue }
 
                 let kappaRawBP = vals[0]
+                let kappaH1BP = computeH1
+                    ? AccelerateLA.smallestGeneralizedEigenvalue(Kb, metric: mesh.S)
+                    : kappaRawBP
                 detected.append(SecondaryBifurcation(
                     parentBranchID: branch.id,
                     parentBranchLabel: branch.label,
@@ -338,7 +348,7 @@ public enum RecursiveExplorer {
                     force: g.st.force,
                     ampS: mesh.normS(g.w),
                     kappaRaw: kappaRawBP,
-                    kappaH1: kappaRawBP,
+                    kappaH1: kappaH1BP,
                     eigIndex: idxZero,
                     nullVector: v0,
                     parentTangentW: parentTW,
@@ -448,19 +458,38 @@ public enum RecursiveExplorer {
         for br in existing {
             var directHits = 0
             var mirrorHits = 0
+            let brPts = br.points
+            guard !brPts.isEmpty else { continue }
             for (sIdx, sp) in samples.enumerated() {
                 var hitDirect = false
                 var hitMirror = false
                 let mw = mirroredSamples[sIdx]
-                for pt in br.points {
-                    if abs(pt.mu - sp.mu) > 0.15 { continue }
-                    if !hitDirect && dist(pt.w, pt.mu, sp.w, sp.mu) < 0.04 {
-                        hitDirect = true
+                if brPts.count >= 2 {
+                    for k in 0..<(brPts.count - 1) {
+                        let pA = brPts[k]
+                        let pB = brPts[k + 1]
+                        let muLoSeg = min(pA.mu, pB.mu) - 0.15
+                        let muHiSeg = max(pA.mu, pB.mu) + 0.15
+                        if sp.mu < muLoSeg || sp.mu > muHiSeg { continue }
+                        if !hitDirect && ContinuationEngine.pointToSegmentDistance(
+                            w: sp.w, mu: sp.mu, wA: pA.w, muA: pA.mu, wB: pB.w, muB: pB.mu,
+                            mesh: mesh, thetaMu: thetaMu
+                        ) < 0.04 {
+                            hitDirect = true
+                        }
+                        if let mw, !hitMirror && ContinuationEngine.pointToSegmentDistance(
+                            w: mw, mu: sp.mu, wA: pA.w, muA: pA.mu, wB: pB.w, muB: pB.mu,
+                            mesh: mesh, thetaMu: thetaMu
+                        ) < 0.04 {
+                            hitMirror = true
+                        }
+                        if hitDirect && (mw == nil || hitMirror) { break }
                     }
-                    if let mw, !hitMirror && dist(pt.w, pt.mu, mw, sp.mu) < 0.04 {
-                        hitMirror = true
+                } else if let pt = brPts.first {
+                    if abs(pt.mu - sp.mu) <= 0.15 {
+                        if dist(pt.w, pt.mu, sp.w, sp.mu) < 0.04 { hitDirect = true }
+                        if let mw, dist(pt.w, pt.mu, mw, sp.mu) < 0.04 { hitMirror = true }
                     }
-                    if hitDirect || hitMirror { break }
                 }
                 if hitDirect { directHits += 1 }
                 if hitMirror { mirrorHits += 1 }
@@ -521,9 +550,21 @@ public enum RecursiveExplorer {
             }
             tree.trivialBifurcations = allBifs
 
-            // Keep first `maxPrimaryModes` entry bifurcations (direction > 0), falling back to all if none
+            // Keep first `maxPrimaryModes` entry bifurcations (direction > 0).
+            // If all detected bifurcations are exit bifurcations (e.g. Eulerian paramKind == .lengthLam
+            // on softening potentials where increasing λ exits instability), sort by lowest mode number
+            // first (and descending μ_c on ties) so n = 1, 2, 3, ... are traced rather than high-frequency modes.
             let entryBifs = allBifs.filter { $0.direction > 0 }
-            let selectedBifs = Array((entryBifs.isEmpty ? allBifs : entryBifs).prefix(options.maxPrimaryModes))
+            let orderedBifs: [BifurcationPoint]
+            if !entryBifs.isEmpty {
+                orderedBifs = entryBifs
+            } else {
+                orderedBifs = allBifs.sorted {
+                    if $0.modeN != $1.modeN { return $0.modeN < $1.modeN }
+                    return $0.muC > $1.muC
+                }
+            }
+            let selectedBifs = Array(orderedBifs.prefix(options.maxPrimaryModes))
 
             // Trace Depth 1 primary branches
             var primaryQueue: [Branch] = []
@@ -694,7 +735,8 @@ public enum RecursiveExplorer {
             ))
 
             let secBPs = detectSecondaryBifurcations(
-                model: model, branch: parent, thetaMu: options.continuation.thetaMu
+                model: model, branch: parent, thetaMu: options.continuation.thetaMu,
+                computeH1: options.continuation.computeH1
             )
 
             for var bp in secBPs {
@@ -706,13 +748,7 @@ public enum RecursiveExplorer {
                     continue
                 }
 
-                // Collect all existing branch points (cheaply mu-filtered during connection checks)
-                var existingPts: [(w: [Double], mu: Double)] = []
-                for br in tree.branches {
-                    for pt in br.points {
-                        existingPts.append((pt.w, pt.mu))
-                    }
-                }
+                let existingBranchesSnapshot = tree.branches
 
                 let signs = options.traceBothSignsForSecondary ? [1, -1] : [1]
                 for sgn in signs {
@@ -745,7 +781,7 @@ public enum RecursiveExplorer {
                         modeN: bp.modeN,
                         sign: sgn,
                         options: contOpts,
-                        existingPointsForConnectCheck: existingPts
+                        existingBranchesForConnectCheck: existingBranchesSnapshot
                     )
 
                     if child.points.count >= 4 && !isDuplicateBranch(
@@ -782,13 +818,6 @@ public enum RecursiveExplorer {
         contOpts.muBifStart = nil
         contOpts.startPointOverride = (bp.w, bp.mu)
 
-        var existingPts: [(w: [Double], mu: Double)] = []
-        for br in existingBranches {
-            for pt in br.points {
-                existingPts.append((pt.w, pt.mu))
-            }
-        }
-
         let sLabel = sign > 0 ? "+" : "−"
         return ContinuationEngine.continueBranch(
             model: model,
@@ -800,7 +829,7 @@ public enum RecursiveExplorer {
             modeN: bp.modeN,
             sign: sign,
             options: contOpts,
-            existingPointsForConnectCheck: existingPts
+            existingBranchesForConnectCheck: existingBranches
         )
     }
 }

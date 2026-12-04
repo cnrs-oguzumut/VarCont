@@ -8,7 +8,46 @@ import VarContCore
 @MainActor
 public enum VectorExporter {
 
+    /// Immutable snapshot taken BEFORE opening any modal `NSSavePanel` so exports can never race with UI/solver mutations.
+    @MainActor
+    private struct ExportSnapshot {
+        let tree: BifurcationTree
+        let ne: Int
+        let formulation: FormulationKind
+        let paramLabel: String
+        let layoutMode: DiagramLayoutMode
+        let panels: [PanelConfig]
+        let hiddenBranchIDs: Set<UUID>
+        let showTrivialBranch: Bool
+        let showFolds: Bool
+        let showMaxwells: Bool
+        let showTrivialBPs: Bool
+        let showSecondaryBPs: Bool
+        let showLegend: Bool
+        let colorByDepth: Bool
+
+        init(vm: StudioViewModel) {
+            self.tree = vm.tree
+            self.ne = vm.activeNe
+            self.formulation = vm.activeFormulation
+            self.paramLabel = vm.activeParamLabel
+            self.layoutMode = vm.layoutMode
+            self.panels = vm.panels
+            self.hiddenBranchIDs = vm.hiddenBranchIDs
+            self.showTrivialBranch = vm.showTrivialBranch
+            self.showFolds = vm.showFolds
+            self.showMaxwells = vm.showMaxwells
+            self.showTrivialBPs = vm.showTrivialBPs
+            self.showSecondaryBPs = vm.showSecondaryBPs
+            self.showLegend = vm.showLegend
+            self.colorByDepth = vm.colorByDepth
+        }
+    }
+
     public static func exportPDF(vm: StudioViewModel) {
+        guard !vm.isSolving, vm.hasExportableData else { return }
+        let snap = ExportSnapshot(vm: vm)
+
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.pdf]
         panel.nameFieldStringValue = "VarCont_Diagram.pdf"
@@ -17,7 +56,7 @@ public enum VectorExporter {
         let pageSize: CGSize
         let cols: Int
         let rows: Int
-        switch vm.layoutMode {
+        switch snap.layoutMode {
         case .single:
             pageSize = CGSize(width: 680, height: 460); cols = 1; rows = 1
         case .dual:
@@ -26,11 +65,12 @@ public enum VectorExporter {
             pageSize = CGSize(width: 980, height: 700); cols = 2; rows = 2
         }
 
+        let pdfData = NSMutableData()
         var mediaBox = CGRect(origin: .zero, size: pageSize)
-        guard let consumer = CGDataConsumer(url: url as CFURL),
+        guard let consumer = CGDataConsumer(data: pdfData as CFMutableData),
               let cg = CGContext(consumer: consumer, mediaBox: &mediaBox, nil)
         else {
-            vm.statusText = "Export failed: could not open PDF writer for \(url.lastPathComponent)"
+            vm.statusText = "Export failed: could not allocate PDF writer"
             return
         }
 
@@ -39,13 +79,22 @@ public enum VectorExporter {
         cg.translateBy(x: 0, y: pageSize.height)
         cg.scaleBy(x: 1, y: -1)
 
-        renderGridIntoContext(cg: cg, pageSize: pageSize, cols: cols, rows: rows, vm: vm)
+        renderGridIntoContext(cg: cg, pageSize: pageSize, cols: cols, rows: rows, snap: snap)
         cg.endPDFPage()
         cg.closePDF()
-        vm.statusText = "Exported vector PDF to \(url.lastPathComponent)"
+
+        do {
+            try (pdfData as Data).write(to: url, options: .atomic)
+            vm.statusText = "Exported vector PDF to \(url.lastPathComponent)"
+        } catch {
+            vm.statusText = "PDF export failed: \(error.localizedDescription)"
+        }
     }
 
     public static func exportPNG(vm: StudioViewModel, scale: CGFloat = 3.0) {
+        guard !vm.isSolving, vm.hasExportableData else { return }
+        let snap = ExportSnapshot(vm: vm)
+
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.png]
         panel.nameFieldStringValue = "VarCont_Diagram.png"
@@ -54,7 +103,7 @@ public enum VectorExporter {
         let pageSize: CGSize
         let cols: Int
         let rows: Int
-        switch vm.layoutMode {
+        switch snap.layoutMode {
         case .single:
             pageSize = CGSize(width: 680, height: 460); cols = 1; rows = 1
         case .dual:
@@ -85,7 +134,7 @@ public enum VectorExporter {
         cg.saveGState()
         cg.translateBy(x: 0, y: CGFloat(pxH))
         cg.scaleBy(x: scale, y: -scale)
-        renderGridIntoContext(cg: cg, pageSize: pageSize, cols: cols, rows: rows, vm: vm)
+        renderGridIntoContext(cg: cg, pageSize: pageSize, cols: cols, rows: rows, snap: snap)
         cg.restoreGState()
 
         guard let data = rep.representation(using: .png, properties: [:]) else {
@@ -93,7 +142,7 @@ public enum VectorExporter {
             return
         }
         do {
-            try data.write(to: url)
+            try data.write(to: url, options: .atomic)
             vm.statusText = "Exported 3× PNG to \(url.lastPathComponent)"
         } catch {
             vm.statusText = "Export failed: \(error.localizedDescription)"
@@ -105,7 +154,7 @@ public enum VectorExporter {
         pageSize: CGSize,
         cols: Int,
         rows: Int,
-        vm: StudioViewModel
+        snap: ExportSnapshot
     ) {
         let style = DiagramStyle(isDark: false, forPrint: true)
         cg.setFillColor(style.background)
@@ -116,7 +165,7 @@ public enum VectorExporter {
         let cellW = (pageSize.width - 2 * margin - CGFloat(cols - 1) * gap) / CGFloat(cols)
         let cellH = (pageSize.height - 2 * margin - CGFloat(rows - 1) * gap) / CGFloat(rows)
 
-        for idx in 0..<(cols * rows) {
+        for idx in 0..<min(cols * rows, snap.panels.count) {
             let r = idx / cols
             let c = idx % cols
             let origin = CGPoint(
@@ -124,19 +173,19 @@ public enum VectorExporter {
                 y: margin + CGFloat(r) * (cellH + gap)
             )
             let input = DiagramRenderInput(
-                tree: vm.tree,
-                ne: vm.activeNe,
-                formulation: vm.activeFormulation,
-                paramLabel: vm.activeParamLabel,
-                panel: vm.panels[idx],
-                hiddenBranchIDs: vm.hiddenBranchIDs,
-                showTrivialBranch: vm.showTrivialBranch,
-                showFolds: vm.showFolds,
-                showMaxwells: vm.showMaxwells,
-                showTrivialBPs: vm.showTrivialBPs,
-                showSecondaryBPs: vm.showSecondaryBPs,
-                showLegend: vm.showLegend && (idx == 0),
-                colorByDepth: vm.colorByDepth,
+                tree: snap.tree,
+                ne: snap.ne,
+                formulation: snap.formulation,
+                paramLabel: snap.paramLabel,
+                panel: snap.panels[idx],
+                hiddenBranchIDs: snap.hiddenBranchIDs,
+                showTrivialBranch: snap.showTrivialBranch,
+                showFolds: snap.showFolds,
+                showMaxwells: snap.showMaxwells,
+                showTrivialBPs: snap.showTrivialBPs,
+                showSecondaryBPs: snap.showSecondaryBPs,
+                showLegend: snap.showLegend && (idx == 0),
+                colorByDepth: snap.colorByDepth,
                 selectedBranchID: nil
             )
             cg.saveGState()
@@ -147,11 +196,13 @@ public enum VectorExporter {
     }
 
     public static func exportCSV(vm: StudioViewModel) {
+        guard !vm.isSolving, !vm.tree.branches.isEmpty else { return }
+        let snap = ExportSnapshot(vm: vm)
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.commaSeparatedText]
         panel.nameFieldStringValue = "VarCont_Branches.csv"
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        let csv = BranchExporter.exportCSV(tree: vm.tree, ne: vm.activeNe)
+        let csv = BranchExporter.exportCSV(tree: snap.tree, ne: snap.ne)
         do {
             try csv.write(to: url, atomically: true, encoding: .utf8)
             vm.statusText = "Exported CSV to \(url.lastPathComponent)"
@@ -161,13 +212,15 @@ public enum VectorExporter {
     }
 
     public static func exportJSON(vm: StudioViewModel) {
+        guard !vm.isSolving, vm.hasExportableData else { return }
+        let snap = ExportSnapshot(vm: vm)
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.json]
         panel.nameFieldStringValue = "VarCont_Summary.json"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
-            let data = try BranchExporter.exportJSON(tree: vm.tree)
-            try data.write(to: url)
+            let data = try BranchExporter.exportJSON(tree: snap.tree)
+            try data.write(to: url, options: .atomic)
             vm.statusText = "Exported JSON receipt to \(url.lastPathComponent)"
         } catch {
             vm.statusText = "JSON export failed: \(error.localizedDescription)"
@@ -175,6 +228,7 @@ public enum VectorExporter {
     }
 
     public static func copyLaTeXToClipboard(vm: StudioViewModel) {
+        guard !vm.isSolving, !vm.tree.branches.isEmpty else { return }
         let sym = vm.activeFormulation == .lagrangian
             ? "\\bar{\\varepsilon}"
             : (vm.activeParamLabel.hasPrefix("p") ? "p" : "\\lambda")

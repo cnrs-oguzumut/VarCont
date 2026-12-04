@@ -180,13 +180,15 @@ public enum AccelerateLA {
 
     /// Exact Morse index (number of strictly negative eigenvalues < -tol) of symmetric banded `K`.
     /// Uses an adaptive batch query with `dsbevx_` (starts at k=16, doubles only if all k are negative).
-    public static func countNegativeEigenvalues(_ K: UpperBandedMatrix, zeroTol: Double = 1e-13) -> Int {
+    /// Returns `nil` if `K` has non-finite entries or LAPACK fails to converge.
+    public static func countNegativeEigenvalues(_ K: UpperBandedMatrix, zeroTol: Double = 1e-13) -> Int? {
         let n = K.n
-        guard n > 0, K.data.allSatisfy(\.isFinite) else { return 0 }
+        guard n > 0 else { return 0 }
+        guard K.data.allSatisfy(\.isFinite) else { return nil }
         var k = min(16, n)
         while true {
             let (vals, _) = smallestEigenpairs(K, k: k, computeVectors: false)
-            if vals.isEmpty { return 0 }
+            if vals.isEmpty { return nil }
             var negCount = 0
             for v in vals {
                 if v < -zeroTol {
@@ -211,7 +213,22 @@ public enum AccelerateLA {
         guard n > 0, K.n == S.n, K.data.allSatisfy(\.isFinite), S.data.allSatisfy(\.isFinite) else {
             return .nan
         }
-        var ab = K.data
+        // LAPACK DSBGVX requires KA >= KB; widen K's banded storage if K.bw < S.bw.
+        let ka = max(K.bw, S.bw)
+        var ab: [Double]
+        if K.bw == ka {
+            ab = K.data
+        } else {
+            let srcStride = K.bw + 1
+            let dstStride = ka + 1
+            ab = Array(repeating: 0.0, count: n * dstStride)
+            let pad = ka - K.bw
+            for j in 0..<n {
+                for r in 0..<srcStride {
+                    ab[j * dstStride + pad + r] = K.data[j * srcStride + r]
+                }
+            }
+        }
         var bb = S.data
         var evals = Array(repeating: 0.0, count: n)
         var zDummy = [0.0]
@@ -223,7 +240,7 @@ public enum AccelerateLA {
                     zDummy.withUnsafeMutableBufferPointer { zPtr in
                         vc_dsbgvx_upper(
                             Int32(n),
-                            Int32(K.bw),
+                            Int32(ka),
                             Int32(S.bw),
                             abPtr.baseAddress!,
                             bbPtr.baseAddress!,
@@ -243,6 +260,24 @@ public enum AccelerateLA {
         return Double.nan
     }
 
+    /// Normalize and validate an optional active-DOF subset: returns strictly increasing in-bounds indices, or nil on invalid input.
+    private static func normalizeActive(_ active: [Int], nFull: Int) -> [Int]? {
+        var isSortedUnique = true
+        for k in 0..<active.count {
+            let v = active[k]
+            guard v >= 0 && v < nFull else { return nil }
+            if k > 0 && v <= active[k - 1] {
+                isSortedUnique = false
+            }
+        }
+        if isSortedUnique { return active }
+        let sorted = active.sorted()
+        for k in 1..<sorted.count {
+            if sorted[k] == sorted[k - 1] { return nil }
+        }
+        return sorted
+    }
+
     /// Solve symmetric banded linear system K_aa * x_a = rhs_a on active DOFs (O(n) via LAPACK `dgbsv_`).
     public static func solveBanded(
         _ K: UpperBandedMatrix,
@@ -253,34 +288,37 @@ public enum AccelerateLA {
         guard nFull > 0, rhs.count == nFull, K.data.allSatisfy(\.isFinite), rhs.allSatisfy(\.isFinite) else {
             return nil
         }
-        if let active, active.count < nFull {
-            let na = active.count
-            guard na > 0 else { return Array(repeating: 0.0, count: nFull) }
-            let bw = K.bw
-            let ldab = 3 * bw + 1
-            var ab = Array(repeating: 0.0, count: ldab * na)
-            var b = Array(repeating: 0.0, count: na)
-            for jIdx in 0..<na {
-                let jOrig = active[jIdx]
-                b[jIdx] = rhs[jOrig]
-                let iMin = max(0, jIdx - bw)
-                let iMax = min(na - 1, jIdx + bw)
-                for iIdx in iMin...iMax {
-                    let iOrig = active[iIdx]
-                    if abs(jOrig - iOrig) <= bw {
-                        ab[jIdx * ldab + (2 * bw + iIdx - jIdx)] = K[iOrig, jOrig]
+        if let activeRaw = active {
+            guard let active = normalizeActive(activeRaw, nFull: nFull) else { return nil }
+            if active.count < nFull {
+                let na = active.count
+                guard na > 0 else { return Array(repeating: 0.0, count: nFull) }
+                let bw = K.bw
+                let ldab = 3 * bw + 1
+                var ab = Array(repeating: 0.0, count: ldab * na)
+                var b = Array(repeating: 0.0, count: na)
+                for jIdx in 0..<na {
+                    let jOrig = active[jIdx]
+                    b[jIdx] = rhs[jOrig]
+                    let iMin = max(0, jIdx - bw)
+                    let iMax = min(na - 1, jIdx + bw)
+                    for iIdx in iMin...iMax {
+                        let iOrig = active[iIdx]
+                        if abs(jOrig - iOrig) <= bw {
+                            ab[jIdx * ldab + (2 * bw + iIdx - jIdx)] = K[iOrig, jOrig]
+                        }
                     }
                 }
-            }
-            let info = ab.withUnsafeMutableBufferPointer { abPtr in
-                b.withUnsafeMutableBufferPointer { bPtr in
-                    vc_dgbsv(Int32(na), Int32(bw), Int32(bw), abPtr.baseAddress!, bPtr.baseAddress!)
+                let info = ab.withUnsafeMutableBufferPointer { abPtr in
+                    b.withUnsafeMutableBufferPointer { bPtr in
+                        vc_dgbsv(Int32(na), Int32(bw), Int32(bw), abPtr.baseAddress!, bPtr.baseAddress!)
+                    }
                 }
+                guard info == 0, b.allSatisfy({ $0.isFinite }) else { return nil }
+                var full = Array(repeating: 0.0, count: nFull)
+                for k in 0..<na { full[active[k]] = b[k] }
+                return full
             }
-            guard info == 0, b.allSatisfy({ $0.isFinite }) else { return nil }
-            var full = Array(repeating: 0.0, count: nFull)
-            for k in 0..<na { full[active[k]] = b[k] }
-            return full
         }
 
         let bw = K.bw
@@ -321,6 +359,10 @@ public enum AccelerateLA {
     ) -> (dw: [Double], dmu: Double)? {
         let nFull = K.n
         guard nFull > 0,
+              Rmu.count == nFull,
+              rowW.count == nFull,
+              rhsW.count == nFull,
+              (metricS == nil || metricS!.n == nFull),
               K.data.allSatisfy(\.isFinite),
               Rmu.allSatisfy(\.isFinite),
               rowW.allSatisfy(\.isFinite),
@@ -331,8 +373,21 @@ public enum AccelerateLA {
         let rwFull = metricS != nil ? metricS!.matVec(rowW) : rowW
         guard rwFull.allSatisfy(\.isFinite) else { return nil }
 
-        let useActive = active != nil && active!.count < nFull
-        let act: [Int] = useActive ? active! : Array(0..<nFull)
+        let act: [Int]
+        let useActive: Bool
+        if let activeRaw = active {
+            guard let normalized = normalizeActive(activeRaw, nFull: nFull) else { return nil }
+            if normalized.count < nFull {
+                act = normalized
+                useActive = true
+            } else {
+                act = Array(0..<nFull)
+                useActive = false
+            }
+        } else {
+            act = Array(0..<nFull)
+            useActive = false
+        }
         let na = act.count
         guard na > 0 else { return nil }
 

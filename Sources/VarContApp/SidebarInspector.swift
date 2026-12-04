@@ -5,7 +5,6 @@ import VarContCore
 /// Physical Parameters, Mesh, and Recursive Continuation controls.
 public struct SidebarInspector: View {
     @Bindable var vm: StudioViewModel
-    @State private var showAdvancedContinuation = false
 
     public init(vm: StudioViewModel) {
         self.vm = vm
@@ -27,9 +26,24 @@ public struct SidebarInspector: View {
             RunFooterBar(vm: vm)
         }
         .background(Color(nsColor: .windowBackgroundColor))
-        .onChange(of: vm.customFormula) { _, _ in vm.refreshPotentialPreview() }
+        .onChange(of: vm.customFormula) { _, _ in
+            vm.noteUserConfigEdit()
+            vm.refreshPotentialPreview()
+        }
         .onChange(of: vm.customParameters) { _, _ in vm.refreshPotentialPreview() }
-        .onChange(of: vm.twoWellA) { _, _ in vm.refreshPotentialPreview() }
+        .onChange(of: vm.twoWellA) { _, _ in
+            vm.noteUserConfigEdit()
+            vm.syncScanWindowToPotential()
+            vm.refreshPotentialPreview()
+        }
+        .onChange(of: vm.lam1) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.lam2) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.useElasticFoundation) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.alpha) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.cSym) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.ne) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.meshBeta) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.meshCenterGraded) { _, _ in vm.noteUserConfigEdit() }
     }
 
     // MARK: - 1. Examples & Benchmarks
@@ -135,6 +149,13 @@ public struct SidebarInspector: View {
                                 .foregroundStyle(.red)
                         }
 
+                        ForEach(vm.formulaWarnings, id: \.self) { warn in
+                            Label(warn, systemImage: "info.circle.fill")
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+
                         // Dynamic named parameters
                         VStack(alignment: .leading, spacing: 4) {
                             HStack {
@@ -147,6 +168,7 @@ public struct SidebarInspector: View {
                                         !vm.customParameters.contains { $0.name == ch }
                                     } ?? "p\(vm.customParameters.count + 1)"
                                     vm.customParameters.append(NamedParameterItem(name: nextChar, value: 1.0))
+                                    vm.noteUserConfigEdit()
                                 } label: {
                                     Image(systemName: "plus.circle")
                                 }
@@ -154,20 +176,21 @@ public struct SidebarInspector: View {
                                 .help("Add named parameter")
                             }
 
-                            ForEach($vm.customParameters) { $param in
+                            ForEach(vm.customParameters) { item in
                                 HStack(spacing: 6) {
-                                    TextField("name", text: $param.name)
+                                    TextField("name", text: vm.bindingForCustomParamName(id: item.id))
                                         .font(.system(.caption, design: .monospaced))
                                         .frame(width: 44)
                                         .textFieldStyle(.roundedBorder)
                                     Text("=")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
-                                    TextField("val", value: $param.value, format: .number)
+                                    TextField("val", value: vm.bindingForCustomParamValue(id: item.id), formatter: POSIXFormatters.decimal)
                                         .font(.system(.caption, design: .monospaced))
                                         .textFieldStyle(.roundedBorder)
                                     Button {
-                                        vm.customParameters.removeAll { $0.id == param.id }
+                                        vm.customParameters.removeAll { $0.id == item.id }
+                                        vm.noteUserConfigEdit()
                                     } label: {
                                         Image(systemName: "minus.circle")
                                             .foregroundStyle(.secondary)
@@ -208,8 +231,11 @@ public struct SidebarInspector: View {
                     Picker("Parameter μ", selection: Binding(
                         get: { vm.eulerianParam },
                         set: { newVal in
-                            vm.eulerianParam = newVal
-                            vm.syncScanWindowToPotential()
+                            if vm.eulerianParam != newVal {
+                                vm.eulerianParam = newVal
+                                vm.noteUserConfigEdit()
+                                vm.syncScanWindowToPotential()
+                            }
                         }
                     )) {
                         ForEach(EulerianParameterKind.allCases, id: \.self) { pk in
@@ -228,7 +254,7 @@ public struct SidebarInspector: View {
                     Text("Elements Nₑ")
                         .font(.callout)
                     Spacer()
-                    TextField("", value: $vm.ne, format: .number)
+                    TextField("", value: $vm.ne, formatter: POSIXFormatters.integer)
                         .font(.system(.callout, design: .monospaced))
                         .multilineTextAlignment(.trailing)
                         .frame(width: 58)
@@ -306,11 +332,11 @@ public struct SidebarInspector: View {
                     Text("BP scan")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    TextField("min", value: $vm.muScanMin, format: .number)
+                    TextField("min", value: $vm.muScanMin, formatter: POSIXFormatters.decimal)
                         .font(.system(.caption, design: .monospaced))
                         .textFieldStyle(.roundedBorder)
                     Text("–")
-                    TextField("max", value: $vm.muScanMax, format: .number)
+                    TextField("max", value: $vm.muScanMax, formatter: POSIXFormatters.decimal)
                         .font(.system(.caption, design: .monospaced))
                         .textFieldStyle(.roundedBorder)
                 }
@@ -319,11 +345,11 @@ public struct SidebarInspector: View {
                     Text("μ bounds")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    TextField("min", value: $vm.muMin, format: .number)
+                    TextField("min", value: $vm.muMin, formatter: POSIXFormatters.decimal)
                         .font(.system(.caption, design: .monospaced))
                         .textFieldStyle(.roundedBorder)
                     Text("–")
-                    TextField("max", value: $vm.muMax, format: .number)
+                    TextField("max", value: $vm.muMax, formatter: POSIXFormatters.decimal)
                         .font(.system(.caption, design: .monospaced))
                         .textFieldStyle(.roundedBorder)
                 }
@@ -337,7 +363,7 @@ public struct SidebarInspector: View {
                 Toggle("Compute generalized κ_H¹ (slower)", isOn: $vm.computeH1)
                     .font(.caption)
 
-                DisclosureGroup("Advanced Arclength", isExpanded: $showAdvancedContinuation) {
+                DisclosureGroup("Advanced Arclength", isExpanded: $vm.showAdvancedContinuation) {
                     VStack(alignment: .leading, spacing: 6) {
                         LabeledNumberRow(label: "Weight θ_μ", value: $vm.thetaMu)
                         LabeledNumberRow(label: "Initial step ds₀", value: $vm.dsInit)
@@ -346,7 +372,7 @@ public struct SidebarInspector: View {
                             Text("Max steps")
                                 .font(.caption)
                             Spacer()
-                            TextField("", value: $vm.maxSteps, format: .number)
+                            TextField("", value: $vm.maxSteps, formatter: POSIXFormatters.integer)
                                 .font(.system(.caption, design: .monospaced))
                                 .frame(width: 66)
                                 .textFieldStyle(.roundedBorder)
@@ -427,11 +453,9 @@ private struct SidebarCard<Content: View>: View {
     }
 }
 
-private struct LabeledNumberRow: View {
-    let label: String
-    @Binding var value: Double
-
-    private static let sciFormatter: NumberFormatter = {
+/// Locale-independent POSIX numeric formatters so '.' decimals work identically on all macOS regions.
+private enum POSIXFormatters {
+    static let decimal: NumberFormatter = {
         let f = NumberFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
         f.numberStyle = .decimal
@@ -440,12 +464,26 @@ private struct LabeledNumberRow: View {
         return f
     }()
 
+    static let integer: NumberFormatter = {
+        let f = NumberFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.numberStyle = .decimal
+        f.allowsFloats = false
+        f.usesGroupingSeparator = false
+        return f
+    }()
+}
+
+private struct LabeledNumberRow: View {
+    let label: String
+    @Binding var value: Double
+
     var body: some View {
         HStack {
             Text(label)
                 .font(.callout)
             Spacer()
-            TextField("", value: $value, formatter: Self.sciFormatter)
+            TextField("", value: $value, formatter: POSIXFormatters.decimal)
                 .font(.system(.callout, design: .monospaced))
                 .multilineTextAlignment(.trailing)
                 .frame(width: 86)
@@ -466,29 +504,39 @@ private struct PotentialMiniPlotView: View {
 
             let xMin = preview.xs.first!
             let xMax = preview.xs.last!
+            let xSpan = max(1e-12, xMax - xMin)
 
             // Shade spinodal region where W''(x) < 0
             for i in 0..<(preview.xs.count - 1) {
                 let d2 = preview.ddwVals[i]
                 if d2.isFinite && d2 < 0.0 {
-                    let fx0 = (preview.xs[i] - xMin) / max(1e-12, xMax - xMin)
-                    let fx1 = (preview.xs[i + 1] - xMin) / max(1e-12, xMax - xMin)
+                    let fx0 = (preview.xs[i] - xMin) / xSpan
+                    let fx1 = (preview.xs[i + 1] - xMin) / xSpan
                     let rect = CGRect(x: fx0 * w, y: 0, width: max(1, (fx1 - fx0) * w), height: h)
                     ctx.fill(Path(rect), with: .color(Color.orange.opacity(0.16)))
                 }
             }
 
             func drawSeries(_ vals: [Double], color: Color, width: CGFloat, dashed: Bool = false) {
-                let finite = vals.filter(\.isFinite)
-                guard !finite.isEmpty else { return }
-                let lo = finite.min()!
-                let hi = finite.max()!
+                let finiteSorted = vals.filter(\.isFinite).sorted()
+                guard !finiteSorted.isEmpty else { return }
+                // Robust percentile clipping so boundary poles don't crush the entire curve scale
+                let nF = finiteSorted.count
+                let loIdx = min(nF - 1, Int(Double(nF - 1) * 0.02))
+                let hiIdx = min(nF - 1, Int(Double(nF - 1) * 0.98))
+                let lo = finiteSorted[loIdx]
+                let hi = finiteSorted[hiIdx]
                 let span = max(1e-6, hi - lo)
                 var path = Path()
                 var started = false
-                for (i, v) in vals.enumerated() where v.isFinite {
-                    let px = ((preview.xs[i] - xMin) / max(1e-12, xMax - xMin)) * w
-                    let py = h - 8 - ((v - lo) / span) * (h - 16)
+                for (i, v) in vals.enumerated() {
+                    guard v.isFinite else {
+                        started = false
+                        continue
+                    }
+                    let vClamped = min(hi + 0.15 * span, max(lo - 0.15 * span, v))
+                    let px = ((preview.xs[i] - xMin) / xSpan) * w
+                    let py = h - 8 - ((vClamped - lo) / span) * (h - 16)
                     if !started {
                         path.move(to: CGPoint(x: px, y: py))
                         started = true

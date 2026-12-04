@@ -493,4 +493,116 @@ struct VarContCoreTests {
         #expect(latex.contains("Folds ($\\bar{\\varepsilon}$)"))
         #expect(!latex.contains("\\(paramSymbol)"))
     }
+
+    // MARK: - 7. Audit Regression Suite
+
+    @Test("Audit regressions: AutoDiff NaN/depth, LAPACK failure, mesh grading, exporters, Eulerian λ modes, segment distance")
+    func testAuditRegressions() throws {
+        // 1. Jet2 NaN propagation in absSmooth and powConst
+        let absLog = try CompiledExpression(source: "abs(log(x))", variableNames: ["x"])
+        let jAbsNan = absLog.evaluate(-1.0)
+        #expect(jAbsNan.v.isNaN && jAbsNan.d1.isNaN && jAbsNan.d2.isNaN)
+
+        let logPow0 = try CompiledExpression(source: "log(x)^0", variableNames: ["x"])
+        #expect(logPow0.evaluate(-1.0).v.isNaN)
+
+        let nanDerivPow4 = Jet2.powConst(Jet2(0.0, .nan, .nan), 4.0)
+        #expect(nanDerivPow4.v.isNaN)
+
+        let constZeroPow = Jet2.powConst(Jet2.constant(0.0), 1.5)
+        #expect(constZeroPow.v == 0.0 && constZeroPow.d1 == 0.0 && constZeroPow.d2 == 0.0)
+
+        // 2. Scientific notation warning when 'e' is active variable
+        let ambig = try CompiledExpression(source: "2e-1 + e^2", variableNames: ["e"])
+        #expect(!ambig.warnings.isEmpty)
+
+        // 3. Deeply nested expressions throw ExpressionError (no stack overflow); wide flat chains succeed cleanly
+        let deepParens = String(repeating: "(", count: 400) + "x" + String(repeating: ")", count: 400)
+        #expect(throws: ExpressionError.self) {
+            _ = try CompiledExpression(source: deepParens, variableNames: ["x"])
+        }
+        let manyUnary = String(repeating: "-", count: 1000) + "x"
+        let unaryExpr = try CompiledExpression(source: manyUnary, variableNames: ["x"])
+        #expect(abs(unaryExpr.evaluate(3.0).v - 3.0) < 1e-14)
+
+        let wideSum = Array(repeating: "x", count: 5000).joined(separator: "+")
+        let wideExpr = try CompiledExpression(source: wideSum, variableNames: ["x"])
+        #expect(abs(wideExpr.evaluate(1.0).v - 5000.0) < 1e-10)
+
+        // 4. LAPACK countNegativeEigenvalues returns nil on non-finite matrix; dsbgvx_ handles K.bw < S.bw
+        var nanMat = UpperBandedMatrix(n: 4, bw: 1)
+        nanMat[0, 0] = .nan
+        #expect(AccelerateLA.countNegativeEigenvalues(nanMat) == nil)
+
+        var diagK = UpperBandedMatrix(n: 6, bw: 0)
+        var triS = UpperBandedMatrix(n: 6, bw: 1)
+        for i in 0..<6 {
+            diagK[i, i] = Double(i + 2)
+            triS[i, i] = 2.0
+            if i + 1 < 6 { triS[i, i + 1] = 0.25 }
+        }
+        let lamGen = AccelerateLA.smallestGeneralizedEigenvalue(diagK, metric: triS)
+        #expect(lamGen.isFinite && lamGen > 0.0)
+
+        // 5. makeBranchPoint does not crash when EvalState has nil stiffness or is .invalid
+        let mesh = HermiteMesh1D(ne: 20)
+        let model = LagrangianST21Model(lam1: 0.05, lam2: .infinity, mesh: mesh)
+        let w0 = Array(repeating: 0.0, count: mesh.nFree)
+        let stNoJac = model.evalState(wFree: w0, mu: 0.5, needJac: false)
+        #expect(stNoJac.stiffness == nil)
+        let bpRecovered = ContinuationEngine.makeBranchPoint(model: model, w: w0, mu: 0.5, state: stNoJac, tMu: 1.0)
+        #expect(bpRecovered.nNeg == 0 && bpRecovered.kappaRaw.isFinite)
+
+        let bpInvalid = ContinuationEngine.makeBranchPoint(model: model, w: w0, mu: .nan, state: .invalid, tMu: 1.0)
+        #expect(bpInvalid.nNeg == -1 && bpInvalid.kappaRaw.isNaN)
+
+        // 6. HermiteMesh1D extreme beta clamping & asymmetric custom mesh midpoint guard
+        let gradedExtreme = HermiteMesh1D(ne: 40, beta: 50.0, center: false)
+        #expect(gradedExtreme.he.allSatisfy { $0 > 0.0 && $0.isFinite })
+        let gradedCenterExtreme = HermiteMesh1D(ne: 40, beta: 900.0, center: true)
+        #expect(gradedCenterExtreme.he.allSatisfy { $0 > 0.0 && $0.isFinite })
+        let asymMesh = HermiteMesh1D(nodes: [0.0, 0.2, 0.3, 0.7, 1.0])
+        #expect(asymMesh.midpointDisplacementFreeDOF == nil)
+
+        // 7. StateExtra Codable with NaN round-trips cleanly; CSV/JSON/LaTeX sanitize NaN & special chars
+        let extraData = try JSONEncoder().encode(StateExtra.zero)
+        let extraDecoded = try JSONDecoder().decode(StateExtra.self, from: extraData)
+        #expect(extraDecoded.betaS.isNaN && extraDecoded.nuS.isNaN)
+
+        var badTree = BifurcationTree()
+        var badBr = Branch(label: "n=1_50% & $test^2", depth: 1, modeN: 1, sign: 1, muStart: 1.0, stopReason: "ds_min_reached")
+        badBr.points.append(bpInvalid)
+        badTree.branches.append(badBr)
+        let csvBad = BranchExporter.exportCSV(tree: badTree, ne: 20)
+        #expect(!csvBad.lowercased().contains("nan"))
+        let jsonBad = try BranchExporter.exportJSON(tree: badTree)
+        #expect(!jsonBad.isEmpty)
+        let texBad = BranchExporter.exportLaTeXSummary(tree: badTree)
+        #expect(texBad.contains("50\\%") && texBad.contains("\\&") && texBad.contains("\\$"))
+
+        // 8. Eulerian paramKind == .lengthLam selects lowest modeN (n=1, 2) even when all BPs have direction == -1
+        let eulMesh = HermiteMesh1D(ne: 80)
+        let eulLamModel = EulerianAntiCrackModel(
+            alpha: 1.0e-3, cSym: 0.0, paramKind: .lengthLam,
+            mesh: eulMesh, potential: ST21EulerianPotential()
+        )
+        let lamOpts = ExplorerOptions(
+            muScanMin: 0.25, muScanMax: 0.65, nScanTrivial: 140,
+            maxPrimaryModes: 2, maxDepth: 1, maxTotalBranches: 4,
+            traceBothSignsForEvenModes: false,
+            continuation: ContinuationOptions(muMin: 0.20, muMax: 0.85, dsInit: 0.04, dsMax: 0.15, maxSteps: 200, thetaMu: 0.5)
+        )
+        let lamTree = RecursiveExplorer.explore(model: eulLamModel, options: lamOpts)
+        let tracedModes = lamTree.branches.map(\.modeN).sorted()
+        #expect(tracedModes.first == 1, "Eulerian λ-mode must trace lowest mode n=1 first, got \(tracedModes)")
+
+        // 9. Point-to-segment distance detects midpoint reconnection between widely spaced vertices
+        let wA = Array(repeating: 0.0, count: mesh.nFree)
+        var wB = wA
+        wB[0] = 0.0
+        let dSeg = ContinuationEngine.pointToSegmentDistance(
+            w: wA, mu: 0.5, wA: wA, muA: 0.0, wB: wB, muB: 1.0, mesh: mesh, thetaMu: 1.0
+        )
+        #expect(dSeg < 1e-12)
+    }
 }

@@ -20,7 +20,7 @@ struct VarContApp: App {
     @State private var vm = StudioViewModel()
 
     var body: some Scene {
-        WindowGroup("VarCont — Variational Continuation Studio") {
+        Window("VarCont — Variational Continuation Studio", id: "main") {
             VarContRootView(vm: vm)
                 .frame(minWidth: 1120, minHeight: 720)
         }
@@ -60,12 +60,24 @@ struct VarContApp: App {
 
                 Divider()
 
+                Button("Toggle Left Sidebar") {
+                    vm.showLeftInspector.toggle()
+                }
+                .keyboardShortcut("s", modifiers: [.command, .option])
+
+                Button("Toggle Right Inspector") {
+                    vm.showRightInspector.toggle()
+                }
+                .keyboardShortcut("i", modifiers: [.command, .option])
+
+                Divider()
+
                 Button("Export Vector PDF…") { VectorExporter.exportPDF(vm: vm) }
                     .keyboardShortcut("e", modifiers: .command)
-                    .disabled(vm.tree.branches.isEmpty)
+                    .disabled(!vm.hasExportableData || vm.isSolving)
                 Button("Copy LaTeX Table") { VectorExporter.copyLaTeXToClipboard(vm: vm) }
                     .keyboardShortcut("l", modifiers: [.command, .shift])
-                    .disabled(vm.tree.branches.isEmpty)
+                    .disabled(vm.tree.branches.isEmpty || vm.isSolving)
             }
         }
     }
@@ -76,17 +88,21 @@ struct VarContRootView: View {
 
     var body: some View {
         HSplitView {
-            SidebarInspector(vm: vm)
-                .frame(minWidth: 270, idealWidth: 300, maxWidth: 360)
+            if vm.showLeftInspector {
+                SidebarInspector(vm: vm)
+                    .frame(minWidth: 270, idealWidth: 300, maxWidth: 360)
+            }
 
             VSplitView {
                 BifurcationWorkspaceView(vm: vm)
-                    .frame(minHeight: 380)
+                    .frame(minHeight: 380, maxHeight: .infinity)
+                    .layoutPriority(1)
 
                 ProfileInspectorView(vm: vm)
-                    .frame(minHeight: 175, idealHeight: 205, maxHeight: 290)
+                    .frame(minHeight: 195, idealHeight: 220, maxHeight: 300)
             }
-            .frame(minWidth: 540)
+            .frame(minWidth: 540, maxWidth: .infinity, maxHeight: .infinity)
+            .layoutPriority(1)
 
             if vm.showRightInspector {
                 BifurcationTreeView(vm: vm)

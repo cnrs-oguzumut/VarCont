@@ -106,6 +106,33 @@ public enum BifurcationMeasure: String, CaseIterable, Identifiable, Sendable, Co
 /// Export utilities for CSV, JSON, and LaTeX tables.
 public enum BranchExporter {
 
+    private static func fmtCSV(_ v: Double) -> String {
+        v.isFinite ? String(format: "%.10g", v) : ""
+    }
+
+    private static func escapeLaTeX(_ s: String) -> String {
+        var out = ""
+        out.reserveCapacity(s.count + 8)
+        for ch in s {
+            switch ch {
+            case "\\": out += "\\textbackslash{}"
+            case "{": out += "\\{"
+            case "}": out += "\\}"
+            case "$": out += "\\$"
+            case "&": out += "\\&"
+            case "%": out += "\\%"
+            case "#": out += "\\#"
+            case "_": out += "\\_"
+            case "^": out += "\\^{}"
+            case "~": out += "\\~{}"
+            case "→": out += "$\\to$"
+            case "−": out += "$-$"
+            default: out.append(ch)
+            }
+        }
+        return out
+    }
+
     public static func exportCSV(tree: BifurcationTree, ne: Int) -> String {
         var lines: [String] = [
             "branch_label,depth,mode_n,sign,mu,energy,dE,force,amp_S,phi_L1,norm_L2,kappa_raw,kappa_ST21,kappa_H1,n_neg,is_fold,max_field,min_field,field_left,field_right,field_mid,beta_S,nu_S"
@@ -118,25 +145,25 @@ public enum BranchExporter {
                     "\(br.depth)",
                     "\(br.modeN)",
                     "\(br.sign)",
-                    String(format: "%.10g", pt.mu),
-                    String(format: "%.10g", pt.energy),
-                    String(format: "%.10g", pt.extra.dE),
-                    String(format: "%.10g", pt.extra.deviceForceP),
-                    String(format: "%.10g", pt.ampS),
-                    String(format: "%.10g", pt.extra.phiL1),
-                    String(format: "%.10g", pt.extra.normL2),
-                    String(format: "%.10g", pt.kappaRaw),
-                    String(format: "%.10g", pt.kappaRaw * Double(ne) / 1000.0),
-                    String(format: "%.10g", pt.kappaH1),
+                    fmtCSV(pt.mu),
+                    fmtCSV(pt.energy),
+                    fmtCSV(pt.extra.dE),
+                    fmtCSV(pt.extra.deviceForceP),
+                    fmtCSV(pt.ampS),
+                    fmtCSV(pt.extra.phiL1),
+                    fmtCSV(pt.extra.normL2),
+                    fmtCSV(pt.kappaRaw),
+                    fmtCSV(pt.kappaRaw * Double(ne) / 1000.0),
+                    fmtCSV(pt.kappaH1),
                     "\(pt.nNeg)",
                     pt.isFold ? "1" : "0",
-                    String(format: "%.10g", pt.extra.maxField),
-                    String(format: "%.10g", pt.extra.minField),
-                    String(format: "%.10g", pt.extra.fieldLeft),
-                    String(format: "%.10g", pt.extra.fieldRight),
-                    String(format: "%.10g", pt.extra.fieldMid),
-                    pt.extra.betaS.isFinite ? String(format: "%.10g", pt.extra.betaS) : "",
-                    pt.extra.nuS.isFinite ? String(format: "%.10g", pt.extra.nuS) : ""
+                    fmtCSV(pt.extra.maxField),
+                    fmtCSV(pt.extra.minField),
+                    fmtCSV(pt.extra.fieldLeft),
+                    fmtCSV(pt.extra.fieldRight),
+                    fmtCSV(pt.extra.fieldMid),
+                    fmtCSV(pt.extra.betaS),
+                    fmtCSV(pt.extra.nuS)
                 ].joined(separator: ",")
                 lines.append(row)
             }
@@ -157,12 +184,10 @@ public enum BranchExporter {
         for br in tree.branches {
             let foldsStr = br.folds.isEmpty ? "---" : br.folds.map { String(format: "%.6f", $0.mu) }.joined(separator: ", ")
             let maxStr = br.maxwells.isEmpty ? "---" : br.maxwells.map { String(format: "%.6f", $0.mu) }.joined(separator: ", ")
-            let minDE = br.points.map(\.extra.dE).min() ?? 0.0
-            let safeLabel = br.label
-                .replacingOccurrences(of: "_", with: "\\_")
-                .replacingOccurrences(of: "→", with: "$\\to$")
-                .replacingOccurrences(of: "−", with: "$-$")
-            out += "\(safeLabel) & \(br.depth) & \(br.modeN) & \(foldsStr) & \(maxStr) & \(String(format: "%.6f", minDE)) & \(br.stopReason.replacingOccurrences(of: "_", with: "\\_")) \\\\\n"
+            let minDE = br.points.map(\.extra.dE).filter(\.isFinite).min() ?? 0.0
+            let safeLabel = escapeLaTeX(br.label)
+            let safeStop = escapeLaTeX(br.stopReason)
+            out += "\(safeLabel) & \(br.depth) & \(br.modeN) & \(foldsStr) & \(maxStr) & \(String(format: "%.6f", minDE)) & \(safeStop) \\\\\n"
         }
         out += """
         \\hline
@@ -217,7 +242,7 @@ public enum BranchExporter {
                     muEnd: br.points.last?.mu ?? br.muStart,
                     folds: br.folds.map(\.mu),
                     maxwells: br.maxwells.map(\.mu),
-                    minDeltaE: br.points.map(\.extra.dE).min() ?? 0.0,
+                    minDeltaE: br.points.map(\.extra.dE).filter(\.isFinite).min() ?? 0.0,
                     reconnected: br.reconnected,
                     stopReason: br.stopReason
                 )
@@ -235,6 +260,11 @@ public enum BranchExporter {
         )
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        enc.nonConformingFloatEncodingStrategy = .convertToString(
+            positiveInfinity: "Inf",
+            negativeInfinity: "-Inf",
+            nan: "NaN"
+        )
         return try enc.encode(receipt)
     }
 }
