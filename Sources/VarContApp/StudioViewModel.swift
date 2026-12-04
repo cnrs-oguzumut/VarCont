@@ -749,6 +749,13 @@ public final class StudioViewModel {
             statusText = formulaError ?? "Invalid model configuration."
             return
         }
+        #if VARCONT_DIRECT_LICENSING
+        guard DirectLicenseManager.shared.consumeFreeRunIfNeeded() else {
+            statusText = "Free trial limit reached (5 of 5 runs used) — activate a license to continue."
+            presentSheet(.license)
+            return
+        }
+        #endif
         let expOpts = buildExplorerOptions()
         solveGeneration &+= 1
         let gen = solveGeneration
@@ -823,6 +830,13 @@ public final class StudioViewModel {
     /// 1-click trace from a detected SecondaryBifurcation in the tree inspector.
     public func traceSecondaryBP(_ bp: SecondaryBifurcation, sign: Int) {
         guard !isSolving, let model = activeModel ?? buildModel() else { return }
+        #if VARCONT_DIRECT_LICENSING
+        guard DirectLicenseManager.shared.canRunContinuation else {
+            statusText = "Free trial limit reached (5 of 5 runs used) — activate a license to continue."
+            presentSheet(.license)
+            return
+        }
+        #endif
         let contOpts = activeContinuationOptions ?? buildExplorerOptions().continuation
         let existing = tree.branches
         let dedupMirrors = deduplicateMirrorTwins
@@ -876,6 +890,13 @@ public final class StudioViewModel {
     /// 1-click trace from a trivial BifurcationPoint in the tree inspector.
     public func traceTrivialBP(_ bif: BifurcationPoint, sign: Int, pinMidpoint: Bool) {
         guard !isSolving, let model = activeModel ?? buildModel() else { return }
+        #if VARCONT_DIRECT_LICENSING
+        guard DirectLicenseManager.shared.canRunContinuation else {
+            statusText = "Free trial limit reached (5 of 5 runs used) — activate a license to continue."
+            presentSheet(.license)
+            return
+        }
+        #endif
         var contOpts = activeContinuationOptions ?? buildExplorerOptions().continuation
         var pinDOFs: [Int] = []
         if pinMidpoint, let mid = model.mesh.midpointDisplacementFreeDOF {

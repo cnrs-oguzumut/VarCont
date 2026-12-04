@@ -4,6 +4,9 @@ import VarContCore
 public enum ActiveStudioSheet: String, Identifiable, Sendable {
     case onboarding
     case helpGuide
+    #if VARCONT_DIRECT_LICENSING
+    case license
+    #endif
     public var id: String { rawValue }
 }
 
@@ -113,8 +116,10 @@ public struct OnboardingSheetView: View {
                     .keyboardShortcut(.defaultAction)
                 } else {
                     Button("Run ST21 §4 Example") {
-                        onDismiss()
                         vm.applyPreset(.st21Sec4, autoRun: true)
+                        if vm.activeSheet != nil {
+                            onDismiss()
+                        }
                     }
                     .buttonStyle(.bordered)
 
@@ -364,13 +369,17 @@ public struct HelpGuideSheetView: View {
 
             HStack(spacing: 10) {
                 Button("Run ST21 §4 (Lagrangian + Substrate)") {
-                    onDismiss()
                     vm.applyPreset(.st21Sec4, autoRun: true)
+                    if vm.activeSheet != nil {
+                        onDismiss()
+                    }
                 }
                 .buttonStyle(.borderedProminent)
                 Button("Run ST21 §3 (Single Localization)") {
-                    onDismiss()
                     vm.applyPreset(.st21Sec3, autoRun: true)
+                    if vm.activeSheet != nil {
+                        onDismiss()
+                    }
                 }
                 .buttonStyle(.bordered)
             }

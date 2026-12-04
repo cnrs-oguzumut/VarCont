@@ -1,0 +1,44 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "varcont-license",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-04",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true
+    },
+    "traces": {
+      "enabled": true
+    }
+  },
+  "routes": [
+    {
+      "pattern": "varcont-license.siliconsuite.app",
+      "custom_domain": true
+    }
+  ],
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "varcont_licenses",
+      "database_id": "7dc3ad88-5459-49ea-b3be-7f4e1cb33ed9",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "DMG_BUCKET",
+      "bucket_name": "varcont-releases"
+    }
+  ],
+  "vars": {
+    "DMG_OBJECT_KEY": "VarCont-1.0.0.dmg",
+    "DMG_DOWNLOAD_FILENAME": "VarCont-1.0.0.dmg",
+    "DEFAULT_MAX_SEATS": "2",
+    "STRIPE_BUY_URL": "https://buy.stripe.com/bJe7sKdpM0X5fIJ9WB6AM02",
+    "STRIPE_PAYMENT_LINK_ID": "plink_1Uj2cVAXkX3fdRaX0qNQwexU",
+    "LICENSE_PUBLIC_KEY_B64": "q67z+5JWEVy7+rP+9pGiyLY+4yWDKpqbnD4kJndiqxM="
+  }
+}

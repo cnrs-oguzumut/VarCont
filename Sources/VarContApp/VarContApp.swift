@@ -78,6 +78,14 @@ struct VarContApp: App {
                 Button("Copy LaTeX Table") { VectorExporter.copyLaTeXToClipboard(vm: vm) }
                     .keyboardShortcut("l", modifiers: [.command, .shift])
                     .disabled(vm.tree.branches.isEmpty || vm.isSolving)
+                #if VARCONT_DIRECT_LICENSING
+
+                Divider()
+
+                Button("License & Activation…") {
+                    vm.presentSheet(.license)
+                }
+                #endif
             }
 
             CommandGroup(replacing: .help) {
@@ -109,12 +117,12 @@ struct VarContApp: App {
                 Divider()
 
                 Button("VarCont Support") {
-                    if let url = URL(string: "https://cnrs-oguzumut.github.io/VarCont/support.html") {
+                    if let url = URL(string: "https://siliconsuite.app/VarCont/support.html") {
                         NSWorkspace.shared.open(url)
                     }
                 }
                 Button("Privacy Policy") {
-                    if let url = URL(string: "https://cnrs-oguzumut.github.io/VarCont/privacy.html") {
+                    if let url = URL(string: "https://siliconsuite.app/VarCont/privacy.html") {
                         NSWorkspace.shared.open(url)
                     }
                 }
@@ -180,6 +188,12 @@ struct VarContRootView: View {
                 HelpGuideSheetView(vm: vm) {
                     vm.activeSheet = nil
                 }
+            #if VARCONT_DIRECT_LICENSING
+            case .license:
+                LicenseActivationSheetView {
+                    vm.activeSheet = nil
+                }
+            #endif
             }
         }
     }

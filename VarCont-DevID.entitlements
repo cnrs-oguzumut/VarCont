@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- Hardened Runtime — required for Developer ID notarization (no app-sandbox outside Mac App Store) -->
+
+    <!-- Network client: one-time license activation / deactivation against varcont-license.siliconsuite.app -->
+    <key>com.apple.security.network.client</key>
+    <true/>
+
+    <!-- File access: user-selected Save panel destinations for PDF, PNG, CSV, and JSON exports -->
+    <key>com.apple.security.files.user-selected.read-write</key>
+    <true/>
+</dict>
+</plist>

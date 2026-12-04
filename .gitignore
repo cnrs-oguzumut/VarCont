@@ -1,7 +1,9 @@
 .DS_Store
 /.build
+/.build-direct
 /build
 /build-mas
+/build-direct
 /dist
 /.swiftpm
 Package.resolved
@@ -14,3 +16,7 @@ deploy.env
 *.xcworkspace
 xcuserdata/
 DerivedData/
+/.wrangler
+cloudflare-license-worker/node_modules
+cloudflare-license-worker/.wrangler
+cloudflare-license-worker/.dev.vars

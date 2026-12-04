@@ -769,10 +769,111 @@
     }
 
     /* Responsive */
+    .gallery-shell {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 1rem;
+      box-shadow: var(--shadow-md);
+    }
+    .gallery-stage {
+      position: relative;
+      border-radius: 10px;
+      overflow: hidden;
+      background: #0a101e;
+      border: 1px solid var(--border);
+    }
+    .gallery-stage img {
+      display: block;
+      width: 100%;
+      height: auto;
+      aspect-ratio: 16 / 10;
+      object-fit: cover;
+    }
+    .gallery-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      padding: 0.85rem 0.25rem 0.75rem;
+    }
+    .gallery-meta {
+      display: flex;
+      flex-direction: column;
+      gap: 0.15rem;
+    }
+    .gallery-title {
+      font-weight: 600;
+      font-size: 0.96rem;
+      color: var(--ink);
+    }
+    .gallery-caption {
+      font-size: 0.84rem;
+      color: var(--ink-muted);
+    }
+    .gallery-nav {
+      display: flex;
+      align-items: center;
+      gap: 0.45rem;
+    }
+    .gallery-counter {
+      font-family: "IBM Plex Mono", monospace;
+      font-size: 0.78rem;
+      color: var(--ink-faint);
+      min-width: 3rem;
+      text-align: center;
+    }
+    .gallery-thumbs {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 0.65rem;
+    }
+    .gallery-thumb {
+      appearance: none;
+      padding: 0;
+      border: 2px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+      background: #0a101e;
+      cursor: pointer;
+      text-align: left;
+      transition: border-color 0.15s, transform 0.12s, box-shadow 0.15s;
+    }
+    .gallery-thumb:hover {
+      border-color: var(--border-strong);
+      transform: translateY(-1px);
+    }
+    .gallery-thumb.active {
+      border-color: var(--cobalt);
+      box-shadow: 0 0 0 3px var(--cobalt-soft);
+    }
+    .gallery-thumb img {
+      display: block;
+      width: 100%;
+      aspect-ratio: 16 / 10;
+      object-fit: cover;
+    }
+    .gallery-thumb-label {
+      display: block;
+      padding: 0.35rem 0.5rem;
+      font-size: 0.73rem;
+      font-weight: 600;
+      color: var(--ink-muted);
+      background: var(--surface-alt);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .gallery-thumb.active .gallery-thumb-label {
+      color: var(--cobalt);
+    }
+
     @media (max-width: 960px) {
       .spec-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .grid-3 { grid-template-columns: 1fr; }
       .grid-2, .roadmap-list, .demo-shell { grid-template-columns: 1fr; }
+      .gallery-thumbs { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .nav-links { display: none; }
     }
   </style>
@@ -787,6 +888,7 @@
         <span>VarCont</span>
       </a>
       <nav class="nav-links" aria-label="Primary">
+        <a href="#gallery">Gallery</a>
         <a href="#capabilities">Capabilities</a>
         <a href="#why-continuation">How It Works</a>
         <a href="#comparison">vs. AUTO-07p &amp; Tools</a>
@@ -813,7 +915,7 @@
             <div class="hero-app-name">VarCont <span style="font-weight: 400; color: var(--ink-muted); font-size: 1.05rem;">— PDE Bifurcation Lab</span></div>
             <div class="status-pill" style="margin-bottom: 0;">
               <span class="status-dot"></span>
-              <span>Upcoming Mac App Store Release · Native macOS 14+ (Apple Silicon)</span>
+              <span>Direct macOS Download (.dmg) &amp; Upcoming Mac App Store · Native macOS 14+ (Apple Silicon)</span>
             </div>
           </div>
         </div>
@@ -824,11 +926,14 @@
           VarCont is a standalone macOS workstation built on $C^1$ cubic Hermite finite elements, Keller pseudo-arclength continuation, and Apple Accelerate LAPACK. Type any nonlinear strain-gradient or density-gradient energy functional, trace folds and Maxwell points to machine precision, and uncover secondary bifurcation trees automatically—without Fortran compilers, Python environments, or hand-coded Jacobians.
         </p>
 
-        <div class="cta-row">
-          <a class="btn btn-primary" href="#capabilities">Explore Capabilities</a>
+        <div class="cta-row" style="margin-bottom: 0.75rem;">
+          <a class="btn btn-primary" href="https://varcont-license.siliconsuite.app/trial">Download Free Trial (.dmg)</a>
+          <a class="btn btn-secondary" href="https://varcont-license.siliconsuite.app/buy">Buy Direct — $9.99 (2 Macs)</a>
           <a class="btn btn-secondary" href="dot-product-playground.html" target="_blank">Interactive Keller Playground</a>
-          <a class="btn btn-secondary" href="#release-info">System Requirements</a>
         </div>
+        <p style="font-size: 0.84rem; color: var(--ink-muted); margin: 0 0 2.2rem;">
+          Includes <strong>5 free continuation runs</strong> · Apple notarized macOS installer (Apple Silicon) · One-time $9.99 license covers <strong>2 Macs</strong> (works 100% offline after activation). Already purchased? <a href="https://varcont-license.siliconsuite.app/redownload">Re-download your .dmg</a>.
+        </p>
 
         <div class="spec-strip">
           <div class="spec-item">
@@ -873,6 +978,58 @@
           </div>
           <div id="tourCaption" class="tour-caption">
             Real screenshot of VarCont running the Salman &amp; Truskinovsky (2021) §4 softening bar ($\lambda_1 = 0.0167$, $\lambda_2 = 0.45$, $N_e = 140$). Both left and right sidebars collapse cleanly (⌥⌘S / ⌥⌘I) to maximize diagram space.
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 0: Interactive Walkthrough & Screenshots Gallery -->
+    <section id="gallery">
+      <div class="container">
+        <div class="eyebrow">App Walkthrough</div>
+        <h2>Inside VarCont — guided onboarding, live stability &amp; built-in documentation</h2>
+        <p class="section-intro">
+          Explore the built-in onboarding tour and five-tab User Guide overlaid on a live Eulerian density-gradient continuation run with a Winkler elastic substrate and custom AutoDiff potential.
+        </p>
+
+        <div class="gallery-shell" tabindex="0" id="varcontGallery" aria-label="VarCont screenshots gallery">
+          <div class="gallery-stage">
+            <img id="galleryMainImg" src="assets/gallery/slide-1-variational-engine.jpg" alt="1D Variational Continuation and Exact Stability overview inside VarCont" />
+          </div>
+
+          <div class="gallery-bar">
+            <div class="gallery-meta">
+              <div id="galleryTitle" class="gallery-title">1. 1D Variational Continuation &amp; Exact Stability</div>
+              <div id="galleryCaption" class="gallery-caption">Switch between Lagrangian strain-gradient and Eulerian density-gradient functionals, type custom AutoDiff potentials, and compute exact Morse index locally.</div>
+            </div>
+            <div class="gallery-nav">
+              <button id="galleryPrev" class="icon-btn" type="button" aria-label="Previous screenshot">← Prev</button>
+              <span id="galleryCounter" class="gallery-counter">1 / 5</span>
+              <button id="galleryNext" class="icon-btn" type="button" aria-label="Next screenshot">Next →</button>
+            </div>
+          </div>
+
+          <div class="gallery-thumbs" role="tablist" aria-label="Select screenshot">
+            <button class="gallery-thumb active" type="button" data-slide="0" role="tab" aria-selected="true">
+              <img src="assets/gallery/slide-1-variational-engine.jpg" alt="Thumbnail: Variational Engine" loading="lazy" />
+              <span class="gallery-thumb-label">1. Variational Engine</span>
+            </button>
+            <button class="gallery-thumb" type="button" data-slide="1" role="tab" aria-selected="false">
+              <img src="assets/gallery/slide-2-reading-diagrams.jpg" alt="Thumbnail: Reading Diagrams" loading="lazy" />
+              <span class="gallery-thumb-label">2. Stability Legend</span>
+            </button>
+            <button class="gallery-thumb" type="button" data-slide="2" role="tab" aria-selected="false">
+              <img src="assets/gallery/slide-3-live-profiles.jpg" alt="Thumbnail: Live Spatial Profiles" loading="lazy" />
+              <span class="gallery-thumb-label">3. Measures &amp; Profiles</span>
+            </button>
+            <button class="gallery-thumb" type="button" data-slide="3" role="tab" aria-selected="false">
+              <img src="assets/gallery/slide-4-recursive-exports.jpg" alt="Thumbnail: Recursive Trees and Exports" loading="lazy" />
+              <span class="gallery-thumb-label">4. Trees &amp; Exports</span>
+            </button>
+            <button class="gallery-thumb" type="button" data-slide="4" role="tab" aria-selected="false">
+              <img src="assets/gallery/slide-5-user-guide.jpg" alt="Thumbnail: Built-In User Guide" loading="lazy" />
+              <span class="gallery-thumb-label">5. User Guide (⌘/)</span>
+            </button>
           </div>
         </div>
       </div>
@@ -1307,23 +1464,40 @@
       </div>
     </section>
 
-    <!-- Section 6: Mac App Store Release & System Requirements -->
+    <!-- Section 6: Download, Licensing & System Requirements -->
     <section id="release-info">
       <div class="container">
-        <div class="eyebrow">Release &amp; Requirements</div>
+        <div class="eyebrow">Download &amp; Requirements</div>
         <h2>Native macOS workstation — built for Apple Silicon</h2>
         <p class="section-intro">
-          VarCont is packaged as a standalone, sandboxed macOS application powered by Swift 6 and Apple Accelerate—no external solvers, Python environments, or licenses required.
+          VarCont is packaged as a standalone macOS application powered by Swift 6 and Apple Accelerate—no external solvers, Fortran compilers, or Python environments required.
         </p>
 
-        <div class="grid-2">
+        <div class="grid-3">
+          <div class="card">
+            <h3>Direct macOS Download (.dmg)</h3>
+            <p>
+              <strong>Free 5-Run Trial:</strong> Download the Developer ID–signed, Apple-notarized disk image and run up to <strong>5 full continuation analyses</strong> free on your Mac.
+            </p>
+            <p style="margin-top: 0.75rem;">
+              <strong>One-Time $9.99 License (2 Macs):</strong> Unlock unlimited continuation runs with no subscription. Verified 100% offline via Ed25519 after a single activation, and transferable between Macs anytime.
+            </p>
+            <div class="cta-row" style="margin: 1.15rem 0 0;">
+              <a class="btn btn-primary" href="https://varcont-license.siliconsuite.app/trial">Download Trial (.dmg)</a>
+              <a class="btn btn-secondary" href="https://varcont-license.siliconsuite.app/buy">Buy — $9.99</a>
+            </div>
+            <p style="margin-top: 0.8rem; font-size: 0.82rem;">
+              Already own a license? <a href="https://varcont-license.siliconsuite.app/redownload">Re-download the latest .dmg</a>.
+            </p>
+          </div>
+
           <div class="card">
             <h3>System Requirements &amp; Privacy</h3>
             <p>
               <strong>Operating System:</strong> macOS 14.0 (Sonoma) or newer; Apple Silicon Mac recommended. On macOS 15.5+, fine meshes ($N_e \ge 160$) automatically use Apple's $O(n)$ <code>SparseFactorizationLUTPP</code> solver.
             </p>
             <p style="margin-top: 0.75rem;">
-              <strong>Offline &amp; Sandboxed:</strong> All finite-element assembly, banded LAPACK eigenvalue solves, and vector PDF/LaTeX exports run strictly locally with zero network requests and zero telemetry.
+              <strong>Offline by Design:</strong> All finite-element assembly, banded LAPACK eigenvalue solves, and vector PDF/LaTeX exports run strictly locally with zero telemetry.
             </p>
             <div class="cta-row" style="margin: 1.15rem 0 0;">
               <a class="btn btn-secondary" href="support.html">Support &amp; FAQ</a>
@@ -1341,7 +1515,7 @@
               VarCont includes built-in onboarding, an interactive User Guide (<code>⌘/</code>), and ready-to-run examples for courses and research in nonlinear continuum mechanics and applied mathematics.
             </p>
             <div class="cta-row" style="margin: 1.15rem 0 0;">
-              <a class="btn btn-primary" href="dot-product-playground.html" target="_blank">Interactive Keller Playground</a>
+              <a class="btn btn-secondary" href="dot-product-playground.html" target="_blank">Interactive Keller Playground</a>
             </div>
           </div>
         </div>
@@ -1356,6 +1530,7 @@
         <span><strong>VarCont — PDE Bifurcation Lab</strong> · Built with Swift 6, SwiftUI, and Apple Accelerate.</span>
       </div>
       <div>
+        <a href="https://varcont-license.siliconsuite.app/redownload">Re-download .dmg</a> ·
         <a href="dot-product-playground.html" target="_blank">Keller Playground</a> ·
         <a href="support.html">Support</a> ·
         <a href="privacy.html">Privacy Policy</a>
@@ -1783,6 +1958,78 @@
       slider.addEventListener("input", draw);
       window.redrawVarContDemo = draw;
       draw();
+    })();
+
+    // 4. App Walkthrough Screenshots Gallery
+    (function () {
+      const slides = [
+        {
+          src: "assets/gallery/slide-1-variational-engine.jpg",
+          alt: "1D Variational Continuation and Exact Stability overview inside VarCont",
+          title: "1. 1D Variational Continuation & Exact Stability",
+          caption: "Switch between Lagrangian strain-gradient and Eulerian density-gradient functionals, type custom AutoDiff potentials, and compute exact Morse index locally."
+        },
+        {
+          src: "assets/gallery/slide-2-reading-diagrams.jpg",
+          alt: "Reading Bifurcation Diagrams stability legend inside VarCont",
+          title: "2. Read Stability & Bifurcations at a Glance",
+          caption: "Solid stable minimizers (n₋ = 0), dashed unstable barriers (n₋ ≥ 1), trivial BPs (○), Brent-refined folds (▲), Maxwell crossings (◆), and secondary BPs (■)."
+        },
+        {
+          src: "assets/gallery/slide-3-live-profiles.jpg",
+          alt: "Zero-recompute 19 measures and live spatial profiles inside VarCont",
+          title: "3. 19 Live Measures & Synchronized Spatial Profiles",
+          caption: "Switch 1×1, 1×2, and 2×2 linked panels instantaneously without re-solving, with 120 fps crosshairs, drag-to-zoom, and collapsible sidebars."
+        },
+        {
+          src: "assets/gallery/slide-4-recursive-exports.jpg",
+          alt: "Recursive Depth 1 to 3 bifurcation trees and publication exports inside VarCont",
+          title: "4. Automatic Secondary Branches & Vector Exports",
+          caption: "Trace Fredholm-verified secondary and tertiary branches automatically or with 1-click receipts, then export crisp Vector PDF, 3× PNG, CSV, JSON, and LaTeX tables."
+        },
+        {
+          src: "assets/gallery/slide-5-user-guide.jpg",
+          alt: "Built-in five-tab VarCont User Guide inside the macOS app",
+          title: "5. Built-In Interactive User Guide & Quick Start (⌘/)",
+          caption: "Five-tab in-app documentation covering Quick Start workflows, Energy Functionals & Winkler substrates, Reading Diagrams, Formula Syntax, and Keyboard Shortcuts."
+        }
+      ];
+
+      const img = document.getElementById("galleryMainImg");
+      const titleEl = document.getElementById("galleryTitle");
+      const captionEl = document.getElementById("galleryCaption");
+      const counterEl = document.getElementById("galleryCounter");
+      const prevBtn = document.getElementById("galleryPrev");
+      const nextBtn = document.getElementById("galleryNext");
+      const shell = document.getElementById("varcontGallery");
+      const thumbs = Array.from(document.querySelectorAll(".gallery-thumb"));
+      if (!img || !thumbs.length) return;
+
+      let current = 0;
+      function show(idx) {
+        current = (idx + slides.length) % slides.length;
+        const s = slides[current];
+        img.src = s.src;
+        img.alt = s.alt;
+        titleEl.textContent = s.title;
+        captionEl.textContent = s.caption;
+        counterEl.textContent = `${current + 1} / ${slides.length}`;
+        thumbs.forEach((btn, i) => {
+          const isActive = i === current;
+          btn.classList.toggle("active", isActive);
+          btn.setAttribute("aria-selected", isActive ? "true" : "false");
+        });
+      }
+
+      thumbs.forEach((btn) => {
+        btn.addEventListener("click", () => show(Number(btn.dataset.slide || 0)));
+      });
+      prevBtn.addEventListener("click", () => show(current - 1));
+      nextBtn.addEventListener("click", () => show(current + 1));
+      shell.addEventListener("keydown", (e) => {
+        if (e.key === "ArrowLeft") { e.preventDefault(); show(current - 1); }
+        else if (e.key === "ArrowRight") { e.preventDefault(); show(current + 1); }
+      });
     })();
   </script>
 </body>

@@ -113,14 +113,15 @@
 
     <h2>Data Collection</h2>
     <ul>
-      <li><strong>No personal data collected:</strong> VarCont does not request accounts, names, email addresses, identifiers, or location data.</li>
+      <li><strong>No personal data collected by the app:</strong> VarCont does not request accounts, names, location data, or usage telemetry.</li>
       <li><strong>No telemetry or analytics:</strong> VarCont contains no third-party analytics SDKs, crash-reporting trackers, or advertising frameworks.</li>
-      <li><strong>No network access:</strong> All finite-element continuation, eigenvalue analysis, and plotting run strictly locally on your Mac using Apple Accelerate.</li>
+      <li><strong>Mac App Store Edition (100% offline):</strong> Makes zero network requests. All finite-element continuation, eigenvalue analysis, and exports run strictly locally inside the macOS App Sandbox.</li>
+      <li><strong>Direct Website Edition (.dmg):</strong> Runs 100% locally and offline once activated. Only when you explicitly click <em>Activate</em> or <em>Deactivate</em> does the app contact <code>varcont-license.siliconsuite.app</code> with your license key, an anonymous one-way SHA-256 hash of your Mac's hardware UUID (to enforce the 2-Mac seat limit without storing raw hardware serials), and your Mac's local hostname label. Direct purchases are processed by Stripe, and license/release notification emails (with one-click unsubscribe) are delivered via Resend.</li>
     </ul>
 
     <h2>Local Files &amp; Exports</h2>
     <p>
-      VarCont operates inside the macOS App Sandbox and accesses the file system only when you explicitly choose an export destination (such as PDF, PNG, CSV, or JSON) through the standard macOS Save panel.
+      The Mac App Store edition operates inside the macOS App Sandbox, and the direct <code>.dmg</code> edition runs with Apple Hardened Runtime. Both editions access the file system only when you explicitly choose an export destination (such as PDF, PNG, CSV, or JSON) through the standard macOS Save panel.
     </p>
 
     <h2>Contact &amp; Support</h2>

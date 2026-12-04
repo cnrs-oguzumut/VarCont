@@ -476,11 +476,50 @@ private struct RunFooterBar: View {
                 .font(.caption2)
                 .foregroundStyle(.secondary)
                 .lineLimit(2)
+            #if VARCONT_DIRECT_LICENSING
+            DirectLicenseFooterRow(vm: vm)
+            #endif
         }
         .padding(12)
         .background(.ultraThinMaterial)
     }
 }
+
+#if VARCONT_DIRECT_LICENSING
+private struct DirectLicenseFooterRow: View {
+    let vm: StudioViewModel
+    private let licenseManager = DirectLicenseManager.shared
+
+    var body: some View {
+        Button {
+            vm.presentSheet(.license)
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: licenseManager.isLicensed ? "checkmark.seal.fill" : "key.fill")
+                    .font(.caption2)
+                    .foregroundStyle(licenseManager.isLicensed ? Color.green : Color.accentColor)
+                if licenseManager.isLicensed {
+                    Text("Direct License Active")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("Trial: \(licenseManager.remainingFreeRuns) of \(DirectLicenseManager.totalFreeRuns) free runs left")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(licenseManager.remainingFreeRuns == 0 ? Color.red : Color.secondary)
+                }
+                Spacer()
+                Text(licenseManager.isLicensed ? "Manage" : "Activate")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(Color.accentColor)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+}
+#endif
 
 private struct SidebarCard<Content: View>: View {
     let title: String
