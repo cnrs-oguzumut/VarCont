@@ -605,4 +605,97 @@ struct VarContCoreTests {
         )
         #expect(dSeg < 1e-12)
     }
+
+    @Test("Eulerian Winkler substrate exact FD (p and λ), exact material pullback identity & mode selection")
+    func testEulerianWinklerSubstrate() {
+        let mesh = HermiteMesh1D(ne: 18, beta: 1.1, center: false)
+        // Smooth nontrivial perturbation w(s) with w(0) = w(1) = 0 (strictly monotone X(s) = s + w(s))
+        var w = Array(repeating: 0.0, count: mesh.nFree)
+        for a in 0...mesh.ne {
+            let s = mesh.nodes[a]
+            let val = 0.04 * sin(Double.pi * s) + 0.015 * sin(2.0 * Double.pi * s)
+            let dval = 0.04 * Double.pi * cos(Double.pi * s) + 0.03 * Double.pi * cos(2.0 * Double.pi * s)
+            let fPos = mesh.invFree[2 * a]
+            let fSlp = mesh.invFree[2 * a + 1]
+            if fPos >= 0 { w[fPos] = val }
+            if fSlp >= 0 { w[fSlp] = dval }
+        }
+
+        // Verify exact material-pullback identity: int_0^1 w^2 (1 + w') ds == int_0^1 w^2 ds
+        let dFull = mesh.toFull(w)
+        var intMaterial = 0.0
+        var intQuad = 0.0
+        for e in 0..<mesh.ne {
+            for q in 0..<HermiteMesh1D.nGauss {
+                let eq = e * HermiteMesh1D.nGauss + q
+                let b = eq * 4
+                let wVal = dFull[2 * e] * mesh.N[b] + dFull[2 * e + 1] * mesh.N[b + 1] +
+                           dFull[2 * e + 2] * mesh.N[b + 2] + dFull[2 * e + 3] * mesh.N[b + 3]
+                let ws = dFull[2 * e] * mesh.B1[b] + dFull[2 * e + 1] * mesh.B1[b + 1] +
+                         dFull[2 * e + 2] * mesh.B1[b + 2] + dFull[2 * e + 3] * mesh.B1[b + 3]
+                intMaterial += mesh.wq[eq] * wVal * wVal * (1.0 + ws)
+                intQuad += mesh.wq[eq] * wVal * wVal
+            }
+        }
+        #expect(abs(intMaterial - intQuad) < 1e-13, "Exact boundary cancellation int w^2 w' ds = 0 must hold")
+
+        // Verify exact analytical R, K, R_mu, and conjugate force via central FD for BOTH paramKinds
+        for pk in [EulerianParameterKind.meanAntiStrainP, EulerianParameterKind.lengthLam] {
+            let model = EulerianAntiCrackModel(
+                alpha: 2.0e-3, cSym: 0.15, lam2: 0.35, paramKind: pk,
+                mesh: mesh, potential: ST21EulerianPotential()
+            )
+            #expect(!model.supportsGoldstoneTranslation)
+            let mu = pk == .meanAntiStrainP ? 1.85 : 0.55
+            let st = model.evalState(wFree: w, mu: mu, needJac: true)
+            #expect(st.valid)
+            let K = st.stiffness!
+            let rMu = st.residualMu!
+
+            let h = 1e-6
+            let stP = model.evalState(wFree: w, mu: mu + h, needJac: false)
+            let stM = model.evalState(wFree: w, mu: mu - h, needJac: false)
+            let fdForce = (stP.energy - stM.energy) / (2.0 * h)
+            #expect(abs(st.force - fdForce) < 1e-7 * max(1.0, abs(fdForce)))
+            for i in 0..<mesh.nFree {
+                let fdRMu = (stP.residual[i] - stM.residual[i]) / (2.0 * h)
+                #expect(abs(rMu[i] - fdRMu) < 1e-6 * max(1.0, abs(fdRMu)))
+            }
+
+            // Directional FD for R and K
+            var dir = Array(repeating: 0.0, count: mesh.nFree)
+            for i in 0..<mesh.nFree { dir[i] = sin(Double(i + 1) * 0.7) * 1e-2 }
+            let wP = zip(w, dir).map { $0 + h * $1 }
+            let wM = zip(w, dir).map { $0 - h * $1 }
+            let stWP = model.evalState(wFree: wP, mu: mu, needJac: false)
+            let stWM = model.evalState(wFree: wM, mu: mu, needJac: false)
+            let fdGradDir = (stWP.energy - stWM.energy) / (2.0 * h)
+            let anaGradDir = zip(st.residual, dir).reduce(0.0) { $0 + $1.0 * $1.1 }
+            #expect(abs(anaGradDir - fdGradDir) < 1e-7 * max(1.0, abs(fdGradDir)))
+
+            let kDir = K.matVec(dir)
+            for i in 0..<mesh.nFree {
+                let fdK = (stWP.residual[i] - stWM.residual[i]) / (2.0 * h)
+                #expect(abs(kDir[i] - fdK) < 1e-6 * max(1.0, abs(fdK)))
+            }
+        }
+
+        // Verify finite substrate breaks n=1 dominance and selects a higher critical mode n > 1
+        let modeMesh = HermiteMesh1D(ne: 100)
+        let subModel = EulerianAntiCrackModel(
+            alpha: 5.0e-4, cSym: 0.0, lam2: 0.25, paramKind: .meanAntiStrainP,
+            mesh: modeMesh, potential: ST21EulerianPotential()
+        )
+        #expect(!subModel.supportsGoldstoneTranslation)
+        let bifs = ContinuationEngine.findTrivialBifurcations(model: subModel, muMin: 1.7, muMax: 3.6, nScan: 180)
+        let firstEntry = bifs.first { $0.direction > 0 }
+        #expect(firstEntry != nil)
+        #expect((firstEntry?.modeN ?? 1) >= 2, "Winkler substrate must suppress n=1 and select a finite higher mode, got n=\(firstEntry?.modeN ?? -1)")
+
+        // Non-finite or subnormal lam2 must safely default kFound = 0 (never NaN/Inf)
+        let nanLag = LagrangianST21Model(lam1: 0.05, lam2: .nan, mesh: mesh)
+        #expect(nanLag.kFound == 0.0 && nanLag.supportsGoldstoneTranslation)
+        let tinyEul = EulerianAntiCrackModel(alpha: 1e-3, lam2: 1e-200, mesh: mesh, potential: ST21EulerianPotential())
+        #expect(tinyEul.kFound == 0.0 && tinyEul.supportsGoldstoneTranslation)
+    }
 }

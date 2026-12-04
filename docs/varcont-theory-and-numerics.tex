@@ -145,7 +145,7 @@ Property & Lagrangian ST21 (\texttt{LagrangianST21Model}) & Eulerian Anti-Crack 
 Domain \& unknown & Reference $X \in [0, 1]$, $y(X) = X + u(X)$ & Deformed $y \in [0, \lambda]$, inverse map $X(y)$ \\
 Control parameter $\mu$ & Mean strain $\ebar = L - 1$ & Mean anti-strain $p = 1/\lambda$ (or $\lambda$) \\
 Local field & Strain $\eps(X) = F - 1$ & Relative density $\eta(y) = \dd X/\dd y = 1/F$ \\
-Regularization length & Reference scale $\lambda_1$ (optional Winkler $\lambda_2$) & Deformed spatial scale $\sqrt{\alpha}$ \\
+Regularization length & Reference scale $\lambda_1$ (optional Winkler $\lambda_2$) & Deformed spatial scale $\sqrt{\alpha}$ (optional Winkler $\lambda_2$) \\
 Localized phase & Crack / neck ($\eps \gg 1$, $F \gg 1$) & Anti-crack / compaction ($\eta \gg 1$, $F \to 0^+$) \\
 \bottomrule
 \end{tabular}
@@ -197,7 +197,7 @@ Along the trivial branch $w \equiv 0$, eigenmodes $\delta w_n(X) = \sin(n\pi X)$
   \lambda_1^2 (n\pi)^4 + f''(\ebar_c)\,(n\pi)^2 + k_{\mathrm{f}} = 0.
 \end{equation}
 
-\subsection{Model B: Eulerian Anti-Crack Continuum (\texttt{EulerianAntiCrackModel})}
+\subsection{Model B: Eulerian Density-Gradient Continuum (\texttt{EulerianAntiCrackModel})}
 
 Mapping the deformed domain $y \in [0, \lambda]$ onto the fixed coordinate $s = y / \lambda \in [0, 1]$ ($\dd y = \lambda \dd s$, $\partial_y = \lambda^{-1}\partial_s$) and writing the inverse map as
 \begin{equation}
@@ -208,32 +208,54 @@ gives the local anti-strain and curvature directly in terms of $w$:
   \eta(s) = \frac{1 + w_s(s)}{\lambda} > 0, \qquad
   q(s) = \eta_y(s) = \frac{w_{ss}(s)}{\lambda^2}.
 \end{equation}
-Crucially, the fourth-order curvature penalty $\frac{\alpha}{2}\eta_y^2 \dd y = \frac{\alpha}{2\lambda^3}(w_{ss})^2 \dd s$ is \emph{purely quadratic} in $w$, completely avoiding the $1/F^6$ stiffness singularity of Lagrangian discretizations of Eulerian gradient models. Including an optional sign-symmetric boundary tilt $c_{\mathrm{sym}} \ge 0$ (which enforces $\eta_y(0) = +c_{\mathrm{sym}}$ and $\eta_y(\lambda) = -c_{\mathrm{sym}}$ as natural boundary conditions), the total energy is:
+Crucially, the fourth-order curvature penalty $\frac{\alpha}{2}\eta_y^2 \dd y = \frac{\alpha}{2\lambda^3}(w_{ss})^2 \dd s$ is \emph{purely quadratic} in $w$, completely avoiding the $1/F^6$ stiffness singularity of Lagrangian discretizations of Eulerian gradient models.
+
+\paragraph{Exact Material Winkler Substrate in Eulerian Coordinates.}
+Attaching each material particle $X \in [0, 1]$ to the affine substrate position $\lambda X$ with foundation stiffness $k_{\mathrm{f}} = \lambda_2^{-2}$ ($k_{\mathrm{f}} = 0$ if $\lambda_2 = \infty$) produces the exact same physical substrate energy as in Model~A. Changing variables to $y \in [0, \lambda]$ using $\dd X = X'(y)\dd y = (1 + w_s(s))\dd s$ and $y - \lambda X(y) = -\lambda w(s)$ yields a remarkable exact cancellation:
+\begin{align}
+  E_{\mathrm{sub}}
+  &= \frac{k_{\mathrm{f}}}{2}\int_0^1 \big(y(X) - \lambda X\big)^2\,\dd X
+   = \frac{k_{\mathrm{f}}\lambda^2}{2}\int_0^1 w(s)^2\big(1 + w_s(s)\big)\,\dd s \nonumber\\
+  &= \frac{k_{\mathrm{f}}\lambda^2}{2}\int_0^1 w(s)^2\,\dd s
+     + \underbrace{\frac{k_{\mathrm{f}}\lambda^2}{6}\Big[w(s)^3\Big]_0^1}_{=\,0}
+   = \frac{k_{\mathrm{f}}\lambda^2}{2}\int_0^1 w(s)^2\,\dd s
+   = \frac{k_{\mathrm{f}}}{2\lambda}\int_0^\lambda \big(y - \lambda X(y)\big)^2\,\dd y.
+  \label{eq:eulerian-substrate}
+\end{align}
+Because $w(0) = w(1) = 0$, the nonlinear Jacobian cross-term $w^2 w_s = \frac{\dd}{\dd s}(\frac{1}{3}w^3)$ vanishes identically. Consequently, the exact material Winkler foundation stays \emph{purely quadratic} in $w(s)$, enters the global stiffness simply as $k_{\mathrm{f}}\lambda^2 \mat{M}$ (symmetric SPD, half-bandwidth $b_w = 3$, integrated exactly by 4-point Gauss--Legendre quadrature), breaks Goldstone translation invariance, and preserves $w \equiv 0$ as an exact trivial branch when $c_{\mathrm{sym}} = 0$.
+
+Including both the optional Winkler foundation ($k_{\mathrm{f}} = \lambda_2^{-2}$) and the optional sign-symmetric boundary tilt $c_{\mathrm{sym}} \ge 0$ (which enforces $\eta_y(0) = +c_{\mathrm{sym}}$ and $\eta_y(\lambda) = -c_{\mathrm{sym}}$ as natural boundary conditions), the total energy is:
 \begin{equation}
   J_\alpha[w; \lambda]
-  = \int_0^1 \!\left[ \lambda\, W(\eta) + \frac{\alpha}{2\lambda^3}(w_{ss})^2 \right] \dd s
+  = \int_0^1 \!\left[ \lambda\, W(\eta) + \frac{\alpha}{2\lambda^3}(w_{ss})^2 + \frac{k_{\mathrm{f}}\lambda^2}{2}\,w^2 \right] \dd s
     + \frac{\alpha c_{\mathrm{sym}}}{\lambda}\big(2 + w_s(0) + w_s(1)\big).
 \end{equation}
 The exact discrete variations are:
 \begin{align}
   \langle R(w,\lambda), \delta w \rangle
-    &= \int_0^1 \!\left[ W'(\eta)\,\delta w_s + \frac{\alpha}{\lambda^3} w_{ss}\,\delta w_{ss} \right] \dd s
+    &= \int_0^1 \!\left[ W'(\eta)\,\delta w_s + \frac{\alpha}{\lambda^3} w_{ss}\,\delta w_{ss} + k_{\mathrm{f}}\lambda^2 w\,\delta w \right] \dd s
       + \frac{\alpha c_{\mathrm{sym}}}{\lambda}\big(\delta w_s(0) + \delta w_s(1)\big), \\
   \langle K(w,\lambda)\,\delta w_1, \delta w_2 \rangle
     &= \int_0^1 \!\left[ \frac{W''(\eta)}{\lambda}\,\delta w_{1,s}\delta w_{2,s}
-       + \frac{\alpha}{\lambda^3}\,\delta w_{1,ss}\delta w_{2,ss} \right] \dd s, \\
+       + \frac{\alpha}{\lambda^3}\,\delta w_{1,ss}\delta w_{2,ss}
+       + k_{\mathrm{f}}\lambda^2\,\delta w_1\delta w_2 \right] \dd s, \\
   \langle R_\lambda(w,\lambda), \delta w \rangle
     &= \int_0^1 \!\left[ -\frac{\eta}{\lambda}W''(\eta)\,\delta w_s
-       - \frac{3\alpha}{\lambda^4} w_{ss}\,\delta w_{ss} \right] \dd s
+       - \frac{3\alpha}{\lambda^4} w_{ss}\,\delta w_{ss}
+       + 2 k_{\mathrm{f}}\lambda w\,\delta w \right] \dd s
       - \frac{\alpha c_{\mathrm{sym}}}{\lambda^2}\big(\delta w_s(0) + \delta w_s(1)\big),
 \end{align}
 with exact device force (conjugate to $\lambda$)
 \begin{equation}
   P = \frac{\partial J_\alpha}{\partial \lambda}
-    = \int_0^1 \!\left[ W(\eta) - \eta W'(\eta) - \frac{3\alpha}{2} q^2 \right] \dd s
+    = \int_0^1 \!\left[ W(\eta) - \eta W'(\eta) - \frac{3\alpha}{2} q^2 + k_{\mathrm{f}}\lambda w^2 \right] \dd s
       - \frac{\alpha c_{\mathrm{sym}}}{\lambda^2}\big(2 + w_s(0) + w_s(1)\big).
 \end{equation}
-When continuing in mean anti-strain $\mu = p = 1/\lambda$, the exact chain rule $\frac{\partial}{\partial p} = -\lambda^2 \frac{\partial}{\partial \lambda}$ gives $R_p = -\lambda^2 R_\lambda$ and $\partial J_\alpha / \partial p = -\lambda^2 P$. When $c_{\mathrm{sym}} > 0$, $w \equiv 0$ is no longer an equilibrium (all pitchforks unfold), so \texttt{VarCont} initializes at a fixed $\mu_0$ via banded Newton and continues bidirectionally in $\pm\mu$.
+When continuing in mean density $\mu = p = 1/\lambda$, the exact chain rule $\frac{\partial}{\partial p} = -\lambda^2 \frac{\partial}{\partial \lambda}$ gives $R_p = -\lambda^2 R_\lambda$ (so the substrate contributes $-2k_{\mathrm{f}}\lambda^3\mat{M}\vect{w} = \frac{\partial}{\partial p}(k_{\mathrm{f}}p^{-2}\mat{M}\vect{w})$) and $\partial J_\alpha / \partial p = -\lambda^2 P$. Along the trivial branch ($c_{\mathrm{sym}} = 0$, $w \equiv 0$, $\eta \equiv p = 1/\lambda$), Fourier modes $\delta w_n(s) = \sin(n\pi s)$ satisfy the exact bifurcation condition
+\begin{equation}
+  p\,W''(p)\,(n\pi)^2 + \alpha p^3 (n\pi)^4 + \frac{k_{\mathrm{f}}}{p^2} = 0,
+\end{equation}
+showing that a finite substrate ($k_{\mathrm{f}} = \lambda_2^{-2} > 0$) suppresses long-wavelength $n = 1$ instability and selects an optimal finite wavenumber $n_* \sim (\alpha \lambda_2^2 p^5)^{-1/4}/\pi$. When $c_{\mathrm{sym}} > 0$, $w \equiv 0$ is no longer an equilibrium (all pitchforks unfold), so \texttt{VarCont} initializes at a fixed $\mu_0$ via banded Newton and continues bidirectionally in $\pm\mu$.
 
 \subsection{Built-In Potentials and \texttt{Jet2} Forward AutoDiff}
 

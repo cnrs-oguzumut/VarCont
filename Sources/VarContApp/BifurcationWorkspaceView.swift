@@ -114,6 +114,17 @@ public struct BifurcationWorkspaceView: View {
             .disabled(!vm.hasExportableData || vm.isSolving)
 
             Button {
+                vm.helpGuideTab = .quickStart
+                vm.presentSheet(.helpGuide)
+            } label: {
+                Image(systemName: "questionmark.circle")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.borderless)
+            .help("Open VarCont User Guide (⌘/)")
+
+            Button {
                 vm.showRightInspector.toggle()
             } label: {
                 Image(systemName: "sidebar.right")
@@ -207,12 +218,12 @@ public struct BifurcationWorkspaceView: View {
                     vm.applyPreset(.st21Sec4, autoRun: true)
                 }
                 .buttonStyle(.borderedProminent)
-                Button("Run Eulerian Buried ATW") {
-                    vm.applyPreset(.eulerianBuriedATW, autoRun: true)
-                }
-                .buttonStyle(.bordered)
                 Button("Run ST21 §3") {
                     vm.applyPreset(.st21Sec3, autoRun: true)
+                }
+                .buttonStyle(.bordered)
+                Button("Quick Start Guide") {
+                    vm.presentSheet(.onboarding)
                 }
                 .buttonStyle(.bordered)
             }

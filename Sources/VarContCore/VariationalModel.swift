@@ -171,7 +171,8 @@ public struct LagrangianST21Model: VariationalModel {
     ) {
         self.lam1 = lam1
         self.lam2 = lam2
-        let kf = lam2.isInfinite || lam2 <= 0.0 ? 0.0 : 1.0 / (lam2 * lam2)
+        let rawKf = (lam2.isFinite && lam2 > 0.0) ? (1.0 / (lam2 * lam2)) : 0.0
+        let kf = rawKf.isFinite ? rawKf : 0.0
         self.kFound = kf
         self.mesh = mesh
         self.potential = potential
@@ -398,15 +399,22 @@ public struct LagrangianST21Model: VariationalModel {
     }
 }
 
-/// Eulerian Anti-Crack C^1 Cubic Hermite FEM Model on fixed coordinate s = y / lam in [0, 1]:
+/// Eulerian Density-Gradient C^1 Cubic Hermite FEM Model on fixed coordinate s = y / lam in [0, 1]:
 ///
 ///   X(s) = s + w(s),  w(0) = w(1) = 0,  eta(s) = (1 + w_s(s)) / lam > 0,  q(s) = w_ss(s) / lam^2
 ///
-///   J_alpha[w; lam] = int_0^1 [ lam * W(eta) + (alpha / (2 lam^3)) (w_ss)^2 ] ds
+///   J_alpha[w; lam] = int_0^1 [ lam * W(eta) + (alpha / (2 lam^3)) (w_ss)^2 + (lam^2 / (2 lam2^2)) w^2 ] ds
 ///                     + (alpha * cSym / lam) * (2 + w_s(0) + w_s(1))
+///
+/// Exact material Winkler substrate identity:
+///   (1 / (2 lam2^2)) int_0^1 (y(X) - lam * X)^2 dX
+///     = (lam^2 / (2 lam2^2)) int_0^1 w(s)^2 (1 + w_s(s)) ds
+///     = (lam^2 / (2 lam2^2)) int_0^1 w(s)^2 ds   (since int_0^1 w^2 w_s ds = [w^3 / 3]_0^1 = 0).
 public struct EulerianAntiCrackModel: VariationalModel {
     public let alpha: Double
     public let cSym: Double
+    public let lam2: Double
+    public let kFound: Double
     public let paramKind: EulerianParameterKind
     public let mesh: HermiteMesh1D
     public let potential: any PotentialFunction
@@ -416,7 +424,7 @@ public struct EulerianAntiCrackModel: VariationalModel {
     public let fieldLabel: String = "η(y)"
     public var forceLabel: String { paramKind == .meanAntiStrainP ? "dJ/dp" : "P" }
     public var hasTrivialBranch: Bool { abs(cSym) < 1e-15 }
-    public var supportsGoldstoneTranslation: Bool { abs(cSym) < 1e-15 }
+    public var supportsGoldstoneTranslation: Bool { abs(cSym) < 1e-15 && kFound == 0.0 }
 
     private let idxSlope0: Int
     private let idxSlopeN: Int
@@ -426,12 +434,16 @@ public struct EulerianAntiCrackModel: VariationalModel {
     public init(
         alpha: Double,
         cSym: Double = 0.0,
+        lam2: Double = .infinity,
         paramKind: EulerianParameterKind = .meanAntiStrainP,
         mesh: HermiteMesh1D,
         potential: any PotentialFunction = BuriedATWPotential(reduced: true)
     ) {
         self.alpha = alpha
         self.cSym = cSym
+        self.lam2 = lam2
+        let rawKf = (lam2.isFinite && lam2 > 0.0) ? (1.0 / (lam2 * lam2)) : 0.0
+        self.kFound = rawKf.isFinite ? rawKf : 0.0
         self.paramKind = paramKind
         self.mesh = mesh
         self.potential = potential
@@ -570,6 +582,19 @@ public struct EulerianAntiCrackModel: VariationalModel {
         var rFree = Array(repeating: 0.0, count: mesh.nFree)
         for k in 0..<mesh.nFree { rFree[k] = rFull[mesh.freeDofs[k]] }
 
+        var mwSub: [Double] = []
+        var computedNormL2: Double? = nil
+        if kFound > 0.0 {
+            mwSub = mesh.M.matVec(wFree)
+            var wL2Sq = 0.0
+            for k in 0..<mesh.nFree { wL2Sq += wFree[k] * mwSub[k] }
+            computedNormL2 = sqrt(max(0.0, wL2Sq))
+            let kLam2 = kFound * lam * lam
+            J += 0.5 * kLam2 * wL2Sq
+            P += kFound * lam * wL2Sq
+            for k in 0..<mesh.nFree { rFree[k] += kLam2 * mwSub[k] }
+        }
+
         if cSym != 0.0 {
             let sSum = 2.0 + dFull[1] + dFull[2 * ne + 1]
             J += (alpha * cSym * invLam) * sSum
@@ -587,13 +612,24 @@ public struct EulerianAntiCrackModel: VariationalModel {
         var rMuFree: [Double]? = nil
         if needJac {
             var kLoc = mesh.assembleBandedStiffness(c0: nil, c1: c1Loc, c2: nil)
-            // Add (alpha / lam^3) * kB2Unit
-            for idx in 0..<kLoc.data.count {
-                kLoc.data[idx] += alphaInvLam3 * kB2Unit.data[idx]
+            // Add (alpha / lam^3) * kB2Unit (+ kFound * lam^2 * M if substrate enabled)
+            if kFound > 0.0 {
+                let kLam2 = kFound * lam * lam
+                for idx in 0..<kLoc.data.count {
+                    kLoc.data[idx] += alphaInvLam3 * kB2Unit.data[idx] + kLam2 * mesh.M.data[idx]
+                }
+            } else {
+                for idx in 0..<kLoc.data.count {
+                    kLoc.data[idx] += alphaInvLam3 * kB2Unit.data[idx]
+                }
             }
 
             var rLamFree = Array(repeating: 0.0, count: mesh.nFree)
             for k in 0..<mesh.nFree { rLamFree[k] = rLamFull[mesh.freeDofs[k]] }
+            if kFound > 0.0 {
+                let twoKLam = 2.0 * kFound * lam
+                for k in 0..<mesh.nFree { rLamFree[k] += twoKLam * mwSub[k] }
+            }
             if cSym != 0.0 {
                 rLamFree[idxSlope0] -= alpha * cSym * invLam2
                 rLamFree[idxSlopeN] -= alpha * cSym * invLam2
@@ -621,7 +657,7 @@ public struct EulerianAntiCrackModel: VariationalModel {
             maxField: maxEta,
             minField: minEta,
             phiL1: phiL1,
-            normL2: mesh.normL2(wFree),
+            normL2: computedNormL2 ?? mesh.normL2(wFree),
             fieldLeft: etaLeft,
             fieldRight: etaRight,
             fieldMid: etaMid,

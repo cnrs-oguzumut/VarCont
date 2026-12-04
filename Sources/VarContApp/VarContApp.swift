@@ -79,12 +79,54 @@ struct VarContApp: App {
                     .keyboardShortcut("l", modifiers: [.command, .shift])
                     .disabled(vm.tree.branches.isEmpty || vm.isSolving)
             }
+
+            CommandGroup(replacing: .help) {
+                Button("VarCont User Guide") {
+                    vm.helpGuideTab = .quickStart
+                    vm.presentSheet(.helpGuide)
+                }
+                .keyboardShortcut("/", modifiers: .command)
+
+                Button("Welcome & Quick Start…") {
+                    vm.presentSheet(.onboarding)
+                }
+
+                Divider()
+
+                Button("Energy Functionals & Substrate") {
+                    vm.helpGuideTab = .functionals
+                    vm.presentSheet(.helpGuide)
+                }
+                Button("Formula Syntax Reference") {
+                    vm.helpGuideTab = .formulas
+                    vm.presentSheet(.helpGuide)
+                }
+                Button("Keyboard Shortcuts") {
+                    vm.helpGuideTab = .shortcuts
+                    vm.presentSheet(.helpGuide)
+                }
+
+                Divider()
+
+                Button("VarCont Website") {
+                    if let url = URL(string: "https://cnrs-oguzumut.github.io/VarCont/") {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+                Button("Report an Issue on GitHub") {
+                    if let url = URL(string: "https://github.com/cnrs-oguzumut/VarCont/issues") {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+            }
         }
     }
 }
 
 struct VarContRootView: View {
     @Bindable var vm: StudioViewModel
+    @AppStorage("varcont.hasSeenOnboarding.v1") private var hasSeenOnboarding: Bool = false
+    @State private var lastPresentedSheet: ActiveStudioSheet? = nil
 
     var body: some View {
         HSplitView {
@@ -107,6 +149,37 @@ struct VarContRootView: View {
             if vm.showRightInspector {
                 BifurcationTreeView(vm: vm)
                     .frame(minWidth: 250, idealWidth: 290, maxWidth: 360)
+            }
+        }
+        .onAppear {
+            if !hasSeenOnboarding {
+                vm.presentSheet(.onboarding)
+            }
+        }
+        .onChange(of: vm.activeSheet) { _, newValue in
+            if let newValue {
+                lastPresentedSheet = newValue
+            }
+        }
+        .sheet(item: $vm.activeSheet, onDismiss: {
+            if lastPresentedSheet == .onboarding {
+                hasSeenOnboarding = true
+            }
+            if let next = vm.pendingSheet {
+                vm.pendingSheet = nil
+                vm.activeSheet = next
+            }
+        }) { sheet in
+            switch sheet {
+            case .onboarding:
+                OnboardingSheetView(vm: vm) {
+                    hasSeenOnboarding = true
+                    vm.activeSheet = nil
+                }
+            case .helpGuide:
+                HelpGuideSheetView(vm: vm) {
+                    vm.activeSheet = nil
+                }
             }
         }
     }

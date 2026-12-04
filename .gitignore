@@ -1,8 +1,15 @@
 .DS_Store
 /.build
 /build
+/build-mas
+/dist
 /.swiftpm
 Package.resolved
+deploy.env
+.build_number
+*.provisionprofile
+*.p8
+*.p12
 *.xcodeproj
 *.xcworkspace
 xcuserdata/

@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Privacy Policy — VarCont</title>
+  <link rel="icon" type="image/png" href="assets/varcont-icon.png" />
+  <style>
+    :root {
+      --bg: #f7f8fb;
+      --surface: #ffffff;
+      --ink: #0f172a;
+      --muted: #475569;
+      --border: #dfe5ef;
+      --accent: #0d73c7;
+    }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+      line-height: 1.65;
+    }
+    main {
+      max-width: 720px;
+      margin: 3.5rem auto;
+      padding: 2.25rem 2.5rem;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+    }
+    .head {
+      display: flex;
+      align-items: center;
+      gap: 0.9rem;
+      margin-bottom: 1.5rem;
+    }
+    .head img { width: 48px; height: 48px; }
+    h1 { margin: 0; font-size: 1.7rem; }
+    h2 { margin-top: 1.75rem; font-size: 1.1rem; }
+    p, li { color: var(--muted); }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .meta { font-size: 0.85rem; color: #64748b; }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="head">
+      <img src="assets/varcont-icon.png" alt="VarCont icon" />
+      <div>
+        <h1>VarCont Privacy Policy</h1>
+        <div class="meta">Effective December 2026</div>
+      </div>
+    </div>
+
+    <p>
+      <strong>VarCont</strong> is an offline scientific computing application for macOS. Your privacy is respected by design: the application does not collect, store, or transmit any personal data.
+    </p>
+
+    <h2>Data Collection</h2>
+    <ul>
+      <li><strong>No personal data collected:</strong> VarCont does not request accounts, names, email addresses, identifiers, or location data.</li>
+      <li><strong>No telemetry or analytics:</strong> VarCont contains no third-party analytics SDKs, crash-reporting trackers, or advertising frameworks.</li>
+      <li><strong>No network access:</strong> All finite-element continuation, eigenvalue analysis, and plotting run strictly locally on your Mac using Apple Accelerate.</li>
+    </ul>
+
+    <h2>Local Files &amp; Exports</h2>
+    <p>
+      VarCont operates inside the macOS App Sandbox and accesses the file system only when you explicitly choose an export destination (such as PDF, PNG, CSV, or JSON) through the standard macOS Save panel.
+    </p>
+
+    <h2>Contact &amp; Support</h2>
+    <p>
+      For questions or technical support, please use the App Support link on the VarCont Mac App Store product page.
+    </p>
+
+    <p style="margin-top: 2rem;"><a href="index.html">← Back to VarCont</a></p>
+  </main>
+</body>
+</html>

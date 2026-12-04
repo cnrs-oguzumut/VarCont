@@ -102,7 +102,7 @@ public final class StudioViewModel {
     public var selectedPreset: BuiltinPreset? = .st21Sec4
     public var formulation: FormulationKind = .lagrangian
     public var potentialSelection: PotentialSelection = .st21
-    public var customFormula: String = "e^2 / (2 + e^2)"
+    public var customFormula: String = "x^2 / (2 + x^2)"
     public var customParameters: [NamedParameterItem] = [
         NamedParameterItem(name: "a", value: 5.0),
         NamedParameterItem(name: "b", value: 2.0)
@@ -167,6 +167,18 @@ public final class StudioViewModel {
     public var showRightInspector: Bool = true
     public var showAdvancedContinuation: Bool = false
     public var rightInspectorTab: Int = 0
+    public var activeSheet: ActiveStudioSheet? = nil
+    public var pendingSheet: ActiveStudioSheet? = nil
+    public var helpGuideTab: HelpGuideTab = .quickStart
+
+    public func presentSheet(_ sheet: ActiveStudioSheet) {
+        if activeSheet == nil {
+            activeSheet = sheet
+        } else if activeSheet != sheet {
+            pendingSheet = sheet
+            activeSheet = nil
+        }
+    }
 
     // MARK: - Live Solver State & Results
     public var isSolving: Bool = false
@@ -233,6 +245,7 @@ public final class StudioViewModel {
         meshCenterGraded = false
         deduplicateMirrorTwins = false
         computeH1 = false
+        useElasticFoundation = false
         cSym = 0.0
         twoWellA = 5.0
         traceBothSignsSecondary = true
@@ -241,7 +254,7 @@ public final class StudioViewModel {
         case .st21Sec3:
             formulation = .lagrangian
             potentialSelection = .st21
-            customFormula = "e^2 / (2 + e^2)"
+            customFormula = "x^2 / (2 + x^2)"
             lam1 = 0.02236
             useElasticFoundation = false
             lam2 = 1.0
@@ -271,7 +284,7 @@ public final class StudioViewModel {
         case .st21Sec4:
             formulation = .lagrangian
             potentialSelection = .st21
-            customFormula = "e^2 / (2 + e^2)"
+            customFormula = "x^2 / (2 + x^2)"
             lam1 = 0.0167
             useElasticFoundation = true
             lam2 = 0.45
@@ -302,7 +315,7 @@ public final class StudioViewModel {
         case .eulerianBuriedATW:
             formulation = .eulerian
             potentialSelection = .buriedATWReduced
-            customFormula = "(1 - 1/eta)^2 * (eta - a)^2"
+            customFormula = "(1 - 1/x)^2 * (x - a)^2"
             alpha = 1.2e-3
             cSym = 0.0
             eulerianParam = .meanAntiStrainP
@@ -332,7 +345,7 @@ public final class StudioViewModel {
         case .eulerianST21:
             formulation = .eulerian
             potentialSelection = .st21Eulerian
-            customFormula = "(eta - 1)^2 / (2 + (eta - 1)^2)"
+            customFormula = "(x - 1)^2 / (2 + (x - 1)^2)"
             alpha = 1.0e-3
             cSym = 0.0
             eulerianParam = .meanAntiStrainP
@@ -560,7 +573,7 @@ public final class StudioViewModel {
                 if !k.isEmpty { dict[k] = item.value }
             }
             let lowerBound = (formulation == .eulerian) ? 0.0 : -Double.infinity
-            let varNames = (formulation == .eulerian) ? ["eta", "u", "e", "x"] : ["e", "eps", "x", "eta", "u"]
+            let varNames = (formulation == .eulerian) ? ["x", "eta", "u"] : ["x", "eps", "e"]
             let scanMax = max(6.0, muMax)
             do {
                 let pot = try CustomExpressionPotential(
@@ -653,9 +666,13 @@ public final class StudioViewModel {
             if safeAlpha != alpha { alpha = safeAlpha }
             let safeCSym = max(0.0, cSym.isFinite ? cSym : 0.0)
             if safeCSym != cSym { cSym = safeCSym }
+            let safeLam2 = max(1e-4, lam2.isFinite ? lam2 : 0.45)
+            if useElasticFoundation && safeLam2 != lam2 { lam2 = safeLam2 }
+            let effectiveLam2 = useElasticFoundation ? safeLam2 : .infinity
             return EulerianAntiCrackModel(
                 alpha: safeAlpha,
                 cSym: safeCSym,
+                lam2: effectiveLam2,
                 paramKind: eulerianParam,
                 mesh: mesh,
                 potential: pot

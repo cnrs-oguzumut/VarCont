@@ -1,0 +1,1786 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VarCont — PDE Bifurcation Lab for macOS</title>
+  <link rel="icon" type="image/png" href="assets/varcont-icon.png" />
+  <link rel="apple-touch-icon" href="assets/varcont-icon.png" />
+  <meta name="description" content="Native macOS workstation for 1D C¹ cubic Hermite FEM variational continuation, exact Morse-index stability, custom nonlinear potentials via forward AutoDiff, and recursive bifurcation-tree exploration." />
+
+  <!-- Typography: Scientific editorial sans + monospace -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;0,700;1,400&family=Newsreader:ital,opsz,wght@0,6..72,500;0,6..72,600;1,6..72,400&display=swap" rel="stylesheet" />
+
+  <!-- KaTeX for crisp publication-grade equations (gracefully falls back to readable plain math offline) -->
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous" />
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js" crossorigin="anonymous"
+          onload="if (window.renderMathInElement) { renderMathInElement(document.body, { delimiters: [{left: '$$', right: '$$', display: true}, {left: '$', right: '$', display: false}], throwOnError: false }); }"></script>
+
+  <style>
+    :root {
+      /* Okabe-Ito / VarCont ScientificPalette tokens */
+      --cobalt: #0d73c7;
+      --cobalt-soft: rgba(13, 115, 199, 0.10);
+      --vermilion: #d6521f;
+      --emerald: #0f9470;
+      --emerald-soft: rgba(15, 148, 112, 0.12);
+      --amber: #e69500;
+      --amber-soft: rgba(230, 149, 0, 0.14);
+      --purple: #7c3aed;
+
+      /* Light "Archival Paper" theme */
+      --bg: #f7f8fb;
+      --surface: #ffffff;
+      --surface-alt: #f1f4f9;
+      --ink: #0f172a;
+      --ink-muted: #475569;
+      --ink-faint: #64748b;
+      --border: #dfe5ef;
+      --border-strong: #cbd5e1;
+      --grid-line: rgba(15, 23, 42, 0.045);
+      --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+      --shadow-md: 0 10px 30px -12px rgba(15, 23, 42, 0.12);
+      --shadow-lg: 0 24px 60px -20px rgba(15, 23, 42, 0.22);
+      --code-bg: #0f172a;
+      --code-ink: #e2e8f0;
+      --nav-bg: rgba(247, 248, 251, 0.86);
+    }
+
+    [data-theme="dark"] {
+      --bg: #0b0f17;
+      --surface: #121826;
+      --surface-alt: #182032;
+      --ink: #f1f5f9;
+      --ink-muted: #94a3b8;
+      --ink-faint: #64748b;
+      --border: #232d42;
+      --border-strong: #334155;
+      --grid-line: rgba(241, 245, 249, 0.045);
+      --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+      --shadow-md: 0 12px 32px -12px rgba(0, 0, 0, 0.55);
+      --shadow-lg: 0 28px 64px -18px rgba(0, 0, 0, 0.72);
+      --code-bg: #070a10;
+      --code-ink: #e2e8f0;
+      --nav-bg: rgba(11, 15, 23, 0.86);
+      --cobalt: #3b9eff;
+      --cobalt-soft: rgba(59, 158, 255, 0.14);
+      --emerald: #22c593;
+      --amber: #f5b324;
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+
+    body {
+      margin: 0;
+      font-family: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+      line-height: 1.62;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a { color: var(--cobalt); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+
+    code, pre, .mono {
+      font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+
+    .serif {
+      font-family: "Newsreader", Georgia, "Times New Roman", serif;
+    }
+
+    /* Sticky Top Navigation */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      background: var(--nav-bg);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .topbar-inner {
+      max-width: 1160px;
+      margin: 0 auto;
+      padding: 0.75rem 1.5rem;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.65rem;
+      font-weight: 700;
+      color: var(--ink);
+      font-size: 1.05rem;
+      letter-spacing: -0.02em;
+    }
+    .brand:hover { text-decoration: none; }
+
+    .brand-icon {
+      width: 32px;
+      height: 32px;
+      display: block;
+      object-fit: contain;
+      filter: drop-shadow(0 2px 6px rgba(15, 23, 42, 0.22));
+    }
+
+    .hero-brand-row {
+      display: flex;
+      align-items: center;
+      gap: 1.15rem;
+      margin-bottom: 1.25rem;
+    }
+
+    .hero-app-icon {
+      width: 82px;
+      height: 82px;
+      flex-shrink: 0;
+      display: block;
+      object-fit: contain;
+      filter: drop-shadow(0 12px 24px rgba(15, 23, 42, 0.24));
+    }
+
+    .hero-brand-meta {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 0.4rem;
+    }
+
+    .hero-app-name {
+      font-family: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+      font-size: 1.45rem;
+      font-weight: 700;
+      letter-spacing: -0.025em;
+      line-height: 1.1;
+      color: var(--ink);
+    }
+
+    .footer-brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.55rem;
+    }
+
+    .footer-icon {
+      width: 22px;
+      height: 22px;
+      display: block;
+      object-fit: contain;
+    }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 1.35rem;
+      font-size: 0.88rem;
+      font-weight: 500;
+    }
+    .nav-links a { color: var(--ink-muted); }
+    .nav-links a:hover { color: var(--ink); text-decoration: none; }
+
+    .nav-actions {
+      display: flex;
+      align-items: center;
+      gap: 0.6rem;
+    }
+
+    .icon-btn {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--ink-muted);
+      border-radius: 8px;
+      padding: 0.42rem 0.68rem;
+      font-size: 0.82rem;
+      font-weight: 500;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      transition: border-color 0.15s, color 0.15s;
+    }
+    .icon-btn:hover {
+      border-color: var(--border-strong);
+      color: var(--ink);
+    }
+
+    /* Container & Sections */
+    .container {
+      max-width: 1160px;
+      margin: 0 auto;
+      padding: 0 1.5rem;
+    }
+
+    section {
+      padding: 4.5rem 0;
+      border-bottom: 1px solid var(--border);
+    }
+    section:last-of-type { border-bottom: none; }
+
+    .eyebrow {
+      font-family: "IBM Plex Mono", monospace;
+      font-size: 0.74rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--cobalt);
+      margin-bottom: 0.65rem;
+    }
+
+    h1 {
+      font-family: "Newsreader", Georgia, serif;
+      font-size: clamp(2.35rem, 4.6vw, 3.65rem);
+      font-weight: 600;
+      line-height: 1.1;
+      letter-spacing: -0.025em;
+      margin: 0 0 1.1rem;
+    }
+
+    h2 {
+      font-family: "Newsreader", Georgia, serif;
+      font-size: clamp(1.75rem, 3vw, 2.45rem);
+      font-weight: 600;
+      line-height: 1.18;
+      letter-spacing: -0.02em;
+      margin: 0 0 0.85rem;
+    }
+
+    h3 {
+      font-size: 1.12rem;
+      font-weight: 600;
+      line-height: 1.3;
+      margin: 0 0 0.5rem;
+      letter-spacing: -0.01em;
+    }
+
+    .lead {
+      font-size: 1.12rem;
+      color: var(--ink-muted);
+      max-width: 720px;
+      margin: 0 0 1.65rem;
+    }
+
+    .section-intro {
+      font-size: 1.02rem;
+      color: var(--ink-muted);
+      max-width: 740px;
+      margin: 0 0 2.4rem;
+    }
+
+    /* Hero */
+    .hero {
+      padding: 4.25rem 0 4.5rem;
+      background-image:
+        linear-gradient(to right, var(--grid-line) 1px, transparent 1px),
+        linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px);
+      background-size: 36px 36px;
+      position: relative;
+    }
+
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.5rem;
+      padding: 0.3rem 0.78rem;
+      border-radius: 999px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      font-size: 0.78rem;
+      font-weight: 500;
+      color: var(--ink-muted);
+      margin-bottom: 1.35rem;
+      box-shadow: var(--shadow-sm);
+    }
+
+    .status-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--emerald);
+      box-shadow: 0 0 0 3px var(--emerald-soft);
+    }
+
+    .cta-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+      margin-bottom: 2.6rem;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.5rem;
+      padding: 0.68rem 1.2rem;
+      border-radius: 9px;
+      font-size: 0.92rem;
+      font-weight: 600;
+      border: 1px solid transparent;
+      transition: transform 0.12s, background 0.15s, border-color 0.15s;
+      cursor: pointer;
+    }
+    .btn:hover { text-decoration: none; transform: translateY(-1px); }
+
+    .btn-primary {
+      background: var(--cobalt);
+      color: #ffffff;
+      box-shadow: 0 6px 20px -6px rgba(13, 115, 199, 0.55);
+    }
+    .btn-primary:hover { filter: brightness(1.06); }
+
+    .btn-secondary {
+      background: var(--surface);
+      color: var(--ink);
+      border-color: var(--border-strong);
+      box-shadow: var(--shadow-sm);
+    }
+    .btn-secondary:hover { border-color: var(--cobalt); }
+
+    .spec-strip {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 1rem;
+      margin-bottom: 2.2rem;
+    }
+
+    .spec-item {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 0.85rem 1rem;
+      box-shadow: var(--shadow-sm);
+    }
+    .spec-value {
+      font-family: "IBM Plex Mono", monospace;
+      font-size: 0.98rem;
+      font-weight: 600;
+      color: var(--ink);
+    }
+    .spec-label {
+      font-size: 0.78rem;
+      color: var(--ink-muted);
+      margin-top: 0.15rem;
+    }
+
+    /* App Showcase Frame */
+    .showcase-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 0.85rem;
+      box-shadow: var(--shadow-lg);
+    }
+
+    .screenshot-wrap {
+      position: relative;
+      border-radius: 9px;
+      overflow: hidden;
+      background: #141820;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+    }
+
+    .screenshot-wrap img {
+      display: block;
+      width: 100%;
+      height: auto;
+    }
+
+    .hotspot-overlay {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+    }
+
+    .hotspot-box {
+      position: absolute;
+      border: 2px solid var(--amber);
+      background: rgba(245, 168, 26, 0.12);
+      border-radius: 8px;
+      opacity: 0;
+      transition: opacity 0.2s ease;
+      box-shadow: 0 0 0 9999px rgba(8, 12, 20, 0.36);
+    }
+    .hotspot-box.active { opacity: 1; }
+
+    .tour-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      padding: 0.85rem 0.35rem 0.15rem;
+    }
+
+    .tour-tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.45rem;
+    }
+
+    .tour-tab {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--surface-alt);
+      color: var(--ink-muted);
+      font-size: 0.8rem;
+      font-weight: 500;
+      padding: 0.36rem 0.72rem;
+      border-radius: 7px;
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+    .tour-tab:hover { color: var(--ink); border-color: var(--border-strong); }
+    .tour-tab.active {
+      background: var(--cobalt-soft);
+      border-color: var(--cobalt);
+      color: var(--cobalt);
+      font-weight: 600;
+    }
+
+    .tour-caption {
+      font-size: 0.84rem;
+      color: var(--ink-muted);
+      padding: 0.45rem 0.35rem 0.2rem;
+      min-height: 2.6rem;
+    }
+
+    /* Cards & Grids */
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 1.35rem;
+    }
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 1.25rem;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1.45rem;
+      box-shadow: var(--shadow-sm);
+    }
+
+    .card p {
+      margin: 0.45rem 0 0;
+      color: var(--ink-muted);
+      font-size: 0.93rem;
+    }
+
+    .eq-box {
+      margin: 0.95rem 0;
+      padding: 0.9rem 1rem;
+      border-radius: 9px;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      overflow-x: auto;
+      font-size: 0.94rem;
+    }
+
+    .tag-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.42rem;
+      margin-top: 0.95rem;
+    }
+
+    .tag {
+      font-family: "IBM Plex Mono", monospace;
+      font-size: 0.73rem;
+      padding: 0.2rem 0.55rem;
+      border-radius: 6px;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      color: var(--ink-muted);
+    }
+
+    /* Interactive Demo Card */
+    .demo-shell {
+      display: grid;
+      grid-template-columns: 1.35fr 0.95fr;
+      gap: 1.35rem;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 1.35rem;
+      box-shadow: var(--shadow-md);
+    }
+
+    .demo-canvas-wrap {
+      display: flex;
+      flex-direction: column;
+      gap: 0.75rem;
+    }
+
+    canvas.demo-canvas {
+      width: 100%;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: var(--surface-alt);
+      display: block;
+    }
+
+    .demo-controls {
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 1rem;
+    }
+
+    .mode-switch {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 0.45rem;
+      padding: 0.3rem;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+    }
+
+    .mode-btn {
+      appearance: none;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--ink-muted);
+      font-size: 0.82rem;
+      font-weight: 600;
+      padding: 0.48rem 0.6rem;
+      border-radius: 7px;
+      cursor: pointer;
+    }
+    .mode-btn.active {
+      background: var(--surface);
+      color: var(--ink);
+      border-color: var(--border);
+      box-shadow: var(--shadow-sm);
+    }
+
+    .slider-block label {
+      display: flex;
+      justify-content: space-between;
+      font-size: 0.83rem;
+      font-weight: 600;
+      margin-bottom: 0.35rem;
+    }
+    .slider-block input[type="range"] {
+      width: 100%;
+      accent-color: var(--cobalt);
+    }
+
+    .readout-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 0.55rem;
+    }
+
+    .readout-cell {
+      padding: 0.55rem 0.72rem;
+      border-radius: 8px;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+    }
+    .readout-cell .k {
+      font-size: 0.72rem;
+      color: var(--ink-faint);
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+    .readout-cell .v {
+      font-family: "IBM Plex Mono", monospace;
+      font-size: 0.88rem;
+      font-weight: 600;
+      margin-top: 0.1rem;
+    }
+
+    /* Comparison Table */
+    .table-wrap {
+      overflow-x: auto;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      box-shadow: var(--shadow-sm);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.88rem;
+    }
+
+    th, td {
+      text-align: left;
+      padding: 0.85rem 1rem;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+
+    th {
+      font-size: 0.78rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--ink-muted);
+      background: var(--surface-alt);
+    }
+    tr:last-child td { border-bottom: none; }
+
+    td.col-varcont, th.col-varcont {
+      background: var(--cobalt-soft);
+    }
+    th.col-varcont { color: var(--cobalt); }
+
+    .badge-yes {
+      display: inline-block;
+      font-family: "IBM Plex Mono", monospace;
+      font-size: 0.75rem;
+      font-weight: 600;
+      color: var(--emerald);
+      background: var(--emerald-soft);
+      padding: 0.12rem 0.45rem;
+      border-radius: 5px;
+    }
+    .badge-part {
+      display: inline-block;
+      font-family: "IBM Plex Mono", monospace;
+      font-size: 0.75rem;
+      font-weight: 600;
+      color: var(--amber);
+      background: var(--amber-soft);
+      padding: 0.12rem 0.45rem;
+      border-radius: 5px;
+    }
+
+    /* Benchmark Receipts */
+    .bench-table td.num {
+      font-family: "IBM Plex Mono", monospace;
+      font-size: 0.82rem;
+      white-space: nowrap;
+    }
+
+    /* Roadmap Timeline */
+    .roadmap-list {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 1.25rem;
+    }
+
+    .milestone {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1.35rem 1.45rem;
+      position: relative;
+      box-shadow: var(--shadow-sm);
+    }
+
+    .milestone-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      margin-bottom: 0.6rem;
+    }
+
+    .ver-pill {
+      font-family: "IBM Plex Mono", monospace;
+      font-size: 0.76rem;
+      font-weight: 600;
+      padding: 0.22rem 0.6rem;
+      border-radius: 6px;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      color: var(--ink);
+    }
+    .ver-pill.now {
+      background: var(--emerald-soft);
+      border-color: var(--emerald);
+      color: var(--emerald);
+    }
+    .ver-pill.next {
+      background: var(--cobalt-soft);
+      border-color: var(--cobalt);
+      color: var(--cobalt);
+    }
+
+    .milestone ul {
+      margin: 0.65rem 0 0;
+      padding-left: 1.15rem;
+      color: var(--ink-muted);
+      font-size: 0.91rem;
+    }
+    .milestone li { margin-bottom: 0.35rem; }
+
+    /* Code Block */
+    .code-panel {
+      background: var(--code-bg);
+      color: var(--code-ink);
+      border-radius: 12px;
+      padding: 1.15rem 1.3rem;
+      position: relative;
+      overflow-x: auto;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .code-panel pre {
+      margin: 0;
+      font-size: 0.84rem;
+      line-height: 1.65;
+    }
+    .copy-btn {
+      position: absolute;
+      top: 0.75rem;
+      right: 0.75rem;
+      background: rgba(255, 255, 255, 0.10);
+      color: #f8fafc;
+      border: 1px solid rgba(255, 255, 255, 0.18);
+      border-radius: 6px;
+      padding: 0.3rem 0.65rem;
+      font-size: 0.75rem;
+      font-family: "IBM Plex Mono", monospace;
+      cursor: pointer;
+    }
+    .copy-btn:hover { background: rgba(255, 255, 255, 0.18); }
+
+    /* Footer */
+    footer {
+      padding: 2.5rem 0 3.25rem;
+      color: var(--ink-faint);
+      font-size: 0.85rem;
+    }
+    .footer-inner {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 1rem;
+      align-items: center;
+    }
+
+    /* Responsive */
+    @media (max-width: 960px) {
+      .spec-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .grid-3 { grid-template-columns: 1fr; }
+      .grid-2, .roadmap-list, .demo-shell { grid-template-columns: 1fr; }
+      .nav-links { display: none; }
+    }
+  </style>
+</head>
+<body>
+
+  <!-- Top Bar -->
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="#top">
+        <img class="brand-icon" src="assets/varcont-icon.png" alt="VarCont app icon" />
+        <span>VarCont</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#capabilities">Capabilities</a>
+        <a href="#why-continuation">How It Works</a>
+        <a href="#comparison">vs. AUTO-07p &amp; Tools</a>
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="#roadmap">Roadmap</a>
+        <a href="#release-info">Requirements</a>
+      </nav>
+      <div class="nav-actions">
+        <button id="themeToggle" class="icon-btn" type="button" aria-label="Toggle dark mode">
+          <span id="themeIcon">☾</span><span id="themeLabel">Dark</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- Hero -->
+    <section class="hero">
+      <div class="container">
+        <div class="hero-brand-row">
+          <img class="hero-app-icon" src="assets/varcont-icon.png" alt="VarCont macOS application icon" />
+          <div class="hero-brand-meta">
+            <div class="hero-app-name">VarCont <span style="font-weight: 400; color: var(--ink-muted); font-size: 1.05rem;">— PDE Bifurcation Lab</span></div>
+            <div class="status-pill" style="margin-bottom: 0;">
+              <span class="status-dot"></span>
+              <span>Upcoming Mac App Store Release · Native macOS 14+ (Apple Silicon)</span>
+            </div>
+          </div>
+        </div>
+
+        <h1>Variational continuation and exact stability for 1D continuum mechanics.</h1>
+
+        <p class="lead">
+          VarCont is a standalone macOS workstation built on $C^1$ cubic Hermite finite elements, Keller pseudo-arclength continuation, and Apple Accelerate LAPACK. Type any nonlinear strain-gradient or density-gradient energy functional, trace folds and Maxwell points to machine precision, and uncover secondary bifurcation trees automatically—without Fortran compilers, Python environments, or hand-coded Jacobians.
+        </p>
+
+        <div class="cta-row">
+          <a class="btn btn-primary" href="#capabilities">Explore Capabilities</a>
+          <a class="btn btn-secondary" href="dot-product-playground.html" target="_blank">Interactive Keller Playground</a>
+          <a class="btn btn-secondary" href="#release-info">System Requirements</a>
+        </div>
+
+        <div class="spec-strip">
+          <div class="spec-item">
+            <div class="spec-value">$C^1$ Hermite · bw = 3</div>
+            <div class="spec-label">4-pt Gauss–Legendre · exact $H^1_0$ metric $\mathbf{S}$</div>
+          </div>
+          <div class="spec-item">
+            <div class="spec-value">Exact Morse Index $n_-$</div>
+            <div class="spec-label">Banded LAPACK <code>dsbevx_</code> &amp; generalized $\kappa_{H^1}$</div>
+          </div>
+          <div class="spec-item">
+            <div class="spec-value">Depth 1 → 2 → 3</div>
+            <div class="spec-label">Fredholm-verified secondary &amp; tertiary BPs</div>
+          </div>
+          <div class="spec-item">
+            <div class="spec-value">19 Live Measures</div>
+            <div class="spec-label">Zero-recompute 1×1, 1×2, 2×2 linked panels</div>
+          </div>
+        </div>
+
+        <!-- Real App Screenshot + Interactive Tour -->
+        <div class="showcase-card">
+          <div class="screenshot-wrap">
+            <img src="assets/varcont-studio.png" alt="VarCont macOS interface showing ST21 softening bar continuation with excess energy ΔE, stability κ, live strain profile ε(X), deformed 1D bar beads, and bifurcation tree." />
+            <div class="hotspot-overlay" aria-hidden="true">
+              <div id="hs-sidebar" class="hotspot-box" style="left: 0.7%; top: 5.5%; width: 17%; height: 93%;"></div>
+              <div id="hs-panels" class="hotspot-box" style="left: 18.2%; top: 8.5%; width: 64.5%; height: 70%;"></div>
+              <div id="hs-profile" class="hotspot-box" style="left: 18.2%; top: 79.2%; width: 64.5%; height: 20%;"></div>
+              <div id="hs-tree" class="hotspot-box" style="left: 83%; top: 5.5%; width: 16.5%; height: 93%;"></div>
+            </div>
+          </div>
+
+          <div class="tour-bar">
+            <div class="tour-tabs" role="tablist" aria-label="Interface tour">
+              <button class="tour-tab active" data-hotspot="none" type="button">Full Studio</button>
+              <button class="tour-tab" data-hotspot="hs-sidebar" type="button">1. Functional &amp; AutoDiff</button>
+              <button class="tour-tab" data-hotspot="hs-panels" type="button">2. Linked Diagrams</button>
+              <button class="tour-tab" data-hotspot="hs-profile" type="button">3. Profile &amp; Material Bar</button>
+              <button class="tour-tab" data-hotspot="hs-tree" type="button">4. Bifurcation Tree</button>
+            </div>
+            <span class="mono" style="font-size: 0.76rem; color: var(--ink-faint);">Live run: ST21 §4 · 6 branches · 1.22 s on Apple Silicon</span>
+          </div>
+          <div id="tourCaption" class="tour-caption">
+            Real screenshot of VarCont running the Salman &amp; Truskinovsky (2021) §4 softening bar ($\lambda_1 = 0.0167$, $\lambda_2 = 0.45$, $N_e = 140$). Both left and right sidebars collapse cleanly (⌥⌘S / ⌥⌘I) to maximize diagram space.
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 1: What VarCont Does -->
+    <section id="capabilities">
+      <div class="container">
+        <div class="eyebrow">Capabilities</div>
+        <h2>What VarCont computes—and why the variational structure matters</h2>
+        <p class="section-intro">
+          Localization, phase transitions, fracture nucleation, and dense-phase condensation in 1D higher-gradient continua are governed by fourth-order Euler–Lagrange boundary value problems derived from a scalar energy functional. VarCont discretizes the energy directly with $C^1$ cubic Hermite finite elements, preserving exact Hessian symmetry $\mathbf{K} = \mathbf{K}^\top$ at every continuation step.
+        </p>
+
+        <div class="grid-2" style="margin-bottom: 1.4rem;">
+          <div class="card">
+            <div class="eyebrow" style="margin-bottom: 0.35rem;">Formulation I</div>
+            <h3>Lagrangian Strain-Gradient Continuum</h3>
+            <p>
+              Reference domain $X \in [0, 1]$ with displacement $u(X) = \bar{\varepsilon}(X - \tfrac{1}{2}) + w(X)$, homogeneous Dirichlet perturbation $w(0) = w(1) = 0$, natural moment-free ends $w''(0) = w''(1) = 0$, and optional Winkler elastic foundation ($\lambda_2 \le \infty$).
+            </p>
+            <div class="eq-box">
+              $$\mathcal{E}[u;\bar{\varepsilon}] = \int_0^1 \!\left[\, f(u') + \tfrac{1}{2}\lambda_1^2 (u'')^2 + \tfrac{1}{2}\lambda_2^{-2} w^2 \,\right] \mathrm{d}X$$
+            </div>
+            <p>
+              Supports any smooth non-convex local potential $f(\varepsilon)$—softening, multi-well, or user-defined—computing exact conjugate stress $\sigma = \mathrm{d}\mathcal{E}/\mathrm{d}\bar{\varepsilon}$, global and local minimizers, and unstable transition barriers (validated against benchmarks such as Salman &amp; Truskinovsky, <em>JMPS</em> 154, 2021).
+            </p>
+          </div>
+
+          <div class="card">
+            <div class="eyebrow" style="margin-bottom: 0.35rem;">Formulation II</div>
+            <h3>Eulerian Density-Gradient Continuum</h3>
+            <p>
+              Deformed domain $y \in [0, \lambda]$ with inverse deformation $X(y)$ and local density $\eta = X'(y) = 1/F > 0$, mapped to fixed computational coordinate $s = y/\lambda \in [0, 1]$, with optional material Winkler elastic substrate ($\lambda_2 \le \infty$).
+            </p>
+            <div class="eq-box">
+              $$\mathcal{J}[X;\lambda] = \int_0^\lambda \!\left[\, W(X') + \tfrac{1}{2}\alpha (X'')^2 + \tfrac{1}{2}\lambda_2^{-2}\lambda^{-1}(y - \lambda X)^2 \,\right]\mathrm{d}y$$
+            </div>
+            <p>
+              Continues in either mean density $p = 1/\lambda$ or deformed length $\lambda$, computes exact conjugate force $P = \mathrm{d}\mathcal{J}/\mathrm{d}\lambda$, and reconstructs true material particle positions $y_k = X^{-1}(X_k)$ via monotone inversion.
+            </p>
+          </div>
+        </div>
+
+        <div class="card" style="margin-bottom: 1.4rem;">
+          <div class="eyebrow" style="margin-bottom: 0.35rem;">Exact Substrate Equivalence</div>
+          <h3>How the Winkler elastic substrate is handled in both formulations</h3>
+          <p>
+            Attaching every material point $X \in [0, 1]$ to the affine substrate position $\lambda X$ adds $E_{\text{sub}} = \frac{1}{2\lambda_2^2}\int_0^1 (y(X) - \lambda X)^2\,\mathrm{d}X$. In <strong>Lagrangian</strong> coordinates ($y(X) = \lambda X + w(X)$), this is directly the quadratic mass term $\frac{1}{2\lambda_2^2}\int_0^1 w(X)^2\,\mathrm{d}X$. In <strong>Eulerian</strong> coordinates ($X(s) = s + \hat{w}(s)$, $s = y/\lambda$, $\mathrm{d}X = (1 + \hat{w}'(s))\,\mathrm{d}s$), the nonlinear Jacobian cross-term cancels identically at the hard-device boundaries $\hat{w}(0) = \hat{w}(1) = 0$:
+          </p>
+          <div class="eq-box">
+            $$\frac{1}{2\lambda_2^2}\int_0^1 \!\bigl(y(X) - \lambda X\bigr)^2\,\mathrm{d}X = \frac{\lambda^2}{2\lambda_2^2}\int_0^1 \!\hat{w}(s)^2\bigl(1 + \hat{w}'(s)\bigr)\,\mathrm{d}s = \frac{\lambda^2}{2\lambda_2^2}\int_0^1 \!\hat{w}(s)^2\,\mathrm{d}s + \underbrace{\frac{\lambda^2}{6\lambda_2^2}\bigl[\hat{w}(s)^3\bigr]_0^1}_{=\,0} = \frac{\lambda^2}{2\lambda_2^2}\int_0^1 \!\hat{w}(s)^2\,\mathrm{d}s$$
+          </div>
+          <p>
+            In both formulations the exact material foundation remains strictly quadratic in the perturbation field ($b_w = 3$ symmetric SPD mass matrix, integrated exactly by 4-point Gauss–Legendre quadrature), breaks Goldstone translation invariance, and selects finite multi-band wavenumbers ($n > 1$) instead of single-interface localization.
+          </p>
+        </div>
+
+        <div class="grid-3">
+          <div class="card">
+            <h3>Custom Potentials via <code>Jet2</code> AutoDiff</h3>
+            <p>
+              Write any smooth local energy in terms of a single variable <code>x</code> (where <code>x = u'</code> in Lagrangian mode and <code>x = X' &gt; 0</code> in Eulerian mode)—such as <code>(x^2 - 1)^2</code>, <code>x^2 / (2 + x^2)</code>, or <code>(1 - 1/x)^2 * (x - a)^2</code> with editable parameters. VarCont compiles it to zero-allocation bytecode for exact $(W, W', W'')$ and plots the spinodal ($W'' &lt; 0$) live.
+            </p>
+            <div class="tag-row">
+              <span class="tag">Universal variable x</span>
+              <span class="tag">Exact 2nd derivatives</span>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>Exact Banded Stability &amp; Goldstone Guard</h3>
+            <p>
+              Because $\mathbf{K}$ is symmetric upper-banded with half-bandwidth 3, Apple Accelerate LAPACK (<code>dsbevx_</code>, <code>dsbgvx_</code>) computes the exact Morse index $n_-$ and smallest generalized eigenvalue $\kappa_{H^1} = \lambda_{\min}(\mathbf{K}, \mathbf{S})$ at every equilibrium state. Translation-invariant peaks ($n=2$ interior modes) are checked against the exact Dirichlet translation generator.
+            </p>
+            <div class="tag-row">
+              <span class="tag">dsbevx_ / dsbgvx_</span>
+              <span class="tag">O(n) Sparse LUTPP</span>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>Recursive Bifurcation Trees (Depth 1 → 3)</h3>
+            <p>
+              Along every traced branch, VarCont monitors sign changes in the lowest eigenvalues, refines crossings with Brent's method, filters folds and Goldstone shifts using the exact Fredholm test $|\mathbf{v}_0^\top \mathbf{R}_\mu|/(\|\mathbf{v}_0\|_2\|\mathbf{R}_\mu\|_2) < 0.02$, and switches orthogonally in the $(\mathbf{S}, \theta_\mu)$ metric—automatically or via 1-click <strong>Trace + / −</strong> buttons.
+            </p>
+            <div class="tag-row">
+              <span class="tag">Fold-safe tracking</span>
+              <span class="tag">Snap-back guard</span>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>Mesh-Independent $H^1_0$ Metric &amp; Grading</h3>
+            <p>
+              Keller's hyperplane constraint uses the physical strain-$L^2$ inner product $\mathbf{S} = \int_0^1 (w')^2\,\mathrm{d}s$ rather than Euclidean DOF norms, keeping step lengths consistent from $N_e = 60$ to $N_e = 400$ on both uniform and smooth $\tanh/\sinh$ boundary- or center-graded meshes.
+            </p>
+            <div class="tag-row">
+              <span class="tag">tanh / sinh grading</span>
+              <span class="tag">Row-scaled bordered LU</span>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>19 Zero-Recompute Measures</h3>
+            <p>
+              Inspect 1×1, 1×2, or 2×2 linked panels and switch any X/Y axis instantaneously without re-solving: $\bar{\varepsilon}/p/\lambda$, $E$, $\Delta E$, $\sigma/P$, $\|w'\|_{L^2}$, $\varphi_{L^1}$, $\|w\|_{L^2}$, $\kappa_{\text{raw}}$, $\kappa_{\text{ST21}}$, $\kappa_{H^1}$, $n_-$, peak/min/contrast, and boundary/midpoint field values.
+            </p>
+            <div class="tag-row">
+              <span class="tag">120 fps crosshairs</span>
+              <span class="tag">Drag-to-zoom</span>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>Publication-Ready Exports &amp; Receipts</h3>
+            <p>
+              Every refined fold ($\blacktriangle$), Maxwell equal-energy point ($\blacklozenge$), and secondary bifurcation ($\blacksquare$) is collected in an interactive Exact Receipts table. Export crisp vector PDFs, 3× PNGs, full CSV branch trajectories, structured JSON receipts, or ready-to-paste LaTeX summary tables in one click.
+            </p>
+            <div class="tag-row">
+              <span class="tag">Vector PDF</span>
+              <span class="tag">CSV / JSON / LaTeX</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 2: Interactive Continuation Explainer -->
+    <section id="why-continuation">
+      <div class="container">
+        <div class="eyebrow">Interactive Concept</div>
+        <h2>Why Keller pseudo-arclength continuation instead of load-stepping?</h2>
+        <p class="section-intro">
+          In softening bars and phase-transforming solids, equilibrium curves fold back in the control parameter $\mu$ (snap-back) and cross the homogeneous energy line at Maxwell points ($\Delta E = 0$). Compare standard fixed-$\mu$ Newton–Raphson against VarCont's Keller continuation below, and scrub along the branch to see the 1D spatial profile respond.
+        </p>
+
+        <div class="demo-shell">
+          <div class="demo-canvas-wrap">
+            <canvas id="bifCanvas" class="demo-canvas" width="640" height="330"></canvas>
+            <canvas id="profCanvas" class="demo-canvas" width="640" height="118"></canvas>
+          </div>
+
+          <div class="demo-controls">
+            <div>
+              <h3 style="margin-bottom: 0.55rem;">Solver Comparison Mode</h3>
+              <div class="mode-switch" role="tablist">
+                <button id="modeKeller" class="mode-btn active" type="button">VarCont (Keller Arclength)</button>
+                <button id="modeNewton" class="mode-btn" type="button">Standard Load-Stepping</button>
+              </div>
+              <p id="modeDesc" style="font-size: 0.87rem; color: var(--ink-muted); margin-top: 0.7rem;">
+                By constraining each Newton solve onto the hyperplane $\mathbf{t}_w^\top \mathbf{S}(w - w_{\text{pred}}) + \theta_\mu t_\mu(\mu - \mu_{\text{pred}}) = 0$, the bordered Jacobian stays nonsingular right through both folds ($\blacktriangle$), classifies exact stability ($n_- = 0$ solid vs. $n_- > 0$ dashed), and pins the Maxwell crossing ($\blacklozenge$).
+              </p>
+            </div>
+
+            <div class="slider-block">
+              <label for="arcSlider">
+                <span id="sliderTitle">Arclength position $s$ along branch</span>
+                <span id="sliderPct" class="mono">58%</span>
+              </label>
+              <input id="arcSlider" type="range" min="0" max="100" value="58" step="0.5" />
+            </div>
+
+            <div class="readout-grid">
+              <div class="readout-cell">
+                <div class="k">Control $\mu$</div>
+                <div id="rdMu" class="v">—</div>
+              </div>
+              <div class="readout-cell">
+                <div class="k">Excess Energy $\Delta E$</div>
+                <div id="rdDE" class="v">—</div>
+              </div>
+              <div class="readout-cell">
+                <div class="k">Morse Index $n_-$</div>
+                <div id="rdNeg" class="v">—</div>
+              </div>
+              <div class="readout-cell">
+                <div class="k">Regime</div>
+                <div id="rdRegime" class="v">—</div>
+              </div>
+            </div>
+
+            <div style="font-size: 0.82rem; color: var(--ink-faint); border-top: 1px solid var(--border); padding-top: 0.75rem;">
+              Want to explore the geometry of hyperplane projection vs. the circle constraint? Open the companion <a href="dot-product-playground.html" target="_blank">Interactive Dot-Product &amp; Keller Playground →</a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 3: What VarCont Replaces (AUTO-07p, pde2path, Scripts) -->
+    <section id="comparison">
+      <div class="container">
+        <div class="eyebrow">Where VarCont Fits</div>
+        <h2>What can VarCont replace—including AUTO-07p?</h2>
+        <p class="section-intro">
+          General-purpose continuation packages were built for arbitrary ODEs and PDEs. VarCont is intentionally narrower and deeper: for 1D variational fourth-order problems in solid mechanics, phase-field theory, and pattern formation, it replaces the entire compile-and-postprocess loop while remaining honest about what general dynamical-systems codes still do better.
+        </p>
+
+        <div class="grid-3" style="margin-bottom: 1.8rem;">
+          <div class="card">
+            <h3>Replaces AUTO-07p for 1D variational BVPs</h3>
+            <p>
+              In AUTO-07p, a fourth-order variational problem must be rewritten by hand as a 4-component first-order ODE system in Fortran, compiled, driven through CLI constants files, and post-processed externally to obtain the second-variation Morse index $n_-$. In VarCont, you enter the scalar energy $W(\varepsilon)$ directly and immediately see exact stability, Maxwell points, and secondary BPs.
+            </p>
+            <p style="font-size: 0.84rem; margin-top: 0.65rem;">
+              <strong>Keep AUTO-07p for:</strong> non-variational ODEs, Hopf bifurcations, periodic orbits, and homoclinic/heteroclinic trajectories.
+            </p>
+          </div>
+
+          <div class="card">
+            <h3>Replaces MATLAB / Julia setups in teaching &amp; prototyping</h3>
+            <p>
+              Tools such as <strong>pde2path</strong> (MATLAB) and <strong>BifurcationKit.jl</strong> (Julia) are outstanding research ecosystems for 2D/3D PDEs and time-dependent dynamics, but require paid licenses or heavy environment setup before a student can plot their first bifurcation curve. VarCont launches natively on macOS with zero dependencies and links every diagram point to the deformed physical bar.
+            </p>
+            <p style="font-size: 0.84rem; margin-top: 0.65rem;">
+              <strong>Keep pde2path / BifurcationKit for:</strong> 2D/3D domains, non-gradient PDEs, and Hopf/time-periodic continuation.
+            </p>
+          </div>
+
+          <div class="card">
+            <h3>Replaces brittle custom load-stepping scripts</h3>
+            <p>
+              Graduate-level Python or MATLAB Newton scripts typically step in fixed load $\mu$, stall at the first limit point, miss unstable transition barriers needed for energy-landscape analysis, and rely on finite-difference Hessians. VarCont supplies exact analytical/AutoDiff Hessians, Brent-refined folds and Maxwells, and Goldstone-safe branch switching out of the box.
+            </p>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Capability</th>
+                <th class="col-varcont">VarCont (macOS)</th>
+                <th>AUTO-07p</th>
+                <th>pde2path / BifurcationKit.jl</th>
+                <th>Custom Load-Stepping Script</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Problem Input</strong></td>
+                <td class="col-varcont"><span class="badge-yes">Scalar f(x) / W(x)</span><br />GUI formula in <code>x</code> + exact <code>Jet2</code> AutoDiff</td>
+                <td>First-order ODE system in Fortran 90 / C</td>
+                <td>PDE residual &amp; Jacobian in MATLAB / Julia</td>
+                <td>Manual residual &amp; FD / symbolic Jacobian</td>
+              </tr>
+              <tr>
+                <td><strong>Exact Variational Stability ($n_-$)</strong></td>
+                <td class="col-varcont"><span class="badge-yes">Built-in</span><br />Exact banded LAPACK Morse index &amp; $\kappa_{H^1}$</td>
+                <td><span class="badge-part">External</span><br />No direct Hessian Morse index for BVPs</td>
+                <td><span class="badge-yes">Yes</span><br />Shift-invert / Krylov eigensolvers</td>
+                <td>Usually omitted or dense $O(n^3)$</td>
+              </tr>
+              <tr>
+                <td><strong>Folds &amp; Maxwell ($\Delta E = 0$)</strong></td>
+                <td class="col-varcont"><span class="badge-yes">Brent-refined</span><br />Automatic fold &amp; Maxwell markers + receipts</td>
+                <td><span class="badge-yes">Folds built-in</span><br />Maxwell via manual user function</td>
+                <td><span class="badge-yes">Folds built-in</span><br />Maxwell via custom post-processing</td>
+                <td>Fails at folds (singular Jacobian)</td>
+              </tr>
+              <tr>
+                <td><strong>Secondary / Tertiary Trees</strong></td>
+                <td class="col-varcont"><span class="badge-yes">Automatic BFS</span><br />Fredholm test + 1-click Trace + / −</td>
+                <td>Manual restart at saved <code>BP</code> labels</td>
+                <td>Scripted branch switching (<code>swibra</code>)</td>
+                <td>Manual perturbation guesses</td>
+              </tr>
+              <tr>
+                <td><strong>Live Spatial Profile &amp; Bar</strong></td>
+                <td class="col-varcont"><span class="badge-yes">120 fps linked</span><br />Hover crosshair + deformed material beads</td>
+                <td>Separate matplotlib / PLAUT script</td>
+                <td>Static MATLAB / Plots.jl figures</td>
+                <td>Manual plotting per run</td>
+              </tr>
+              <tr>
+                <td><strong>Hopf, Periodic Orbits &amp; 2D/3D PDEs</strong></td>
+                <td class="col-varcont">1D variational equilibria (2D on v2.0 roadmap)</td>
+                <td><span class="badge-yes">Gold standard</span><br />ODEs, limit cycles, homoclinics</td>
+                <td><span class="badge-yes">Full support</span><br />2D/3D PDEs, Hopf, time-periodic</td>
+                <td>Problem-specific</td>
+              </tr>
+              <tr>
+                <td><strong>Setup &amp; Dependencies</strong></td>
+                <td class="col-varcont"><span class="badge-yes">Zero deps</span><br />Single native macOS app (Swift + Accelerate)</td>
+                <td>Fortran compiler + CLI / Python wrapper</td>
+                <td>MATLAB license or Julia package stack</td>
+                <td>Python / SciPy / MATLAB setup</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 4: Verified Benchmarks & Teaching Material -->
+    <section id="benchmarks">
+      <div class="container">
+        <div class="eyebrow">Verification &amp; Pedagogy</div>
+        <h2>Verified against published continuum benchmarks</h2>
+        <p class="section-intro">
+          Every release build runs an automated Swift verification suite (<code>swift test -c release</code>) checking graded-mesh finite differences, AutoDiff exactness, and 6-digit numerical parity against the published softening-bar benchmarks of Salman &amp; Truskinovsky (<em>J. Mech. Phys. Solids</em> 154, 2021).
+        </p>
+
+        <div class="table-wrap" style="margin-bottom: 1.75rem;">
+          <table class="bench-table">
+            <thead>
+              <tr>
+                <th>Verification Benchmark</th>
+                <th>Setup &amp; Parameters</th>
+                <th>Verified Receipts</th>
+                <th>What It Demonstrates</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Salman &amp; Truskinovsky (2021) §3</strong></td>
+                <td>Lagrangian · $f(\varepsilon) = \varepsilon^2/(2 + \varepsilon^2)$ · $\lambda_1 = 0.02236$, $\lambda_2 = \infty$</td>
+                <td class="num">Exact $n=1$ folds &amp; Maxwells + pinned $n=2 (-v)$</td>
+                <td>Single localization band nucleation &amp; interior Goldstone pinning</td>
+              </tr>
+              <tr>
+                <td><strong>Salman &amp; Truskinovsky (2021) §4</strong></td>
+                <td>Lagrangian · Winkler foundation · $\lambda_1 = 0.0167$, $\lambda_2 = 0.45$</td>
+                <td class="num">$\min \Delta E_{n=3} = -0.079442$<br />$\min \Delta E_{n=4} = -0.077426$</td>
+                <td>Multi-band cascades &amp; automatic Depth-2 secondary bifurcation trees</td>
+              </tr>
+              <tr>
+                <td><strong>Core Solver &amp; AutoDiff Verification</strong></td>
+                <td>Graded $C^1$ Hermite ($N_e$ up to 320) · <code>Jet2</code> bytecode</td>
+                <td class="num">FD parity $&lt; 10^{-7}$ · $O(n)$ Sparse LUTPP</td>
+                <td>Exact analytical/AutoDiff Hessians, banded LAPACK stability, and custom potentials</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="eyebrow" style="margin-bottom: 0.3rem;">Interactive Classroom Tool</div>
+            <h3>Dot-Product &amp; Keller Playground</h3>
+            <p>
+              Standalone HTML5 Canvas interactive built for students learning continuation: explore vector projection, dot-product commutativity, Keller's hyperplane ($g = 0$) vs. circle constraint around a fold, and weighted metric inner products $\mathbf{a}^\top \mathbf{S}\mathbf{b}$.
+            </p>
+            <p style="margin-top: 0.85rem;"><a href="dot-product-playground.html" target="_blank"><strong>Launch Interactive Playground →</strong></a></p>
+          </div>
+
+          <div class="card">
+            <div class="eyebrow" style="margin-bottom: 0.3rem;">Geometric Intuition</div>
+            <h3>Keller Projection Figures</h3>
+            <p>
+              High-resolution visual diagrams comparing the tangent-hyperplane predictor–corrector geometry against arc-circle constraints—ready to use in lectures, seminars, and graduate courses.
+            </p>
+            <p style="margin-top: 0.85rem;">
+              <a href="keller-projection-geometry.png" target="_blank">Projection Geometry</a> ·
+              <a href="circle-vs-hyperplane.png" target="_blank">Circle vs. Hyperplane</a>
+            </p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 5: Roadmap -->
+    <section id="roadmap">
+      <div class="container">
+        <div class="eyebrow">Future Releases</div>
+        <h2>Development roadmap</h2>
+        <p class="section-intro">
+          VarCont's numerical core and macOS studio are already working and verified against published benchmarks. Below is the planned progression from the upcoming signed public v1.0 release toward adaptive remeshing, multi-field mechanics, and cross-platform 2D continuation.
+        </p>
+
+        <div class="roadmap-list">
+          <div class="milestone">
+            <div class="milestone-head">
+              <h3>Public macOS Studio Release</h3>
+              <span class="ver-pill now">v1.0 · Next Release</span>
+            </div>
+            <p style="font-size: 0.9rem; color: var(--ink-muted); margin: 0;">
+              Packaging the verified Swift 6 + Apple Accelerate workstation for effortless distribution to researchers and students.
+            </p>
+            <ul>
+              <li>Signed &amp; notarized macOS <code>.dmg</code> bundle and Homebrew cask install.</li>
+              <li>Built-in examples (including Salman &amp; Truskinovsky 2021 §§3–4 and smooth multi-well potentials) with instant custom <code>Jet2</code> formula support.</li>
+              <li>Collapsible sidebars, 19 live measures, 120 fps linked profile/bar inspection, and atomic PDF / PNG / CSV / JSON / LaTeX exports.</li>
+            </ul>
+          </div>
+
+          <div class="milestone">
+            <div class="milestone-head">
+              <h3>$r$-Adaptive Remeshing for Sharp Fronts</h3>
+              <span class="ver-pill next">v1.1 · Near Term</span>
+            </div>
+            <p style="font-size: 0.9rem; color: var(--ink-muted); margin: 0;">
+              Automatic node redistribution along branches as localization widths shrink below static mesh resolution.
+            </p>
+            <ul>
+              <li>Monitor-function equidistribution driven by curvature $|w''|$ and gradient indicators during continuation.</li>
+              <li>Smooth $C^1$ Hermite field transfer between adapted meshes while preserving exact Morse index tracking.</li>
+              <li>Enables ultra-small length scales ($\lambda_1, \sqrt{\alpha} \ll 10^{-2}$) without uniform $N_e > 1000$ meshes.</li>
+            </ul>
+          </div>
+
+          <div class="milestone">
+            <div class="milestone-head">
+              <h3>State-Dependent Gradients &amp; 2-Parameter Loci</h3>
+              <span class="ver-pill">v1.2 · Mid Term</span>
+            </div>
+            <p style="font-size: 0.9rem; color: var(--ink-muted); margin: 0;">
+              Extending the energy class to nonlinear gradient multipliers and two-parameter phase diagrams.
+            </p>
+            <ul>
+              <li>Promote the experimental <code>state-dependent-gradient</code> branch ($\frac{1}{2}\lambda_1^2 h(\varepsilon)(u'')^2$, Triantafyllidis–Bardenhagen Type B) with automatic positivity/ellipticity safeguards.</li>
+              <li>Two-parameter continuation of fold curves, Maxwell coexistence loci, and cusp points in $(\bar{\varepsilon}, \lambda_1)$ or $(p, \alpha)$ planes.</li>
+              <li>Save/load project files (<code>.varcont</code>) storing full bifurcation trees, custom formulas, and panel layouts.</li>
+            </ul>
+          </div>
+
+          <div class="milestone">
+            <div class="milestone-head">
+              <h3>Multi-Field 1D Systems, Batch CLI &amp; 2D Core</h3>
+              <span class="ver-pill">v1.5 – v2.0 · Horizon</span>
+            </div>
+            <p style="font-size: 0.9rem; color: var(--ink-muted); margin: 0;">
+              Scaling beyond single-field 1D bars while keeping the clean variational architecture intact.
+            </p>
+            <ul>
+              <li><strong>v1.5:</strong> Coupled two-field 1D functionals (e.g., displacement + damage/phase field $\mathcal{E}[u, \phi]$), periodic BCs for homoclinic snaking, and a scriptable <code>varcont-cli</code> batch runner for cluster parameter sweeps.</li>
+              <li><strong>v2.0:</strong> Cross-platform <code>VarContCore</code> (macOS + Linux via LAPACK/SuiteSparse) and experimental 2D variational finite-element continuation.</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 6: Mac App Store Release & System Requirements -->
+    <section id="release-info">
+      <div class="container">
+        <div class="eyebrow">Release &amp; Requirements</div>
+        <h2>Native macOS workstation — built for Apple Silicon</h2>
+        <p class="section-intro">
+          VarCont is packaged as a standalone, sandboxed macOS application powered by Swift 6 and Apple Accelerate—no external solvers, Python environments, or licenses required.
+        </p>
+
+        <div class="grid-2">
+          <div class="card">
+            <h3>System Requirements &amp; Privacy</h3>
+            <p>
+              <strong>Operating System:</strong> macOS 14.0 (Sonoma) or newer; Apple Silicon Mac recommended. On macOS 15.5+, fine meshes ($N_e \ge 160$) automatically use Apple's $O(n)$ <code>SparseFactorizationLUTPP</code> solver.
+            </p>
+            <p style="margin-top: 0.75rem;">
+              <strong>Offline &amp; Sandboxed:</strong> All finite-element assembly, banded LAPACK eigenvalue solves, and vector PDF/LaTeX exports run strictly locally with zero network requests and zero telemetry.
+            </p>
+            <div class="cta-row" style="margin: 1.15rem 0 0;">
+              <a class="btn btn-secondary" href="privacy.html">Read Privacy Policy</a>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>Scientific Benchmark Reference</h3>
+            <p>
+              <strong>Published Benchmark Example:</strong><br />
+              O. U. Salman &amp; L. Truskinovsky, <em>"De-localizing brittle fracture"</em>, <em>Journal of the Mechanics and Physics of Solids</em> <strong>154</strong> (2021), 104517.
+            </p>
+            <p style="margin-top: 0.75rem;">
+              VarCont includes built-in onboarding, an interactive User Guide (<code>⌘/</code>), and ready-to-run examples for courses and research in nonlinear continuum mechanics and applied mathematics.
+            </p>
+            <div class="cta-row" style="margin: 1.15rem 0 0;">
+              <a class="btn btn-primary" href="dot-product-playground.html" target="_blank">Interactive Keller Playground</a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <img class="footer-icon" src="assets/varcont-icon.png" alt="" aria-hidden="true" />
+        <span><strong>VarCont — PDE Bifurcation Lab</strong> · Built with Swift 6, SwiftUI, and Apple Accelerate.</span>
+      </div>
+      <div>
+        <a href="dot-product-playground.html" target="_blank">Keller Playground</a> ·
+        <a href="privacy.html">Privacy Policy</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    // 1. Light / Dark theme toggle
+    (function () {
+      const root = document.documentElement;
+      const btn = document.getElementById("themeToggle");
+      const icon = document.getElementById("themeIcon");
+      const label = document.getElementById("themeLabel");
+
+      function applyTheme(theme) {
+        root.setAttribute("data-theme", theme);
+        const isDark = theme === "dark";
+        icon.textContent = isDark ? "☀" : "☾";
+        label.textContent = isDark ? "Light" : "Dark";
+        if (window.redrawVarContDemo) window.redrawVarContDemo();
+      }
+
+      const saved = localStorage.getItem("varcont-site-theme");
+      if (saved === "dark" || saved === "light") {
+        applyTheme(saved);
+      }
+
+      btn.addEventListener("click", () => {
+        const next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
+        localStorage.setItem("varcont-site-theme", next);
+        applyTheme(next);
+      });
+    })();
+
+    // 2. Interactive screenshot tour hotspots
+    (function () {
+      const captions = {
+        none: "Real screenshot of VarCont running the Salman & Truskinovsky (2021) §4 softening bar (λ₁ = 0.0167, λ₂ = 0.45, Nₑ = 140). Both left and right sidebars collapse cleanly (⌥⌘S / ⌥⌘I) to maximize diagram space.",
+        "hs-sidebar": "Left Controls Sidebar: choose benchmark presets or switch between Lagrangian Strain-Gradient and Eulerian Density-Gradient functionals, edit custom potentials with live spinodal (W'' < 0) preview, and tune mesh grading and recursion depth.",
+        "hs-panels": "Linked Multi-Panel Canvas: switch any X/Y axis across 19 measures instantaneously (here Excess Energy ΔE and Stability κ vs. ε̄), toggle folds (▲), Maxwells (◆), trivial/secondary BPs, and drag-to-zoom with 120 fps linked crosshairs.",
+        "hs-profile": "Live Spatial Profile & Deformed 1D Bar: synchronized directly with the hovered or pinned diagram point, displaying ε(X) or η(y) against the spinodal band together with uniformly spaced reference material beads.",
+        "hs-tree": "Right Bifurcation Tree & Exact Receipts Inspector: toggle individual branch visibility, click any fold/Maxwell/BP receipt to inspect it, or trigger 1-click Trace +v / −v / Pin continuations."
+      };
+      const tabs = Array.from(document.querySelectorAll(".tour-tab"));
+      const boxes = Array.from(document.querySelectorAll(".hotspot-box"));
+      const captionEl = document.getElementById("tourCaption");
+
+      tabs.forEach((tab) => {
+        tab.addEventListener("click", () => {
+          const target = tab.dataset.hotspot;
+          tabs.forEach((t) => t.classList.toggle("active", t === tab));
+          boxes.forEach((b) => b.classList.toggle("active", b.id === target));
+          captionEl.textContent = captions[target] || captions.none;
+        });
+      });
+    })();
+
+    // 3. Interactive Keller Arclength vs. Standard Load-Stepping Canvas Demo
+    (function () {
+      const bifCanvas = document.getElementById("bifCanvas");
+      const profCanvas = document.getElementById("profCanvas");
+      const slider = document.getElementById("arcSlider");
+      const sliderPct = document.getElementById("sliderPct");
+      const sliderTitle = document.getElementById("sliderTitle");
+      const modeKeller = document.getElementById("modeKeller");
+      const modeNewton = document.getElementById("modeNewton");
+      const modeDesc = document.getElementById("modeDesc");
+      const rdMu = document.getElementById("rdMu");
+      const rdDE = document.getElementById("rdDE");
+      const rdNeg = document.getElementById("rdNeg");
+      const rdRegime = document.getElementById("rdRegime");
+
+      let solverMode = "keller"; // "keller" | "newton"
+
+      // Smooth parametric S-loop illustrating subcritical bifurcation, folds, and Maxwell crossings
+      function evalBranch(s) {
+        const amp = Math.sin(Math.PI * s);
+        const mu = 1.465 + 1.022 * s - 0.48 * Math.sin(2.0 * Math.PI * s);
+        const dE = -0.044 * Math.pow(Math.sin(Math.PI * s), 2) * Math.cos(Math.PI * (s - 0.5) * 1.42) + 0.015 * Math.sin(Math.PI * s) * Math.pow(Math.cos(Math.PI * s), 2);
+        const eps = 1e-4;
+        const sP = Math.min(1, s + eps), sM = Math.max(0, s - eps);
+        const muP = 1.465 + 1.022 * sP - 0.48 * Math.sin(2.0 * Math.PI * sP);
+        const muM = 1.465 + 1.022 * sM - 0.48 * Math.sin(2.0 * Math.PI * sM);
+        const dMuDs = (muP - muM) / (sP - sM);
+        const stable = dMuDs > 0.0 && s > 0.15 && s < 0.85;
+        return { s, mu, dE, amp, dMuDs, nNeg: stable ? 0 : 1 };
+      }
+
+      // Pre-sample branch and locate folds & Maxwell points
+      const N = 260;
+      const pts = [];
+      for (let i = 0; i <= N; i++) pts.push(evalBranch(i / N));
+
+      const folds = [];
+      const maxwells = [];
+      for (let i = 0; i < N; i++) {
+        if (pts[i].dMuDs * pts[i + 1].dMuDs <= 0) {
+          folds.push(pts[i]);
+        }
+        if ((pts[i].nNeg === 0 || pts[i + 1].nNeg === 0) && pts[i].dE * pts[i + 1].dE <= 0 && pts[i].amp > 0.25) {
+          maxwells.push(pts[i]);
+        }
+      }
+      const leftFoldIdx = pts.findIndex((p, i) => i > 5 && i < N - 5 && pts[i - 1].dMuDs < 0 && p.dMuDs >= 0);
+
+      function getPalette() {
+        const dark = document.documentElement.getAttribute("data-theme") === "dark";
+        return {
+          bg: dark ? "#0f1522" : "#f8fafc",
+          plotBg: dark ? "#0b101b" : "#ffffff",
+          grid: dark ? "rgba(255,255,255,0.07)" : "rgba(15,23,42,0.07)",
+          axis: dark ? "#94a3b8" : "#475569",
+          text: dark ? "#e2e8f0" : "#1e293b",
+          muted: dark ? "#64748b" : "#64748b",
+          cobalt: dark ? "#3b9eff" : "#0d73c7",
+          vermilion: "#d6521f",
+          emerald: dark ? "#22c593" : "#0f9470",
+          amber: "#f5a81a",
+          trivial: dark ? "rgba(148,163,184,0.6)" : "rgba(71,85,105,0.55)"
+        };
+      }
+
+      function setupHiDPI(canvas, logicalW, logicalH) {
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        canvas.width = Math.round(logicalW * dpr);
+        canvas.height = Math.round(logicalH * dpr);
+        const ctx = canvas.getContext("2d");
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        return ctx;
+      }
+
+      function draw() {
+        const pal = getPalette();
+        const sRaw = parseFloat(slider.value) / 100;
+
+        // In standard load-stepping mode, solver stalls at left fold
+        const stallS = leftFoldIdx > 0 ? pts[leftFoldIdx].s : 0.22;
+        const stalled = (solverMode === "newton" && sRaw > stallS);
+        const sActive = stalled ? stallS : sRaw;
+        const cur = evalBranch(sActive);
+
+        sliderPct.textContent = solverMode === "keller"
+          ? `${Math.round(sRaw * 100)}%`
+          : (stalled ? "STALLED AT FOLD" : `${Math.round(sRaw * 100)}%`);
+
+        // 1. Bifurcation Diagram Canvas (dE vs mu)
+        const W = 640, H = 330;
+        const ctx = setupHiDPI(bifCanvas, W, H);
+        ctx.fillStyle = pal.bg;
+        ctx.fillRect(0, 0, W, H);
+
+        const padL = 62, padR = 22, padT = 22, padB = 42;
+        const pW = W - padL - padR, pH = H - padT - padB;
+        ctx.fillStyle = pal.plotBg;
+        ctx.fillRect(padL, padT, pW, pH);
+
+        const xMin = 1.05, xMax = 2.90, yMin = -0.052, yMax = 0.024;
+        const toX = (x) => padL + ((x - xMin) / (xMax - xMin)) * pW;
+        const toY = (y) => padT + pH - ((y - yMin) / (yMax - yMin)) * pH;
+
+        // Grid
+        ctx.strokeStyle = pal.grid;
+        ctx.lineWidth = 1;
+        [1.2, 1.6, 2.0, 2.4, 2.8].forEach((xt) => {
+          const px = toX(xt);
+          ctx.beginPath(); ctx.moveTo(px, padT); ctx.lineTo(px, padT + pH); ctx.stroke();
+        });
+        [-0.04, -0.02, 0.0, 0.02].forEach((yt) => {
+          const py = toY(yt);
+          ctx.beginPath(); ctx.moveTo(padL, py); ctx.lineTo(padL + pW, py); ctx.stroke();
+        });
+
+        // Trivial branch y = 0
+        ctx.save();
+        ctx.strokeStyle = pal.trivial;
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([]);
+        ctx.beginPath();
+        ctx.moveTo(toX(xMin), toY(0));
+        ctx.lineTo(toX(1.465), toY(0));
+        ctx.stroke();
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath();
+        ctx.moveTo(toX(1.465), toY(0));
+        ctx.lineTo(toX(2.487), toY(0));
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.beginPath();
+        ctx.moveTo(toX(2.487), toY(0));
+        ctx.lineTo(toX(xMax), toY(0));
+        ctx.stroke();
+        ctx.restore();
+
+        // Draw equilibrium branch segments
+        for (let i = 0; i < N; i++) {
+          const a = pts[i], b = pts[i + 1];
+          const hiddenInNewton = (solverMode === "newton" && a.s > stallS);
+          ctx.save();
+          ctx.lineWidth = hiddenInNewton ? 1.4 : 2.6;
+          ctx.strokeStyle = hiddenInNewton ? pal.grid : pal.cobalt;
+          ctx.setLineDash((a.nNeg === 0 && b.nNeg === 0) ? [] : [6, 4]);
+          ctx.beginPath();
+          ctx.moveTo(toX(a.mu), toY(a.dE));
+          ctx.lineTo(toX(b.mu), toY(b.dE));
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        // Trivial BPs (hollow circles)
+        [1.465, 2.487].forEach((muC) => {
+          ctx.fillStyle = pal.plotBg;
+          ctx.strokeStyle = pal.axis;
+          ctx.lineWidth = 1.6;
+          ctx.beginPath();
+          ctx.arc(toX(muC), toY(0), 4.2, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        });
+
+        // Fold triangles
+        folds.forEach((fp, idx) => {
+          if (solverMode === "newton" && idx > 0) return;
+          const cx = toX(fp.mu), cy = toY(fp.dE), r = 5.2;
+          ctx.fillStyle = solverMode === "newton" ? pal.vermilion : pal.cobalt;
+          ctx.strokeStyle = pal.plotBg;
+          ctx.lineWidth = 1.2;
+          ctx.beginPath();
+          ctx.moveTo(cx, cy - r);
+          ctx.lineTo(cx + r * 0.9, cy + r * 0.8);
+          ctx.lineTo(cx - r * 0.9, cy + r * 0.8);
+          ctx.closePath();
+          ctx.fill(); ctx.stroke();
+        });
+
+        // Maxwell diamonds (only reached in Keller mode)
+        if (solverMode === "keller") {
+          maxwells.forEach((mp) => {
+            const cx = toX(mp.mu), cy = toY(mp.dE), r = 5.5;
+            ctx.fillStyle = pal.emerald;
+            ctx.strokeStyle = pal.plotBg;
+            ctx.lineWidth = 1.2;
+            ctx.beginPath();
+            ctx.moveTo(cx, cy - r);
+            ctx.lineTo(cx + r, cy);
+            ctx.lineTo(cx, cy + r);
+            ctx.lineTo(cx - r, cy);
+            ctx.closePath();
+            ctx.fill(); ctx.stroke();
+          });
+
+          // Sample secondary BP marker (amber square)
+          const sec = evalBranch(0.54);
+          const sx = toX(sec.mu), sy = toY(sec.dE);
+          ctx.fillStyle = "rgba(245, 168, 26, 0.25)";
+          ctx.beginPath(); ctx.arc(sx, sy, 9, 0, Math.PI * 2); ctx.fill();
+          ctx.fillStyle = pal.amber;
+          ctx.strokeStyle = pal.plotBg;
+          ctx.lineWidth = 1.1;
+          ctx.fillRect(sx - 4, sy - 4, 8, 8);
+          ctx.strokeRect(sx - 4, sy - 4, 8, 8);
+        }
+
+        // Active crosshair & point
+        const px = toX(cur.mu), py = toY(cur.dE);
+        ctx.save();
+        ctx.strokeStyle = pal.cobalt;
+        ctx.globalAlpha = 0.45;
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath(); ctx.moveTo(px, padT); ctx.lineTo(px, padT + pH); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(padL, py); ctx.lineTo(padL + pW, py); ctx.stroke();
+        ctx.restore();
+
+        ctx.fillStyle = stalled ? pal.vermilion : (cur.nNeg === 0 ? pal.emerald : pal.vermilion);
+        ctx.strokeStyle = "#ffffff";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(px, py, 6, 0, Math.PI * 2);
+        ctx.fill(); ctx.stroke();
+
+        // Stall banner when in Newton mode past fold
+        if (stalled) {
+          ctx.fillStyle = "rgba(214, 82, 31, 0.14)";
+          ctx.strokeStyle = pal.vermilion;
+          ctx.lineWidth = 1;
+          ctx.fillRect(padL + 12, padT + 10, 345, 28);
+          ctx.strokeRect(padL + 12, padT + 10, 345, 28);
+          ctx.fillStyle = pal.vermilion;
+          ctx.font = "600 11.5px 'IBM Plex Mono', monospace";
+          ctx.fillText("Newton stalled: K singular at fold (det K = 0)", padL + 22, padT + 28);
+        }
+
+        // Border & labels
+        ctx.strokeStyle = pal.axis;
+        ctx.lineWidth = 1;
+        ctx.strokeRect(padL, padT, pW, pH);
+
+        ctx.fillStyle = pal.axis;
+        ctx.font = "11px 'IBM Plex Mono', monospace";
+        ctx.textAlign = "center";
+        [1.2, 1.6, 2.0, 2.4, 2.8].forEach((xt) => {
+          ctx.fillText(xt.toFixed(1), toX(xt), padT + pH + 17);
+        });
+        ctx.textAlign = "right";
+        [-0.04, -0.02, 0.0, 0.02].forEach((yt) => {
+          ctx.fillText(yt === 0 ? "0" : yt.toFixed(2), padL - 8, toY(yt) + 4);
+        });
+
+        ctx.fillStyle = pal.text;
+        ctx.font = "600 11.5px 'IBM Plex Sans', sans-serif";
+        ctx.textAlign = "center";
+        ctx.fillText("Control Parameter μ (e.g. p = 1/λ or ε̄)", padL + pW / 2, H - 7);
+
+        ctx.save();
+        ctx.translate(15, padT + pH / 2);
+        ctx.rotate(-Math.PI / 2);
+        ctx.fillText("Excess Energy ΔE", 0, 0);
+        ctx.restore();
+
+        // Legend top-right
+        ctx.textAlign = "left";
+        ctx.font = "10.5px 'IBM Plex Sans', sans-serif";
+        ctx.fillStyle = pal.muted;
+        ctx.fillText("— Stable (n₋=0)   --- Unstable (n₋≥1)   ▲ Fold   ◆ Maxwell   ■ 2° BP", padL + 8, padT - 7);
+
+        // 2. Spatial Profile Canvas (1D localized field + deformed bar beads)
+        const pW2 = 640, pH2 = 118;
+        const pctx = setupHiDPI(profCanvas, pW2, pH2);
+        pctx.fillStyle = pal.plotBg;
+        pctx.fillRect(0, 0, pW2, pH2);
+
+        const mL = 50, mR = 20, mT = 12, mB = 30;
+        const gW = pW2 - mL - mR, gH = pH2 - mT - mB;
+
+        // Spinodal band
+        pctx.fillStyle = "rgba(230, 149, 0, 0.12)";
+        pctx.fillRect(mL, mT + gH * 0.22, gW, gH * 0.56);
+
+        // Localized field curve eta(s) = mu + amplitude * cos(pi * s) + sharpened front
+        const sharp = 1.0 + 3.5 * Math.pow(cur.amp, 1.5);
+        pctx.strokeStyle = pal.cobalt;
+        pctx.lineWidth = 2.2;
+        pctx.beginPath();
+        const M = 120;
+        const fieldVals = [];
+        for (let i = 0; i <= M; i++) {
+          const x = i / M;
+          const profile = 0.5 + 0.42 * cur.amp * Math.tanh(sharp * (0.5 - x)) / Math.tanh(sharp * 0.5);
+          fieldVals.push(profile);
+          const cx = mL + x * gW;
+          const cy = mT + gH - profile * gH;
+          if (i === 0) pctx.moveTo(cx, cy);
+          else pctx.lineTo(cx, cy);
+        }
+        pctx.stroke();
+
+        pctx.strokeStyle = pal.grid;
+        pctx.strokeRect(mL, mT, gW, gH);
+
+        // Deformed 1D bar bead strip below curve
+        const barY = pH2 - 15;
+        for (let i = 0; i < M; i++) {
+          const t = Math.min(1, Math.max(0, fieldVals[i]));
+          const r = Math.round(30 + 205 * t);
+          const g = Math.round(115 - 45 * t);
+          const b = Math.round(210 - 175 * t);
+          pctx.fillStyle = `rgb(${r},${g},${b})`;
+          pctx.fillRect(mL + (i / M) * gW, barY - 4, gW / M + 1, 8);
+        }
+        // Material beads
+        const nBeads = 22;
+        for (let b = 0; b <= nBeads; b++) {
+          const u = b / nBeads;
+          // Shift beads smoothly toward dense left phase proportional to amplitude
+          const warped = u - 0.13 * cur.amp * Math.sin(Math.PI * u);
+          const bx = mL + Math.min(1, Math.max(0, warped)) * gW;
+          pctx.fillStyle = "#ffffff";
+          pctx.strokeStyle = "rgba(0,0,0,0.45)";
+          pctx.lineWidth = 0.8;
+          pctx.beginPath();
+          pctx.arc(bx, barY, 2.2, 0, Math.PI * 2);
+          pctx.fill(); pctx.stroke();
+        }
+
+        pctx.fillStyle = pal.muted;
+        pctx.font = "10.5px 'IBM Plex Mono', monospace";
+        pctx.textAlign = "left";
+        pctx.fillText("1D field profile & deformed material beads", mL + 6, mT + 12);
+
+        // Update readouts
+        rdMu.textContent = cur.mu.toFixed(4);
+        rdDE.textContent = (cur.dE >= 0 ? "+" : "") + cur.dE.toFixed(4);
+        rdNeg.textContent = String(cur.nNeg);
+        rdNeg.style.color = cur.nNeg === 0 ? pal.emerald : pal.vermilion;
+        if (stalled) {
+          rdRegime.textContent = "Stalled at fold";
+          rdRegime.style.color = pal.vermilion;
+        } else if (cur.nNeg === 0) {
+          rdRegime.textContent = cur.dE < 0 ? "Global Min (Stable)" : "Metastable";
+          rdRegime.style.color = pal.emerald;
+        } else {
+          rdRegime.textContent = "Barrier (Unstable)";
+          rdRegime.style.color = pal.vermilion;
+        }
+      }
+
+      modeKeller.addEventListener("click", () => {
+        solverMode = "keller";
+        modeKeller.classList.add("active");
+        modeNewton.classList.remove("active");
+        sliderTitle.textContent = "Arclength position s along branch";
+        modeDesc.innerHTML = "By constraining each Newton solve onto the hyperplane <strong>t</strong><sub>w</sub><sup>⊤</sup><strong>S</strong>(w − w<sub>pred</sub>) + θ<sub>μ</sub>t<sub>μ</sub>(μ − μ<sub>pred</sub>) = 0, the bordered Jacobian stays nonsingular right through both folds (▲), classifies exact stability (n<sub>−</sub> = 0 solid vs. n<sub>−</sub> &gt; 0 dashed), and pins both Maxwell crossings (◆).";
+        draw();
+      });
+
+      modeNewton.addEventListener("click", () => {
+        solverMode = "newton";
+        modeNewton.classList.add("active");
+        modeKeller.classList.remove("active");
+        sliderTitle.textContent = "Attempted load-stepping progress";
+        modeDesc.textContent = "Standard fixed-μ Newton–Raphson fails as soon as the curve reaches the first turning point (fold), where K(w, μ) becomes singular. The entire stable localized branch, both Maxwell crossings, and any secondary bifurcations remain unreachable.";
+        draw();
+      });
+
+      slider.addEventListener("input", draw);
+      window.redrawVarContDemo = draw;
+      draw();
+    })();
+  </script>
+</body>
+</html>

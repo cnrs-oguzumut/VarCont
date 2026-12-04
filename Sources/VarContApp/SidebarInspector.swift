@@ -63,11 +63,11 @@ public struct SidebarInspector: View {
                         Text("Custom Configuration").tag(BuiltinPreset?.none)
                         Divider()
                     }
-                    Section("Lagrangian Fracture") {
+                    Section("Lagrangian Strain-Gradient") {
                         Text(BuiltinPreset.st21Sec3.rawValue).tag(Optional(BuiltinPreset.st21Sec3))
                         Text(BuiltinPreset.st21Sec4.rawValue).tag(Optional(BuiltinPreset.st21Sec4))
                     }
-                    Section("Eulerian Anti-Cracks") {
+                    Section("Eulerian Density-Gradient") {
                         Text(BuiltinPreset.eulerianBuriedATW.rawValue).tag(Optional(BuiltinPreset.eulerianBuriedATW))
                         Text(BuiltinPreset.eulerianST21.rawValue).tag(Optional(BuiltinPreset.eulerianST21))
                         Text(BuiltinPreset.eulerianSignSym.rawValue).tag(Optional(BuiltinPreset.eulerianSignSym))
@@ -131,17 +131,49 @@ public struct SidebarInspector: View {
 
                 if vm.potentialSelection == .custom {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text(vm.formulation == .eulerian ? "Formula W(eta) — exact AutoDiff W, W', W''" : "Formula f(e) — exact AutoDiff f, f', f''")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.secondary)
+                        HStack(spacing: 4) {
+                            Text(vm.formulation == .eulerian ? "W(x)  ·  x = X' (density > 0)" : "f(x)  ·  x = u' (strain)")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Menu {
+                                if vm.formulation == .lagrangian {
+                                    Button("Landau Double-Well: (x^2 - 1)^2") {
+                                        applyCustomExample("(x^2 - 1)^2")
+                                    }
+                                    Button("Shifted 2-Well: (x - 1)^2 * (x - 3)^2") {
+                                        applyCustomExample("(x - 1)^2 * (x - 3)^2")
+                                    }
+                                    Button("Softening (ST21): x^2 / (2 + x^2)") {
+                                        applyCustomExample("x^2 / (2 + x^2)")
+                                    }
+                                } else {
+                                    Button("Smooth 2-Well: (1 - 1/x)^2 * (x - a)^2") {
+                                        applyCustomExample("(1 - 1/x)^2 * (x - a)^2", params: [("a", 5.0)])
+                                    }
+                                    Button("Softening: (x - 1)^2 / (2 + (x - 1)^2)") {
+                                        applyCustomExample("(x - 1)^2 / (2 + (x - 1)^2)")
+                                    }
+                                    Button("Double-Well: (x - 1)^2 * (x - 3)^2") {
+                                        applyCustomExample("(x - 1)^2 * (x - 3)^2")
+                                    }
+                                }
+                            } label: {
+                                Text("Examples")
+                                    .font(.caption2.weight(.medium))
+                            }
+                            .menuStyle(.borderlessButton)
+                            .fixedSize()
+                        }
 
-                        TextField("e.g. e^2 / (2 + e^2)", text: $vm.customFormula)
+                        TextField(vm.formulation == .eulerian ? "e.g. (1 - 1/x)^2 * (x - a)^2" : "e.g. (x^2 - 1)^2", text: $vm.customFormula)
                             .font(.system(.callout, design: .monospaced))
                             .textFieldStyle(.roundedBorder)
 
-                        Text("Vars: \(vm.formulation == .eulerian ? "eta, u" : "e, eps, x") · Fns: exp, log, sqrt, sin, cos, tanh · Use * or space in 2*e - 1")
+                        Text("Variable: x (also accepts \(vm.formulation == .eulerian ? "eta" : "eps")) · Exact AutoDiff 1st & 2nd derivatives · Fns: exp, log, sqrt, sin, cos, tanh")
                             .font(.caption2)
                             .foregroundStyle(.tertiary)
+                            .fixedSize(horizontal: false, vertical: true)
 
                         if let err = vm.formulaError {
                             Label(err, systemImage: "exclamationmark.triangle.fill")
@@ -227,6 +259,11 @@ public struct SidebarInspector: View {
                     }
                 } else {
                     LabeledNumberRow(label: "Gradient coeff α (α̂)", value: $vm.alpha)
+                    Toggle("Winkler foundation (λ₂ < ∞)", isOn: $vm.useElasticFoundation)
+                        .font(.callout)
+                    if vm.useElasticFoundation {
+                        LabeledNumberRow(label: "Foundation scale λ₂", value: $vm.lam2)
+                    }
                     LabeledNumberRow(label: "Boundary tilt c_sym", value: $vm.cSym)
                     Picker("Parameter μ", selection: Binding(
                         get: { vm.eulerianParam },
@@ -387,6 +424,21 @@ public struct SidebarInspector: View {
                 .font(.caption.weight(.medium))
             }
         }
+    }
+
+    private func applyCustomExample(_ formula: String, params: [(String, Double)] = []) {
+        vm.customFormula = formula
+        for (pName, pVal) in params {
+            if let idx = vm.customParameters.firstIndex(where: { $0.name.trimmingCharacters(in: .whitespaces) == pName }) {
+                vm.customParameters[idx].name = pName
+                vm.customParameters[idx].value = pVal
+            } else {
+                vm.customParameters.append(NamedParameterItem(name: pName, value: pVal))
+            }
+        }
+        vm.noteUserConfigEdit()
+        vm.syncScanWindowToPotential()
+        vm.refreshPotentialPreview()
     }
 }
 
@@ -589,9 +641,13 @@ struct EnergyFunctionalFormulaCard: View {
                 return core + base(" ] dX")
             }
         } else {
-            let core = base("J[X] = ∫") + sub("0") + sup("λ")
-                + base(" [ W(X') + ½ α (X'')") + sup("2") + base(" ] dy")
-            if abs(cSym) > 1e-12 {
+            var core = base("J[X] = ∫") + sub("0") + sup("λ")
+                + base(" [ W(X') + ½ α (X'')") + sup("2")
+            if useElasticFoundation {
+                core = core + base(" + ½ λ") + sub("2") + sup("−2") + base("λ") + sup("−1") + base("(y−λX)") + sup("2")
+            }
+            core = core + base(" ] dy")
+            if cSym > 1e-12 {
                 return core + base(" + α c") + sub("sym") + base("[X'(0)+X'(λ)]")
             } else {
                 return core
