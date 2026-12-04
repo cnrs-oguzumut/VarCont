@@ -533,18 +533,18 @@ struct EnergyFunctionalFormulaCard: View {
 
     private var equationText: Text {
         if formulation == .lagrangian {
-            let core = base("E = ∫") + sub("0") + sup("1")
-                + base(" [ f(ε) + ½ λ") + sub("1") + sup("2") + base("(dε/dX)") + sup("2")
+            let core = base("E[u] = ∫") + sub("0") + sup("1")
+                + base(" [ f(u') + ½ λ") + sub("1") + sup("2") + base("(u'')") + sup("2")
             if useElasticFoundation {
                 return core + base(" + ½ λ") + sub("2") + sup("−2") + base("w") + sup("2") + base(" ] dX")
             } else {
                 return core + base(" ] dX")
             }
         } else {
-            let core = base("J = ∫") + sub("0") + sup("λ")
-                + base(" [ W(η) + ½ α (dη/dy)") + sup("2") + base(" ] dy")
+            let core = base("J[X] = ∫") + sub("0") + sup("λ")
+                + base(" [ W(X') + ½ α (X'')") + sup("2") + base(" ] dy")
             if abs(cSym) > 1e-12 {
-                return core + base(" + α c") + sub("sym") + base("[η(0)+η(λ)]")
+                return core + base(" + α c") + sub("sym") + base("[X'(0)+X'(λ)]")
             } else {
                 return core
             }
@@ -553,10 +553,10 @@ struct EnergyFunctionalFormulaCard: View {
 
     private var domainSummary: String {
         if formulation == .lagrangian {
-            return "ε = du/dX · X ∈ [0, 1] · σ = dE/dε̄"
+            return "u(0)=−ε̄/2, u(1)=+ε̄/2 · ε=u' · σ=dE/dε̄"
         } else {
-            let paramText = (eulerianParam == .meanAntiStrainP) ? "μ = 1/λ" : "μ = λ"
-            return "η = dX/dy > 0 · \(paramText) · P = dJ/dλ"
+            let paramText = (eulerianParam == .meanAntiStrainP) ? "μ=1/λ" : "μ=λ"
+            return "X(0)=0, X(λ)=1 · η=X'>0 · \(paramText) · P=dJ/dλ"
         }
     }
 

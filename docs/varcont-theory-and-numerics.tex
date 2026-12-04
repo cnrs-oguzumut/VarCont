@@ -162,17 +162,17 @@ To treat both formulations with one problem-agnostic continuation engine, \textt
 (ii) boundary slopes $w_s(0), w_s(1)$ remain free (automatically enforcing natural moment-free BCs $w_{ss}(0) = w_{ss}(1) = 0$ when $c_{\mathrm{sym}} = 0$);
 (iii) the homogeneous equilibrium is $\vect{w} \equiv \vect{0}$ for every $\mu$.
 
-\begin{remark}[Physical Field Form in the UI vs.\ Computational $w(s)$ Form in the Solver]
-In the \texttt{VarCont} sidebar, both templates are displayed in their \textbf{physical first-gradient field form}---using strain $\eps = \dd u/\dd X$ with $(\dd\eps/\dd X)^2$ for Lagrangian, and density $\eta = \dd X/\dd y$ with $(\dd\eta/\dd y)^2$ for Eulerian. Internally, because $\eps = \ebar + w'$ and $\eta = (1 + w_s)/\lambda$, those first-gradient field terms become \textbf{second-gradient terms in the fluctuation $w(s)$}:
+\begin{remark}[Physical $u(X)$ / $X(y)$ Form in the UI vs.\ Rescaled $w(s)$ Form in the Solver]
+In the \texttt{VarCont} sidebar, both energy classes are displayed directly in their second-gradient variational form: $E[u] = \int_0^1 [f(u') + \frac{\lambda_1^2}{2}(u'')^2]\,\dd X$ (Lagrangian) and $J[X] = \int_0^\lambda [W(X') + \frac{\alpha}{2}(X'')^2]\,\dd y$ (Eulerian). Internally, shifting out the homogeneous linear part ($u = \ebar(X - \tfrac{1}{2}) + w$ and $X(s) = s + w(s)$ on $s = y/\lambda \in [0, 1]$) converts both into the exact same homogeneous-BC $C^1$ cubic Hermite problem $w(0) = w(1) = 0$:
 \[
-  \frac{\lambda_1^2}{2}\!\left(\frac{\dd\eps}{\dd X}\right)^{\!2}\dd X
+  \frac{\lambda_1^2}{2}\,(u'')^2\,\dd X
   = \frac{\lambda_1^2}{2}\,(w'')^2\,\dd X,
   \qquad
-  \frac{\alpha}{2}\!\left(\frac{\dd\eta}{\dd y}\right)^{\!2}\dd y
+  \frac{\alpha}{2}\,(X'')^2\,\dd y
   = \frac{\alpha}{2\lambda^3}\,(w_{ss})^2\,\dd s
   \quad (s = y/\lambda \in [0, 1]).
 \]
-Writing the solver in terms of $w(s)$ with $w(0) = w(1) = 0$ enforces mass conservation ($\int_0^\lambda \eta\,\dd y = 1$) identically without Lagrange multipliers, keeps both stiffness matrices strictly banded ($b_w = 3$), and lets a single $C^1$ cubic Hermite engine handle both models identically.
+Solving directly in $w(s)$ enforces mass conservation ($\int_0^\lambda \eta\,\dd y = 1$) identically without a Lagrange multiplier $T$, keeps the Hessian strictly symmetric and banded ($b_w = 3$), and lets one single $C^1$ cubic Hermite continuation engine handle both energy classes.
 \end{remark}
 
 \subsection{Model A: Lagrangian Strain-Gradient Continuum (\texttt{LagrangianST21Model})}
