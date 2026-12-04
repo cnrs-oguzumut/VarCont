@@ -30,6 +30,8 @@ public struct SidebarInspector: View {
         .onChange(of: vm.customFormula) { _, _ in vm.refreshPotentialPreview() }
         .onChange(of: vm.customParameters) { _, _ in vm.refreshPotentialPreview() }
         .onChange(of: vm.twoWellA) { _, _ in vm.refreshPotentialPreview() }
+        .onChange(of: vm.useGradientWeight) { _, _ in vm.refreshPotentialPreview() }
+        .onChange(of: vm.gradientWeightFormula) { _, _ in vm.refreshPotentialPreview() }
     }
 
     // MARK: - 1. Examples & Benchmarks
@@ -52,6 +54,7 @@ public struct SidebarInspector: View {
                     Section("Lagrangian Fracture") {
                         Text(BuiltinPreset.st21Sec3.rawValue).tag(Optional(BuiltinPreset.st21Sec3))
                         Text(BuiltinPreset.st21Sec4.rawValue).tag(Optional(BuiltinPreset.st21Sec4))
+                        Text(BuiltinPreset.tb93TypeB.rawValue).tag(Optional(BuiltinPreset.tb93TypeB))
                     }
                     Section("Eulerian Anti-Cracks") {
                         Text(BuiltinPreset.eulerianBuriedATW.rawValue).tag(Optional(BuiltinPreset.eulerianBuriedATW))
@@ -94,6 +97,7 @@ public struct SidebarInspector: View {
                 EnergyFunctionalFormulaCard(
                     formulation: vm.formulation,
                     useElasticFoundation: vm.useElasticFoundation,
+                    useGradientWeight: vm.useGradientWeight,
                     cSym: vm.cSym,
                     eulerianParam: vm.eulerianParam
                 )
@@ -185,6 +189,48 @@ public struct SidebarInspector: View {
                         .frame(height: 82)
                         .clipShape(RoundedRectangle(cornerRadius: 6))
                         .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.primary.opacity(0.10), lineWidth: 1))
+                }
+
+                // Optional state-dependent gradient multiplier h(ε) or h(η)
+                Toggle(
+                    vm.formulation == .eulerian
+                        ? "State-dependent gradient h(η)"
+                        : "State-dependent gradient h(ε)",
+                    isOn: Binding(
+                        get: { vm.useGradientWeight },
+                        set: { newVal in
+                            vm.useGradientWeight = newVal
+                            vm.selectedPreset = nil
+                            if newVal && (vm.gradientWeightFormula.trimmingCharacters(in: .whitespaces).isEmpty || vm.gradientWeightFormula == "1") {
+                                vm.gradientWeightFormula = (vm.formulation == .eulerian) ? "1 / eta^5" : "0.5 * e / (1 + e)^3"
+                            }
+                            vm.refreshPotentialPreview()
+                        }
+                    )
+                )
+                .font(.caption)
+
+                if vm.useGradientWeight {
+                    VStack(alignment: .leading, spacing: 4) {
+                        TextField(
+                            vm.formulation == .eulerian ? "e.g. 1 / eta^5" : "e.g. 0.5 * e / (1 + e)^3",
+                            text: $vm.gradientWeightFormula
+                        )
+                        .font(.system(.callout, design: .monospaced))
+                        .textFieldStyle(.roundedBorder)
+
+                        Text(vm.formulation == .eulerian
+                             ? "Positive multiplier h(η) > 0 in ½ α h(η) (X'')² · exact Jet2 AutoDiff"
+                             : "Positive multiplier h(ε) > 0 in ½ λ₁² h(ε) (u'')² · exact Jet2 AutoDiff")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+
+                        if let err = vm.gradientWeightError {
+                            Label(err, systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                        }
+                    }
                 }
             }
         }
@@ -392,7 +438,7 @@ private struct RunFooterBar: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(vm.isSolving ? .red : .accentColor)
-                .disabled(vm.formulaError != nil && !vm.isSolving)
+                .disabled((vm.formulaError != nil || vm.gradientWeightError != nil) && !vm.isSolving)
             }
             Text(vm.statusText)
                 .font(.caption2)
@@ -518,6 +564,7 @@ private struct PotentialMiniPlotView: View {
 struct EnergyFunctionalFormulaCard: View {
     let formulation: FormulationKind
     let useElasticFoundation: Bool
+    let useGradientWeight: Bool
     let cSym: Double
     let eulerianParam: EulerianParameterKind
 
@@ -533,16 +580,18 @@ struct EnergyFunctionalFormulaCard: View {
 
     private var equationText: Text {
         if formulation == .lagrangian {
+            let hPart = useGradientWeight ? base(" h(ε)") : base("")
             let core = base("E[u] = ∫") + sub("0") + sup("1")
-                + base(" [ f(u') + ½ λ") + sub("1") + sup("2") + base("(u'')") + sup("2")
+                + base(" [ f(u') + ½ λ") + sub("1") + sup("2") + hPart + base("(u'')") + sup("2")
             if useElasticFoundation {
                 return core + base(" + ½ λ") + sub("2") + sup("−2") + base("w") + sup("2") + base(" ] dX")
             } else {
                 return core + base(" ] dX")
             }
         } else {
+            let hPart = useGradientWeight ? base(" h(η)") : base("")
             let core = base("J[X] = ∫") + sub("0") + sup("λ")
-                + base(" [ W(X') + ½ α (X'')") + sup("2") + base(" ] dy")
+                + base(" [ W(X') + ½ α") + hPart + base(" (X'')") + sup("2") + base(" ] dy")
             if abs(cSym) > 1e-12 {
                 return core + base(" + α c") + sub("sym") + base("[X'(0)+X'(λ)]")
             } else {

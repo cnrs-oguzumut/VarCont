@@ -346,12 +346,13 @@ public struct HermiteMesh1D: Sendable, Equatable {
         return changes
     }
 
-    /// Assemble symmetric element contributions `c0 * N*N^T + c1 * B1*B1^T + c2 * B2*B2^T`
+    /// Assemble symmetric element contributions `c0 * N*N^T + c1 * B1*B1^T + c2 * B2*B2^T + c12 * (B1*B2^T + B2*B1^T)`
     /// evaluated at each Gauss point directly into an UpperBandedMatrix.
     public func assembleBandedStiffness(
         c0: [Double]? = nil,
         c1: [Double]? = nil,
-        c2: [Double]? = nil
+        c2: [Double]? = nil,
+        c12: [Double]? = nil
     ) -> UpperBandedMatrix {
         var K = UpperBandedMatrix(n: nFree, bw: 3)
         for e in 0..<ne {
@@ -362,6 +363,7 @@ public struct HermiteMesh1D: Sendable, Equatable {
                 let w0 = c0 != nil ? c0![eq] * w : 0.0
                 let w1 = c1 != nil ? c1![eq] * w : 0.0
                 let w2 = c2 != nil ? c2![eq] * w : 0.0
+                let w12 = c12 != nil ? c12![eq] * w : 0.0
                 let b = eq * 4
                 for i in 0..<4 {
                     let fi = Self.tuple4(fe, i)
@@ -372,7 +374,12 @@ public struct HermiteMesh1D: Sendable, Equatable {
                     for j in i..<4 {
                         let fj = Self.tuple4(fe, j)
                         if fj < 0 { continue }
-                        let val = w0 * ni * N[b + j] + w1 * b1i * B1[b + j] + w2 * b2i * B2[b + j]
+                        let b1j = B1[b + j]
+                        let b2j = B2[b + j]
+                        let val = w0 * ni * N[b + j]
+                            + w1 * b1i * b1j
+                            + w2 * b2i * b2j
+                            + w12 * (b1i * b2j + b2i * b1j)
                         K.addUpper(row: min(fi, fj), col: max(fi, fj), value: val)
                     }
                 }

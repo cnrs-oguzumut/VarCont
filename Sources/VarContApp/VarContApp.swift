@@ -31,7 +31,7 @@ struct VarContApp: App {
                     vm.runContinuation()
                 }
                 .keyboardShortcut("r", modifiers: .command)
-                .disabled(vm.isSolving || vm.formulaError != nil)
+                .disabled(vm.isSolving || vm.formulaError != nil || vm.gradientWeightError != nil)
 
                 Button("Cancel Run") {
                     vm.cancelSolve()

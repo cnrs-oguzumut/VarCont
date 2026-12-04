@@ -80,11 +80,12 @@ public protocol VariationalModel: Sendable {
     func nodalProfile(wFree: [Double], mu: Double) -> NodalProfile
 }
 
-/// Lagrangian Strain-Gradient Continuum Model of Salman & Truskinovsky (JMPS 154, 2021):
+/// Lagrangian Strain-Gradient Continuum Model (Salman & Truskinovsky 2021; Triantafyllidis & Bardenhagen 1993):
 ///
-///   E[w; epsBar] = int_0^1 [ f(epsBar + w') + (lam1^2 / 2) (w'')^2 + (1 / (2 lam2^2)) w^2 ] dX
+///   E[w; epsBar] = int_0^1 [ f(epsBar + w') + (lam1^2 / 2) h(epsBar + w') (w'')^2 + (1 / (2 lam2^2)) w^2 ] dX
 ///
 /// with homogeneous-shift decomposition u(X) = epsBar * (X - 0.5) + w(X), w(0) = w(1) = 0,
+/// optional state-dependent gradient multiplier h(eps) > 0 (defaults to h == 1),
 /// and moment-free natural BCs w''(0) = w''(1) = 0.
 public struct LagrangianST21Model: VariationalModel {
     public let lam1: Double
@@ -92,6 +93,7 @@ public struct LagrangianST21Model: VariationalModel {
     public let kFound: Double
     public let mesh: HermiteMesh1D
     public let potential: any PotentialFunction
+    public let gradientWeight: (any PotentialFunction)?
     public let formulation: FormulationKind = .lagrangian
     public let parameterLabel: String = "ε̄"
     public let fieldLabel: String = "ε(X)"
@@ -105,7 +107,8 @@ public struct LagrangianST21Model: VariationalModel {
         lam1: Double,
         lam2: Double = .infinity,
         mesh: HermiteMesh1D,
-        potential: any PotentialFunction = ST21Potential()
+        potential: any PotentialFunction = ST21Potential(),
+        gradientWeight: (any PotentialFunction)? = nil
     ) {
         self.lam1 = lam1
         self.lam2 = lam2
@@ -113,9 +116,10 @@ public struct LagrangianST21Model: VariationalModel {
         self.kFound = kf
         self.mesh = mesh
         self.potential = potential
+        self.gradientWeight = gradientWeight
 
         let nq = mesh.ne * HermiteMesh1D.nGauss
-        let c2 = Array(repeating: lam1 * lam1, count: nq)
+        let c2: [Double]? = (gradientWeight == nil) ? Array(repeating: lam1 * lam1, count: nq) : nil
         let c0: [Double]? = kf > 0.0 ? Array(repeating: kf, count: nq) : nil
         self.kConst = mesh.assembleBandedStiffness(c0: c0, c1: nil, c2: c2)
     }
@@ -130,6 +134,10 @@ public struct LagrangianST21Model: VariationalModel {
 
         let customPot = potential as? CustomExpressionPotential
         var jetStack = customPot != nil ? Array(repeating: Jet2(0), count: customPot!.expression.maxStackDepth) : []
+
+        let hasGradWeight = (gradientWeight != nil)
+        let customH = gradientWeight as? CustomExpressionPotential
+        var hStack = customH != nil ? Array(repeating: Jet2(0), count: customH!.expression.maxStackDepth) : []
 
         let homEval: (v: Double, d1: Double, d2: Double) = {
             if let cp = customPot { return cp.evaluateWithScratch(epsBar, stack: &jetStack) }
@@ -146,6 +154,8 @@ public struct LagrangianST21Model: VariationalModel {
         var rFull = Array(repeating: 0.0, count: mesh.nDof)
         var rMuFull = needJac ? Array(repeating: 0.0, count: mesh.nDof) : []
         var c1Loc = needJac ? Array(repeating: 0.0, count: nq) : []
+        var c2Loc = (needJac && hasGradWeight) ? Array(repeating: 0.0, count: nq) : []
+        var c12Loc = (needJac && hasGradWeight) ? Array(repeating: 0.0, count: nq) : []
 
         for e in 0..<ne {
             let d0 = dFull[2 * e]
@@ -180,15 +190,28 @@ public struct LagrangianST21Model: VariationalModel {
                     return .invalid
                 }
 
+                var h0 = 1.0, h1 = 0.0, h2 = 0.0
+                if let gw = gradientWeight {
+                    let hv = customH != nil
+                        ? customH!.evaluateWithScratch(eps, stack: &hStack)
+                        : gw.evaluate(eps)
+                    if !hv.v.isFinite || hv.v <= 1e-12 || !hv.d1.isFinite || (needJac && !hv.d2.isFinite) {
+                        return .invalid
+                    }
+                    h0 = hv.v; h1 = hv.d1; h2 = hv.d2
+                }
+
                 let wq = mesh.wq[eq]
-                energy += (ev.v + 0.5 * lam1Sq * wss * wss + 0.5 * kFound * wVal * wVal) * wq
-                sigma += ev.d1 * wq
+                let wss2 = wss * wss
+                let dE_dEps = ev.d1 + 0.5 * lam1Sq * h1 * wss2
+                energy += (ev.v + 0.5 * lam1Sq * h0 * wss2 + 0.5 * kFound * wVal * wVal) * wq
+                sigma += dE_dEps * wq
                 phiL1 += abs(ws) * wq
                 if eps > maxEps { maxEps = eps }
                 if eps < minEps { minEps = eps }
 
-                let t1 = ev.d1 * wq
-                let t2 = lam1Sq * wss * wq
+                let t1 = dE_dEps * wq
+                let t2 = lam1Sq * h0 * wss * wq
                 let t0 = kFound * wVal * wq
 
                 re0 += t1 * b10 + t2 * b20 + t0 * n0
@@ -197,12 +220,24 @@ public struct LagrangianST21Model: VariationalModel {
                 re3 += t1 * b13 + t2 * b23 + t0 * n3
 
                 if needJac {
-                    c1Loc[eq] = ev.d2
-                    let tm = ev.d2 * wq
-                    rm0 += tm * b10
-                    rm1 += tm * b11
-                    rm2 += tm * b12
-                    rm3 += tm * b13
+                    let c1Val = ev.d2 + 0.5 * lam1Sq * h2 * wss2
+                    c1Loc[eq] = c1Val
+                    let tm1 = c1Val * wq
+                    if hasGradWeight {
+                        let c12Val = lam1Sq * h1 * wss
+                        c2Loc[eq] = lam1Sq * h0
+                        c12Loc[eq] = c12Val
+                        let tm2 = c12Val * wq
+                        rm0 += tm1 * b10 + tm2 * b20
+                        rm1 += tm1 * b11 + tm2 * b21
+                        rm2 += tm1 * b12 + tm2 * b22
+                        rm3 += tm1 * b13 + tm2 * b23
+                    } else {
+                        rm0 += tm1 * b10
+                        rm1 += tm1 * b11
+                        rm2 += tm1 * b12
+                        rm3 += tm1 * b13
+                    }
                 }
             }
 
@@ -228,7 +263,12 @@ public struct LagrangianST21Model: VariationalModel {
         var K: UpperBandedMatrix? = nil
         var rMuFree: [Double]? = nil
         if needJac {
-            let kMat = mesh.assembleBandedStiffness(c0: nil, c1: c1Loc, c2: nil) + kConst
+            let kMat: UpperBandedMatrix
+            if hasGradWeight {
+                kMat = mesh.assembleBandedStiffness(c0: nil, c1: c1Loc, c2: c2Loc, c12: c12Loc) + kConst
+            } else {
+                kMat = mesh.assembleBandedStiffness(c0: nil, c1: c1Loc, c2: nil) + kConst
+            }
             var rm = Array(repeating: 0.0, count: mesh.nFree)
             for k in 0..<mesh.nFree { rm[k] = rMuFull[mesh.freeDofs[k]] }
             guard kMat.data.allSatisfy(\.isFinite), rm.allSatisfy(\.isFinite) else {
@@ -300,7 +340,7 @@ public struct LagrangianST21Model: VariationalModel {
     }
 
     /// Exact analytical bifurcation points solving:
-    ///   lam1^2 * (n*pi)^4 + f''(eps) * (n*pi)^2 + kFound = 0.
+    ///   lam1^2 * h(eps) * (n*pi)^4 + f''(eps) * (n*pi)^2 + kFound = 0.
     public func analyticalBifurcations(nModes: Int = 8, epsMax: Double = 30.0) -> [(mode: Int, eps: Double)] {
         guard nModes >= 1 else { return [] }
         var out: [(Int, Double)] = []
@@ -311,9 +351,10 @@ public struct LagrangianST21Model: VariationalModel {
 
         for n in 1...nModes {
             let kn2 = Double(n) * Double.pi * Double(n) * Double.pi
-            let constTerm = lam1 * lam1 * kn2 * kn2 + kFound
+            let gradPref = lam1 * lam1 * kn2 * kn2
             func g(_ e: Double) -> Double {
-                constTerm + potential.evaluate(e).d2 * kn2
+                let hVal = gradientWeight?.evaluate(e).v ?? 1.0
+                return gradPref * hVal + potential.evaluate(e).d2 * kn2 + kFound
             }
             var prevX = lo
             var prevV = g(prevX)
@@ -348,6 +389,7 @@ public struct EulerianAntiCrackModel: VariationalModel {
     public let paramKind: EulerianParameterKind
     public let mesh: HermiteMesh1D
     public let potential: any PotentialFunction
+    public let gradientWeight: (any PotentialFunction)?
 
     public let formulation: FormulationKind = .eulerian
     public var parameterLabel: String { paramKind == .meanAntiStrainP ? "p = 1/λ" : "λ" }
@@ -366,18 +408,22 @@ public struct EulerianAntiCrackModel: VariationalModel {
         cSym: Double = 0.0,
         paramKind: EulerianParameterKind = .meanAntiStrainP,
         mesh: HermiteMesh1D,
-        potential: any PotentialFunction = BuriedATWPotential(reduced: true)
+        potential: any PotentialFunction = BuriedATWPotential(reduced: true),
+        gradientWeight: (any PotentialFunction)? = nil
     ) {
         self.alpha = alpha
         self.cSym = cSym
         self.paramKind = paramKind
         self.mesh = mesh
         self.potential = potential
+        self.gradientWeight = gradientWeight
         self.idxSlope0 = mesh.boundarySlope0FreeDOF
         self.idxSlopeN = mesh.boundarySlopeNFreeDOF
 
         let nq = mesh.ne * HermiteMesh1D.nGauss
-        self.kB2Unit = mesh.assembleBandedStiffness(c0: nil, c1: nil, c2: Array(repeating: 1.0, count: nq))
+        self.kB2Unit = (gradientWeight == nil)
+            ? mesh.assembleBandedStiffness(c0: nil, c1: nil, c2: Array(repeating: 1.0, count: nq))
+            : UpperBandedMatrix(n: mesh.nFree, bw: 3)
 
         if let (sM, sP) = potential.spinodalInterval, sM.isFinite && sP.isFinite {
             self.etaMidSpinodal = 0.5 * (sM + sP)
@@ -402,6 +448,11 @@ public struct EulerianAntiCrackModel: VariationalModel {
 
         let customPot = potential as? CustomExpressionPotential
         var jetStack = customPot != nil ? Array(repeating: Jet2(0), count: customPot!.expression.maxStackDepth) : []
+
+        let hasGradWeight = (gradientWeight != nil)
+        let customH = gradientWeight as? CustomExpressionPotential
+        var hStack = customH != nil ? Array(repeating: Jet2(0), count: customH!.expression.maxStackDepth) : []
+
         let etaMinDomain = max(1e-6, potential.lowerDomainBound.isFinite ? potential.lowerDomainBound + 1e-6 : 1e-6)
         guard invLam > etaMinDomain else { return .invalid }
 
@@ -422,9 +473,13 @@ public struct EulerianAntiCrackModel: VariationalModel {
         var rFull = Array(repeating: 0.0, count: mesh.nDof)
         var rLamFull = needJac ? Array(repeating: 0.0, count: mesh.nDof) : []
         var c1Loc = needJac ? Array(repeating: 0.0, count: nq) : []
+        var c2Loc = (needJac && hasGradWeight) ? Array(repeating: 0.0, count: nq) : []
+        var c12Loc = (needJac && hasGradWeight) ? Array(repeating: 0.0, count: nq) : []
 
+        let alphaInvLam2 = alpha * invLam2
         let alphaInvLam3 = alpha * invLam3
-        let neg3AlphaInvLam4 = -3.0 * alpha * invLam4
+        let alphaInvLam4 = alpha * invLam4
+        let neg3AlphaInvLam4 = -3.0 * alphaInvLam4
 
         for e in 0..<ne {
             let d0 = dFull[2 * e]
@@ -455,10 +510,22 @@ public struct EulerianAntiCrackModel: VariationalModel {
                     return .invalid
                 }
 
+                var h0 = 1.0, h1 = 0.0, h2 = 0.0
+                if let gw = gradientWeight {
+                    let hv = customH != nil
+                        ? customH!.evaluateWithScratch(eta, stack: &hStack)
+                        : gw.evaluate(eta)
+                    if !hv.v.isFinite || hv.v <= 1e-12 || !hv.d1.isFinite || (needJac && !hv.d2.isFinite) {
+                        return .invalid
+                    }
+                    h0 = hv.v; h1 = hv.d1; h2 = hv.d2
+                }
+
                 let qVal = wss * invLam2
+                let q2 = qVal * qVal
                 let wq = mesh.wq[eq]
-                energySum += (ev.v + 0.5 * alpha * qVal * qVal) * wq
-                pSum += (ev.v - eta * ev.d1 - 1.5 * alpha * qVal * qVal) * wq
+                energySum += (ev.v + 0.5 * alpha * h0 * q2) * wq
+                pSum += (ev.v - eta * ev.d1 - 0.5 * alpha * (3.0 * h0 + eta * h1) * q2) * wq
                 phiL1 += abs(ws) * wq
                 if eta > maxEta { maxEta = eta }
                 if eta < minEta { minEta = eta }
@@ -471,21 +538,34 @@ public struct EulerianAntiCrackModel: VariationalModel {
                     }
                 }
 
-                let t1 = ev.d1 * wq
-                let t2 = alphaInvLam3 * wss * wq
+                let t1 = (ev.d1 + 0.5 * alpha * h1 * q2) * wq
+                let t2 = alphaInvLam3 * h0 * wss * wq
                 re0 += t1 * b10 + t2 * b20
                 re1 += t1 * b11 + t2 * b21
                 re2 += t1 * b12 + t2 * b22
                 re3 += t1 * b13 + t2 * b23
 
                 if needJac {
-                    c1Loc[eq] = ev.d2 * invLam
-                    let tl1 = -(eta * invLam) * ev.d2 * wq
-                    let tl2 = neg3AlphaInvLam4 * wss * wq
-                    rl0 += tl1 * b10 + tl2 * b20
-                    rl1 += tl1 * b11 + tl2 * b21
-                    rl2 += tl1 * b12 + tl2 * b22
-                    rl3 += tl1 * b13 + tl2 * b23
+                    if hasGradWeight {
+                        let wppEff = ev.d2 + 0.5 * alpha * h2 * q2
+                        c1Loc[eq] = wppEff * invLam
+                        c12Loc[eq] = alphaInvLam2 * h1 * qVal
+                        c2Loc[eq] = alphaInvLam3 * h0
+                        let tl1 = (-(eta * invLam) * wppEff - 2.0 * alpha * invLam * h1 * q2) * wq
+                        let tl2 = -alphaInvLam4 * (3.0 * h0 + eta * h1) * wss * wq
+                        rl0 += tl1 * b10 + tl2 * b20
+                        rl1 += tl1 * b11 + tl2 * b21
+                        rl2 += tl1 * b12 + tl2 * b22
+                        rl3 += tl1 * b13 + tl2 * b23
+                    } else {
+                        c1Loc[eq] = ev.d2 * invLam
+                        let tl1 = -(eta * invLam) * ev.d2 * wq
+                        let tl2 = neg3AlphaInvLam4 * wss * wq
+                        rl0 += tl1 * b10 + tl2 * b20
+                        rl1 += tl1 * b11 + tl2 * b21
+                        rl2 += tl1 * b12 + tl2 * b22
+                        rl3 += tl1 * b13 + tl2 * b23
+                    }
                 }
             }
 
@@ -524,10 +604,14 @@ public struct EulerianAntiCrackModel: VariationalModel {
         var K: UpperBandedMatrix? = nil
         var rMuFree: [Double]? = nil
         if needJac {
-            var kLoc = mesh.assembleBandedStiffness(c0: nil, c1: c1Loc, c2: nil)
-            // Add (alpha / lam^3) * kB2Unit
-            for idx in 0..<kLoc.data.count {
-                kLoc.data[idx] += alphaInvLam3 * kB2Unit.data[idx]
+            var kLoc: UpperBandedMatrix
+            if hasGradWeight {
+                kLoc = mesh.assembleBandedStiffness(c0: nil, c1: c1Loc, c2: c2Loc, c12: c12Loc)
+            } else {
+                kLoc = mesh.assembleBandedStiffness(c0: nil, c1: c1Loc, c2: nil)
+                for idx in 0..<kLoc.data.count {
+                    kLoc.data[idx] += alphaInvLam3 * kB2Unit.data[idx]
+                }
             }
 
             var rLamFree = Array(repeating: 0.0, count: mesh.nFree)
@@ -615,6 +699,7 @@ public struct EulerianAntiCrackModel: VariationalModel {
 public enum BuiltinPreset: String, CaseIterable, Identifiable, Sendable {
     case st21Sec3 = "ST21 §3 — Softening Bar (λ₂ = ∞)"
     case st21Sec4 = "ST21 §4 — Winkler Foundation (λ₂ = 0.45)"
+    case tb93TypeB = "TB93 Type B — State-Dependent h(ε)"
     case eulerianBuriedATW = "Eulerian Anti-Crack — Buried ATW"
     case eulerianST21 = "Eulerian Anti-Crack — ST21 f(η−1)"
     case eulerianSignSym = "Eulerian Sign-Symmetric BC (c = 0.5)"
@@ -625,6 +710,7 @@ public enum BuiltinPreset: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .st21Sec3: return "Salman & Truskinovsky (2021) Figs. 7–8 · λ₁ = 0.02236"
         case .st21Sec4: return "Salman & Truskinovsky (2021) Figs. 11–12 · λ₁ = 0.0167, λ₂ = 0.45"
+        case .tb93TypeB: return "Triantafyllidis & Bardenhagen (1993) §4.3 · h(ε) = ½ε/(1+ε)³, L = 96"
         case .eulerianBuriedATW: return "Reduced Buried ATW · α̂ = 1.2×10⁻³, p = 1/Λ"
         case .eulerianST21: return "Eulerian ST21 Potential · α = 10⁻³, p = 1/λ"
         case .eulerianSignSym: return "Unfolded Sign-Symmetric BC · α̂ = 5×10⁻³, c = 0.5"
