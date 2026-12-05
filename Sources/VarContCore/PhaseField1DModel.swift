@@ -3,8 +3,8 @@ import Accelerate
 
 /// 1D strain energy tension/compression split for `PhaseField1DModel`.
 public enum PhaseField1DSplitKind: String, CaseIterable, Identifiable, Sendable, Codable {
+    case isotropic = "No Split"
     case tensionCompression = "Tension / Compression Split"
-    case isotropic = "Isotropic (Symmetric)"
 
     public var id: String { rawValue }
 }
@@ -97,7 +97,7 @@ public struct PhaseField1DModel: VariationalModel {
     public init(
         youngE: Double = 1.0,
         pfKind: PhaseFieldModelKind = .at2,
-        splitKind: PhaseField1DSplitKind = .tensionCompression,
+        splitKind: PhaseField1DSplitKind = .isotropic,
         gc: Double = 0.1,
         ell: Double = 0.04,
         kRes: Double = 1e-6,

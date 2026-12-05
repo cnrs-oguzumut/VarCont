@@ -332,6 +332,7 @@ public struct SidebarInspector: View {
                     eulerianParam: vm.eulerianParam,
                     pfKind: vm.pf1DKind,
                     pfIrreversible: vm.pf1DKind == .at1 || vm.pf1DIrreversible,
+                    pf1DSplit: vm.pf1DSplit,
                     pf1DBC: vm.pf1DBC,
                     pf1DSubstrateMode: vm.pf1DSubstrateMode
                 )
@@ -346,7 +347,7 @@ public struct SidebarInspector: View {
 
                 Picker("Split", selection: $vm.pf1DSplit) {
                     ForEach(PhaseField1DSplitKind.allCases) { sp in
-                        Text(sp == .tensionCompression ? "Tension Split" : "Isotropic").tag(sp)
+                        Text(sp == .isotropic ? "No Split" : "Tension Split").tag(sp)
                     }
                 }
                 .pickerStyle(.segmented)
@@ -2473,6 +2474,7 @@ struct EnergyFunctionalFormulaCard: View {
     var pfIrreversible: Bool = false
     var pfBCX: EdgeBC2D = .dirichlet
     var pfBCY: EdgeBC2D = .natural
+    var pf1DSplit: PhaseField1DSplitKind = .isotropic
     var pf1DBC: EdgeBC1D = .dirichlet
     var pf1DSubstrateMode: SubstrateMode1D = .none
 
@@ -2518,8 +2520,12 @@ struct EnergyFunctionalFormulaCard: View {
         case .phaseField1D:
             let wTerm = (pfKind == .at2) ? (base("α") + sup("2") + base("/ℓ")) : base("α/ℓ")
             let cwLabel = (pfKind == .at2) ? "2" : "8/3"
+            let elasticTerm: Text = (pf1DSplit == .isotropic)
+                ? (base(" [ ½ g(α) E ε") + sup("2"))
+                : (base(" [ g(α)ψ") + sup("+") + base("(ε) + ψ") + sup("−") + base("(ε)"))
             var core = base("E[w,α] = L") + sup("−1") + base("∫") + sub("0") + sup("L")
-                + base(" [ g(α)ψ") + sup("+") + base("(ε) + ψ") + sup("−") + base("(ε) + (G") + sub("c") + base("/\(cwLabel))(")
+                + elasticTerm
+                + base(" + (G") + sub("c") + base("/\(cwLabel))(")
                 + wTerm + base(" + ℓ|α'|") + sup("2") + base(")")
             switch pf1DSubstrateMode {
             case .none:
@@ -2557,6 +2563,7 @@ struct EnergyFunctionalFormulaCard: View {
             return "\(pfKind == .at1 ? "AT1" : "AT2") · \(pfSplit.rawValue) · \(irrev) · \(pfBCX.rawValue)×\(pfBCY.rawValue)"
         case .phaseField1D:
             let irrev = pfIrreversible ? "Irrev (α̇≥0)" : "Reversible"
+            let splitLabel = (pf1DSplit == .isotropic) ? "No Split" : "Tension Split"
             let subLabel: String = {
                 switch pf1DSubstrateMode {
                 case .none: return "Freestanding"
@@ -2564,7 +2571,7 @@ struct EnergyFunctionalFormulaCard: View {
                 case .deformableContinuum: return "Deformable Sub."
                 }
             }()
-            return "\(pfKind == .at1 ? "AT1" : "AT2") · \(irrev) · \(pf1DBC.rawValue) · \(subLabel)"
+            return "\(pfKind == .at1 ? "AT1" : "AT2") · \(splitLabel) · \(irrev) · \(pf1DBC.rawValue) · \(subLabel)"
         case .eulerian:
             let paramText = (eulerianParam == .meanAntiStrainP) ? "μ=1/λ" : "μ=λ"
             return "X(0)=0, X(λ)=1 · η=X'>0 · \(paramText) · P=dJ/dλ"

@@ -308,7 +308,7 @@ public final class StudioViewModel {
     // 1D Phase-Field Fracture parameters
     public var pf1DSolverMode: PhaseFieldSolverMode = .continuation
     public var pf1DKind: PhaseFieldModelKind = .at2
-    public var pf1DSplit: PhaseField1DSplitKind = .tensionCompression
+    public var pf1DSplit: PhaseField1DSplitKind = .isotropic
     public var pf1DIrreversible: Bool = false
     public var pf1DIrreversibilityMode: PhaseFieldIrreversibilityMode = .monotoneEverywhere
     public var pf1DYoungE: Double = 1.0
@@ -1796,7 +1796,7 @@ public final class StudioViewModel {
             formulation = .phaseField1D
             pf1DSolverMode = .continuation
             pf1DKind = .at2
-            pf1DSplit = .tensionCompression
+            pf1DSplit = .isotropic
             pf1DIrreversible = false
             pf1DYoungE = 1.0
             pf1DGc = 0.08
@@ -1832,7 +1832,7 @@ public final class StudioViewModel {
             formulation = .phaseField1D
             pf1DSolverMode = .quasiStaticLBFGS
             pf1DKind = .at1
-            pf1DSplit = .tensionCompression
+            pf1DSplit = .isotropic
             pf1DIrreversible = true
             pf1DYoungE = 1.0
             pf1DGc = 0.1
@@ -1860,7 +1860,7 @@ public final class StudioViewModel {
             formulation = .phaseField1D
             pf1DSolverMode = .quasiStaticLBFGS
             pf1DKind = .at1
-            pf1DSplit = .tensionCompression
+            pf1DSplit = .isotropic
             pf1DIrreversible = true
             pf1DYoungE = 1.0
             pf1DGc = 0.04
@@ -1893,7 +1893,7 @@ public final class StudioViewModel {
             formulation = .phaseField1D
             pf1DSolverMode = .quasiStaticLBFGS
             pf1DKind = .at1
-            pf1DSplit = .tensionCompression
+            pf1DSplit = .isotropic
             pf1DIrreversible = true
             pf1DYoungE = 1.0
             pf1DGc = 0.04
