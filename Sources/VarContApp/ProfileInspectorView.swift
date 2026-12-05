@@ -321,6 +321,9 @@ public struct ProfileInspectorView: View {
                         colormap: $vm.field2DColormap,
                         showWireframe: $vm.field2DShowWireframe,
                         showQuiver: $vm.field2DShowQuiver,
+                        showFFT: $vm.field2DShowFFT,
+                        fftLogScale: $vm.field2DFFTLogScale,
+                        stabilityMap: vm.pfStabilityMap,
                         autoSelectConicToken: vm.conicAutoSwitchToken
                     )
                 }

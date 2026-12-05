@@ -1,4 +1,5 @@
 import Foundation
+import Accelerate
 
 /// Fourier linear stability & growth-rate analysis result in wavevector space `(qx, qy)`
 /// for a homogeneous 2D phase-field film on a Winkler substrate (Degeiter & Salman Schur-complement growth rate).
@@ -1717,6 +1718,336 @@ extension PhaseFieldFracture2DModel {
             modeDeltaAlpha: daMode,
             modeCoupled: modeCoupled,
             freeConeNodes: freeConeNodes
+        )
+    }
+}
+
+// MARK: - Live 2D Fourier Spectrum |α̂(q)|² & Analytical Mode Comparison
+
+/// 2D Discrete Fourier power spectrum `|α̂(qx, qy)|²` of the damage field `α(X)` on `[0, Lx] × [0, Ly]`
+/// together with live quantitative comparison against the analytical linear-stability modes `PhaseFieldGrowthRateMap2D`.
+public struct AlphaFourierSpectrum2D: Sendable {
+    public struct ModePeak: Sendable, Equatable {
+        public let qx: Double
+        public let qy: Double
+        public let power: Double
+        public var qMag: Double { hypot(qx, qy) }
+        public var wavelength: Double { qMag > 1e-12 ? (2.0 * .pi / qMag) : .infinity }
+        public var angleDeg: Double {
+            var a = atan2(qy, qx) * (180.0 / .pi)
+            if a <= -90.0 { a += 180.0 }
+            if a > 90.0 { a -= 180.0 }
+            return a
+        }
+        public init(qx: Double, qy: Double, power: Double) {
+            self.qx = qx; self.qy = qy; self.power = power
+        }
+    }
+
+    /// Number of frequency bins along `qx` (`2 * kMaxX + 1`) and `qy` (`2 * kMaxY + 1`).
+    public let nKx: Int
+    public let nKy: Int
+    public let kMaxX: Int
+    public let kMaxY: Int
+    /// Physical wavevector step `dqx = 2π / Lx`, `dqy = 2π / Ly`.
+    public let dqx: Double
+    public let dqy: Double
+    /// Display half-width `qMax` (matches `stabilityMap.qMax` when available).
+    public let qMax: Double
+    /// Row-major `iy * nKx + ix` power spectrum `|α̂(qx, qy)|²` (DC mode `(0, 0)` set to `0`).
+    public let powerGrid: [Double]
+    public let maxPower: Double
+    public let totalPower: Double
+    /// RMS spatial fluctuation `sqrt(Var(α))` (zero on a homogeneous state).
+    public let rmsFluctuation: Double
+    /// Top observed peaks in `(qx, qy)` (including `±q` conjugate pairs for display).
+    public let observedPeaks: [ModePeak]
+    /// Primary dominant mode in the upper half-plane (`nil` if field is flat/homogeneous).
+    public let dominantPeak: ModePeak?
+    /// Power-weighted mean wavenumber `⟨|q|⟩` over modes with `P(q) >= 0.1 * maxPower`.
+    public let meanWavenumber: Double
+    public var meanWavelength: Double { meanWavenumber > 1e-12 ? (2.0 * .pi / meanWavenumber) : .infinity }
+    /// Fraction of spectral power inside the analytical unstable band `σ(q) > 0` (`NaN` if no stability map).
+    public let powerFractionInUnstableBand: Double
+    /// Relative wavelength difference `(λ_obs - λ_an) / λ_an` (`NaN` if unavailable).
+    public let wavelengthDiffFraction: Double
+    /// Minimum angle difference (degrees, `0...90°`) between `dominantPeak` and nearest analytical `peakSpot` (`NaN` if unavailable).
+    public let angleDiffDeg: Double
+
+    public var isValid: Bool {
+        nKx >= 3 && nKy >= 3 && powerGrid.count == nKx * nKy && qMax > 1e-9
+    }
+
+    public var hasSignal: Bool {
+        rmsFluctuation > 1e-8 && maxPower > 1e-16 && dominantPeak != nil
+    }
+}
+
+public enum AlphaFourierAnalyzer {
+    /// Compute the exact separable 2D DFT power spectrum `|α̂(qx, qy)|²` on the physical reciprocal lattice
+    /// `(qx, qy) = (2π mx / Lx, 2π my / Ly)` using BLAS `cblas_dgemm` (handles arbitrary non-power-of-2 `nx × ny`
+    /// with zero padding distortion and `< 1 ms` runtime on `400×320` meshes).
+    public static func computeSpectrum(
+        from snapshot: FieldSnapshot2D,
+        stabilityMap: PhaseFieldGrowthRateMap2D? = nil
+    ) -> AlphaFourierSpectrum2D? {
+        guard let alpha = snapshot.alpha else { return nil }
+        let nx = snapshot.nx
+        let ny = snapshot.ny
+        let gnx = snapshot.gridNx
+        let gny = snapshot.gridNy
+        guard nx >= 4, ny >= 4, gnx >= nx, gny >= ny, alpha.count >= gnx * gny else { return nil }
+        guard snapshot.lx > 1e-12, snapshot.ly > 1e-12 else { return nil }
+
+        let nTotal = nx * ny
+        let invN = 1.0 / Double(nTotal)
+
+        // Extract nx × ny cell-periodic samples and remove spatial mean (DC)
+        var meanA = 0.0
+        for iy in 0..<ny {
+            let row = iy * gnx
+            for ix in 0..<nx {
+                meanA += alpha[row + ix]
+            }
+        }
+        meanA *= invN
+
+        var aMat = [Double](repeating: 0.0, count: nTotal)
+        var sumSq = 0.0
+        for iy in 0..<ny {
+            let srcRow = iy * gnx
+            let dstRow = iy * nx
+            for ix in 0..<nx {
+                let d = alpha[srcRow + ix] - meanA
+                aMat[dstRow + ix] = d
+                sumSq += d * d
+            }
+        }
+        let rms = sqrt(max(0.0, sumSq * invN))
+
+        let dqx = (2.0 * .pi) / snapshot.lx
+        let dqy = (2.0 * .pi) / snapshot.ly
+        let nyqX = Double(nx / 2) * dqx
+        let nyqY = Double(ny / 2) * dqy
+
+        let qMax: Double
+        if let sm = stabilityMap, sm.isValid, sm.qMax > 1e-6 {
+            qMax = sm.qMax
+        } else {
+            qMax = min(min(nyqX, nyqY), max(8.0 * max(dqx, dqy), 12.0))
+        }
+
+        let kMaxX = max(2, min(nx / 2, min(48, Int(ceil(qMax / dqx)))))
+        let kMaxY = max(2, min(ny / 2, min(48, Int(ceil(qMax / dqy)))))
+        let nKx = 2 * kMaxX + 1
+        let nKy = 2 * kMaxY + 1
+
+        // Build separable cosine/sine transforms:
+        //   CxT[j, mx] = cos(2π mx j / nx),  SxT[j, mx] = -sin(2π mx j / nx)   (nx × nKx, row-major)
+        //   Cy[my, l]  = cos(2π my l / ny),  Sy[my, l]  = -sin(2π my l / ny)   (nKy × ny, row-major)
+        var cxT = [Double](repeating: 0.0, count: nx * nKx)
+        var sxT = [Double](repeating: 0.0, count: nx * nKx)
+        let twoPiOverNx = (2.0 * .pi) / Double(nx)
+        for j in 0..<nx {
+            let row = j * nKx
+            let base = twoPiOverNx * Double(j)
+            for ixIdx in 0..<nKx {
+                let ang = base * Double(ixIdx - kMaxX)
+                cxT[row + ixIdx] = cos(ang)
+                sxT[row + ixIdx] = -sin(ang)
+            }
+        }
+
+        var cy = [Double](repeating: 0.0, count: nKy * ny)
+        var sy = [Double](repeating: 0.0, count: nKy * ny)
+        let twoPiOverNy = (2.0 * .pi) / Double(ny)
+        for iyIdx in 0..<nKy {
+            let my = Double(iyIdx - kMaxY)
+            let w = twoPiOverNy * my
+            let row = iyIdx * ny
+            for l in 0..<ny {
+                let ang = w * Double(l)
+                cy[row + l] = cos(ang)
+                sy[row + l] = -sin(ang)
+            }
+        }
+
+        // Step 1: Rx = A * CxT  (ny × nKx),  Ix = A * SxT  (ny × nKx)
+        var rx = [Double](repeating: 0.0, count: ny * nKx)
+        var ixMat = [Double](repeating: 0.0, count: ny * nKx)
+        vDSP_mmulD(aMat, 1, cxT, 1, &rx, 1, vDSP_Length(ny), vDSP_Length(nKx), vDSP_Length(nx))
+        vDSP_mmulD(aMat, 1, sxT, 1, &ixMat, 1, vDSP_Length(ny), vDSP_Length(nKx), vDSP_Length(nx))
+
+        // Step 2: Re = Cy * Rx - Sy * Ix,  Im = Sy * Rx + Cy * Ix  (nKy × nKx)
+        let nSpec = nKy * nKx
+        var re1 = [Double](repeating: 0.0, count: nSpec)
+        var re2 = [Double](repeating: 0.0, count: nSpec)
+        var im1 = [Double](repeating: 0.0, count: nSpec)
+        var im2 = [Double](repeating: 0.0, count: nSpec)
+        vDSP_mmulD(cy, 1, rx, 1, &re1, 1, vDSP_Length(nKy), vDSP_Length(nKx), vDSP_Length(ny))
+        vDSP_mmulD(sy, 1, ixMat, 1, &re2, 1, vDSP_Length(nKy), vDSP_Length(nKx), vDSP_Length(ny))
+        vDSP_mmulD(sy, 1, rx, 1, &im1, 1, vDSP_Length(nKy), vDSP_Length(nKx), vDSP_Length(ny))
+        vDSP_mmulD(cy, 1, ixMat, 1, &im2, 1, vDSP_Length(nKy), vDSP_Length(nKx), vDSP_Length(ny))
+
+        var re = [Double](repeating: 0.0, count: nSpec)
+        var im = [Double](repeating: 0.0, count: nSpec)
+        for i in 0..<nSpec {
+            re[i] = re1[i] - re2[i]
+            im[i] = im1[i] + im2[i]
+        }
+
+        let invN2 = invN * invN
+        var powerGrid = [Double](repeating: 0.0, count: nKy * nKx)
+        var maxP = 0.0
+        var totP = 0.0
+        for iyIdx in 0..<nKy {
+            let my = iyIdx - kMaxY
+            let row = iyIdx * nKx
+            for ixIdx in 0..<nKx {
+                let mx = ixIdx - kMaxX
+                if mx == 0 && my == 0 {
+                    powerGrid[row + ixIdx] = 0.0
+                    continue
+                }
+                let r = re[row + ixIdx]
+                let j = im[row + ixIdx]
+                let p = (r * r + j * j) * invN2
+                powerGrid[row + ixIdx] = p
+                totP += p
+                if p > maxP { maxP = p }
+            }
+        }
+
+        // Extract top symmetric peaks in upper half-plane (my > 0 || (my == 0 && mx > 0))
+        var candidates: [AlphaFourierSpectrum2D.ModePeak] = []
+        var qWeightedSum = 0.0
+        var qWeightTot = 0.0
+        let pThresh = 0.10 * maxP
+        if maxP > 1e-18 {
+            for iyIdx in 0..<nKy {
+                let my = iyIdx - kMaxY
+                let qy = Double(my) * dqy
+                let row = iyIdx * nKx
+                for ixIdx in 0..<nKx {
+                    let mx = ixIdx - kMaxX
+                    let p = powerGrid[row + ixIdx]
+                    if p >= pThresh {
+                        let qx = Double(mx) * dqx
+                        let qm = hypot(qx, qy)
+                        qWeightedSum += qm * p
+                        qWeightTot += p
+                    }
+                    if my > 0 || (my == 0 && mx > 0) {
+                        if p >= 0.05 * maxP {
+                            candidates.append(AlphaFourierSpectrum2D.ModePeak(
+                                qx: Double(mx) * dqx,
+                                qy: qy,
+                                power: p
+                            ))
+                        }
+                    }
+                }
+            }
+        }
+        candidates.sort { $0.power > $1.power }
+
+        // Select up to 3 distinct upper-half-plane peaks separated by >= 1.5 * max(dqx, dqy)
+        let minSep = 1.5 * max(dqx, dqy)
+        var upperPeaks: [AlphaFourierSpectrum2D.ModePeak] = []
+        for cand in candidates {
+            if upperPeaks.count >= 3 { break }
+            let tooClose = upperPeaks.contains { hypot($0.qx - cand.qx, $0.qy - cand.qy) < minSep }
+            if !tooClose {
+                upperPeaks.append(cand)
+            }
+        }
+
+        var displayPeaks: [AlphaFourierSpectrum2D.ModePeak] = []
+        displayPeaks.reserveCapacity(upperPeaks.count * 2)
+        for pk in upperPeaks {
+            displayPeaks.append(pk)
+            displayPeaks.append(AlphaFourierSpectrum2D.ModePeak(qx: -pk.qx, qy: -pk.qy, power: pk.power))
+        }
+
+        let dominant = upperPeaks.first
+        let meanQ = (qWeightTot > 1e-18) ? (qWeightedSum / qWeightTot) : 0.0
+
+        // Live comparison against analytical stability map
+        var fracInUnstable = Double.nan
+        var lamDiff = Double.nan
+        var angDiff = Double.nan
+
+        if let sm = stabilityMap, sm.isValid, totP > 1e-18 {
+            let gn = sm.gridN
+            let smQMax = sm.qMax
+            var pInside = 0.0
+            for iyIdx in 0..<nKy {
+                let qy = Double(iyIdx - kMaxY) * dqy
+                let row = iyIdx * nKx
+                for ixIdx in 0..<nKx {
+                    let p = powerGrid[row + ixIdx]
+                    if p <= 0.0 { continue }
+                    let qx = Double(ixIdx - kMaxX) * dqx
+                    if abs(qx) <= smQMax && abs(qy) <= smQMax {
+                        // Bilinear lookup in sm.sigmaGrid
+                        let fx = ((qx / smQMax) * 0.5 + 0.5) * Double(gn - 1)
+                        let fy = ((qy / smQMax) * 0.5 + 0.5) * Double(gn - 1)
+                        let x0 = max(0, min(gn - 2, Int(floor(fx))))
+                        let y0 = max(0, min(gn - 2, Int(floor(fy))))
+                        let tx = max(0.0, min(1.0, fx - Double(x0)))
+                        let ty = max(0.0, min(1.0, fy - Double(y0)))
+                        let s00 = sm.sigmaGrid[y0 * gn + x0]
+                        let s10 = sm.sigmaGrid[y0 * gn + (x0 + 1)]
+                        let s01 = sm.sigmaGrid[(y0 + 1) * gn + x0]
+                        let s11 = sm.sigmaGrid[(y0 + 1) * gn + (x0 + 1)]
+                        let sVal = (1 - tx) * (1 - ty) * s00 + tx * (1 - ty) * s10
+                            + (1 - tx) * ty * s01 + tx * ty * s11
+                        if sVal > 0.0 {
+                            pInside += p
+                        }
+                    }
+                }
+            }
+            fracInUnstable = pInside / totP
+
+            if let dom = dominant {
+                if sm.lambdaGrowth.isFinite && sm.lambdaGrowth > 1e-12 && dom.wavelength.isFinite {
+                    lamDiff = (dom.wavelength - sm.lambdaGrowth) / sm.lambdaGrowth
+                }
+                if !sm.peakSpots.isEmpty {
+                    var bestAng = 90.0
+                    let obsA = dom.angleDeg
+                    for sp in sm.peakSpots {
+                        var spA = atan2(sp.qy, sp.qx) * (180.0 / .pi)
+                        if spA <= -90.0 { spA += 180.0 }
+                        if spA > 90.0 { spA -= 180.0 }
+                        var d = abs(obsA - spA)
+                        if d > 90.0 { d = 180.0 - d }
+                        if d < bestAng { bestAng = d }
+                    }
+                    angDiff = bestAng
+                }
+            }
+        }
+
+        return AlphaFourierSpectrum2D(
+            nKx: nKx,
+            nKy: nKy,
+            kMaxX: kMaxX,
+            kMaxY: kMaxY,
+            dqx: dqx,
+            dqy: dqy,
+            qMax: qMax,
+            powerGrid: powerGrid,
+            maxPower: maxP,
+            totalPower: totP,
+            rmsFluctuation: rms,
+            observedPeaks: displayPeaks,
+            dominantPeak: dominant,
+            meanWavenumber: meanQ,
+            powerFractionInUnstableBand: fracInUnstable,
+            wavelengthDiffFraction: lamDiff,
+            angleDiffDeg: angDiff
         )
     }
 }

@@ -28,6 +28,9 @@ private final class Field2DMeshCache {
     private var lastQuiverKey: Int?
     private var cachedQuiver: MeshQuiver?
 
+    private var lastFFTKey: Int?
+    private var cachedFFT: AlphaFourierSpectrum2D?
+
     func geometry(for snap: FieldSnapshot2D) -> MeshGeometry {
         let gid = "\(snap.isPhaseField ? "pf" : "sc")_\(snap.nx)x\(snap.ny)s\(snap.subdivisions)_\(snap.lx)_\(snap.ly)_\(snap.meshGeometryTag)"
         if gid == lastGeomID, let g = cachedGeometry {
@@ -73,6 +76,32 @@ private final class Field2DMeshCache {
         cachedQuiver = built
         return built
     }
+
+    func fftSpectrum(
+        for snap: FieldSnapshot2D,
+        stabilityMap: PhaseFieldGrowthRateMap2D?,
+        version: Int
+    ) -> AlphaFourierSpectrum2D? {
+        guard snap.isPhaseField else { return nil }
+        var hasher = Hasher()
+        hasher.combine(version)
+        if let sm = stabilityMap, sm.isValid {
+            hasher.combine(sm.qMax.bitPattern)
+            hasher.combine(sm.lambdaGrowth.bitPattern)
+            hasher.combine(sm.muEval.bitPattern)
+            hasher.combine(sm.peakSpots.count)
+        } else {
+            hasher.combine(0)
+        }
+        let fKey = hasher.finalize()
+        if fKey == lastFFTKey {
+            return cachedFFT
+        }
+        let built = AlphaFourierAnalyzer.computeSpectrum(from: snap, stabilityMap: stabilityMap)
+        lastFFTKey = fKey
+        cachedFFT = built
+        return built
+    }
 }
 
 /// Interactive GPU Metal 2D FEM Field Inspector synced at 120 fps with hovered/pinned bifurcation points.
@@ -85,6 +114,9 @@ public struct Field2DInspectorView: View {
     @Binding var colormap: MeshColormap
     @Binding var showWireframe: Bool
     @Binding var showQuiver: Bool
+    @Binding var showFFT: Bool
+    @Binding var fftLogScale: Bool
+    var stabilityMap: PhaseFieldGrowthRateMap2D? = nil
     var autoSelectConicToken: Int = 0
 
     @State private var boxZoomActive: Bool = false
@@ -102,6 +134,9 @@ public struct Field2DInspectorView: View {
         colormap: Binding<MeshColormap> = .constant(.inferno),
         showWireframe: Binding<Bool> = .constant(true),
         showQuiver: Binding<Bool> = .constant(false),
+        showFFT: Binding<Bool> = .constant(false),
+        fftLogScale: Binding<Bool> = .constant(true),
+        stabilityMap: PhaseFieldGrowthRateMap2D? = nil,
         autoSelectConicToken: Int = 0
     ) {
         self.snapshot = snapshot
@@ -111,6 +146,9 @@ public struct Field2DInspectorView: View {
         self._colormap = colormap
         self._showWireframe = showWireframe
         self._showQuiver = showQuiver
+        self._showFFT = showFFT
+        self._fftLogScale = fftLogScale
+        self.stabilityMap = stabilityMap
         self.autoSelectConicToken = autoSelectConicToken
     }
 
@@ -191,6 +229,12 @@ public struct Field2DInspectorView: View {
                     .fixedSize()
 
                 if snapshot.isPhaseField {
+                    Toggle("FFT(α)", isOn: $showFFT)
+                        .toggleStyle(.checkbox)
+                        .font(.caption)
+                        .fixedSize()
+                        .help("Show live 2D Fourier power spectrum |α̂(q)|² with analytical linear-stability modes overlaid.")
+
                     HStack(spacing: 4) {
                         Text("Deform")
                             .font(.caption)
@@ -263,6 +307,18 @@ public struct Field2DInspectorView: View {
                 .padding(.vertical, 10)
                 .padding(.horizontal, 6)
                 .background(Color(nsColor: .windowBackgroundColor))
+
+                if snapshot.isPhaseField && showFFT {
+                    Divider()
+                    let fft = cache.fftSpectrum(for: snapshot, stabilityMap: stabilityMap, version: snapshotKey)
+                    AlphaFourierSpectrumPanelView(
+                        spectrum: fft,
+                        stabilityMap: stabilityMap,
+                        logScale: $fftLogScale
+                    )
+                    .frame(width: 248)
+                    .background(Color(nsColor: .windowBackgroundColor))
+                }
             }
         }
         .onAppear {
@@ -425,5 +481,297 @@ private struct Colorbar2DView: View {
         if abs(v) < 1e-12 { return "0" }
         if abs(v) >= 100 || abs(v) < 1e-2 { return String(format: "%.2e", v) }
         return String(format: "%.3f", v)
+    }
+}
+
+/// Live 2D Fourier power spectrum `|α̂(qx, qy)|²` panel with analytical linear-stability overlay
+/// (`σ(q) = 0` contour + gold analytical peak spots + cyan observed FFT peak crosshairs).
+private struct AlphaFourierSpectrumPanelView: View {
+    let spectrum: AlphaFourierSpectrum2D?
+    let stabilityMap: PhaseFieldGrowthRateMap2D?
+    @Binding var logScale: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Text("FFT |α̂(q)|²")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.primary)
+                Spacer()
+                if let spec = spectrum, spec.isValid {
+                    Text(String(format: "±%.1f", spec.qMax))
+                        .font(.system(size: 9.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+                Button {
+                    logScale.toggle()
+                } label: {
+                    Text(logScale ? "Log" : "Lin")
+                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(Color.accentColor.opacity(0.14))
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                }
+                .buttonStyle(.plain)
+                .help("Toggle logarithmic vs linear power spectrum scaling.")
+            }
+
+            if let spec = spectrum, spec.isValid {
+                Canvas { ctx, size in
+                    let padL: CGFloat = 26
+                    let padB: CGFloat = 22
+                    let padT: CGFloat = 6
+                    let padR: CGFloat = 8
+                    let plotW = max(20, size.width - padL - padR)
+                    let plotH = max(20, size.height - padT - padB)
+                    let side = min(plotW, plotH)
+                    let rect = CGRect(
+                        x: padL + 0.5 * (plotW - side),
+                        y: padT + 0.5 * (plotH - side),
+                        width: side,
+                        height: side
+                    )
+                    ctx.fill(Path(rect), with: .color(Color(red: 0.04, green: 0.04, blue: 0.07)))
+
+                    let qMax = spec.qMax
+                    let ox = rect.midX
+                    let oy = rect.midY
+                    let scale = (0.5 * side) / CGFloat(qMax)
+
+                    // 1. Draw observed 2D power spectrum |α̂(qx, qy)|² (clipped cleanly to plot rect)
+                    if spec.hasSignal {
+                        let cellW = max(1.2, CGFloat(spec.dqx) * scale)
+                        let cellH = max(1.2, CGFloat(spec.dqy) * scale)
+                        let invMaxP = 1.0 / max(1e-30, spec.maxPower)
+                        let logDenom = log1p(1000.0)
+                        ctx.drawLayer { layerCtx in
+                            layerCtx.clip(to: Path(rect))
+                            for iyIdx in 0..<spec.nKy {
+                                let qy = Double(iyIdx - spec.kMaxY) * spec.dqy
+                                if abs(qy) > qMax + spec.dqy { continue }
+                                let row = iyIdx * spec.nKx
+                                let py = oy - CGFloat(qy) * scale
+                                for ixIdx in 0..<spec.nKx {
+                                    let qx = Double(ixIdx - spec.kMaxX) * spec.dqx
+                                    if abs(qx) > qMax + spec.dqx { continue }
+                                    let p = spec.powerGrid[row + ixIdx]
+                                    guard p > 0.0 else { continue }
+                                    let norm = p * invMaxP
+                                    let t: Float = logScale
+                                        ? Float(log1p(1000.0 * norm) / logDenom)
+                                        : Float(min(1.0, max(0.0, norm)))
+                                    let rgb = MeshColormap.inferno.sample(t)
+                                    let px = ox + CGFloat(qx) * scale
+                                    let cellRect = CGRect(
+                                        x: px - 0.5 * cellW,
+                                        y: py - 0.5 * cellH,
+                                        width: cellW + 0.5,
+                                        height: cellH + 0.5
+                                    )
+                                    layerCtx.fill(
+                                        Path(cellRect),
+                                        with: .color(Color(red: Double(rgb.x), green: Double(rgb.y), blue: Double(rgb.z)))
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // 2. Overlay analytical σ(q) = 0 unstable boundary contour (white)
+                    if let sm = stabilityMap, sm.isValid, sm.qMax > 1e-9 {
+                        let gn = sm.gridN
+                        let smCell = (CGFloat(sm.qMax) * 2.0 * scale) / CGFloat(gn)
+                        let smLeft = ox - CGFloat(sm.qMax) * scale
+                        let smBottom = oy + CGFloat(sm.qMax) * scale
+                        for iy in 1..<(gn - 1) {
+                            let row = iy * gn
+                            for ix in 1..<(gn - 1) {
+                                let v = sm.sigmaGrid[row + ix]
+                                guard v.isFinite && v > 0.0 else { continue }
+                                if sm.sigmaGrid[row + (ix - 1)] <= 0.0
+                                    || sm.sigmaGrid[row + (ix + 1)] <= 0.0
+                                    || sm.sigmaGrid[(iy - 1) * gn + ix] <= 0.0
+                                    || sm.sigmaGrid[(iy + 1) * gn + ix] <= 0.0 {
+                                    let rx = smLeft + CGFloat(ix) * smCell
+                                    let ry = smBottom - CGFloat(iy + 1) * smCell
+                                    let cr = CGRect(x: rx, y: ry, width: max(1.0, smCell + 0.4), height: max(1.0, smCell + 0.4))
+                                    if rect.intersects(cr) {
+                                        ctx.fill(Path(cr), with: .color(Color.white.opacity(0.68)))
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 3. Axes qx = 0, qy = 0
+                    var axes = Path()
+                    axes.move(to: CGPoint(x: rect.minX, y: oy))
+                    axes.addLine(to: CGPoint(x: rect.maxX, y: oy))
+                    axes.move(to: CGPoint(x: ox, y: rect.minY))
+                    axes.addLine(to: CGPoint(x: ox, y: rect.maxY))
+                    ctx.stroke(axes, with: .color(Color.white.opacity(0.24)), style: StrokeStyle(lineWidth: 0.6, dash: [2, 2]))
+
+                    // 4. Analytical peak spots (gold circles)
+                    if let sm = stabilityMap, sm.isValid {
+                        for spot in sm.peakSpots {
+                            let sx = ox + CGFloat(spot.qx) * scale
+                            let sy = oy - CGFloat(spot.qy) * scale
+                            guard rect.contains(CGPoint(x: sx, y: sy)) else { continue }
+                            let r: CGFloat = 4.5
+                            var circ = Path()
+                            circ.addEllipse(in: CGRect(x: sx - r, y: sy - r, width: 2 * r, height: 2 * r))
+                            ctx.stroke(circ, with: .color(Color.yellow.opacity(0.95)), lineWidth: 1.35)
+                        }
+                    }
+
+                    // 5. Observed top FFT peak crosshairs (cyan)
+                    if spec.hasSignal {
+                        for (idx, pk) in spec.observedPeaks.enumerated() {
+                            let sx = ox + CGFloat(pk.qx) * scale
+                            let sy = oy - CGFloat(pk.qy) * scale
+                            guard rect.contains(CGPoint(x: sx, y: sy)) else { continue }
+                            let arm: CGFloat = (idx < 2) ? 4.5 : 3.0
+                            let alphaCol: Double = (idx < 2) ? 0.95 : 0.65
+                            var cross = Path()
+                            cross.move(to: CGPoint(x: sx - arm, y: sy))
+                            cross.addLine(to: CGPoint(x: sx + arm, y: sy))
+                            cross.move(to: CGPoint(x: sx, y: sy - arm))
+                            cross.addLine(to: CGPoint(x: sx, y: sy + arm))
+                            ctx.stroke(cross, with: .color(Color.cyan.opacity(alphaCol)), lineWidth: idx < 2 ? 1.4 : 1.0)
+                        }
+                    }
+
+                    // Border & numeric qx / qy tick marks
+                    ctx.stroke(Path(rect), with: .color(Color.primary.opacity(0.24)), lineWidth: 0.8)
+                    let tickFracs: [Double] = [-1.0, -0.5, 0.0, 0.5, 1.0]
+                    func fmtQ(_ v: Double) -> String {
+                        if abs(v) < 1e-6 { return "0" }
+                        return abs(qMax) >= 10.0 ? String(format: "%.0f", v) : String(format: "%.1f", v)
+                    }
+                    var tickPath = Path()
+                    for f in tickFracs {
+                        let qVal = f * qMax
+                        let tx = ox + CGFloat(qVal) * scale
+                        let ty = oy - CGFloat(qVal) * scale
+                        tickPath.move(to: CGPoint(x: tx, y: rect.maxY))
+                        tickPath.addLine(to: CGPoint(x: tx, y: rect.maxY + 2.5))
+                        tickPath.move(to: CGPoint(x: rect.minX - 2.5, y: ty))
+                        tickPath.addLine(to: CGPoint(x: rect.minX, y: ty))
+                        if f == -1.0 || f == 0.0 || f == 1.0 {
+                            ctx.draw(
+                                Text(fmtQ(qVal)).font(.system(size: 7.5, design: .monospaced)).foregroundStyle(.secondary),
+                                at: CGPoint(x: tx, y: rect.maxY + 8)
+                            )
+                            ctx.draw(
+                                Text(fmtQ(qVal)).font(.system(size: 7.5, design: .monospaced)).foregroundStyle(.secondary),
+                                at: CGPoint(x: rect.minX - 4, y: ty),
+                                anchor: .trailing
+                            )
+                        }
+                    }
+                    ctx.stroke(tickPath, with: .color(Color.secondary.opacity(0.6)), lineWidth: 0.7)
+                    ctx.draw(Text("qx").font(.system(size: 8, weight: .medium, design: .monospaced)).foregroundStyle(.secondary),
+                             at: CGPoint(x: rect.midX, y: rect.maxY + 17))
+                    ctx.draw(Text("qy").font(.system(size: 8, weight: .medium, design: .monospaced)).foregroundStyle(.secondary),
+                             at: CGPoint(x: 6, y: rect.midY))
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                // Compact FFT power mini-colorbar (separate scale from real-space α)
+                HStack(spacing: 4) {
+                    Text("0")
+                        .font(.system(size: 8, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                    LinearGradient(
+                        colors: MeshColormap.inferno.gradientColors(16),
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                    .frame(height: 6)
+                    .clipShape(RoundedRectangle(cornerRadius: 2))
+                    .overlay(RoundedRectangle(cornerRadius: 2).stroke(Color.primary.opacity(0.18), lineWidth: 0.5))
+                    Text(spec.hasSignal ? String(format: "%.1e", spec.maxPower) : "P_max")
+                        .font(.system(size: 8, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+
+                // Legend strip
+                HStack(spacing: 8) {
+                    HStack(spacing: 3) {
+                        Text("+").font(.system(size: 10, weight: .bold, design: .monospaced)).foregroundStyle(.cyan)
+                        Text("FFT").font(.system(size: 9)).foregroundStyle(.secondary)
+                    }
+                    if stabilityMap?.isValid == true {
+                        HStack(spacing: 3) {
+                            Text("○").font(.system(size: 9.5, weight: .bold)).foregroundStyle(.yellow)
+                            Text("Analyt.").font(.system(size: 9)).foregroundStyle(.secondary)
+                        }
+                        HStack(spacing: 3) {
+                            Text("─").font(.system(size: 9.5, weight: .bold)).foregroundStyle(.primary.opacity(0.75))
+                            Text("σ=0").font(.system(size: 9)).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
+                // Live quantitative mode comparison
+                VStack(alignment: .leading, spacing: 2) {
+                    if let dom = spec.dominantPeak, spec.hasSignal {
+                        Text(String(format: "q_obs=(%.2f, %.2f) · |q|=%.2f", dom.qx, dom.qy, dom.qMag))
+                            .font(.system(size: 9, weight: .medium, design: .monospaced))
+                            .foregroundStyle(.cyan)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.80)
+                        if let sm = stabilityMap, sm.isValid, sm.lambdaGrowth.isFinite {
+                            let pctStr = spec.wavelengthDiffFraction.isFinite
+                                ? String(format: " (%+.1f%%)", spec.wavelengthDiffFraction * 100.0)
+                                : ""
+                            Text(String(format: "λ=%.3f · λ_an=%.3f%@", dom.wavelength, sm.lambdaGrowth, pctStr))
+                                .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.82)
+                            Text(String(format: "⟨|q|⟩=%.2f · |q|_an=%.2f", spec.meanWavenumber, sm.qGrowth))
+                                .font(.system(size: 9, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.82)
+                            let angStr = spec.angleDiffDeg.isFinite
+                                ? String(format: "θ=%.1f° (Δθ=%.1f°)", dom.angleDeg, spec.angleDiffDeg)
+                                : String(format: "θ=%.1f°", dom.angleDeg)
+                            let inBandStr = spec.powerFractionInUnstableBand.isFinite
+                                ? String(format: " · in σ>0: %.0f%%", spec.powerFractionInUnstableBand * 100.0)
+                                : ""
+                            Text(angStr + inBandStr)
+                                .font(.system(size: 9, design: .monospaced))
+                                .foregroundStyle(
+                                    (spec.powerFractionInUnstableBand.isFinite && spec.powerFractionInUnstableBand >= 0.60)
+                                        ? Color.green
+                                        : Color.secondary
+                                )
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.82)
+                        } else {
+                            Text(String(format: "λ_obs=%.3f · ⟨|q|⟩=%.2f · θ=%.1f°", dom.wavelength, spec.meanWavenumber, dom.angleDeg))
+                                .font(.system(size: 9, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.82)
+                        }
+                    } else {
+                        Text("Homogeneous α (no spatial modes yet)")
+                            .font(.system(size: 9.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } else {
+                Text("FFT unavailable for current field.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
     }
 }

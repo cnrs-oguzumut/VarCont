@@ -1865,4 +1865,88 @@ struct PhaseFieldFracture2DTests {
             #expect(snap.gcField?.count == (mesh.nx + 1) * (mesh.ny + 1))
         }
     }
+
+    @Test("AlphaFourierAnalyzer exact 2D DFT on non-power-of-2 mesh & live analytical mode comparison")
+    func alphaFourierSpectrumAndAnalyticalComparison() throws {
+        // 1. Exact Parseval & wavevector recovery on a non-power-of-2 grid (30 x 24)
+        let nx = 30, ny = 24
+        let lx = 3.0, ly = 2.4
+        let gnx = nx + 1, gny = ny + 1
+        let mxTarget = 3, myTarget = 2
+        let qxTarget = Double(mxTarget) * (2.0 * .pi / lx)
+        let qyTarget = Double(myTarget) * (2.0 * .pi / ly)
+        let amp = 0.30
+
+        var xs = [Double](repeating: 0.0, count: gnx)
+        var ys = [Double](repeating: 0.0, count: gny)
+        for ix in 0..<gnx { xs[ix] = Double(ix) * (lx / Double(nx)) }
+        for iy in 0..<gny { ys[iy] = Double(iy) * (ly / Double(ny)) }
+        var alpha = [Double](repeating: 0.0, count: gnx * gny)
+        for iy in 0..<gny {
+            for ix in 0..<gnx {
+                alpha[iy * gnx + ix] = 0.5 + amp * cos(qxTarget * xs[ix] + qyTarget * ys[iy] + 0.4)
+            }
+        }
+        let zeros = [Double](repeating: 0.0, count: gnx * gny)
+        let snap = FieldSnapshot2D(
+            nx: nx, ny: ny, subdivisions: 1, lx: lx, ly: ly,
+            xs: xs, ys: ys, w: zeros, u: zeros, gx: zeros, gy: zeros,
+            gradNorm: zeros, minEllipticity: zeros, alpha: alpha
+        )
+        let spec = try #require(AlphaFourierAnalyzer.computeSpectrum(from: snap))
+        #expect(spec.isValid && spec.hasSignal)
+        let dom = try #require(spec.dominantPeak)
+        #expect(abs(dom.qx - qxTarget) < 1e-12)
+        #expect(abs(dom.qy - qyTarget) < 1e-12)
+        #expect(abs(dom.power - 0.25 * amp * amp) < 1e-12, "Exact single-side cosine power should be A^2/4 = \(0.25 * amp * amp), got \(dom.power)")
+        #expect(abs(spec.totalPower - 0.5 * amp * amp) < 1e-11)
+
+        // 2. Homogeneous field has no signal
+        let flatSnap = FieldSnapshot2D(
+            nx: nx, ny: ny, subdivisions: 1, lx: lx, ly: ly,
+            xs: xs, ys: ys, w: zeros, u: zeros, gx: zeros, gy: zeros,
+            gradNorm: zeros, minEllipticity: zeros, alpha: [Double](repeating: 0.4, count: gnx * gny)
+        )
+        let flatSpec = try #require(AlphaFourierAnalyzer.computeSpectrum(from: flatSnap))
+        #expect(!flatSpec.hasSignal)
+        #expect(flatSpec.rmsFluctuation < 1e-12)
+
+        // 3. Live comparison against analytical cubic Ni growth-rate map
+        let mat = ElasticMaterial2D(
+            youngE: 1.0, poissonNu: 0.28875, planeKind: .planeStress,
+            split: .cubic, cubicTextureF: 0.5, cubicAngleDeg: 0.0
+        )
+        let stab = PhaseFieldStabilityAnalyzer.computeStabilityMap(
+            material: mat, pfKind: .at2, gc: 0.25, ell: 0.05, kRes: 1e-6,
+            kFound: 1.0 / (0.85 * 0.85), e0: (1.0, 1.0, 0.0), gridN: 51, irreversible: false
+        )
+        #expect(stab.isValid && !stab.peakSpots.isEmpty)
+        let sp0 = stab.peakSpots[0]
+        // Choose box Lx = 4 * lambda_g so sp0 lands on the reciprocal lattice
+        let lBox = 4.0 * stab.lambdaGrowth
+        let nB = 40, gnB = nB + 1
+        var xB = [Double](repeating: 0.0, count: gnB)
+        var yB = [Double](repeating: 0.0, count: gnB)
+        for i in 0..<gnB { xB[i] = Double(i) * (lBox / Double(nB)); yB[i] = xB[i] }
+        let mxAn = Int((sp0.qx * lBox / (2.0 * .pi)).rounded())
+        let myAn = Int((sp0.qy * lBox / (2.0 * .pi)).rounded())
+        let qxAn = Double(mxAn) * (2.0 * .pi / lBox)
+        let qyAn = Double(myAn) * (2.0 * .pi / lBox)
+        var aB = [Double](repeating: 0.0, count: gnB * gnB)
+        for iy in 0..<gnB {
+            for ix in 0..<gnB {
+                aB[iy * gnB + ix] = 0.5 + 0.2 * cos(qxAn * xB[ix] + qyAn * yB[iy])
+            }
+        }
+        let zB = [Double](repeating: 0.0, count: gnB * gnB)
+        let snapAn = FieldSnapshot2D(
+            nx: nB, ny: nB, subdivisions: 1, lx: lBox, ly: lBox,
+            xs: xB, ys: yB, w: zB, u: zB, gx: zB, gy: zB,
+            gradNorm: zB, minEllipticity: zB, alpha: aB
+        )
+        let specAn = try #require(AlphaFourierAnalyzer.computeSpectrum(from: snapAn, stabilityMap: stab))
+        #expect(specAn.powerFractionInUnstableBand > 0.99)
+        #expect(abs(specAn.wavelengthDiffFraction) < 0.08)
+        #expect(specAn.angleDiffDeg < 5.0)
+    }
 }

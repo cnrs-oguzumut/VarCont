@@ -322,6 +322,8 @@ public final class StudioViewModel {
     public var field2DColormap: MeshColormap = .inferno
     public var field2DShowWireframe: Bool = true
     public var field2DShowQuiver: Bool = false
+    public var field2DShowFFT: Bool = false
+    public var field2DFFTLogScale: Bool = true
     public var showLeftInspector: Bool = true
     public var showRightInspector: Bool = true
     public var showAdvancedContinuation: Bool = false
