@@ -1,4 +1,6 @@
 import Foundation
+import AVFoundation
+import CoreGraphics
 import Testing
 @testable import VarContCore
 
@@ -945,5 +947,699 @@ struct PhaseFieldFracture2DTests {
         #expect(abs(mapStiff.muThreshold - exactMuE) / exactMuE < 2e-3)
         #expect(mapStiff.muUnilateral == .infinity)
         #expect(mapStiff.maxGrowthRate > 0.0)
+    }
+
+    @Test("Per-step & on-demand discrete Q1 conic stability (metastable window, AT1 KKT cone lock & jittered mesh)")
+    func testPerStepAndOnDemandDiscreteConicStability() {
+        let matIso = ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: .planeStress, split: .isotropic)
+        let ellBox = 0.08
+        let lam2Box = 1.0
+        let mapRef = PhaseFieldStabilityAnalyzer.computeStabilityMap(
+            material: matIso, pfKind: .at2, gc: 0.25, ell: ellBox, kRes: 1e-6,
+            kFound: 1.0 / (lam2Box * lam2Box), e0: (1.0, 0.0, 0.0),
+            overdrive: 0.025, gridN: 33, irreversible: true
+        )
+        let boxL = 1.5 * mapRef.lambdaThreshold
+        let mapBox = PhaseFieldStabilityAnalyzer.computeStabilityMap(
+            material: matIso, pfKind: .at2, gc: 0.25, ell: ellBox, kRes: 1e-6,
+            kFound: 1.0 / (lam2Box * lam2Box), e0: (1.0, 0.0, 0.0),
+            overdrive: 0.025, gridN: 33, irreversible: true, domainSize: (boxL, boxL)
+        )
+        let muMid = 0.5 * (mapBox.muThreshold + mapBox.muUnilateral)
+        let muAbove = mapBox.muUnilateral * 1.08
+
+        // 1. Both uniform and jittered (15%) periodic meshes must pass the unilateral metastable window & snap-through check
+        for jitter in [0.0, 0.15] {
+            let mesh = QuadMesh2D(
+                nx: 28, ny: 28, lx: boxL, ly: boxL,
+                bcX: .periodic, bcY: .periodic, pinRigidModes: false, meshJitter: jitter
+            )
+            let model = PhaseFieldFracture2DModel(
+                material: matIso, pfKind: .at2, gc: 0.25, ell: ellBox, kRes: 1e-6,
+                lam2: lam2Box, irreversible: true, loadingKind: .uniaxialStrain, notchKind: .none, mesh: mesh
+            )
+            let zMid = model.homogeneousState(mu: muMid)
+            let conicMid = model.evalDiscreteConicStability(zFree: zMid, mu: muMid)
+            #expect(conicMid.nNegUnconstrained >= 2)
+            #expect(conicMid.isUnilaterallyStable == true)
+            #expect(conicMid.lambdaCone > 1e-3)
+
+            let zAbove = model.homogeneousState(mu: muAbove)
+            let conicAbove = model.evalDiscreteConicStability(zFree: zAbove, mu: muAbove)
+            #expect(conicAbove.isUnilaterallyStable == false)
+            #expect(conicAbove.lambdaCone < -1e-3)
+            #expect(conicAbove.modeDeltaAlpha.allSatisfy { $0 >= -1e-12 })
+
+            // Display grid mapping for conic mode preview has expected (nx+1)*(ny+1) dimensions and non-negativity
+            let dispGrid = model.extractAlphaDisplayGrid(conicAbove.modeDeltaAlpha)
+            #expect(dispGrid.count == (mesh.nx + 1) * (mesh.ny + 1))
+            #expect(dispGrid.allSatisfy { $0 >= -1e-12 })
+
+            // Stepping along coupled (du*, da*) strictly reduces FEM energy
+            let stHom = model.evalState(wFree: zAbove, mu: muAbove, needJac: false)
+            let zPert = zip(zAbove, conicAbove.modeCoupled).map { $0 + 1e-3 * $1 }
+            let stPert = model.evalState(wFree: zPert, mu: muAbove, needJac: false)
+            #expect(stPert.valid && stPert.energy < stHom.energy)
+        }
+
+        // 2. AT1 below elasticThresholdMu (both 0.75 * mu_e and near-threshold 0.999 * mu_e):
+        // KKT positivity locks entire damage cone (freeConeNodes == 0) with no premature sub-threshold unlock!
+        let meshAT1 = QuadMesh2D(nx: 12, ny: 8, lx: 1.0, ly: 0.6, bcX: .dirichlet, bcY: .natural, pinRigidModes: false)
+        let modelAT1 = PhaseFieldFracture2DModel(
+            material: matIso, pfKind: .at1, gc: 0.5, ell: 0.08, kRes: 1e-6,
+            lam2: .infinity, irreversible: true, loadingKind: .uniaxialStress, mesh: meshAT1
+        )
+        for frac in [0.75, 0.999] {
+            let muLowAT1 = modelAT1.elasticThresholdMu * frac
+            let conicLowAT1 = modelAT1.evalDiscreteConicStability(
+                zFree: modelAT1.homogeneousState(mu: muLowAT1), mu: muLowAT1
+            )
+            #expect(conicLowAT1.freeConeNodes == 0)
+            #expect(conicLowAT1.isUnilaterallyStable == true)
+        }
+
+        // 3. Per-step solver integration: inside [eps_b, eps_s), irreversible evolution keeps nNeg == 0 (metastable!)
+        // with smooth O(1/N) coupled kappaRaw (no 1000x unit jump), and only nucleates a crack past eps_s!
+        let meshSol = QuadMesh2D(nx: 18, ny: 18, lx: boxL, ly: boxL, bcX: .periodic, bcY: .periodic, pinRigidModes: false)
+        let modelSol = PhaseFieldFracture2DModel(
+            material: matIso, pfKind: .at2, gc: 0.25, ell: ellBox, kRes: 1e-6,
+            lam2: lam2Box, irreversible: true, loadingKind: .uniaxialStrain, notchKind: .none, mesh: meshSol
+        )
+        var opts = ExplorerOptions()
+        opts.continuation.muMin = mapBox.muThreshold * 0.90
+        opts.continuation.muMax = mapBox.muUnilateral * 1.25
+        opts.continuation.dsInit = 0.06
+        opts.continuation.maxSteps = 30
+        opts.continuation.trackedEigsCount = 4
+        let treeSol = PhaseFieldSolvers.explore(model: modelSol, options: opts)
+        #expect(treeSol.branches.count == 1)
+        let ptsSol = treeSol.branches[0].points
+        let metaPts = ptsSol.filter { $0.mu > mapBox.muThreshold * 1.02 && $0.mu < mapBox.muUnilateral * 0.96 }
+        #expect(!metaPts.isEmpty)
+        for pt in metaPts {
+            #expect(pt.nNeg == 0)
+            #expect(pt.kappaRaw >= 0.0 && pt.kappaRaw < 0.2)
+            #expect((pt.extra.maxField - pt.extra.minField) < 1e-3)
+        }
+        let maxContrastAfter = ptsSol.map { $0.extra.maxField - $0.extra.minField }.max() ?? 0.0
+        #expect(maxContrastAfter > 0.25)
+
+        // 4. Crack-Set (alpha >= 0.95) bilateral AT2: no unilateral metastable barrier around alpha_0(mu_b) < 0.95
+        let mapCrackSet = PhaseFieldStabilityAnalyzer.computeStabilityMap(
+            material: matIso, pfKind: .at2, gc: 0.25, ell: ellBox, kRes: 1e-6,
+            kFound: 1.0 / (lam2Box * lam2Box), e0: (1.0, 0.0, 0.0),
+            overdrive: 0.025, gridN: 33, irreversible: true,
+            irreversibilityMode: .crackSetThreshold, crackLockThreshold: 0.95,
+            domainSize: (boxL, boxL)
+        )
+        #expect(abs(mapCrackSet.muUnilateral - mapCrackSet.muThreshold) < 1e-9)
+        let modelCrackSet = PhaseFieldFracture2DModel(
+            material: matIso, pfKind: .at2, gc: 0.25, ell: ellBox, kRes: 1e-6,
+            lam2: lam2Box, irreversible: true, irreversibilityMode: .crackSetThreshold,
+            crackLockThreshold: 0.95, loadingKind: .uniaxialStrain, notchKind: .none, mesh: meshSol
+        )
+        let conicCS = modelCrackSet.evalDiscreteConicStability(
+            zFree: modelCrackSet.homogeneousState(mu: muMid), mu: muMid
+        )
+        #expect(conicCS.isPurelyBilateral == true)
+        #expect(conicCS.isUnilaterallyStable == false)
+    }
+
+    @Test("Exact uniform load-step fidelity across L-BFGS (>400 steps) and Irreversible PDAS")
+    func testExactUniformLoadStepFidelity() {
+        let matAmor = ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: .planeStrain, split: .amor)
+        let meshNotch = QuadMesh2D(nx: 14, ny: 8, lx: 1.0, ly: 0.6, bcX: .dirichlet, bcY: .natural, pinRigidModes: false)
+        let modelAT1 = PhaseFieldFracture2DModel(
+            material: matAmor, pfKind: .at1, gc: 0.4, ell: 0.08, kRes: 1e-6,
+            lam2: .infinity, irreversible: true, loadingKind: .uniaxialStrain, notchKind: .edgeNotch, mesh: meshNotch
+        )
+
+        // 1. L-BFGS with nLoadSteps = 20 across brittle AT1 propagation: exact 20 increments (21 points), uniform dMu
+        let muA = 0.0
+        let muB = 2.0
+        let nLBFGS = 20
+        let optsLBFGS = PhaseFieldLBFGSOptions(
+            muMin: muA, muMax: muB, nLoadSteps: nLBFGS, backend: .nativeSwift, preconditioner: .adaptiveBlockSPD,
+            historyM: 12, maxLBFGSIters: 200, gradTol: 1e-5, alMaxOuter: 6, alConstraintTol: 1e-4,
+            noiseAmplitude: 0.0, noiseSeed: 1, computeStability: false
+        )
+        let (treeLBFGS, statsLBFGS) = PhaseFieldLBFGSSolver.runQuasiStatic(model: modelAT1, options: optsLBFGS)
+        let ptsLBFGS = treeLBFGS.branches[0].points
+        #expect(statsLBFGS.totalLoadSteps == nLBFGS)
+        #expect(ptsLBFGS.count == nLBFGS + 1)
+        #expect(abs(ptsLBFGS.first!.mu - muA) < 1e-12)
+        #expect(abs(ptsLBFGS.last!.mu - muB) < 1e-12)
+        let expectedStep = (muB - muA) / Double(nLBFGS)
+        for k in 0..<nLBFGS {
+            #expect(abs((ptsLBFGS[k + 1].mu - ptsLBFGS[k].mu) - expectedStep) < 1e-12)
+        }
+
+        // 2. High-step count (>400 old cap): nLoadSteps = 450 on compact 6x6 mesh produces exact 450 steps / 451 points
+        let meshSmall = QuadMesh2D(nx: 6, ny: 6, lx: 1.0, ly: 0.6, bcX: .dirichlet, bcY: .natural, pinRigidModes: false)
+        let modelSmall = PhaseFieldFracture2DModel(
+            material: matAmor, pfKind: .at1, gc: 0.4, ell: 0.12, kRes: 1e-6,
+            lam2: .infinity, irreversible: true, loadingKind: .uniaxialStrain, notchKind: .none, mesh: meshSmall
+        )
+        let opts450 = PhaseFieldLBFGSOptions(
+            muMin: 0.0, muMax: 1.8, nLoadSteps: 450, backend: .nativeSwift, preconditioner: .fixedUndamagedMTM,
+            historyM: 10, maxLBFGSIters: 100, gradTol: 1e-5, alMaxOuter: 4, alConstraintTol: 1e-4,
+            noiseAmplitude: 0.0, noiseSeed: 1, computeStability: false
+        )
+        let (tree450, stats450) = PhaseFieldLBFGSSolver.runQuasiStatic(model: modelSmall, options: opts450)
+        #expect(stats450.totalLoadSteps == 450)
+        #expect(tree450.branches[0].points.count == 451)
+
+        // 3. Irreversible PDAS via ExplorerOptions.irreversibleLoadSteps = 15: exact 15 increments (16 points)
+        var expOpts = ExplorerOptions()
+        expOpts.continuation.muMin = 0.0
+        expOpts.continuation.muMax = 1.8
+        expOpts.irreversibleLoadSteps = 15
+        let treePDAS = PhaseFieldSolvers.explore(model: modelAT1, options: expOpts)
+        let ptsPDAS = treePDAS.branches[0].points
+        #expect(ptsPDAS.count == 16)
+        let expectedPDASStep = 1.8 / 15.0
+        for k in 0..<15 {
+            #expect(abs((ptsPDAS[k + 1].mu - ptsPDAS[k].mu) - expectedPDASStep) < 1e-12)
+        }
+    }
+
+    @Test("Cubic Ni 2D energy-orthogonal no-tension split: 3 regimes, complementarity, FD tangents & f=0 limit")
+    func testCubicNoTensionOrthogonalSplit() {
+        let fVal = 0.5
+        let phiDeg = 30.0
+        let fdEps = 1e-7
+
+        for planeKind in [PlaneElasticityKind.planeStress, PlaneElasticityKind.planeStrain] {
+            let mat = ElasticMaterial2D(
+                youngE: 1.4, poissonNu: 0.28875, planeKind: planeKind,
+                split: .cubicNoTension, cubicTextureF: fVal, cubicAngleDeg: phiDeg
+            )
+            let matUnsplit = ElasticMaterial2D(
+                youngE: 1.4, poissonNu: 0.28875, planeKind: planeKind,
+                split: .cubic, cubicTextureF: fVal, cubicAngleDeg: phiDeg
+            )
+            #expect(abs(mat.zenerRatio - matUnsplit.zenerRatio) < 1e-12)
+
+            // Check C * S == I_3
+            let s0 = mat.cubicCompliance.matVec(mat.cubicVoigt.c00, mat.cubicVoigt.c01, mat.cubicVoigt.c02)
+            #expect(abs(s0.0 - 1.0) < 1e-13 && abs(s0.1) < 1e-13 && abs(s0.2) < 1e-13)
+
+            // 1. All-tension regime: psi- == 0, c- == 0
+            for e in [(0.04, 0.025, 0.015), (0.03, 0.03, 0.0)] {
+                let ev = mat.evaluate(e11: e.0, e22: e.1, g12: e.2)
+                let evFull = matUnsplit.evaluate(e11: e.0, e22: e.1, g12: e.2)
+                #expect(ev.psiMinus == 0.0)
+                #expect(abs(ev.psiPlus - evFull.psiPlus) < 1e-14)
+                #expect(ev.sigMinus == (0.0, 0.0, 0.0))
+                #expect(ev.cMinus == .zero)
+                #expect(ev.cPlus == mat.cubicVoigt)
+            }
+
+            // 2. All-compression regime: psi+ == 0, c+ == 0
+            for e in [(-0.04, -0.03, 0.01), (-0.05, -0.05, 0.0)] {
+                let ev = mat.evaluate(e11: e.0, e22: e.1, g12: e.2)
+                let evFull = matUnsplit.evaluate(e11: e.0, e22: e.1, g12: e.2)
+                #expect(ev.psiPlus == 0.0)
+                #expect(abs(ev.psiMinus - evFull.psiPlus) < 1e-14)
+                #expect(ev.sigPlus == (0.0, 0.0, 0.0))
+                #expect(ev.cPlus == .zero)
+                #expect(ev.cMinus == mat.cubicVoigt)
+            }
+
+            // 3. Mixed regime: C-orthogonality, complementarity, cone bounds & exact FD verification
+            let mixedStrains: [(Double, Double, Double)] = [
+                (0.0, 0.0, 0.06),
+                (0.01, -0.015, 0.045),
+                (0.05, -0.02, 0.01),
+                (-0.04, 0.025, -0.02)
+            ]
+            for e in mixedStrains {
+                let ev = mat.evaluate(e11: e.0, e22: e.1, g12: e.2)
+                let evFull = matUnsplit.evaluate(e11: e.0, e22: e.1, g12: e.2)
+                #expect(ev.psiPlus > 0.0 && ev.psiMinus > 0.0)
+                #expect(abs((ev.psiPlus + ev.psiMinus) - evFull.psiPlus) < 1e-13 * max(1.0, evFull.psiPlus))
+
+                // Symmetry of consistent tangents
+                #expect(ev.cPlus.c01.isFinite && ev.cMinus.c22.isFinite)
+
+                // Exact complementarity sig- : eps+ == 0, eps+ >= 0, sig- <= 0
+                let ep = mat.cubicCompliance.matVec(ev.sigPlus.0, ev.sigPlus.1, ev.sigPlus.2)
+                let comp = ev.sigMinus.0 * ep.0 + ev.sigMinus.1 * ep.1 + ev.sigMinus.2 * ep.2
+                #expect(abs(comp) < 1e-13)
+
+                let epMean = 0.5 * (ep.0 + ep.1)
+                let epRad = hypot(0.5 * (ep.0 - ep.1), 0.5 * ep.2)
+                #expect(epMean - epRad >= -1e-12)
+
+                let smMean = 0.5 * (ev.sigMinus.0 + ev.sigMinus.1)
+                let smRad = hypot(0.5 * (ev.sigMinus.0 - ev.sigMinus.1), ev.sigMinus.2)
+                #expect(smMean + smRad <= 1e-12)
+
+                // Central finite differences of sigPlus, sigMinus, cPlus, cMinus across all 3 strain components
+                let comps = [
+                    ((fdEps, 0.0, 0.0), (ev.cPlus.c00, ev.cPlus.c01, ev.cPlus.c02), (ev.cMinus.c00, ev.cMinus.c01, ev.cMinus.c02), ev.sigPlus.0, ev.sigMinus.0),
+                    ((0.0, fdEps, 0.0), (ev.cPlus.c01, ev.cPlus.c11, ev.cPlus.c12), (ev.cMinus.c01, ev.cMinus.c11, ev.cMinus.c12), ev.sigPlus.1, ev.sigMinus.1),
+                    ((0.0, 0.0, fdEps), (ev.cPlus.c02, ev.cPlus.c12, ev.cPlus.c22), (ev.cMinus.c02, ev.cMinus.c12, ev.cMinus.c22), ev.sigPlus.2, ev.sigMinus.2)
+                ]
+                for (de, cpCol, cmCol, spComp, smComp) in comps {
+                    let evP = mat.evaluate(e11: e.0 + de.0, e22: e.1 + de.1, g12: e.2 + de.2)
+                    let evM = mat.evaluate(e11: e.0 - de.0, e22: e.1 - de.1, g12: e.2 - de.2)
+                    let inv2h = 0.5 / fdEps
+
+                    let fdSP = (evP.psiPlus - evM.psiPlus) * inv2h
+                    let fdSM = (evP.psiMinus - evM.psiMinus) * inv2h
+                    #expect(abs(spComp - fdSP) < 1e-8)
+                    #expect(abs(smComp - fdSM) < 1e-8)
+
+                    let fdCP0 = (evP.sigPlus.0 - evM.sigPlus.0) * inv2h
+                    let fdCP1 = (evP.sigPlus.1 - evM.sigPlus.1) * inv2h
+                    let fdCP2 = (evP.sigPlus.2 - evM.sigPlus.2) * inv2h
+                    #expect(abs(cpCol.0 - fdCP0) < 1e-8)
+                    #expect(abs(cpCol.1 - fdCP1) < 1e-8)
+                    #expect(abs(cpCol.2 - fdCP2) < 1e-8)
+
+                    let fdCM0 = (evP.sigMinus.0 - evM.sigMinus.0) * inv2h
+                    let fdCM1 = (evP.sigMinus.1 - evM.sigMinus.1) * inv2h
+                    let fdCM2 = (evP.sigMinus.2 - evM.sigMinus.2) * inv2h
+                    #expect(abs(cmCol.0 - fdCM0) < 1e-8)
+                    #expect(abs(cmCol.1 - fdCM1) < 1e-8)
+                    #expect(abs(cmCol.2 - fdCM2) < 1e-8)
+                }
+            }
+        }
+
+        // 4. Exact reduction to isotropic no-tension at f = 0 (frame-invariant wrt crystal rotation phi)
+        let isoE = 1.2
+        let matIso0 = ElasticMaterial2D(
+            youngE: isoE, poissonNu: 0.28875, planeKind: .planeStress,
+            split: .cubicNoTension, cubicTextureF: 0.0, cubicAngleDeg: 0.0
+        )
+        let matIso37 = ElasticMaterial2D(
+            youngE: isoE, poissonNu: 0.28875, planeKind: .planeStress,
+            split: .cubicNoTension, cubicTextureF: 0.0, cubicAngleDeg: 37.0
+        )
+        let eProbe = (0.015, -0.02, 0.04)
+        let ev0 = matIso0.evaluate(e11: eProbe.0, e22: eProbe.1, g12: eProbe.2)
+        let ev37 = matIso37.evaluate(e11: eProbe.0, e22: eProbe.1, g12: eProbe.2)
+        #expect(abs(ev0.psiPlus - ev37.psiPlus) < 1e-13)
+        #expect(abs(ev0.psiMinus - ev37.psiMinus) < 1e-13)
+        #expect(abs(ev0.sigMinus.0 - ev37.sigMinus.0) < 1e-12)
+        #expect(abs(ev0.sigMinus.1 - ev37.sigMinus.1) < 1e-12)
+        #expect(abs(ev0.sigMinus.2 - ev37.sigMinus.2) < 1e-12)
+
+        // Analytical plane-stress pure-shear check at f = 0: g12 = 0.04 => p = E * 0.02, psi- = 0.5 * E * 0.02^2
+        let evPure = matIso0.evaluate(e11: 0.0, e22: 0.0, g12: 0.04)
+        let expectedPsiMin = 0.5 * isoE * 0.02 * 0.02
+        #expect(abs(evPure.psiMinus - expectedPsiMin) < 1e-13)
+        #expect(abs(evPure.sigMinus.0 - (-0.5 * isoE * 0.02)) < 1e-13)
+        #expect(abs(evPure.sigMinus.1 - (-0.5 * isoE * 0.02)) < 1e-13)
+        #expect(abs(evPure.sigMinus.2 - (0.5 * isoE * 0.02)) < 1e-13)
+
+        // 5. Full coupled Q1 FEM derivative verification (E, R, K, R_mu, force) for .cubicNoTension
+        let matFEM = ElasticMaterial2D(
+            youngE: 1.0, poissonNu: 0.28875, planeKind: .planeStress,
+            split: .cubicNoTension, cubicTextureF: 0.5, cubicAngleDeg: 30.0
+        )
+        let mesh6 = QuadMesh2D(nx: 6, ny: 6, lx: 1.0, ly: 0.8, bcX: .dirichlet, bcY: .natural, pinRigidModes: false)
+        let modelFEM = PhaseFieldFracture2DModel(
+            material: matFEM, pfKind: .at1, gc: 0.3, ell: 0.08, kRes: 1e-6,
+            lam2: 1.1, irreversible: true, loadingKind: .pureShear, notchKind: .none, mesh: mesh6
+        )
+        var zFEM = modelFEM.homogeneousState(mu: 0.85)
+        for i in 0..<mesh6.nFree { zFEM[i] += 0.05 * sin(Double(i + 1) * 0.43) }
+        let stFEM = modelFEM.evalState(wFree: zFEM, mu: 0.85, needJac: true)
+        #expect(stFEM.valid)
+        if case .sparse(let kSparse) = stFEM.stiffness {
+            let epsQ = 1e-6
+            let stMuP = modelFEM.evalState(wFree: zFEM, mu: 0.85 + epsQ, needJac: false)
+            let stMuM = modelFEM.evalState(wFree: zFEM, mu: 0.85 - epsQ, needJac: false)
+            #expect(abs(stFEM.force - (stMuP.energy - stMuM.energy) / (2.0 * epsQ)) < 1e-7)
+
+            var dirQ = (0..<mesh6.nFree).map { cos(Double($0 + 1) * 0.91) }
+            let nrmQ = sqrt(dirQ.reduce(0.0) { $0 + $1 * $1 })
+            for i in 0..<dirQ.count { dirQ[i] /= nrmQ }
+            let stP = modelFEM.evalState(wFree: zip(zFEM, dirQ).map { $0 + epsQ * $1 }, mu: 0.85, needJac: false)
+            let stM = modelFEM.evalState(wFree: zip(zFEM, dirQ).map { $0 - epsQ * $1 }, mu: 0.85, needJac: false)
+            let fdE = (stP.energy - stM.energy) / (2.0 * epsQ)
+            let dotR = zip(stFEM.residual, dirQ).reduce(0.0) { $0 + $1.0 * $1.1 }
+            #expect(abs(dotR - fdE) < 1e-7)
+            let kvQ = kSparse.matVec(dirQ)
+            var maxKDiff = 0.0
+            for i in 0..<mesh6.nFree {
+                maxKDiff = max(maxKDiff, abs(kvQ[i] - (stP.residual[i] - stM.residual[i]) / (2.0 * epsQ)))
+            }
+            #expect(maxKDiff < 1e-7)
+        } else {
+            Issue.record("Expected sparse stiffness matrix")
+        }
+
+        // 6. Scale invariance (0-homogeneity) and cone-boundary PSD checks for C+, C- (P1-1 regression)
+        func minEig3x3(_ v: Voigt3x3) -> Double {
+            var a = [
+                [v.c00, v.c01, v.c02],
+                [v.c01, v.c11, v.c12],
+                [v.c02, v.c12, v.c22]
+            ]
+            for _ in 0..<24 {
+                var p = 0, q = 1
+                var maxOff = abs(a[0][1])
+                if abs(a[0][2]) > maxOff { p = 0; q = 2; maxOff = abs(a[0][2]) }
+                if abs(a[1][2]) > maxOff { p = 1; q = 2; maxOff = abs(a[1][2]) }
+                if maxOff < 1e-16 * max(1.0, max(abs(a[0][0]), max(abs(a[1][1]), abs(a[2][2])))) { break }
+                let tau = (a[q][q] - a[p][p]) / (2.0 * a[p][q])
+                let t = (tau >= 0.0) ? (1.0 / (tau + hypot(1.0, tau))) : (-1.0 / (-tau + hypot(1.0, tau)))
+                let c = 1.0 / hypot(1.0, t)
+                let s = t * c
+                let app = a[p][p], aqq = a[q][q], apq = a[p][q]
+                a[p][p] = c * c * app - 2.0 * s * c * apq + s * s * aqq
+                a[q][q] = s * s * app + 2.0 * s * c * apq + c * c * aqq
+                a[p][q] = 0.0; a[q][p] = 0.0
+                let r = 3 - p - q
+                let arp = a[r][p], arq = a[r][q]
+                a[r][p] = c * arp - s * arq; a[p][r] = a[r][p]
+                a[r][q] = s * arp + c * arq; a[q][r] = a[r][q]
+            }
+            return min(a[0][0], min(a[1][1], a[2][2]))
+        }
+
+        let matBoundary = ElasticMaterial2D(
+            youngE: 1.4, poissonNu: 0.28875, planeKind: .planeStress,
+            split: .cubicNoTension, cubicTextureF: 0.9, cubicAngleDeg: 22.0
+        )
+        // Strains touching mixed interior, Regime-1 boundary (eps1 >= 0, eps2 = -delta), and Regime-2 boundary (sig1 = +delta, sig2 < 0)
+        let unitDirs: [(Double, Double, Double)] = [
+            (0.6, -0.5, 0.4),
+            (1.0, -1e-4, 0.0),
+            (1.0, -1e-11, 1e-7),
+            (-0.28, -0.72, 0.35),
+            (0.05, -0.95, 0.12)
+        ]
+        for uDir in unitDirs {
+            let refEval = matBoundary.evaluate(e11: uDir.0, e22: uDir.1, g12: uDir.2)
+            #expect(minEig3x3(refEval.cPlus) >= -1e-13 * matBoundary.youngE)
+            #expect(minEig3x3(refEval.cMinus) >= -1e-13 * matBoundary.youngE)
+            for scale in [1e-22, 1e-12, 1e-6, 1.0, 1e6] {
+                let scEval = matBoundary.evaluate(e11: scale * uDir.0, e22: scale * uDir.1, g12: scale * uDir.2)
+                let matUns = ElasticMaterial2D(
+                    youngE: matBoundary.youngE, poissonNu: matBoundary.poissonNu, planeKind: matBoundary.planeKind,
+                    split: .cubic, cubicTextureF: 0.9, cubicAngleDeg: 22.0
+                )
+                let scTot = matUns.evaluate(e11: scale * uDir.0, e22: scale * uDir.1, g12: scale * uDir.2)
+                #expect(abs((scEval.psiPlus + scEval.psiMinus) - scTot.psiPlus) <= 1e-13 * max(1e-300, scTot.psiPlus))
+                #expect(minEig3x3(scEval.cPlus) >= -1e-13 * matBoundary.youngE)
+                #expect(minEig3x3(scEval.cMinus) >= -1e-13 * matBoundary.youngE)
+                #expect(abs(scEval.cMinus.c00 - refEval.cMinus.c00) < 1e-11 * matBoundary.youngE)
+                #expect(abs(scEval.cMinus.c01 - refEval.cMinus.c01) < 1e-11 * matBoundary.youngE)
+                #expect(abs(scEval.cMinus.c11 - refEval.cMinus.c11) < 1e-11 * matBoundary.youngE)
+                #expect(abs(scEval.cMinus.c22 - refEval.cMinus.c22) < 1e-11 * matBoundary.youngE)
+            }
+        }
+    }
+
+    @Test("Substrate-free finite box pure-shear unilateral stability admits no illegal sub-harmonic ray modes")
+    func testPureShearFiniteDomainObliqueConicRayStability() {
+        let splits: [ElasticEnergySplit] = [.miehe, .cubicNoTension]
+        for split in splits {
+            let mat = ElasticMaterial2D(
+                youngE: 1.0, poissonNu: 0.25, planeKind: .planeStress,
+                split: split, cubicTextureF: (split == .cubicNoTension ? 0.5 : 0.0), cubicAngleDeg: 15.0
+            )
+            let map = PhaseFieldStabilityAnalyzer.computeStabilityMap(
+                material: mat,
+                pfKind: .at1,
+                gc: 0.25,
+                ell: 0.14,
+                kRes: 1e-6,
+                kFound: 0.0,
+                e0: (0.0, 0.0, 1.0),
+                overdrive: 0.03,
+                gridN: 33,
+                irreversible: true,
+                domainSize: (0.45, 0.45)
+            )
+            #expect(map.isValid)
+            #expect(map.muThreshold.isFinite && map.muUnilateral.isFinite)
+            #expect(map.muUnilateral > map.muThreshold * 1.02)
+        }
+    }
+
+    @Test("Material & crystal presets: Ni exact match, A<1 orientation flip, auxetic isotropic & raw GPa mode")
+    func testMaterialAndCrystalPresetsAndArbitraryIsotropic() {
+        // 1. Nickel preset matches exact legacy Degeiter & Salman Ni formula
+        let niConst = CubicCrystalPreset.nickel.singleCrystalConstantsGPa!
+        let matNi = ElasticMaterial2D(
+            youngE: 1.0, poissonNu: 0.28875, planeKind: .planeStress,
+            split: .cubicNoTension, cubicTextureF: 0.5, cubicAngleDeg: 0.0,
+            cubicSingleCrystal: niConst, normalizeCubicByYoungE: true
+        )
+        #expect(abs(matNi.cubicIsoYoungE - ElasticMaterial2D.niIsoYoungGPa) < 1e-12)
+        let scaleNi = 1.0 / ElasticMaterial2D.niIsoYoungGPa
+        #expect(abs(matNi.cubicC11 - scaleNi * (284.5 - 37.5 * 0.5)) < 1e-13)
+        #expect(abs(matNi.cubicC12 - scaleNi * (115.5 + 37.5 * 0.5)) < 1e-13)
+        #expect(abs(matNi.cubicC44 - scaleNi * (84.5 + 37.5 * 0.5)) < 1e-13)
+
+        // 2. Custom & A < 1 crystals (Nb, KCl, Mo) + raw GPa mode + A > 1 vs A < 1 growth-spot orientation
+        for preset in [CubicCrystalPreset.niobium, .kcl, .molybdenum, .copper] {
+            let c = preset.singleCrystalConstantsGPa!
+            let matRaw = ElasticMaterial2D(
+                youngE: 1.0, planeKind: .planeStress, split: .cubicNoTension,
+                cubicTextureF: 0.75, cubicAngleDeg: 18.0,
+                cubicSingleCrystal: c, normalizeCubicByYoungE: false
+            )
+            #expect(abs(matRaw.youngE - matRaw.cubicIsoYoungE) < 1e-12)
+            let idRow0 = matRaw.cubicCompliance.matVec(matRaw.cubicVoigt.c00, matRaw.cubicVoigt.c01, matRaw.cubicVoigt.c02)
+            #expect(abs(idRow0.0 - 1.0) < 1e-12 && abs(idRow0.1) < 1e-12 && abs(idRow0.2) < 1e-12)
+            let evMix = matRaw.evaluate(e11: 0.002, e22: -0.0015, g12: 0.001)
+            let evTot = ElasticMaterial2D(
+                youngE: 1.0, planeKind: .planeStress, split: .cubic,
+                cubicTextureF: 0.75, cubicAngleDeg: 18.0,
+                cubicSingleCrystal: c, normalizeCubicByYoungE: false
+            ).evaluate(e11: 0.002, e22: -0.0015, g12: 0.001)
+            #expect(abs((evMix.psiPlus + evMix.psiMinus) - evTot.psiPlus) < 1e-11 * max(1.0, evTot.psiPlus))
+        }
+
+        // Verify A < 1 (Nb) picks ±45° equibiaxial spots whereas A > 1 (Ni) picks axial 0°/90° spots
+        let matNb = ElasticMaterial2D(
+            youngE: 1.0, planeKind: .planeStress, split: .cubic,
+            cubicTextureF: 0.8, cubicAngleDeg: 0.0,
+            cubicSingleCrystal: CubicCrystalPreset.niobium.singleCrystalConstantsGPa!, normalizeCubicByYoungE: true
+        )
+        let mapNb = PhaseFieldStabilityAnalyzer.computeStabilityMap(
+            material: matNb, pfKind: .at2, gc: 0.25, ell: 0.05, kRes: 1e-6, kFound: 1.4,
+            e0: (1.0, 1.0, 0.0), overdrive: 0.03, gridN: 45, irreversible: false
+        )
+        #expect(mapNb.isValid && !mapNb.peakSpots.isEmpty)
+        let spNb = mapNb.peakSpots[0]
+        #expect(abs(abs(spNb.qx) - abs(spNb.qy)) < 0.25 * hypot(spNb.qx, spNb.qy))
+
+        // 3. Auxetic isotropic material (nu = -0.30, E = 120) works in .isotropic and .amor with FD consistency
+        let matAux = ElasticMaterial2D(youngE: 120.0, poissonNu: -0.30, planeKind: .planeStress, split: .amor)
+        #expect(abs(matAux.poissonNu - (-0.30)) < 1e-12)
+        let eTest = (0.01, -0.004, 0.006)
+        let evAux = matAux.evaluate(e11: eTest.0, e22: eTest.1, g12: eTest.2)
+        let hFD = 1e-7
+        let evP = matAux.evaluate(e11: eTest.0 + hFD, e22: eTest.1, g12: eTest.2)
+        let evM = matAux.evaluate(e11: eTest.0 - hFD, e22: eTest.1, g12: eTest.2)
+        #expect(abs(evAux.sigPlus.0 - (evP.psiPlus - evM.psiPlus) / (2.0 * hFD)) < 1e-6)
+        #expect(abs(evAux.cPlus.c00 - (evP.sigPlus.0 - evM.sigPlus.0) / (2.0 * hFD)) < 1e-5)
+
+        // 4. Extreme negative-c12 custom crystal with clamped deltaC still preserves exact frame-invariant isotropy at f = 0
+        let ext0 = ElasticMaterial2D(
+            youngE: 1.0, planeKind: .planeStress, split: .cubicNoTension,
+            cubicTextureF: 0.0, cubicAngleDeg: 0.0,
+            cubicSingleCrystal: (100.0, -45.0, 100.0), normalizeCubicByYoungE: true
+        )
+        let ext37 = ElasticMaterial2D(
+            youngE: 1.0, planeKind: .planeStress, split: .cubicNoTension,
+            cubicTextureF: 0.0, cubicAngleDeg: 37.0,
+            cubicSingleCrystal: (100.0, -45.0, 100.0), normalizeCubicByYoungE: true
+        )
+        #expect(abs(ext0.zenerRatio - 1.0) < 1e-12)
+        let evExt0 = ext0.evaluate(e11: 0.015, e22: -0.02, g12: 0.03)
+        let evExt37 = ext37.evaluate(e11: 0.015, e22: -0.02, g12: 0.03)
+        #expect(abs(evExt0.psiPlus - evExt37.psiPlus) < 1e-12)
+        #expect(abs(evExt0.psiMinus - evExt37.psiMinus) < 1e-12)
+    }
+
+    @Test("Inner minimization recording, live callbacks & Autoplot CSV exporters across L-BFGS and AM+PDAS")
+    func testInnerMinimizationRecordingAndAutoplotCSVExports() {
+        let mesh = QuadMesh2D(nx: 8, ny: 6, lx: 1.0, ly: 0.6, bcX: .dirichlet, bcY: .natural, pinRigidModes: false)
+        let mat = ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: .planeStress, split: .amor)
+        let model = PhaseFieldFracture2DModel(
+            material: mat, pfKind: .at1, gc: 0.4, ell: 0.12, kRes: 1e-6,
+            lam2: .infinity, irreversible: true, loadingKind: .uniaxialStrain, notchKind: .edgeNotch, mesh: mesh
+        )
+
+        final class LiveBox: @unchecked Sendable {
+            let lock = NSLock()
+            var stepEvents = 0
+            var branchEvents = 0
+        }
+
+        // 1. Native L-BFGS inner recording & live streaming
+        let liveNative = LiveBox()
+        let lbfgsOpts = PhaseFieldLBFGSOptions(
+            muMin: 0.0, muMax: 1.2, nLoadSteps: 4, backend: .nativeSwift,
+            preconditioner: .adaptiveBlockSPD, historyM: 12, maxLBFGSIters: 120, gradTol: 1e-4,
+            recordInnerHistory: true, innerFrameStride: 2, emitLiveInnerStates: true
+        )
+        let (treeNative, statsNative) = PhaseFieldLBFGSSolver.runQuasiStatic(
+            model: model, options: lbfgsOpts,
+            onInnerEvent: { ev in
+                liveNative.lock.lock()
+                if ev.completedBranchPoint != nil { liveNative.branchEvents += 1 }
+                if ev.zFree != nil { liveNative.stepEvents += 1 }
+                liveNative.lock.unlock()
+            }
+        )
+        #expect(treeNative.branches.first?.points.count == 5)
+        #expect(!statsNative.innerRecords.isEmpty)
+        #expect(!statsNative.innerFrames.isEmpty)
+        #expect(statsNative.innerFrames.allSatisfy { $0.zFree.count == mesh.nFree })
+        #expect(liveNative.stepEvents > 0 && liveNative.branchEvents == 5)
+
+        // 2. Wolfe MTM L-BFGS inner recording & live streaming (if available)
+        if PhaseFieldLBFGSBackend.isWolfeBackendAvailable {
+            let liveWolfe = LiveBox()
+            var wolfeOpts = lbfgsOpts
+            wolfeOpts.backend = .wolfeMTM
+            let (treeW, statsW) = PhaseFieldLBFGSSolver.runQuasiStatic(
+                model: model, options: wolfeOpts,
+                onInnerEvent: { ev in
+                    liveWolfe.lock.lock()
+                    if ev.completedBranchPoint != nil { liveWolfe.branchEvents += 1 }
+                    if ev.zFree != nil { liveWolfe.stepEvents += 1 }
+                    liveWolfe.lock.unlock()
+                }
+            )
+            #expect(treeW.branches.first?.points.count == 5)
+            #expect(!statsW.innerRecords.isEmpty)
+            #expect(!statsW.innerFrames.isEmpty)
+            #expect(statsW.innerFrames.allSatisfy { $0.zFree.count == mesh.nFree })
+            #expect(liveWolfe.stepEvents > 0 && liveWolfe.branchEvents == 5)
+        }
+
+        // 3. Irreversible AM+PDAS inner recording & live streaming
+        let livePDAS = LiveBox()
+        var expOpts = ExplorerOptions()
+        expOpts.continuation.muMin = 0.0
+        expOpts.continuation.muMax = 1.2
+        expOpts.irreversibleLoadSteps = 4
+        expOpts.recordInnerHistory = true
+        expOpts.innerFrameStride = 1
+        expOpts.emitLiveInnerStates = true
+        let pdasTrace = PhaseFieldSolvers.runIrreversibleEvolutionWithTrace(
+            model: model, options: expOpts,
+            onInnerEvent: { ev in
+                livePDAS.lock.lock()
+                if ev.completedBranchPoint != nil { livePDAS.branchEvents += 1 }
+                if ev.zFree != nil { livePDAS.stepEvents += 1 }
+                livePDAS.lock.unlock()
+            }
+        )
+        #expect(pdasTrace.tree.branches.first?.points.count == 5)
+        #expect(!pdasTrace.innerRecords.isEmpty)
+        #expect(!pdasTrace.innerFrames.isEmpty)
+        #expect(livePDAS.stepEvents > 0 && livePDAS.branchEvents == 5)
+
+        // 4. Autoplot CSV exporters produce valid headers & exact grid/record line counts
+        #expect(zip(statsNative.innerRecords, statsNative.innerRecords.dropFirst()).allSatisfy { $1.funcEvals >= $0.funcEvals })
+        let innerCSV = BranchExporter.exportInnerMinimizationCSV(records: statsNative.innerRecords)
+        let innerLines = innerCSV.split(separator: "\n")
+        #expect(innerLines.first == "step_id,load_step,mu,outer_pass,inner_iter,cumul_iter,func_evals,energy,al_energy,grad_norm,max_violation,gamma_al,max_alpha,mean_alpha")
+        #expect(innerLines.count == statsNative.innerRecords.count + 1)
+
+        let lastPt = treeNative.branches[0].points.last!
+        if case .field2D(let f2d) = model.spatialSnapshot(wFree: lastPt.w, mu: lastPt.mu) {
+            let fieldCSV = BranchExporter.exportFieldSnapshot2DCSV(snapshot: f2d, deformScale: 1.0)
+            let fieldLines = fieldCSV.split(separator: "\n")
+            #expect(fieldLines.first == "ix,iy,x,y,x_deformed,y_deformed,alpha,u1,u2,w1,w2,psi_plus,sigma_vm,conic_delta_alpha")
+            #expect(fieldLines.count == f2d.gridNx * f2d.gridNy + 1)
+        } else {
+            Issue.record("Expected 2D spatial snapshot")
+        }
+
+        let stabMap = PhaseFieldStabilityAnalyzer.computeStabilityMap(
+            material: mat, pfKind: .at1, gc: 0.4, ell: 0.12, kRes: 1e-6, kFound: 1.0,
+            e0: (1.0, 0.0, 0.0), gridN: 21, irreversible: true
+        )
+        let mapCSV = BranchExporter.exportPhaseFieldStabilityMapCSV(map: stabMap)
+        let mapLines = mapCSV.split(separator: "\n")
+        #expect(mapLines.first == "ix,iy,qx,qy,q_mag,theta_deg,growth_rate")
+        #expect(mapLines.count == stabMap.gridN * stabMap.gridN + 1)
+
+        let prof1D = NodalProfile(
+            coordX: [0.0, 0.5, 1.0],
+            coordY: [0.0, 0.6, 1.2],
+            primaryField: [0.1, 0.2, 0.3],
+            stretchF: [1.1, 1.2, 1.3],
+            displacementW: [0.0, 0.1, 0.2],
+            isEulerian: false
+        )
+        let profCSV = BranchExporter.exportProfile1DCSV(profile: prof1D)
+        let profLines = profCSV.split(separator: "\n")
+        #expect(profLines.first == "index,X_ref,y_eulerian,primary_field,displacement_w,stretch_F")
+        #expect(profLines.count == 4)
+    }
+
+    @Test("MP4VideoEncoder produces a playable H.264 movie with variable tick holds")
+    func mp4VideoEncoderProducesValidH264Movie() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("varcont_mp4_test_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let mp4URL = tmpDir.appendingPathComponent("animation.mp4")
+        let repeats = [1, 1, 3, 1, 3, 3]
+        try MP4VideoEncoder.encode(
+            to: mp4URL,
+            logicalSize: CGSize(width: 320, height: 240),
+            scale: 2.0,
+            fps: 12,
+            frameCount: repeats.count,
+            frameRepeatCounts: repeats,
+            holdFinalTicks: 6
+        ) { idx, cg, effSize in
+            let t = CGFloat(idx) / CGFloat(max(1, repeats.count - 1))
+            cg.setFillColor(CGColor(red: 0.1 + 0.8 * t, green: 0.25, blue: 0.85 - 0.7 * t, alpha: 1.0))
+            cg.fill(CGRect(origin: .zero, size: effSize))
+            cg.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+            cg.fill(CGRect(x: 20 + 200 * t, y: 80, width: 60, height: 60))
+        }
+
+        let attrs = try FileManager.default.attributesOfItem(atPath: mp4URL.path)
+        let byteSize = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        #expect(byteSize > 1024)
+
+        let asset = AVURLAsset(url: mp4URL)
+        let tracks = try await asset.load(.tracks)
+        let videoTracks = tracks.filter { $0.mediaType == .video }
+        #expect(videoTracks.count == 1)
+        if let vt = videoTracks.first {
+            let nat = try await vt.load(.naturalSize)
+            #expect(Int(nat.width.rounded()) == 640)
+            #expect(Int(nat.height.rounded()) == 480)
+        }
+        let duration = try await asset.load(.duration)
+        let sec = CMTimeGetSeconds(duration)
+        #expect(sec.isFinite && sec > 0.8)
+
+        // Single-frame MP4 must also produce positive >= 1s duration even with holdFinalTicks = 0
+        let singleURL = tmpDir.appendingPathComponent("single.mp4")
+        try MP4VideoEncoder.encode(
+            to: singleURL,
+            logicalSize: CGSize(width: 160, height: 120),
+            scale: 2.0,
+            fps: 10,
+            frameCount: 1,
+            frameRepeatCounts: [1],
+            holdFinalTicks: 0
+        ) { _, cg, effSize in
+            cg.setFillColor(CGColor(red: 0.2, green: 0.5, blue: 0.8, alpha: 1.0))
+            cg.fill(CGRect(origin: .zero, size: effSize))
+        }
+        let singleAsset = AVURLAsset(url: singleURL)
+        let singleDur = CMTimeGetSeconds(try await singleAsset.load(.duration))
+        #expect(singleDur.isFinite && singleDur >= 0.9)
     }
 }

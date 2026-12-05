@@ -35,6 +35,278 @@ public enum PhaseFieldPreconditionerKind: String, CaseIterable, Identifiable, Se
     public var id: String { rawValue }
 }
 
+/// Single recorded inner minimization iteration record (shared by Preconditioned L-BFGS and AM + PDAS).
+public struct InnerIterationRecord: Sendable, Codable, Identifiable, Equatable {
+    public let id: Int
+    public let loadStep: Int
+    public let mu: Double
+    public let outerPass: Int
+    public let innerIter: Int
+    public let cumulIter: Int
+    public let funcEvals: Int
+    public let energy: Double
+    public let alEnergy: Double
+    public let gradNorm: Double
+    public let maxViolation: Double
+    public let gammaAL: Double
+    public let maxAlpha: Double
+    public let meanAlpha: Double
+
+    public init(
+        id: Int,
+        loadStep: Int,
+        mu: Double,
+        outerPass: Int,
+        innerIter: Int,
+        cumulIter: Int,
+        funcEvals: Int,
+        energy: Double,
+        alEnergy: Double,
+        gradNorm: Double,
+        maxViolation: Double,
+        gammaAL: Double,
+        maxAlpha: Double,
+        meanAlpha: Double
+    ) {
+        self.id = id
+        self.loadStep = loadStep
+        self.mu = mu
+        self.outerPass = outerPass
+        self.innerIter = innerIter
+        self.cumulIter = cumulIter
+        self.funcEvals = funcEvals
+        self.energy = energy
+        self.alEnergy = alEnergy
+        self.gradNorm = gradNorm
+        self.maxViolation = maxViolation
+        self.gammaAL = gammaAL
+        self.maxAlpha = maxAlpha
+        self.meanAlpha = meanAlpha
+    }
+}
+
+/// Full spatial DOF snapshot captured during inner minimization for live playback & CSV/PNG frame export.
+public struct InnerMinimizationFrame: Sendable, Identifiable {
+    public let id: Int
+    public let loadStep: Int
+    public let mu: Double
+    public let outerPass: Int
+    public let innerIter: Int
+    public let cumulIter: Int
+    public let energy: Double
+    public let gradNorm: Double
+    public let maxViolation: Double
+    public let maxAlpha: Double
+    public let meanAlpha: Double
+    public let zFree: [Double]
+
+    public init(
+        id: Int,
+        loadStep: Int,
+        mu: Double,
+        outerPass: Int,
+        innerIter: Int,
+        cumulIter: Int,
+        energy: Double,
+        gradNorm: Double,
+        maxViolation: Double,
+        maxAlpha: Double,
+        meanAlpha: Double,
+        zFree: [Double]
+    ) {
+        self.id = id
+        self.loadStep = loadStep
+        self.mu = mu
+        self.outerPass = outerPass
+        self.innerIter = innerIter
+        self.cumulIter = cumulIter
+        self.energy = energy
+        self.gradNorm = gradNorm
+        self.maxViolation = maxViolation
+        self.maxAlpha = maxAlpha
+        self.meanAlpha = meanAlpha
+        self.zFree = zFree
+    }
+}
+
+/// Live progress event emitted from inner solver iterations or upon completion of a load step.
+public struct InnerStepLiveEvent: Sendable {
+    public let record: InnerIterationRecord
+    public let zFree: [Double]?
+    public let completedBranchPoint: BranchPoint?
+
+    public init(record: InnerIterationRecord, zFree: [Double]? = nil, completedBranchPoint: BranchPoint? = nil) {
+        self.record = record
+        self.zFree = zFree
+        self.completedBranchPoint = completedBranchPoint
+    }
+}
+
+/// Thread-local collector for inner minimization history and throttled live visualization events.
+package final class InnerTraceCollector: @unchecked Sendable {
+    let recordHistory: Bool
+    let emitLive: Bool
+    let frameStride: Int
+    let maxRecords: Int = 50_000
+    let maxFrameBytes: Int
+    let liveMinInterval: TimeInterval = 0.06
+    let onLive: (@Sendable (InnerStepLiveEvent) -> Void)?
+
+    var records: [InnerIterationRecord] = []
+    var frames: [InnerMinimizationFrame] = []
+    private var storedBytes: Int = 0
+    private var nextRecordID: Int = 0
+    private var nextFrameID: Int = 0
+    var cumulIter: Int = 0
+    private var lastLivePush: Date = .distantPast
+    var totalFEvalsCount: Int = 0
+
+    init(
+        recordHistory: Bool,
+        emitLive: Bool,
+        frameStride: Int,
+        maxFrameBytes: Int = 384 * 1024 * 1024,
+        onLive: (@Sendable (InnerStepLiveEvent) -> Void)? = nil
+    ) {
+        self.recordHistory = recordHistory
+        self.emitLive = emitLive
+        self.frameStride = max(1, frameStride)
+        self.maxFrameBytes = max(16 * 1024 * 1024, maxFrameBytes)
+        self.onLive = onLive
+    }
+
+    var isActive: Bool { recordHistory || emitLive }
+
+    static func alphaStats(
+        model: PhaseFieldFracture2DModel,
+        z: [Double],
+        alphaLower: [Double]
+    ) -> (maxAlpha: Double, meanAlpha: Double, maxViolation: Double) {
+        let mesh = model.mesh
+        var maxA = 0.0
+        var meanA = 0.0
+        var maxV = 0.0
+        for nd in 0..<mesh.nNodes {
+            let a = z[mesh.alphaNodeToCoupled[nd]]
+            if a > maxA { maxA = a }
+            meanA += mesh.nodalAreaWeights[nd] * a
+            let v = max(alphaLower[nd] - a, a - 1.0)
+            if v > maxV { maxV = v }
+        }
+        return (maxA, meanA, maxV)
+    }
+
+    func recordStep(
+        model: PhaseFieldFracture2DModel,
+        loadStep: Int,
+        mu: Double,
+        outerPass: Int,
+        innerIter: Int,
+        funcEvals: Int,
+        energy: Double,
+        alEnergy: Double,
+        gradNorm: Double,
+        gammaAL: Double,
+        z: [Double],
+        alphaLower: [Double],
+        forceFrame: Bool = false
+    ) {
+        guard isActive else { return }
+        cumulIter += 1
+        let stats = Self.alphaStats(model: model, z: z, alphaLower: alphaLower)
+        let rec = InnerIterationRecord(
+            id: nextRecordID,
+            loadStep: loadStep,
+            mu: mu,
+            outerPass: outerPass,
+            innerIter: innerIter,
+            cumulIter: cumulIter,
+            funcEvals: funcEvals,
+            energy: energy,
+            alEnergy: alEnergy,
+            gradNorm: gradNorm,
+            maxViolation: stats.maxViolation,
+            gammaAL: gammaAL,
+            maxAlpha: stats.maxAlpha,
+            meanAlpha: stats.meanAlpha
+        )
+        nextRecordID += 1
+
+        if recordHistory {
+            if records.count < maxRecords {
+                records.append(rec)
+            }
+            if forceFrame || innerIter == 0 || (innerIter % frameStride == 0) {
+                let bytes = z.count * MemoryLayout<Double>.stride
+                if storedBytes + bytes > maxFrameBytes && frames.count >= 4 {
+                    // Thin odd intermediate frames while keeping first/last/step-boundary frames
+                    var kept: [InnerMinimizationFrame] = []
+                    kept.reserveCapacity(frames.count / 2 + 2)
+                    for (idx, fr) in frames.enumerated() {
+                        let isFirst = (idx == 0)
+                        let isLast = (idx == frames.count - 1)
+                        let isStepEdge = (idx > 0 && frames[idx - 1].loadStep != fr.loadStep)
+                        if isFirst || isLast || isStepEdge || (idx % 2 == 0) {
+                            kept.append(fr)
+                        } else {
+                            storedBytes -= fr.zFree.count * MemoryLayout<Double>.stride
+                        }
+                    }
+                    frames = kept
+                }
+                if storedBytes + bytes <= maxFrameBytes {
+                    frames.append(InnerMinimizationFrame(
+                        id: nextFrameID,
+                        loadStep: loadStep,
+                        mu: mu,
+                        outerPass: outerPass,
+                        innerIter: innerIter,
+                        cumulIter: cumulIter,
+                        energy: energy,
+                        gradNorm: gradNorm,
+                        maxViolation: stats.maxViolation,
+                        maxAlpha: stats.maxAlpha,
+                        meanAlpha: stats.meanAlpha,
+                        zFree: z
+                    ))
+                    nextFrameID += 1
+                    storedBytes += bytes
+                }
+            }
+        }
+
+        if emitLive, let onLive {
+            let now = Date()
+            if forceFrame || now.timeIntervalSince(lastLivePush) >= liveMinInterval {
+                lastLivePush = now
+                onLive(InnerStepLiveEvent(record: rec, zFree: z, completedBranchPoint: nil))
+            }
+        }
+    }
+
+    func emitCompletedBranchPoint(_ bp: BranchPoint, loadStep: Int) {
+        guard emitLive, let onLive else { return }
+        let rec = InnerIterationRecord(
+            id: nextRecordID,
+            loadStep: loadStep,
+            mu: bp.mu,
+            outerPass: -1,
+            innerIter: 0,
+            cumulIter: cumulIter,
+            funcEvals: totalFEvalsCount,
+            energy: bp.energy,
+            alEnergy: bp.energy,
+            gradNorm: 0.0,
+            maxViolation: 0.0,
+            gammaAL: 0.0,
+            maxAlpha: bp.extra.maxDamage.isFinite ? bp.extra.maxDamage : bp.extra.maxField,
+            meanAlpha: bp.extra.phiL1
+        )
+        nextRecordID += 1
+        onLive(InnerStepLiveEvent(record: rec, zFree: nil, completedBranchPoint: bp))
+    }
+}
+
 /// Configuration for the Quasi-Static Augmented-Lagrangian Hessian-Preconditioned L-BFGS solver.
 public struct PhaseFieldLBFGSOptions: Sendable, Equatable {
     public var muMin: Double
@@ -52,6 +324,14 @@ public struct PhaseFieldLBFGSOptions: Sendable, Equatable {
     public var noiseSeed: UInt64
     /// Optional exact Morse index check on small meshes (disabled by default for high-res large-scale runs).
     public var computeStability: Bool
+    /// Record per-iteration convergence logs and selected DOF snapshots for playback/CSV export.
+    public var recordInnerHistory: Bool
+    /// Save one full `zFree` frame every `innerFrameStride` accepted inner iterations.
+    public var innerFrameStride: Int
+    /// Memory cap (bytes) for stored `InnerMinimizationFrame` vectors.
+    public var maxInnerFrameBytes: Int
+    /// Stream intermediate states to the UI while solving.
+    public var emitLiveInnerStates: Bool
 
     public init(
         muMin: Double = 0.0,
@@ -66,7 +346,11 @@ public struct PhaseFieldLBFGSOptions: Sendable, Equatable {
         alConstraintTol: Double = 1e-5,
         noiseAmplitude: Double = 0.01,
         noiseSeed: UInt64 = 42,
-        computeStability: Bool = false
+        computeStability: Bool = false,
+        recordInnerHistory: Bool = false,
+        innerFrameStride: Int = 5,
+        maxInnerFrameBytes: Int = 384 * 1024 * 1024,
+        emitLiveInnerStates: Bool = false
     ) {
         self.muMin = muMin
         self.muMax = muMax
@@ -81,6 +365,10 @@ public struct PhaseFieldLBFGSOptions: Sendable, Equatable {
         self.noiseAmplitude = noiseAmplitude
         self.noiseSeed = noiseSeed
         self.computeStability = computeStability
+        self.recordInnerHistory = recordInnerHistory
+        self.innerFrameStride = max(1, innerFrameStride)
+        self.maxInnerFrameBytes = max(16 * 1024 * 1024, maxInnerFrameBytes)
+        self.emitLiveInnerStates = emitLiveInnerStates
     }
 }
 
@@ -92,6 +380,28 @@ public struct PhaseFieldLBFGSStats: Sendable {
     public let preconditionerRefreshes: Int
     public let maxConstraintViolation: Double
     public let elapsedSeconds: Double
+    public let innerRecords: [InnerIterationRecord]
+    public let innerFrames: [InnerMinimizationFrame]
+
+    public init(
+        totalLoadSteps: Int,
+        totalLBFGSIters: Int,
+        totalFunctionEvals: Int,
+        preconditionerRefreshes: Int,
+        maxConstraintViolation: Double,
+        elapsedSeconds: Double,
+        innerRecords: [InnerIterationRecord] = [],
+        innerFrames: [InnerMinimizationFrame] = []
+    ) {
+        self.totalLoadSteps = totalLoadSteps
+        self.totalLBFGSIters = totalLBFGSIters
+        self.totalFunctionEvals = totalFunctionEvals
+        self.preconditionerRefreshes = preconditionerRefreshes
+        self.maxConstraintViolation = maxConstraintViolation
+        self.elapsedSeconds = elapsedSeconds
+        self.innerRecords = innerRecords
+        self.innerFrames = innerFrames
+    }
 }
 
 /// Quasi-Static Monolithic Variational Fracture Solver using:
@@ -102,7 +412,7 @@ public struct PhaseFieldLBFGSStats: Sendable {
 ///    `alpha_lower <= alpha <= 1` (enforcing both AT1 `alpha >= 0` and irreversibility `alpha_dot >= 0`
 ///    inside a 100% smooth `C^1` unconstrained inner problem).
 /// 3. **Multi-core parallel Q1 element gradient evaluation** (`PhaseFieldFracture2DModel.evalEnergyAndGradient`)
-///    scaling smoothly up to `256 x 256` (~196k DOFs).
+///    scaling smoothly up to `1024 x 1024` Q1 meshes.
 public enum PhaseFieldLBFGSSolver {
 
     // MARK: - Block-SPD Preconditioner Wrapper
@@ -292,7 +602,10 @@ public enum PhaseFieldLBFGSSolver {
         allowAdaptiveRefresh: Bool,
         historyM: Int,
         maxIters: Int,
-        gradTol: Double
+        gradTol: Double,
+        loadStep: Int = 0,
+        outerPass: Int = 0,
+        trace: InnerTraceCollector? = nil
     ) -> LBFGSResult {
         let n = model.mesh.nFree
         let mCap = max(3, min(40, historyM))
@@ -321,6 +634,22 @@ public enum PhaseFieldLBFGSSolver {
         var itersSinceRefresh = 0
         var lastRefreshAlpha = [Double](repeating: 0.0, count: model.mesh.nNodes)
         for nd in 0..<model.mesh.nNodes { lastRefreshAlpha[nd] = z[model.mesh.alphaNodeToCoupled[nd]] }
+
+        trace?.recordStep(
+            model: model,
+            loadStep: loadStep,
+            mu: mu,
+            outerPass: outerPass,
+            innerIter: 0,
+            funcEvals: (trace?.totalFEvalsCount ?? 0) + fEvals,
+            energy: ev.baseEval.energy,
+            alEnergy: ev.alEnergy,
+            gradNorm: gNormP,
+            gammaAL: gammaAL,
+            z: z,
+            alphaLower: alphaLower,
+            forceFrame: false
+        )
 
         while iters < maxIters && gNormP > gradTol {
             if Task.isCancelled { break }
@@ -462,6 +791,21 @@ public enum PhaseFieldLBFGSSolver {
 
             pg = precond.applyInverse(ev.grad)
             gNormP = sqrt(max(0.0, dot(ev.grad, pg)))
+            trace?.recordStep(
+                model: model,
+                loadStep: loadStep,
+                mu: mu,
+                outerPass: outerPass,
+                innerIter: iters,
+                funcEvals: (trace?.totalFEvalsCount ?? 0) + fEvals,
+                energy: ev.baseEval.energy,
+                alEnergy: ev.alEnergy,
+                gradNorm: gNormP,
+                gammaAL: gammaAL,
+                z: z,
+                alphaLower: alphaLower,
+                forceFrame: (gNormP <= gradTol || iters >= maxIters)
+            )
         }
 
         return LBFGSResult(z: z, baseEval: ev.baseEval, iters: iters, funcEvals: fEvals, precondNorm: gNormP)
@@ -476,6 +820,17 @@ public enum PhaseFieldLBFGSSolver {
         let gammaAL: Double
         let precond: BlockSPDPreconditioner
         var x0: [Double]
+        let loadStep: Int
+        let outerPass: Int
+        let trace: InnerTraceCollector?
+        let baseFEvalCount: Int
+        var runIter: Int = 0
+        var runFEvals: Int = 0
+        var lastEvalZ: [Double] = []
+        var lastEvalX: [Double] = []
+        var lastEvalEnergy: Double = .nan
+        var lastEvalAlEnergy: Double = .nan
+        var lastEvalNormP: Double = .nan
 
         init(
             model: PhaseFieldFracture2DModel,
@@ -485,7 +840,11 @@ public enum PhaseFieldLBFGSSolver {
             lamHi: [Double],
             gammaAL: Double,
             precond: BlockSPDPreconditioner,
-            x0: [Double]
+            x0: [Double],
+            loadStep: Int,
+            outerPass: Int,
+            trace: InnerTraceCollector?,
+            baseFEvalCount: Int
         ) {
             self.model = model
             self.mu = mu
@@ -495,6 +854,10 @@ public enum PhaseFieldLBFGSSolver {
             self.gammaAL = gammaAL
             self.precond = precond
             self.x0 = x0
+            self.loadStep = loadStep
+            self.outerPass = outerPass
+            self.trace = trace
+            self.baseFEvalCount = baseFEvalCount
         }
     }
 
@@ -512,7 +875,10 @@ public enum PhaseFieldLBFGSSolver {
         allowAdaptiveRefresh: Bool,
         historyM: Int,
         maxIters: Int,
-        gradTol: Double
+        gradTol: Double,
+        loadStep: Int = 0,
+        outerPass: Int = 0,
+        trace: InnerTraceCollector? = nil
     ) -> LBFGSResult {
         let n = model.mesh.nFree
         var xCur = zInit
@@ -546,6 +912,7 @@ public enum PhaseFieldLBFGSSolver {
                 lamHi: ctx.lamHi,
                 gamma: ctx.gammaAL
             )
+            ctx.runFEvals += 1
             guard ev.valid else {
                 outF.pointee = 1e30
                 for i in 0..<nInt { outG[i] = 0.0 }
@@ -558,17 +925,104 @@ public enum PhaseFieldLBFGSSolver {
             outF.pointee = ev.alEnergy
             for i in 0..<nInt { outG[i] = gz[i] }
 
+            if ctx.trace?.isActive == true {
+                var normSq = 0.0
+                vDSP_dotprD(gz, 1, gz, 1, &normSq, vDSP_Length(nInt))
+                ctx.lastEvalZ = zArr
+                ctx.lastEvalX = xArr
+                ctx.lastEvalEnergy = ev.baseEval.energy
+                ctx.lastEvalAlEnergy = ev.alEnergy
+                ctx.lastEvalNormP = sqrt(max(0.0, normSq))
+            }
+
             if Task.isCancelled {
                 shouldStop.pointee = 1
             }
         }
 
+        let cStepCallback: vc_wolfe_step_callback = { zPtr, nCount, fVal, rawCtx in
+            guard let zPtr, let rawCtx else { return }
+            let ctx = Unmanaged<WolfeCallbackContext>.fromOpaque(rawCtx).takeUnretainedValue()
+            guard let trace = ctx.trace, trace.isActive else { return }
+            let nInt = Int(nCount)
+            var matched = (ctx.lastEvalZ.count == nInt && ctx.lastEvalX.count == nInt)
+            if matched {
+                for i in 0..<nInt {
+                    if zPtr[i] != ctx.lastEvalZ[i] {
+                        matched = false
+                        break
+                    }
+                }
+            }
+            let xArr: [Double]
+            let energyVal: Double
+            let alVal: Double
+            let gNormVal: Double
+            if matched {
+                xArr = ctx.lastEvalX
+                energyVal = ctx.lastEvalEnergy
+                alVal = ctx.lastEvalAlEnergy
+                gNormVal = ctx.lastEvalNormP
+            } else {
+                var zArr = [Double](repeating: 0.0, count: nInt)
+                for i in 0..<nInt { zArr[i] = zPtr[i] }
+                let dx = ctx.precond.applyHalfInverseTranspose(zArr)
+                var xTmp = [Double](repeating: 0.0, count: nInt)
+                vDSP_vaddD(ctx.x0, 1, dx, 1, &xTmp, 1, vDSP_Length(nInt))
+                xArr = xTmp
+                let ev = PhaseFieldLBFGSSolver.evalAugmentedLagrangian(
+                    model: ctx.model,
+                    z: xArr,
+                    mu: ctx.mu,
+                    alphaLower: ctx.alphaLower,
+                    lamLo: ctx.lamLo,
+                    lamHi: ctx.lamHi,
+                    gamma: ctx.gammaAL
+                )
+                ctx.runFEvals += 1
+                if ev.valid {
+                    let gz = ctx.precond.applyHalfInverse(ev.grad)
+                    var normSq = 0.0
+                    vDSP_dotprD(gz, 1, gz, 1, &normSq, vDSP_Length(nInt))
+                    energyVal = ev.baseEval.energy
+                    alVal = ev.alEnergy
+                    gNormVal = sqrt(max(0.0, normSq))
+                } else {
+                    energyVal = fVal
+                    alVal = fVal
+                    gNormVal = .nan
+                }
+            }
+            let iterIdx = ctx.runIter
+            ctx.runIter += 1
+            trace.recordStep(
+                model: ctx.model,
+                loadStep: ctx.loadStep,
+                mu: ctx.mu,
+                outerPass: ctx.outerPass,
+                innerIter: iterIdx,
+                funcEvals: ctx.baseFEvalCount + ctx.runFEvals,
+                energy: energyVal,
+                alEnergy: alVal,
+                gradNorm: gNormVal,
+                gammaAL: ctx.gammaAL,
+                z: xArr,
+                alphaLower: ctx.alphaLower,
+                forceFrame: false
+            )
+        }
+
+        let wantStepCB = (trace?.isActive == true)
+        var runIterBase = 0
         for run in 0...maxRestarts {
             if Task.isCancelled { break }
             let ctx = WolfeCallbackContext(
                 model: model, mu: mu, alphaLower: alphaLower, lamLo: lamLo, lamHi: lamHi,
-                gammaAL: gammaAL, precond: precond, x0: xCur
+                gammaAL: gammaAL, precond: precond, x0: xCur,
+                loadStep: loadStep, outerPass: outerPass, trace: trace,
+                baseFEvalCount: (trace?.totalFEvalsCount ?? 0) + totalFEvals
             )
+            ctx.runIter = runIterBase
             var zTrans = [Double](repeating: 0.0, count: n) // starts at z = 0 (x = x0)
             var itersOut: Int32 = 0
             var nfevOut: Int32 = 0
@@ -586,14 +1040,16 @@ public enum PhaseFieldLBFGSSolver {
                 0.0,
                 Int32(budgetPerRun),
                 cCallback,
+                wantStepCB ? cStepCallback : nil,
                 opaque,
                 &itersOut,
                 &nfevOut,
                 &termOut
             )
 
+            runIterBase = ctx.runIter
             totalIters += Int(itersOut)
-            totalFEvals += Int(nfevOut)
+            totalFEvals += Int(nfevOut) + max(0, ctx.runFEvals - Int(nfevOut))
 
             let dx = precond.applyHalfInverseTranspose(zTrans)
             vDSP_vaddD(xCur, 1, dx, 1, &xCur, 1, vDSP_Length(n))
@@ -652,7 +1108,9 @@ public enum PhaseFieldLBFGSSolver {
         mu: Double,
         alphaLower: [Double],
         precond: BlockSPDPreconditioner,
-        options: PhaseFieldLBFGSOptions
+        options: PhaseFieldLBFGSOptions,
+        loadStep: Int = 0,
+        trace: InnerTraceCollector? = nil
     ) -> (z: [Double], baseEval: PhaseFieldFracture2DModel.GradientEval, iters: Int, fEvals: Int, maxViolation: Double) {
         let mesh = model.mesh
         let nA = mesh.nNodes
@@ -699,7 +1157,10 @@ public enum PhaseFieldLBFGSSolver {
                     allowAdaptiveRefresh: allowRefresh,
                     historyM: options.historyM,
                     maxIters: innerBudget,
-                    gradTol: innerTol
+                    gradTol: innerTol,
+                    loadStep: loadStep,
+                    outerPass: outer,
+                    trace: trace
                 )
             case .wolfeMTM:
                 if PhaseFieldLBFGSBackend.isWolfeBackendAvailable {
@@ -715,7 +1176,10 @@ public enum PhaseFieldLBFGSSolver {
                         allowAdaptiveRefresh: allowRefresh,
                         historyM: options.historyM,
                         maxIters: innerBudget,
-                        gradTol: innerTol
+                        gradTol: innerTol,
+                        loadStep: loadStep,
+                        outerPass: outer,
+                        trace: trace
                     )
                 } else {
                     res = minimizePreconditionedLBFGS(
@@ -730,7 +1194,10 @@ public enum PhaseFieldLBFGSSolver {
                         allowAdaptiveRefresh: allowRefresh,
                         historyM: options.historyM,
                         maxIters: innerBudget,
-                        gradTol: innerTol
+                        gradTol: innerTol,
+                        loadStep: loadStep,
+                        outerPass: outer,
+                        trace: trace
                     )
                 }
             }
@@ -738,6 +1205,7 @@ public enum PhaseFieldLBFGSSolver {
             lastBase = res.baseEval
             totalIters += res.iters
             totalFEvals += res.funcEvals
+            trace?.totalFEvalsCount += res.funcEvals
             if Task.isCancelled {
                 return (z, lastBase, totalIters, totalFEvals, maxViol)
             }
@@ -784,6 +1252,37 @@ public enum PhaseFieldLBFGSSolver {
         }
         lastBase = model.evalEnergyAndGradient(zFree: z, mu: mu)
         totalFEvals += 1
+        trace?.totalFEvalsCount += 1
+        if let trace, trace.isActive, lastBase.valid, (totalIters > 0 || loadStep == 0) {
+            // Projected KKT gradient norm on [alphaLower, 1] so active damage bounds do not create artificial gradient spikes
+            var gProj = lastBase.gradient
+            for nd in 0..<mesh.nNodes {
+                let da = mesh.alphaNodeToCoupled[nd]
+                let a = z[da]
+                if a <= alphaLower[nd] + 1e-12 && gProj[da] > 0.0 {
+                    gProj[da] = 0.0
+                } else if a >= 1.0 - 1e-12 && gProj[da] < 0.0 {
+                    gProj[da] = 0.0
+                }
+            }
+            let gzFin = precond.applyHalfInverse(gProj)
+            let gFinNorm = sqrt(max(0.0, dot(gzFin, gzFin)))
+            trace.recordStep(
+                model: model,
+                loadStep: loadStep,
+                mu: mu,
+                outerPass: maxOuter - 1,
+                innerIter: totalIters,
+                funcEvals: trace.totalFEvalsCount,
+                energy: lastBase.energy,
+                alEnergy: lastBase.energy,
+                gradNorm: gFinNorm,
+                gammaAL: gamma,
+                z: z,
+                alphaLower: alphaLower,
+                forceFrame: true
+            )
+        }
 
         return (z, lastBase, totalIters, totalFEvals, maxViol)
     }
@@ -795,7 +1294,8 @@ public enum PhaseFieldLBFGSSolver {
     public static func runQuasiStatic(
         model: PhaseFieldFracture2DModel,
         options: PhaseFieldLBFGSOptions,
-        onProgress: (@Sendable (ExplorationProgress) -> Void)? = nil
+        onProgress: (@Sendable (ExplorationProgress) -> Void)? = nil,
+        onInnerEvent: (@Sendable (InnerStepLiveEvent) -> Void)? = nil
     ) -> (tree: BifurcationTree, stats: PhaseFieldLBFGSStats) {
         let t0 = Date()
         var tree = BifurcationTree()
@@ -803,7 +1303,7 @@ public enum PhaseFieldLBFGSSolver {
 
         let muLo = max(0.0, min(options.muMin, options.muMax))
         let muHi = max(muLo + 1e-3, max(options.muMin, options.muMax))
-        let nBaseSteps = max(8, min(400, options.nLoadSteps))
+        let nBaseSteps = max(4, min(5000, options.nLoadSteps))
 
         // 1. Lightweight analytical homogeneous reference curve (no FEM solves needed!)
         if model.hasTrivialBranch {
@@ -865,29 +1365,36 @@ public enum PhaseFieldLBFGSSolver {
         let modeTag = "\(model.pfKind == .at1 ? "AT1" : "AT2") \(irrevTag) \(effectiveBackend.rawValue) (\(options.preconditioner.rawValue))"
         var branch = Branch(label: modeTag, depth: 1, modeN: 1, sign: 1, muStart: muLo)
 
-        var dMu = (muHi - muLo) / Double(nBaseSteps)
-        let dMuMin = max(1e-4, dMu * 0.08)
-        let dMuMax = dMu * 1.5
-        var muCur = muLo
+        let nSteps = nBaseSteps
         var muPrev = muLo
-        var stepIdx = 0
-        let maxTotalSteps = max(500, nBaseSteps * 3)
 
         var totalIters = 0
         var totalFEvals = 0
         var worstViol = 0.0
         var lastPrecondAlpha = [Double](repeating: 0.0, count: mesh.nNodes)
+        let trace = (options.recordInnerHistory || (options.emitLiveInnerStates && onInnerEvent != nil))
+            ? InnerTraceCollector(
+                recordHistory: options.recordInnerHistory,
+                emitLive: options.emitLiveInnerStates && onInnerEvent != nil,
+                frameStride: options.innerFrameStride,
+                maxFrameBytes: options.maxInnerFrameBytes,
+                onLive: onInnerEvent
+            )
+            : nil
 
-        while muCur <= muHi + 1e-9 && stepIdx < maxTotalSteps {
+        for stepIdx in 0...nSteps {
             if Task.isCancelled {
                 branch.stopReason = "cancelled"
                 break
             }
 
-            let frac = 0.06 + 0.90 * min(1.0, (muCur - muLo) / max(1e-9, muHi - muLo))
+            let muCur = (stepIdx == nSteps)
+                ? muHi
+                : (muLo + (muHi - muLo) * Double(stepIdx) / Double(nSteps))
+            let frac = 0.06 + 0.90 * (Double(stepIdx) / Double(max(1, nSteps)))
             onProgress?(ExplorationProgress(
                 fraction: frac,
-                statusText: String(format: "L-BFGS step %d · %@ = %.3f (iters=%d)...", stepIdx + 1, model.parameterLabel, muCur, totalIters),
+                statusText: String(format: "L-BFGS step %d/%d · %@ = %.3f (iters=%d)...", stepIdx, nSteps, model.parameterLabel, muCur, totalIters),
                 branchesFound: 1, secondaryBPsFound: 0
             ))
 
@@ -928,13 +1435,15 @@ public enum PhaseFieldLBFGSSolver {
                 }
             }
 
-            let stepRes = solveLoadStepAL(
+            var stepRes = solveLoadStepAL(
                 model: model,
                 zInit: zGuess,
                 mu: muCur,
                 alphaLower: alphaLower,
                 precond: precond,
-                options: options
+                options: options,
+                loadStep: stepIdx,
+                trace: trace
             )
             totalIters += stepRes.iters
             totalFEvals += stepRes.fEvals
@@ -944,18 +1453,89 @@ public enum PhaseFieldLBFGSSolver {
                 break
             }
 
-            // Adaptive step halving on large snap-through damage jump (strictly monotone via muPrev!)
-            var maxDeltaA = 0.0
-            for nd in 0..<mesh.nNodes {
-                let da = stepRes.z[mesh.alphaNodeToCoupled[nd]] - zCur[mesh.alphaNodeToCoupled[nd]]
-                if da > maxDeltaA { maxDeltaA = da }
+            // Rescue midpoint bridge only if numerical evaluation actually failed (never discard converged snap-throughs)
+            if !stepRes.baseEval.valid && stepIdx > 0 {
+                let muMid = 0.5 * (muPrev + muCur)
+                let midRes = solveLoadStepAL(
+                    model: model,
+                    zInit: zCur,
+                    mu: muMid,
+                    alphaLower: alphaLower,
+                    precond: precond,
+                    options: options
+                )
+                totalIters += midRes.iters
+                totalFEvals += midRes.fEvals
+                if midRes.maxViolation > worstViol { worstViol = midRes.maxViolation }
+                if midRes.baseEval.valid {
+                    let retryRes = solveLoadStepAL(
+                        model: model,
+                        zInit: midRes.z,
+                        mu: muCur,
+                        alphaLower: alphaLower,
+                        precond: precond,
+                        options: options
+                    )
+                    totalIters += retryRes.iters
+                    totalFEvals += retryRes.fEvals
+                    if retryRes.maxViolation > worstViol { worstViol = retryRes.maxViolation }
+                    stepRes = retryRes
+                }
             }
-            let actualStep = muCur - muPrev
-            if stepIdx > 0 && maxDeltaA > 0.40 && actualStep > dMuMin * 1.5 {
-                dMu = max(dMuMin, actualStep * 0.45)
-                muCur = muPrev + dMu
-                if !lastPrecondAlpha.isEmpty { lastPrecondAlpha[0] = .infinity }
-                continue
+
+            guard stepRes.baseEval.valid else {
+                branch.stopReason = "eval_failed"
+                break
+            }
+
+            // Conic snap-through kick if L-BFGS stayed on a near-homogeneous branch past unilateral loss
+            if model.irreversible && mesh.nFree <= 20_000 && model.notchKind == .none && muCur > model.elasticThresholdMu {
+                var rMinA = Double.infinity
+                var rMaxA = -Double.infinity
+                for nd in 0..<mesh.nNodes {
+                    let a = stepRes.z[mesh.alphaNodeToCoupled[nd]]
+                    if a < rMinA { rMinA = a }
+                    if a > rMaxA { rMaxA = a }
+                }
+                if (rMaxA - rMinA) < 1e-3 {
+                    let conic = model.evalDiscreteConicStability(
+                        zFree: stepRes.z, mu: muCur, alphaLower: alphaLower, skipWhenUnconstrainedStable: true
+                    )
+                    if !conic.isUnilaterallyStable {
+                        let kickAmp = 0.15 * max(0.05, 1.0 - rMaxA)
+                        let signs: [Double] = conic.isPurelyBilateral ? [1.0, -1.0] : [1.0]
+                        for sgn in signs {
+                            var zKick = zip(stepRes.z, conic.modeCoupled).map { $0 + sgn * kickAmp * $1 }
+                            for nd in 0..<mesh.nNodes {
+                                let da = mesh.alphaNodeToCoupled[nd]
+                                zKick[da] = min(1.0, max(alphaLower[nd], zKick[da]))
+                            }
+                            if options.preconditioner == .adaptiveBlockSPD {
+                                precond.refresh(model: model, zRef: zKick, muRef: max(1e-3, muCur))
+                                for nd in 0..<mesh.nNodes { lastPrecondAlpha[nd] = zKick[mesh.alphaNodeToCoupled[nd]] }
+                            }
+                            let candRes = solveLoadStepAL(
+                                model: model,
+                                zInit: zKick,
+                                mu: muCur,
+                                alphaLower: alphaLower,
+                                precond: precond,
+                                options: options,
+                                loadStep: stepIdx,
+                                trace: trace
+                            )
+                            totalIters += candRes.iters
+                            totalFEvals += candRes.fEvals
+                            if candRes.maxViolation > worstViol { worstViol = candRes.maxViolation }
+                            if candRes.baseEval.valid && stepRes.baseEval.valid && candRes.baseEval.energy < stepRes.baseEval.energy - 1e-9 {
+                                stepRes = candRes
+                                break
+                            } else if !lastPrecondAlpha.isEmpty {
+                                lastPrecondAlpha[0] = .infinity
+                            }
+                        }
+                    }
+                }
             }
 
             // Accept step and update irreversible lower bound if enabled
@@ -984,22 +1564,27 @@ public enum PhaseFieldLBFGSSolver {
             }
 
             if stepRes.baseEval.valid {
+                var appendedPoint = false
                 if options.computeStability && mesh.nFree <= 3600 {
                     let stFull = model.evalState(wFree: zCur, mu: muCur, needJac: true)
                     if stFull.valid, case .sparse(let kFull) = stFull.stiffness {
                         let fixed = PhaseFieldSolvers.computeCoupledActiveMask(
                             model: model, zFree: zCur, residual: stFull.residual, stiffness: kFull, alphaLower: preStepAlphaLower
                         ).fixedMask
-                        branch.points.append(PhaseFieldSolvers.makeActiveSetBranchPoint(
+                        let bp = PhaseFieldSolvers.makeActiveSetBranchPoint(
                             model: model, z: zCur, mu: muCur, state: stFull, fixedMask: fixed,
-                            tMu: 1.0, computeH1: false, trackedEigsCount: 4
-                        ))
+                            alphaLower: preStepAlphaLower, tMu: 1.0, computeH1: false, trackedEigsCount: 4
+                        )
+                        branch.points.append(bp)
+                        trace?.emitCompletedBranchPoint(bp, loadStep: stepIdx)
+                        appendedPoint = true
                     }
-                } else {
+                }
+                if !appendedPoint {
                     let extra = model.stateExtra(from: stepRes.baseEval, zFree: zCur, mu: muCur)
                     let zHom = model.homogeneousState(mu: muCur)
                     let ampEst = model.normS(zip(zCur, zHom).map(-))
-                    branch.points.append(BranchPoint(
+                    let bp = BranchPoint(
                         mu: muCur,
                         w: zCur,
                         energy: stepRes.baseEval.energy,
@@ -1012,32 +1597,29 @@ public enum PhaseFieldLBFGSSolver {
                         isFold: false,
                         lowestEigs: [],
                         extra: extra
-                    ))
+                    )
+                    branch.points.append(bp)
+                    trace?.emitCompletedBranchPoint(bp, loadStep: stepIdx)
                 }
             }
-
-            if abs(muCur - muHi) < 1e-9 { break }
-            if maxDeltaA < 0.05 {
-                dMu = min(dMuMax, dMu * 1.15)
-            }
-            muCur = min(muHi, muCur + dMu)
-            stepIdx += 1
         }
 
         if branch.stopReason.isEmpty {
-            branch.stopReason = (muCur < muHi - 1e-6) ? "max_steps" : "mu_bounds"
+            branch.stopReason = "mu_bounds"
         }
         tree.branches.append(branch)
         let elapsed = Date().timeIntervalSince(t0)
         tree.elapsedSeconds = elapsed
 
         let stats = PhaseFieldLBFGSStats(
-            totalLoadSteps: branch.points.count,
+            totalLoadSteps: max(0, branch.points.count - 1),
             totalLBFGSIters: totalIters,
             totalFunctionEvals: totalFEvals,
             preconditionerRefreshes: precond.refreshCount,
             maxConstraintViolation: worstViol,
-            elapsedSeconds: elapsed
+            elapsedSeconds: elapsed,
+            innerRecords: trace?.records ?? [],
+            innerFrames: trace?.frames ?? []
         )
         return (tree, stats)
     }

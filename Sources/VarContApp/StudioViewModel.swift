@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import AppKit
 import Observation
 import VarContCore
 
@@ -119,6 +120,50 @@ public struct PotentialPreviewData: Sendable {
     public let spinodal: (Double, Double)?
 }
 
+/// Interactive bottom-inspector playback filter when both load steps and inner minimization frames exist.
+public enum PlaybackTimelineMode: String, CaseIterable, Identifiable, Sendable {
+    case combined = "All"
+    case loadStepsOnly = "Steps"
+    case innerOnly = "Inner"
+
+    public var id: String { rawValue }
+}
+
+/// One chronological entry on the spatial playback timeline.
+public enum AnimationPlaybackEntry: Sendable, Equatable, Identifiable {
+    case loadStep(branchID: UUID?, branchLabel: String, colorIndex: Int, pointIndex: Int, totalSteps: Int, point: BranchPoint)
+    case innerFrame(frameIndex: Int, frame: InnerMinimizationFrame)
+
+    public var id: String {
+        switch self {
+        case .loadStep(_, _, _, let ptIdx, _, let pt):
+            return "L-\(ptIdx)-\(pt.id.uuidString)"
+        case .innerFrame(let idx, let fr):
+            return "I-\(idx)-\(fr.id)"
+        }
+    }
+
+    public static func == (lhs: AnimationPlaybackEntry, rhs: AnimationPlaybackEntry) -> Bool {
+        lhs.id == rhs.id
+    }
+}
+
+/// Self-contained reproducibility metadata receipt saved alongside every full simulation export bundle.
+public struct SimulationParametersReceipt: Codable, Sendable {
+    public let exportedAtISO8601: String
+    public let formulation: String
+    public let controlParameter: String
+    public let presetName: String?
+    public let branchCount: Int
+    public let trivialSampleCount: Int
+    public let activeBranchLabel: String?
+    public let activeBranchSteps: Int
+    public let recordedInnerRecords: Int
+    public let recordedInnerFrames: Int
+    public let meshSummary: [String: String]
+    public let modelParameters: [String: String]
+}
+
 /// Main application state and solver coordinator for VarCont.
 @Observable
 @MainActor
@@ -165,8 +210,15 @@ public final class StudioViewModel {
     public var pfIrreversibilityMode: PhaseFieldIrreversibilityMode = .monotoneEverywhere
     public var pfPlaneKind: PlaneElasticityKind = .planeStress
     public var pfSplit: ElasticEnergySplit = .isotropic
+    public var pfIsotropicPreset: IsotropicMaterialPreset = .custom
+    public var pfNormalizeIsoE: Bool = true
     public var pfYoungE: Double = 1.0
     public var pfPoissonNu: Double = 0.25
+    public var pfCubicPreset: CubicCrystalPreset = .nickel
+    public var pfCubicC11: Double = 247.0
+    public var pfCubicC12: Double = 153.0
+    public var pfCubicC44: Double = 122.0
+    public var pfNormalizeCubicByE: Bool = true
     public var pfCubicTextureF: Double = 0.5
     public var pfCubicAngleDeg: Double = 0.0
     public var pfGc: Double = 0.5
@@ -183,7 +235,9 @@ public final class StudioViewModel {
     public var pfLy: Double = 0.6
     public var pfNx: Int = 24
     public var pfNy: Int = 16
+    public var pfUseMeshJitter: Bool = false
     public var pfMeshJitter: Double = 0.0
+    public var pfLastMeshJitter: Double = 0.15
     public var pfSolverMode: PhaseFieldSolverMode = .continuation
     public var pfLBFGSBackend: PhaseFieldLBFGSBackend = PhaseFieldLBFGSBackend.isWolfeBackendAvailable ? .wolfeMTM : .nativeSwift
     public var pfLBFGSPreconditioner: PhaseFieldPreconditionerKind = .adaptiveBlockSPD
@@ -193,6 +247,9 @@ public final class StudioViewModel {
     public var pfLBFGSNoiseAmp: Double = 0.01
     public var pfLBFGSNoiseSeed: Int = 42
     public var pfLBFGSComputeStability: Bool = false
+    public var pfLiveInnerPreview: Bool = false
+    public var pfRecordInnerSteps: Bool = false
+    public var pfInnerFrameStride: Int = 5
 
     public var is2DMode: Bool { formulation == .lagrangian2D }
     public var isPhaseField2DMode: Bool { formulation == .phaseField2D }
@@ -254,6 +311,10 @@ public final class StudioViewModel {
     public var hiddenBranchIDs: Set<UUID> = []
     public var showStretchFInProfile: Bool = false
     public var field2DDeformScale: Double = 0.0
+    public var field2DDisplayMode: Field2DDisplayMode = .damageAlpha
+    public var field2DColormap: MeshColormap = .inferno
+    public var field2DShowWireframe: Bool = true
+    public var field2DShowQuiver: Bool = false
     public var showLeftInspector: Bool = true
     public var showRightInspector: Bool = true
     public var showAdvancedContinuation: Bool = false
@@ -273,6 +334,7 @@ public final class StudioViewModel {
 
     // MARK: - Live Solver State & Results
     public var isSolving: Bool = false
+    public var isExporting: Bool = false
     public var progressFraction: Double = 0.0
     public var statusText: String = "Ready — press Run Continuation (⌘R)"
     public var tree: BifurcationTree = BifurcationTree()
@@ -285,16 +347,539 @@ public final class StudioViewModel {
     public private(set) var spinodalMap2D: SpinodalMap2DData? = nil
     public private(set) var pfStabilityMap: PhaseFieldGrowthRateMap2D? = nil
 
+    public struct ConicInspectionReadout: Equatable, Sendable {
+        public let pointID: UUID
+        public let lambdaCone: Double
+        public let nNegUnconstrained: Int
+        public let isStable: Bool
+        public let isPurelyBilateral: Bool
+        public let gridMode: [Double]
+    }
+    public var conicInspection: ConicInspectionReadout? = nil
+    public var isCheckingConic: Bool = false
+    public var conicAutoSwitchToken: Int = 0
+    private var conicCheckTask: Task<Void, Never>? = nil
+    private var conicCheckGeneration: UInt64 = 0
+
+    // Inner minimization convergence logs, snapshot frames & unified timeline playback state
+    public var innerRecords: [InnerIterationRecord] = []
+    public var innerFrames: [InnerMinimizationFrame] = []
+    public var inspectingInnerSteps: Bool = false
+    public var selectedInnerFrameIndex: Int = 0
+    public var playbackMode: PlaybackTimelineMode = .loadStepsOnly
+    public var isPlayingInnerFrames: Bool = false
+    public var isPlayingTimeline: Bool = false
+    public var liveInnerSnapshot: FieldSnapshot2D? = nil
+    public var liveInnerRecord: InnerIterationRecord? = nil
+    private var timelinePlaybackTask: Task<Void, Never>? = nil
+    private var timelinePlaybackGeneration: UInt64 = 0
+
+    public var activeInspectedBranchInfo: (branch: Branch, colorIndex: Int)? {
+        if let bid = inspection.active?.branchID,
+           let idx = tree.branches.firstIndex(where: { $0.id == bid }) {
+            return (tree.branches[idx], idx)
+        }
+        if let visIdx = tree.branches.firstIndex(where: { !hiddenBranchIDs.contains($0.id) }) {
+            return (tree.branches[visIdx], visIdx)
+        }
+        if let first = tree.branches.first {
+            return (first, 0)
+        }
+        return nil
+    }
+
+    /// Build chronological animation timeline entries combining load steps and (when saved) inner minimization frames.
+    public func currentPlaybackEntries(modeOverride: PlaybackTimelineMode? = nil) -> [AnimationPlaybackEntry] {
+        let mode = modeOverride ?? playbackMode
+        let branchInfo = activeInspectedBranchInfo
+        let br = branchInfo?.branch
+        let colorIdx = branchInfo?.colorIndex ?? 0
+
+        if mode == .innerOnly {
+            return innerFrames.enumerated().map { .innerFrame(frameIndex: $0.offset, frame: $0.element) }
+        }
+
+        if mode == .loadStepsOnly || innerFrames.isEmpty {
+            guard let br else { return [] }
+            let total = br.points.count
+            return br.points.enumerated().map { idx, pt in
+                .loadStep(branchID: br.id, branchLabel: br.label, colorIndex: colorIdx, pointIndex: idx, totalSteps: total, point: pt)
+            }
+        }
+
+        guard let br, !br.points.isEmpty else {
+            return innerFrames.enumerated().map { .innerFrame(frameIndex: $0.offset, frame: $0.element) }
+        }
+
+        var grouped: [Int: [(Int, InnerMinimizationFrame)]] = [:]
+        var orphanTrailing: [(Int, InnerMinimizationFrame)] = []
+        for (fIdx, fr) in innerFrames.enumerated() {
+            if fr.loadStep >= 0 && fr.loadStep < br.points.count {
+                grouped[fr.loadStep, default: []].append((fIdx, fr))
+            } else {
+                orphanTrailing.append((fIdx, fr))
+            }
+        }
+
+        var entries: [AnimationPlaybackEntry] = []
+        let total = br.points.count
+        entries.reserveCapacity(total + innerFrames.count)
+        for (ptIdx, pt) in br.points.enumerated() {
+            if let list = grouped[ptIdx] {
+                for (pos, (fIdx, fr)) in list.enumerated() {
+                    if pos == list.count - 1, fr.zFree.count == pt.w.count, !pt.w.isEmpty {
+                        var maxDiff = 0.0
+                        for k in 0..<pt.w.count {
+                            let d = abs(pt.w[k] - fr.zFree[k])
+                            if d > maxDiff { maxDiff = d }
+                            if maxDiff > 1e-10 { break }
+                        }
+                        if maxDiff <= 1e-10 { continue }
+                    }
+                    entries.append(.innerFrame(frameIndex: fIdx, frame: fr))
+                }
+            }
+            entries.append(.loadStep(branchID: br.id, branchLabel: br.label, colorIndex: colorIdx, pointIndex: ptIdx, totalSteps: total, point: pt))
+        }
+        for (fIdx, fr) in orphanTrailing {
+            entries.append(.innerFrame(frameIndex: fIdx, frame: fr))
+        }
+        return entries
+    }
+
+    public func activeTimelineIndex(in entries: [AnimationPlaybackEntry]? = nil) -> Int {
+        let list = entries ?? currentPlaybackEntries()
+        guard !list.isEmpty else { return 0 }
+        if inspectingInnerSteps, !innerFrames.isEmpty {
+            let fIdx = min(max(0, selectedInnerFrameIndex), innerFrames.count - 1)
+            if let match = list.firstIndex(where: {
+                if case .innerFrame(let idx, _) = $0 { return idx == fIdx }
+                return false
+            }) {
+                return match
+            }
+        }
+        if let active = inspection.active {
+            if let match = list.firstIndex(where: {
+                if case .loadStep(_, _, _, let ptIdx, _, let pt) = $0 {
+                    return pt.id == active.point.id || ptIdx == active.pointIndex
+                }
+                return false
+            }) {
+                return match
+            }
+        }
+        return list.count - 1
+    }
+
+    public func selectTimelineIndex(_ index: Int, in entries: [AnimationPlaybackEntry]? = nil) {
+        let list = entries ?? currentPlaybackEntries()
+        guard !list.isEmpty else { return }
+        let clamped = min(max(0, index), list.count - 1)
+        switch list[clamped] {
+        case .loadStep(let brID, let brLabel, let colorIdx, let ptIdx, _, let pt):
+            inspectingInnerSteps = false
+            inspection.hovered = nil
+            inspection.pinned = HoverInspectionState.Target(
+                branchID: brID,
+                branchLabel: brLabel,
+                pointIndex: ptIdx,
+                point: pt,
+                colorIndex: colorIdx
+            )
+        case .innerFrame(let fIdx, let fr):
+            selectedInnerFrameIndex = fIdx
+            inspectingInnerSteps = true
+            if let (br, colorIdx) = activeInspectedBranchInfo, !br.points.isEmpty {
+                let ptIdx = min(max(0, fr.loadStep), br.points.count - 1)
+                inspection.hovered = nil
+                inspection.pinned = HoverInspectionState.Target(
+                    branchID: br.id,
+                    branchLabel: br.label,
+                    pointIndex: ptIdx,
+                    point: br.points[ptIdx],
+                    colorIndex: colorIdx
+                )
+            }
+        }
+    }
+
+    public func stopInnerPlayback() {
+        stopTimelinePlayback()
+    }
+
+    public func stopTimelinePlayback() {
+        timelinePlaybackGeneration &+= 1
+        timelinePlaybackTask?.cancel()
+        timelinePlaybackTask = nil
+        isPlayingInnerFrames = false
+        isPlayingTimeline = false
+    }
+
+    public func toggleInnerPlayback() {
+        if !innerFrames.isEmpty && playbackMode != .combined {
+            playbackMode = .innerOnly
+        }
+        toggleTimelinePlayback()
+    }
+
+    public func toggleTimelinePlayback() {
+        if isPlayingTimeline {
+            stopTimelinePlayback()
+            return
+        }
+        let entries = currentPlaybackEntries()
+        guard entries.count > 1 else { return }
+        let cur = activeTimelineIndex(in: entries)
+        if cur >= entries.count - 1 {
+            selectTimelineIndex(0, in: entries)
+        }
+        timelinePlaybackGeneration &+= 1
+        let playGen = timelinePlaybackGeneration
+        isPlayingTimeline = true
+        isPlayingInnerFrames = (playbackMode != .loadStepsOnly)
+        timelinePlaybackTask = Task { @MainActor [weak self] in
+            while let self, self.isPlayingTimeline, self.timelinePlaybackGeneration == playGen, !Task.isCancelled {
+                let curEntries = self.currentPlaybackEntries()
+                let idx = self.activeTimelineIndex(in: curEntries)
+                let delayNs: UInt64
+                if idx < curEntries.count {
+                    switch curEntries[idx] {
+                    case .innerFrame:
+                        delayNs = 80_000_000
+                    case .loadStep:
+                        delayNs = (self.playbackMode == .combined && !self.innerFrames.isEmpty) ? 180_000_000 : 120_000_000
+                    }
+                } else {
+                    delayNs = 110_000_000
+                }
+                try? await Task.sleep(nanoseconds: delayNs)
+                guard !Task.isCancelled, self.isPlayingTimeline, self.timelinePlaybackGeneration == playGen else { break }
+                let latest = self.currentPlaybackEntries()
+                let curIdx = self.activeTimelineIndex(in: latest)
+                if curIdx + 1 < latest.count {
+                    self.selectTimelineIndex(curIdx + 1, in: latest)
+                } else {
+                    self.stopTimelinePlayback()
+                    break
+                }
+            }
+            if let self, self.timelinePlaybackGeneration == playGen {
+                self.timelinePlaybackTask = nil
+                self.isPlayingTimeline = false
+                self.isPlayingInnerFrames = false
+            }
+        }
+    }
+
+    public func makeSimulationParametersReceipt() -> SimulationParametersReceipt {
+        let iso = ISO8601DateFormatter()
+        let activeBr = activeInspectedBranchInfo?.branch
+        var meshInfo: [String: String] = [:]
+        var params: [String: String] = [:]
+
+        switch activeFormulation {
+        case .phaseField2D:
+            meshInfo = [
+                "nx": "\(pfNx)",
+                "ny": "\(pfNy)",
+                "lx": String(format: "%.6g", pfLx),
+                "ly": String(format: "%.6g", pfLy),
+                "bcX": pfBCX.rawValue,
+                "bcY": pfBCY.rawValue,
+                "meshJitter": String(format: "%.4g", pfUseMeshJitter ? pfMeshJitter : 0.0)
+            ]
+            let cubMat = resolvedCurrentCubicMaterial
+            params = [
+                "damageModel": pfKind.rawValue,
+                "irreversible": "\((pfKind == .at1) ? true : pfIrreversible)",
+                "irreversibilityMode": pfIrreversibilityMode.rawValue,
+                "planeElasticity": pfPlaneKind.rawValue,
+                "energySplit": pfSplit.rawValue,
+                "toughnessGc": String(format: "%.6g", pfGc),
+                "lengthScaleEll": String(format: "%.6g", pfEll),
+                "residualStiffnessK": String(format: "%.6g", pfKRes),
+                "winklerSubstrate": "\(useElasticFoundation)",
+                "winklerLambdaS": useElasticFoundation ? String(format: "%.6g", lam2) : "inf",
+                "loading": pfLoadingKind.rawValue,
+                "notch": pfNotchKind.rawValue,
+                "solverMode": pfSolverMode.rawValue,
+                "muMin": String(format: "%.6g", muMin),
+                "muMax": String(format: "%.6g", muMax)
+            ]
+            if pfSplit.isCubicAnisotropic {
+                params["crystalPreset"] = pfCubicPreset.rawValue
+                params["singleCrystalCij_GPa"] = String(format: "[%.4g, %.4g, %.4g]", cubMat.singleCrystalC11, cubMat.singleCrystalC12, cubMat.singleCrystalC44)
+                params["effectiveCij"] = String(format: "[%.6g, %.6g, %.6g]", cubMat.cubicC11, cubMat.cubicC12, cubMat.cubicC44)
+                params["zenerAnisotropyA"] = String(format: "%.4f", cubMat.zenerRatio)
+                params["cubicTextureF"] = String(format: "%.4f", cubMat.cubicTextureF)
+                params["cubicAngleDeg"] = String(format: "%.4g", cubMat.cubicAngleDeg)
+                params["scaleCijToYoungE"] = "\(pfNormalizeCubicByE)"
+                if pfNormalizeCubicByE {
+                    params["youngE"] = String(format: "%.6g", pfYoungE)
+                }
+            } else {
+                params["isotropicPreset"] = pfIsotropicPreset.rawValue
+                params["youngE"] = String(format: "%.6g", pfYoungE)
+                params["poissonNu"] = String(format: "%.6g", pfPoissonNu)
+            }
+            if pfSolverMode == .quasiStaticLBFGS {
+                params["lbfgsBackend"] = pfLBFGSBackend.rawValue
+                params["preconditioner"] = pfLBFGSPreconditioner.rawValue
+                params["loadSteps"] = "\(pfLBFGSLoadSteps)"
+                params["gradTol"] = String(format: "%.3e", pfLBFGSGradTol)
+                params["noiseAmp"] = String(format: "%.4g", pfLBFGSNoiseAmp)
+                params["noiseSeed"] = "\(pfLBFGSNoiseSeed)"
+            }
+            if let map = pfStabilityMap, map.isValid {
+                params["muThreshold_rate"] = String(format: "%.6g", map.muThreshold)
+                params["muUnilateral_conic"] = map.muUnilateral.isFinite ? String(format: "%.6g", map.muUnilateral) : "inf"
+                params["lambdaGrowth"] = map.hasFiniteWavelength ? String(format: "%.6g", map.lambdaGrowth) : "inf"
+            }
+        case .lagrangian2D:
+            meshInfo = [
+                "nx": "\(nx2D)", "ny": "\(ny2D)",
+                "lx": String(format: "%.6g", lx2D), "ly": String(format: "%.6g", ly2D),
+                "transverseBC": transverseBC2D.rawValue
+            ]
+            params = [
+                "potential2D": potential2DSelection.rawValue,
+                "formula2D": customFormula2D,
+                "winklerLambda2": useElasticFoundation ? String(format: "%.6g", lam2) : "inf",
+                "couplingC": String(format: "%.6g", couplingC2D),
+                "loadingThetaDeg": String(format: "%.4g", loadingThetaDeg2D),
+                "muMin": String(format: "%.6g", muMin),
+                "muMax": String(format: "%.6g", muMax)
+            ]
+        case .lagrangian, .eulerian:
+            meshInfo = [
+                "ne": "\(activeNe)",
+                "meshBeta": String(format: "%.4g", meshBeta),
+                "centerGraded": "\(meshCenterGraded)"
+            ]
+            params = [
+                "potential": potentialSelection.rawValue,
+                "formula": customFormula,
+                "lambda1": String(format: "%.6g", lam1),
+                "winklerLambda2": useElasticFoundation ? String(format: "%.6g", lam2) : "inf",
+                "alpha": String(format: "%.6g", alpha),
+                "muMin": String(format: "%.6g", muMin),
+                "muMax": String(format: "%.6g", muMax)
+            ]
+        }
+
+        return SimulationParametersReceipt(
+            exportedAtISO8601: iso.string(from: Date()),
+            formulation: activeFormulation.rawValue,
+            controlParameter: activeParamLabel,
+            presetName: selectedPreset?.rawValue,
+            branchCount: tree.branches.count,
+            trivialSampleCount: tree.trivialSamples.count,
+            activeBranchLabel: activeBr?.label,
+            activeBranchSteps: activeBr?.points.count ?? 0,
+            recordedInnerRecords: innerRecords.count,
+            recordedInnerFrames: innerFrames.count,
+            meshSummary: meshInfo,
+            modelParameters: params
+        )
+    }
+
+    public func applyIsotropicPreset(_ preset: IsotropicMaterialPreset) {
+        pfIsotropicPreset = preset
+        if let vals = preset.constants {
+            pfYoungE = pfNormalizeIsoE ? 1.0 : vals.eGPa
+            pfPoissonNu = vals.nu
+        }
+        noteUserConfigEdit()
+        refreshPotentialPreview()
+    }
+
+    public func applyCubicPreset(_ preset: CubicCrystalPreset) {
+        pfCubicPreset = preset
+        if let c = preset.singleCrystalConstantsGPa {
+            pfCubicC11 = c.c11
+            pfCubicC12 = c.c12
+            pfCubicC44 = c.c44
+        }
+        noteUserConfigEdit()
+        refreshPotentialPreview()
+    }
+
+    public var resolvedCurrentCubicMaterial: ElasticMaterial2D {
+        let safeE = max(1e-6, pfYoungE.isFinite ? pfYoungE : 1.0)
+        let minNu = (pfSplit == .miehe) ? 0.0 : -0.95
+        let safeNu = min(0.499, max(minNu, pfPoissonNu.isFinite ? pfPoissonNu : 0.25))
+        let safeF = min(1.0, max(0.0, pfCubicTextureF.isFinite ? pfCubicTextureF : 0.0))
+        let safePhi = pfCubicAngleDeg.isFinite ? pfCubicAngleDeg : 0.0
+        let sc11 = max(1e-6, pfCubicC11.isFinite ? pfCubicC11 : 247.0)
+        let sc44 = max(1e-6, pfCubicC44.isFinite ? pfCubicC44 : 122.0)
+        let sc12 = min(0.995 * sc11, max(-0.495 * sc11, pfCubicC12.isFinite ? pfCubicC12 : 153.0))
+        return ElasticMaterial2D(
+            youngE: safeE,
+            poissonNu: safeNu,
+            planeKind: pfPlaneKind,
+            split: pfSplit,
+            cubicTextureF: safeF,
+            cubicAngleDeg: safePhi,
+            cubicSingleCrystal: (sc11, sc12, sc44),
+            normalizeCubicByYoungE: pfNormalizeCubicByE
+        )
+    }
+
+    /// Returns the currently inspected spatial snapshot (accounting for live streaming, inner-step scrubber, or branch inspection).
+    public func resolvedActiveSpatialSnapshot() -> (
+        snapshot: SpatialSnapshot,
+        titleTag: String
+    )? {
+        guard let model = activeModel else { return nil }
+        if isSolving, pfLiveInnerPreview, let liveSnap = liveInnerSnapshot {
+            let tag = liveInnerRecord.map {
+                String(format: "LIVE step %d · %@=%.4g · iter %d", $0.loadStep, activeParamLabel, $0.mu, $0.innerIter)
+            } ?? "LIVE inner step"
+            return (.field2D(liveSnap), tag)
+        }
+        if inspectingInnerSteps,
+           (isPlayingTimeline || inspection.hovered == nil),
+           !innerFrames.isEmpty,
+           let pfModel = model as? PhaseFieldFracture2DModel {
+            let idx = min(max(0, selectedInnerFrameIndex), innerFrames.count - 1)
+            let fr = innerFrames[idx]
+            if fr.zFree.count == pfModel.nFreeDOFs {
+                let tag = String(format: "Inner %d/%d · step %d · %@=%.4g · iter %d",
+                                 idx + 1, innerFrames.count, fr.loadStep, activeParamLabel, fr.mu, fr.innerIter)
+                return (pfModel.spatialSnapshot(wFree: fr.zFree, mu: fr.mu), tag)
+            }
+        }
+        guard let target = inspection.active else { return nil }
+        let resolvedW: [Double]
+        if target.point.w.count == model.nFreeDOFs {
+            resolvedW = target.point.w
+        } else if target.point.w.isEmpty {
+            resolvedW = model.homogeneousState(mu: target.point.mu)
+        } else {
+            return nil
+        }
+        var snap = model.spatialSnapshot(wFree: resolvedW, mu: target.point.mu)
+        if case .field2D(let base2D) = snap, conicInspection?.pointID == target.point.id {
+            snap = .field2D(base2D.withConicMode(conicInspection?.gridMode))
+        }
+        let tag = String(format: "%@ · %@=%.4g", target.branchLabel, activeParamLabel, target.point.mu)
+        return (snap, tag)
+    }
+
+    public func cancelConicCheck() {
+        conicCheckGeneration &+= 1
+        conicCheckTask?.cancel()
+        conicCheckTask = nil
+        isCheckingConic = false
+    }
+
+    public func setUseMeshJitter(_ enabled: Bool) {
+        pfUseMeshJitter = enabled
+        if enabled {
+            let amp = (pfMeshJitter > 1e-4) ? pfMeshJitter : max(0.05, pfLastMeshJitter)
+            pfMeshJitter = min(0.25, max(0.05, amp))
+            pfLastMeshJitter = pfMeshJitter
+        } else {
+            if pfMeshJitter > 1e-4 {
+                pfLastMeshJitter = pfMeshJitter
+            }
+            pfMeshJitter = 0.0
+        }
+    }
+
+    public func runOnDemandConicCheck() {
+        guard let target = inspection.active,
+              let pfModel = activeModel as? PhaseFieldFracture2DModel else { return }
+        let ptID = target.point.id
+        let muVal = target.point.mu
+        let nFree = pfModel.nFreeDOFs
+        let zUse: [Double]
+        if target.point.w.count == nFree {
+            zUse = target.point.w
+        } else if target.point.w.isEmpty {
+            zUse = pfModel.homogeneousState(mu: muVal)
+        } else {
+            return
+        }
+        guard nFree <= 20_000 else {
+            statusText = "Discrete conic check disabled above 20,000 DOFs (\(nFree) DOFs)"
+            return
+        }
+        var preStepLB: [Double]? = nil
+        if pfModel.irreversible {
+            var lb = pfModel.initialNotchAlphaLowerBound()
+            if let brID = target.branchID,
+               let br = tree.branches.first(where: { $0.id == brID }),
+               let pIdx = br.points.firstIndex(where: { $0.id == ptID }),
+               pIdx > 0 {
+                let mesh = pfModel.mesh
+                for j in 0..<pIdx {
+                    let wPrev = br.points[j].w
+                    guard wPrev.count == nFree else { continue }
+                    switch pfModel.irreversibilityMode {
+                    case .monotoneEverywhere:
+                        for nd in 0..<mesh.nNodes {
+                            let aPrev = min(1.0, max(lb[nd], wPrev[mesh.alphaNodeToCoupled[nd]]))
+                            lb[nd] = aPrev
+                        }
+                    case .crackSetThreshold:
+                        for nd in 0..<mesh.nNodes {
+                            let aPrev = min(1.0, max(lb[nd], wPrev[mesh.alphaNodeToCoupled[nd]]))
+                            if aPrev >= pfModel.crackLockThreshold {
+                                lb[nd] = max(lb[nd], aPrev)
+                            }
+                        }
+                    }
+                }
+            }
+            preStepLB = lb
+        }
+        cancelConicCheck()
+        let sGen = solveGeneration
+        let cGen = conicCheckGeneration
+        isCheckingConic = true
+        let finalPreStepLB = preStepLB
+        conicCheckTask = Task.detached(priority: .userInitiated) {
+            let res = pfModel.evalDiscreteConicStability(
+                zFree: zUse,
+                mu: muVal,
+                alphaLower: finalPreStepLB,
+                skipWhenUnconstrainedStable: false
+            )
+            let gridMode = pfModel.extractAlphaDisplayGrid(res.modeDeltaAlpha)
+            await MainActor.run {
+                guard !Task.isCancelled,
+                      self.solveGeneration == sGen,
+                      self.conicCheckGeneration == cGen else { return }
+                self.isCheckingConic = false
+                self.conicCheckTask = nil
+                self.conicInspection = ConicInspectionReadout(
+                    pointID: ptID,
+                    lambdaCone: res.lambdaCone,
+                    nNegUnconstrained: res.nNegUnconstrained,
+                    isStable: res.isUnilaterallyStable,
+                    isPurelyBilateral: res.isPurelyBilateral,
+                    gridMode: gridMode
+                )
+                if self.inspection.active?.point.id == ptID {
+                    self.conicAutoSwitchToken &+= 1
+                }
+            }
+        }
+    }
+
     private var solveTask: Task<Void, Never>? = nil
     private var solveGeneration: UInt64 = 0
-    private var isApplyingPreset: Bool = false
+    private var presetSuppressionCount: Int = 0
+    public var isSuppressingPresetEdits: Bool { presetSuppressionCount > 0 }
 
     public var hasExportableData: Bool {
         !tree.branches.isEmpty || !tree.trivialSamples.isEmpty
     }
 
     public func noteUserConfigEdit() {
-        if !isApplyingPreset && selectedPreset != nil {
+        if presetSuppressionCount == 0 && selectedPreset != nil {
             selectedPreset = nil
         }
     }
@@ -364,8 +949,15 @@ public final class StudioViewModel {
     }
 
     public func applyPreset(_ preset: BuiltinPreset, autoRun: Bool = false) {
-        isApplyingPreset = true
-        defer { isApplyingPreset = false }
+        presetSuppressionCount &+= 1
+        defer {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.presetSuppressionCount = max(0, self.presetSuppressionCount - 1)
+            }
+        }
+        cancelConicCheck()
+        conicInspection = nil
 
         selectedPreset = preset
         formulaError = nil
@@ -381,11 +973,20 @@ public final class StudioViewModel {
         traceBothSignsOdd = false
         traceBothSignsSecondary = true
         autoPinEvenInterior = false
+        pfIsotropicPreset = .custom
+        pfNormalizeIsoE = true
+        pfCubicPreset = .nickel
+        pfCubicC11 = 247.0
+        pfCubicC12 = 153.0
+        pfCubicC44 = 122.0
+        pfNormalizeCubicByE = true
         pfCubicTextureF = 0.0
         pfCubicAngleDeg = 0.0
+        pfUseMeshJitter = false
         pfMeshJitter = 0.0
         pfIrreversibilityMode = .monotoneEverywhere
         pfSolverMode = .continuation
+        pfLBFGSLoadSteps = 48
         eulerianParam = .meanAntiStrainP
         switch preset {
         case .st21Sec3:
@@ -1002,6 +1603,19 @@ public final class StudioViewModel {
                 potentialSelection = .st21
             }
         }
+        if formulation == .lagrangian2D {
+            let validScalar: [Field2DDisplayMode] = [.gradNorm, .gx, .gy, .perturbationW, .totalU, .ellipticity]
+            if !validScalar.contains(field2DDisplayMode) {
+                field2DDisplayMode = .gradNorm
+                field2DColormap = Field2DDisplayMode.gradNorm.defaultColormap
+            }
+        } else if formulation == .phaseField2D {
+            let validPF: [Field2DDisplayMode] = [.damageAlpha, .vonMises, .psiPlus, .dispMag, .dispU1, .dispU2, .conicMode]
+            if !validPF.contains(field2DDisplayMode) {
+                field2DDisplayMode = .damageAlpha
+                field2DColormap = Field2DDisplayMode.damageAlpha.defaultColormap
+            }
+        }
         syncScanWindowToPotential()
         refreshPotentialPreview()
     }
@@ -1009,6 +1623,19 @@ public final class StudioViewModel {
     /// Called when the user switches Local Potential manually in the sidebar.
     public func handlePotentialChanged() {
         selectedPreset = nil
+        if formulation == .lagrangian2D {
+            let validScalar: [Field2DDisplayMode] = [.gradNorm, .gx, .gy, .perturbationW, .totalU, .ellipticity]
+            if !validScalar.contains(field2DDisplayMode) {
+                field2DDisplayMode = .gradNorm
+                field2DColormap = Field2DDisplayMode.gradNorm.defaultColormap
+            }
+        } else if formulation == .phaseField2D {
+            let validPF: [Field2DDisplayMode] = [.damageAlpha, .vonMises, .psiPlus, .dispMag, .dispU1, .dispU2, .conicMode]
+            if !validPF.contains(field2DDisplayMode) {
+                field2DDisplayMode = .damageAlpha
+                field2DColormap = Field2DDisplayMode.damageAlpha.defaultColormap
+            }
+        }
         syncScanWindowToPotential()
         refreshPotentialPreview()
     }
@@ -1319,10 +1946,14 @@ public final class StudioViewModel {
     }
 
     public func refreshPhaseFieldStabilityPreview() {
-        let safeE = max(1e-4, pfYoungE.isFinite ? pfYoungE : 1.0)
-        let safeNu = min(0.499, max(0.0, pfPoissonNu.isFinite ? pfPoissonNu : 0.25))
+        let safeE = max(1e-6, pfYoungE.isFinite ? pfYoungE : 1.0)
+        let minNu = (pfSplit == .miehe) ? 0.0 : -0.95
+        let safeNu = min(0.499, max(minNu, pfPoissonNu.isFinite ? pfPoissonNu : 0.25))
         let safeF = min(1.0, max(0.0, pfCubicTextureF.isFinite ? pfCubicTextureF : 0.0))
         let safePhi = pfCubicAngleDeg.isFinite ? pfCubicAngleDeg : 0.0
+        let sc11 = max(1e-6, pfCubicC11.isFinite ? pfCubicC11 : 247.0)
+        let sc44 = max(1e-6, pfCubicC44.isFinite ? pfCubicC44 : 122.0)
+        let sc12 = min(0.995 * sc11, max(-0.495 * sc11, pfCubicC12.isFinite ? pfCubicC12 : 153.0))
         let safeGc = max(1e-6, pfGc.isFinite ? pfGc : 0.5)
         let safeEll = max(1e-4, pfEll.isFinite ? pfEll : 0.08)
         let safeKRes = max(0.0, min(0.1, pfKRes.isFinite ? pfKRes : 1e-6))
@@ -1335,12 +1966,14 @@ public final class StudioViewModel {
             planeKind: pfPlaneKind,
             split: pfSplit,
             cubicTextureF: safeF,
-            cubicAngleDeg: safePhi
+            cubicAngleDeg: safePhi,
+            cubicSingleCrystal: (sc11, sc12, sc44),
+            normalizeCubicByYoungE: pfNormalizeCubicByE
         )
         let e0: (Double, Double, Double)
         switch pfLoadingKind {
         case .uniaxialStress:
-            if mat.split == .cubic {
+            if mat.split.isCubicAnisotropic {
                 let c = mat.cubicVoigt
                 let det = c.c11 * c.c22 - c.c12 * c.c12
                 if abs(det) > 1e-18 {
@@ -1367,6 +2000,10 @@ public final class StudioViewModel {
         }
 
         let effectiveIrrev = (pfKind == .at1) ? true : pfIrreversible
+        if !useElasticFoundation && pfBCX == .natural && pfBCY == .natural {
+            pfStabilityMap = nil
+            return
+        }
         let safeLx = max(0.05, pfLx.isFinite ? pfLx : 1.0)
         let safeLy = max(0.05, pfLy.isFinite ? pfLy : 0.6)
         pfStabilityMap = PhaseFieldStabilityAnalyzer.computeStabilityMap(
@@ -1380,6 +2017,7 @@ public final class StudioViewModel {
             overdrive: 0.025,
             gridN: 57,
             irreversible: effectiveIrrev,
+            irreversibilityMode: pfIrreversibilityMode,
             finiteDomain: useElasticFoundation ? nil : (safeLx, safeLy, pfBCX, pfBCY)
         )
     }
@@ -1415,7 +2053,7 @@ public final class StudioViewModel {
         if formulation == .phaseField2D {
             let minNx = (pfBCX == .periodic) ? 3 : 4
             let minNy = (pfBCY == .periodic) ? 3 : 4
-            let maxMesh = (pfSolverMode == .quasiStaticLBFGS) ? 256 : 64
+            let maxMesh = (pfSolverMode == .quasiStaticLBFGS) ? 1024 : 64
             let clampedNx = max(minNx, min(maxMesh, pfNx))
             if clampedNx != pfNx { pfNx = clampedNx }
             let clampedNy = max(minNy, min(maxMesh, pfNy))
@@ -1426,9 +2064,10 @@ public final class StudioViewModel {
             if safeLy != pfLy { pfLy = safeLy }
             if pfKind == .at1 && !pfIrreversible { pfIrreversible = true }
             let effectiveIrrev = (pfKind == .at1) ? true : pfIrreversible
-            let safeE = max(1e-4, pfYoungE.isFinite ? pfYoungE : 1.0)
+            let safeE = max(1e-6, pfYoungE.isFinite ? pfYoungE : 1.0)
             if safeE != pfYoungE { pfYoungE = safeE }
-            let safeNu = min(0.499, max(0.0, pfPoissonNu.isFinite ? pfPoissonNu : 0.25))
+            let minNu = (pfSplit == .miehe) ? 0.0 : -0.95
+            let safeNu = min(0.499, max(minNu, pfPoissonNu.isFinite ? pfPoissonNu : 0.25))
             if safeNu != pfPoissonNu { pfPoissonNu = safeNu }
             let safeGc = max(1e-6, pfGc.isFinite ? pfGc : 0.5)
             if safeGc != pfGc { pfGc = safeGc }
@@ -1444,9 +2083,22 @@ public final class StudioViewModel {
             if safeF != pfCubicTextureF { pfCubicTextureF = safeF }
             let safePhi = pfCubicAngleDeg.isFinite ? pfCubicAngleDeg : 0.0
             if safePhi != pfCubicAngleDeg { pfCubicAngleDeg = safePhi }
+            let sc11 = max(1e-6, pfCubicC11.isFinite ? pfCubicC11 : 247.0)
+            if sc11 != pfCubicC11 { pfCubicC11 = sc11 }
+            let sc44 = max(1e-6, pfCubicC44.isFinite ? pfCubicC44 : 122.0)
+            if sc44 != pfCubicC44 { pfCubicC44 = sc44 }
+            let sc12 = min(0.995 * sc11, max(-0.495 * sc11, pfCubicC12.isFinite ? pfCubicC12 : 153.0))
+            if sc12 != pfCubicC12 { pfCubicC12 = sc12 }
 
-            let safeJitter = min(0.25, max(0.0, pfMeshJitter.isFinite ? pfMeshJitter : 0.0))
-            if safeJitter != pfMeshJitter { pfMeshJitter = safeJitter }
+            if !pfUseMeshJitter && pfMeshJitter > 1e-4 {
+                pfUseMeshJitter = true
+            }
+            if pfUseMeshJitter && pfMeshJitter < 0.05 {
+                pfMeshJitter = max(0.05, min(0.25, pfLastMeshJitter))
+            }
+            let rawJitter = pfUseMeshJitter ? pfMeshJitter : 0.0
+            let safeJitter = min(0.25, max(0.0, rawJitter.isFinite ? rawJitter : 0.0))
+            if pfUseMeshJitter && safeJitter != pfMeshJitter { pfMeshJitter = safeJitter }
 
             let mat = ElasticMaterial2D(
                 youngE: safeE,
@@ -1454,7 +2106,9 @@ public final class StudioViewModel {
                 planeKind: pfPlaneKind,
                 split: pfSplit,
                 cubicTextureF: safeF,
-                cubicAngleDeg: safePhi
+                cubicAngleDeg: safePhi,
+                cubicSingleCrystal: (sc11, sc12, sc44),
+                normalizeCubicByYoungE: pfNormalizeCubicByE
             )
             let meshQ1 = QuadMesh2D(
                 nx: clampedNx,
@@ -1593,6 +2247,9 @@ public final class StudioViewModel {
             refineMaxwells: true,
             trackedEigsCount: 10
         )
+        let clampedLoadSteps = max(4, min(5000, pfLBFGSLoadSteps))
+        if clampedLoadSteps != pfLBFGSLoadSteps { pfLBFGSLoadSteps = clampedLoadSteps }
+        let irrevSteps: Int? = (formulation == .phaseField2D && (pfKind == .at1 || pfIrreversible)) ? clampedLoadSteps : nil
         return ExplorerOptions(
             muScanMin: scanLo,
             muScanMax: scanHi,
@@ -1606,12 +2263,15 @@ public final class StudioViewModel {
             deduplicateMirrorTwins: deduplicateMirrorTwins,
             autoPinEvenInteriorModes: autoPinEvenInterior,
             continuation: cont,
-            initialMuForNoTrivial: safeInitMu
+            initialMuForNoTrivial: safeInitMu,
+            irreversibleLoadSteps: irrevSteps
         )
     }
 
     public func runContinuation() {
+        NSApp?.keyWindow?.makeFirstResponder(nil)
         cancelSolve()
+        conicInspection = nil
         guard let model = buildModel() else {
             statusText = formulaError ?? "Invalid model configuration."
             return
@@ -1623,12 +2283,17 @@ public final class StudioViewModel {
             return
         }
         #endif
-        let expOpts = buildExplorerOptions()
+        var expOpts = buildExplorerOptions()
+        let strideVal = max(1, min(50, pfInnerFrameStride))
+        expOpts.recordInnerHistory = pfRecordInnerSteps
+        expOpts.innerFrameStride = strideVal
+        expOpts.emitLiveInnerStates = pfLiveInnerPreview
+
         let isLBFGSMode = (formulation == .phaseField2D && pfSolverMode == .quasiStaticLBFGS)
         let lbfgsOpts = PhaseFieldLBFGSOptions(
             muMin: expOpts.continuation.muMin,
             muMax: expOpts.continuation.muMax,
-            nLoadSteps: max(8, min(400, pfLBFGSLoadSteps)),
+            nLoadSteps: max(4, min(5000, pfLBFGSLoadSteps)),
             backend: pfLBFGSBackend,
             preconditioner: pfLBFGSPreconditioner,
             historyM: max(3, min(40, pfLBFGSHistoryM)),
@@ -1638,10 +2303,38 @@ public final class StudioViewModel {
             alConstraintTol: 1e-5,
             noiseAmplitude: max(0.0, min(0.25, pfLBFGSNoiseAmp.isFinite ? pfLBFGSNoiseAmp : 0.01)),
             noiseSeed: UInt64(max(0, pfLBFGSNoiseSeed)),
-            computeStability: pfLBFGSComputeStability
+            computeStability: pfLBFGSComputeStability,
+            recordInnerHistory: pfRecordInnerSteps,
+            innerFrameStride: strideVal,
+            emitLiveInnerStates: pfLiveInnerPreview
         )
         solveGeneration &+= 1
         let gen = solveGeneration
+
+        stopTimelinePlayback()
+        innerRecords = []
+        innerFrames = []
+        inspectingInnerSteps = false
+        selectedInnerFrameIndex = 0
+        playbackMode = .loadStepsOnly
+        liveInnerSnapshot = nil
+        liveInnerRecord = nil
+
+        if let pfModel = model as? PhaseFieldFracture2DModel, pfLiveInnerPreview {
+            // Prepare live streaming workspace right away so curves & 2D fields animate live as steps solve
+            activeModel = pfModel
+            activeContinuationOptions = expOpts.continuation
+            activeFormulation = pfModel.formulation
+            activeParamLabel = pfModel.parameterLabel
+            activeNe = pfModel.referenceElementCount
+            field2DShowWireframe = (pfModel.mesh.nx * pfModel.mesh.ny) <= 3600
+            let z0 = pfModel.homogeneousState(mu: expOpts.continuation.muMin)
+            if case .field2D(let s0) = pfModel.spatialSnapshot(wFree: z0, mu: expOpts.continuation.muMin) {
+                liveInnerSnapshot = s0
+            }
+            let liveLabel = isLBFGSMode ? "Live Quasi-Static L-BFGS" : "Live Irreversible Evolution"
+            tree = BifurcationTree(branches: [Branch(label: liveLabel, depth: 1, modeN: 1, sign: 1, muStart: expOpts.continuation.muMin)])
+        }
 
         isSolving = true
         progressFraction = 0.02
@@ -1664,15 +2357,69 @@ public final class StudioViewModel {
             }
         }
 
+        var innerCallback: (@Sendable (InnerStepLiveEvent) -> Void)? = nil
+        if pfLiveInnerPreview, let pfModel = model as? PhaseFieldFracture2DModel {
+            let nElems = pfModel.mesh.nx * pfModel.mesh.ny
+            let liveInterval: TimeInterval = nElems > 65_536 ? 0.85 : (nElems > 16_384 ? 0.28 : 0.06)
+            let liveLock = NSLock()
+            nonisolated(unsafe) var lastLiveEmit = Date.distantPast
+            innerCallback = { [weak self] (ev: InnerStepLiveEvent) in
+                let isMilestone = (ev.completedBranchPoint != nil)
+                liveLock.lock()
+                let now = Date()
+                let shouldEmit = isMilestone || now.timeIntervalSince(lastLiveEmit) >= liveInterval
+                if shouldEmit { lastLiveEmit = now }
+                liveLock.unlock()
+                guard shouldEmit else { return }
+
+                let computedSnap: FieldSnapshot2D?
+                if nElems <= 262_144, let z = ev.zFree, z.count == pfModel.nFreeDOFs,
+                   case .field2D(let f2d) = pfModel.spatialSnapshot(wFree: z, mu: ev.record.mu) {
+                    computedSnap = f2d
+                } else if isMilestone, nElems <= 262_144, let bp = ev.completedBranchPoint, bp.w.count == pfModel.nFreeDOFs,
+                          case .field2D(let f2d) = pfModel.spatialSnapshot(wFree: bp.w, mu: bp.mu) {
+                    computedSnap = f2d
+                } else {
+                    computedSnap = nil
+                }
+                let rec = ev.record
+                let completedBP = ev.completedBranchPoint
+                Task { @MainActor [weak self] in
+                    guard let self, self.solveGeneration == gen, self.isSolving else { return }
+                    self.liveInnerRecord = rec
+                    if let computedSnap {
+                        self.liveInnerSnapshot = computedSnap
+                    }
+                    if let completedBP {
+                        if self.tree.branches.isEmpty {
+                            self.tree.branches.append(Branch(label: "Live Evolution", depth: 1, modeN: 1, sign: 1, muStart: completedBP.mu))
+                        }
+                        self.tree.branches[0].points.append(completedBP)
+                        self.inspection.pinned = HoverInspectionState.Target(
+                            branchID: self.tree.branches[0].id,
+                            branchLabel: self.tree.branches[0].label,
+                            pointIndex: max(0, self.tree.branches[0].points.count - 1),
+                            point: completedBP,
+                            colorIndex: 0
+                        )
+                    }
+                }
+            }
+        }
+
         solveTask = Task.detached(priority: .userInitiated) { [weak self] in
             let resultTree: BifurcationTree
             var lbfgsSummary: String? = nil
+            var recordedRecs: [InnerIterationRecord] = []
+            var recordedFrames: [InnerMinimizationFrame] = []
             if let pfModel = model as? PhaseFieldFracture2DModel {
                 if isLBFGSMode {
                     let (t, st) = PhaseFieldLBFGSSolver.runQuasiStatic(
-                        model: pfModel, options: lbfgsOpts, onProgress: progressCallback
+                        model: pfModel, options: lbfgsOpts, onProgress: progressCallback, onInnerEvent: innerCallback
                     )
                     resultTree = t
+                    recordedRecs = st.innerRecords
+                    recordedFrames = st.innerFrames
                     let usedBackend: PhaseFieldLBFGSBackend = (lbfgsOpts.backend == .wolfeMTM && !PhaseFieldLBFGSBackend.isWolfeBackendAvailable)
                         ? .nativeSwift
                         : lbfgsOpts.backend
@@ -1680,6 +2427,13 @@ public final class StudioViewModel {
                         format: "%@ · %d steps · %d iters · %d P-refreshes · %.2fs",
                         usedBackend.rawValue, st.totalLoadSteps, st.totalLBFGSIters, st.preconditionerRefreshes, st.elapsedSeconds
                     )
+                } else if pfModel.irreversible {
+                    let tr = PhaseFieldSolvers.runIrreversibleEvolutionWithTrace(
+                        model: pfModel, options: expOpts, onProgress: progressCallback, onInnerEvent: innerCallback
+                    )
+                    resultTree = tr.tree
+                    recordedRecs = tr.innerRecords
+                    recordedFrames = tr.innerFrames
                 } else {
                     resultTree = PhaseFieldSolvers.explore(model: pfModel, options: expOpts, onProgress: progressCallback)
                 }
@@ -1688,6 +2442,8 @@ public final class StudioViewModel {
             }
             guard !Task.isCancelled else { return }
 
+            let finalRecs = recordedRecs
+            let finalFrames = recordedFrames
             await MainActor.run { [weak self] in
                 guard let self, self.solveGeneration == gen else { return }
                 // Commit model metadata, tree, and inspection state atomically so mesh DOFs always match!
@@ -1696,12 +2452,21 @@ public final class StudioViewModel {
                 self.activeFormulation = model.formulation
                 self.activeParamLabel = model.parameterLabel
                 self.activeNe = model.referenceElementCount
+                if let pfModel = model as? PhaseFieldFracture2DModel {
+                    self.field2DShowWireframe = (pfModel.mesh.nx * pfModel.mesh.ny) <= 3600
+                }
                 self.hiddenBranchIDs.removeAll()
                 self.inspection.hovered = nil
                 self.inspection.pinned = nil
                 self.resetAllZooms()
 
                 self.tree = resultTree
+                self.innerRecords = finalRecs
+                self.innerFrames = finalFrames
+                self.selectedInnerFrameIndex = max(0, finalFrames.count - 1)
+                self.playbackMode = finalFrames.isEmpty ? .loadStepsOnly : .combined
+                self.liveInnerSnapshot = nil
+                self.liveInnerRecord = nil
                 self.isSolving = false
                 self.progressFraction = 1.0
                 if let summary = lbfgsSummary {
@@ -1728,6 +2493,10 @@ public final class StudioViewModel {
         solveGeneration &+= 1
         solveTask?.cancel()
         solveTask = nil
+        stopTimelinePlayback()
+        cancelConicCheck()
+        liveInnerSnapshot = nil
+        liveInnerRecord = nil
         if isSolving {
             isSolving = false
             statusText = "Cancelled"
@@ -1871,7 +2640,16 @@ public final class StudioViewModel {
     }
 
     public func focusOnSecondaryBP(_ bp: SecondaryBifurcation, index: Int) {
+        stopTimelinePlayback()
+        inspectingInnerSteps = false
         let colorIdx = tree.branches.firstIndex { $0.id == bp.parentBranchID } ?? 0
+        let ptIdx: Int = {
+            if let br = tree.branches.first(where: { $0.id == bp.parentBranchID }),
+               !br.points.isEmpty {
+                return br.points.enumerated().min(by: { abs($0.element.mu - bp.mu) < abs($1.element.mu - bp.mu) })?.offset ?? 0
+            }
+            return 0
+        }()
         let pt = BranchPoint(
             id: bp.id,
             mu: bp.mu,
@@ -1889,7 +2667,7 @@ public final class StudioViewModel {
         inspection.pinned = HoverInspectionState.Target(
             branchID: bp.parentBranchID,
             branchLabel: "S\(index + 1) on \(bp.parentBranchLabel)",
-            pointIndex: 0,
+            pointIndex: ptIdx,
             point: pt,
             colorIndex: colorIdx
         )
@@ -1918,11 +2696,15 @@ public final class StudioViewModel {
     }
 
     public func focusOnPoint(_ pt: BranchPoint, branchID: UUID?, label: String) {
+        stopTimelinePlayback()
+        inspectingInnerSteps = false
         let colorIdx = branchID.flatMap { id in tree.branches.firstIndex { $0.id == id } } ?? 0
         let ptIdx: Int = {
-            if let branchID, let br = tree.branches.first(where: { $0.id == branchID }),
-               let i = br.points.firstIndex(where: { $0.id == pt.id }) {
-                return i
+            if let branchID, let br = tree.branches.first(where: { $0.id == branchID }), !br.points.isEmpty {
+                if let exact = br.points.firstIndex(where: { $0.id == pt.id }) {
+                    return exact
+                }
+                return br.points.enumerated().min(by: { abs($0.element.mu - pt.mu) < abs($1.element.mu - pt.mu) })?.offset ?? 0
             }
             return 0
         }()

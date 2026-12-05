@@ -99,21 +99,14 @@ public struct BifurcationWorkspaceView: View {
             .layoutPriority(-1)
 
             Menu {
-                Button("Export Vector PDF…") { VectorExporter.exportPDF(vm: vm) }
-                Button("Export High-Res PNG (3×)…") { VectorExporter.exportPNG(vm: vm) }
-                Divider()
-                Button("Export CSV Data…") { VectorExporter.exportCSV(vm: vm) }
-                    .disabled(vm.tree.branches.isEmpty)
-                Button("Export JSON Receipt…") { VectorExporter.exportJSON(vm: vm) }
-                Button("Copy LaTeX Summary Table") { VectorExporter.copyLaTeXToClipboard(vm: vm) }
-                    .disabled(vm.tree.branches.isEmpty)
+                VarContExportMenuContent(vm: vm)
             } label: {
                 Label("Export", systemImage: "square.and.arrow.up")
                     .font(.caption.weight(.medium))
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
-            .disabled(!vm.hasExportableData || vm.isSolving)
+            .disabled((!vm.hasExportableData && vm.innerFrames.isEmpty) || vm.isSolving || vm.isExporting)
 
             Button {
                 vm.helpGuideTab = .quickStart
@@ -437,6 +430,8 @@ private struct BifurcationPanelView: View {
                                 if isDoubleClick {
                                     vm.resetZoom(panelID: panel.id)
                                 } else if let hit = nearestPoint(to: value.location, bounds: bounds, input: input) {
+                                    vm.stopTimelinePlayback()
+                                    vm.inspectingInnerSteps = false
                                     vm.inspection.pinned = hit
                                 }
                             }

@@ -70,11 +70,29 @@ public struct SidebarInspector: View {
             vm.refreshPotentialPreview()
         }
         .onChange(of: vm.pfIrreversible) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
-        .onChange(of: vm.pfIrreversibilityMode) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pfIrreversibilityMode) { _, _ in vm.noteUserConfigEdit(); if vm.isPhaseField2DMode { vm.refreshPotentialPreview() } }
         .onChange(of: vm.pfPlaneKind) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
-        .onChange(of: vm.pfSplit) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
+        .onChange(of: vm.pfSplit) { _, newSplit in
+            if newSplit == .miehe && vm.pfPoissonNu < 0.0 {
+                vm.pfPoissonNu = 0.0
+                vm.pfIsotropicPreset = .custom
+            }
+            vm.noteUserConfigEdit()
+            vm.refreshPotentialPreview()
+        }
+        .onChange(of: vm.pfNormalizeIsoE) { _, _ in
+            if let vals = vm.pfIsotropicPreset.constants {
+                vm.pfYoungE = vm.pfNormalizeIsoE ? 1.0 : vals.eGPa
+            }
+            vm.noteUserConfigEdit()
+            vm.refreshPotentialPreview()
+        }
         .onChange(of: vm.pfYoungE) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
         .onChange(of: vm.pfPoissonNu) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
+        .onChange(of: vm.pfCubicC11) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
+        .onChange(of: vm.pfCubicC12) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
+        .onChange(of: vm.pfCubicC44) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
+        .onChange(of: vm.pfNormalizeCubicByE) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
         .onChange(of: vm.pfCubicTextureF) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
         .onChange(of: vm.pfCubicAngleDeg) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
         .onChange(of: vm.pfGc) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
@@ -91,7 +109,6 @@ public struct SidebarInspector: View {
         .onChange(of: vm.pfLy) { _, _ in vm.noteUserConfigEdit(); if vm.isPhaseField2DMode && !vm.useElasticFoundation { vm.refreshPotentialPreview() } }
         .onChange(of: vm.pfNx) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfNy) { _, _ in vm.noteUserConfigEdit() }
-        .onChange(of: vm.pfMeshJitter) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfSolverMode) { _, newMode in
             if newMode == .continuation {
                 if vm.pfNx > 64 { vm.pfNx = 64 }
@@ -107,8 +124,10 @@ public struct SidebarInspector: View {
         .onChange(of: vm.pfLBFGSNoiseSeed) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfLBFGSGradTol) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.twoWellA) { _, _ in
-            vm.noteUserConfigEdit()
-            vm.syncScanWindowToPotential()
+            if !vm.isSuppressingPresetEdits {
+                vm.noteUserConfigEdit()
+                vm.syncScanWindowToPotential()
+            }
             vm.refreshPotentialPreview()
         }
         .onChange(of: vm.lam1) { _, _ in vm.noteUserConfigEdit() }
@@ -266,20 +285,72 @@ public struct SidebarInspector: View {
                 }
                 .pickerStyle(.menu)
 
-                LabeledNumberRow(label: "Young's modulus E", value: $vm.pfYoungE)
-                if vm.pfSplit == .cubic {
-                    let fClamped = min(1.0, max(0.0, vm.pfCubicTextureF.isFinite ? vm.pfCubicTextureF : 0.0))
-                    let c11 = 284.5 - 37.5 * fClamped
-                    let c12 = 115.5 + 37.5 * fClamped
-                    let c44 = 84.5 + 37.5 * fClamped
-                    let zenerA = (2.0 * c44) / max(1e-9, c11 - c12)
+                if vm.pfSplit.isCubicAnisotropic {
+                    let cubicMat = vm.resolvedCurrentCubicMaterial
+                    let fClamped = cubicMat.cubicTextureF
+
+                    Picker("Crystal", selection: Binding(
+                        get: { vm.pfCubicPreset },
+                        set: { vm.applyCubicPreset($0) }
+                    )) {
+                        ForEach(CubicCrystalPreset.allCases) { preset in
+                            Text(preset.rawValue).tag(preset)
+                        }
+                    }
+                    .pickerStyle(.menu)
+
+                    HStack(spacing: 4) {
+                        Text("C_ij (GPa)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        TextField("C11", value: Binding(
+                            get: { vm.pfCubicC11 },
+                            set: { v in vm.pfCubicC11 = v; vm.pfCubicPreset = .custom }
+                        ), formatter: POSIXFormatters.decimal)
+                            .font(.system(.caption, design: .monospaced))
+                            .textFieldStyle(.roundedBorder)
+                            .help("Single-crystal elastic constant C₁₁ (GPa)")
+                        TextField("C12", value: Binding(
+                            get: { vm.pfCubicC12 },
+                            set: { v in vm.pfCubicC12 = v; vm.pfCubicPreset = .custom }
+                        ), formatter: POSIXFormatters.decimal)
+                            .font(.system(.caption, design: .monospaced))
+                            .textFieldStyle(.roundedBorder)
+                            .help("Single-crystal elastic constant C₁₂ (GPa)")
+                        TextField("C44", value: Binding(
+                            get: { vm.pfCubicC44 },
+                            set: { v in vm.pfCubicC44 = v; vm.pfCubicPreset = .custom }
+                        ), formatter: POSIXFormatters.decimal)
+                            .font(.system(.caption, design: .monospaced))
+                            .textFieldStyle(.roundedBorder)
+                            .help("Single-crystal elastic constant C₄₄ (GPa)")
+                    }
+
+                    Toggle("Scale C_ij to Young's E", isOn: $vm.pfNormalizeCubicByE)
+                        .font(.caption)
+                        .help("When enabled, normalizes the Voigt isotropic aggregate modulus E_iso to Young's E (typically 1.0); disable to simulate in raw GPa.")
+
+                    if vm.pfNormalizeCubicByE {
+                        LabeledNumberRow(label: "Young's modulus E", value: $vm.pfYoungE)
+                    } else {
+                        HStack {
+                            Text("E_iso (from C_ij)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text(String(format: "%.3f GPa", cubicMat.cubicIsoYoungE))
+                                .font(.system(.caption, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
                     VStack(alignment: .leading, spacing: 3) {
                         HStack {
                             Text("Cubic texture f")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             Spacer()
-                            Text(String(format: "f = %.2f · A = %.2f", fClamped, zenerA))
+                            Text(String(format: "f = %.2f · A = %.2f", fClamped, cubicMat.zenerRatio))
                                 .font(.system(size: 10, weight: .semibold, design: .monospaced))
                                 .foregroundStyle(fClamped > 1e-4 ? Color.accentColor : .secondary)
                         }
@@ -288,7 +359,30 @@ public struct SidebarInspector: View {
                     }
                     LabeledNumberRow(label: "Crystal angle φ (°)", value: $vm.pfCubicAngleDeg)
                 } else {
-                    LabeledNumberRow(label: "Poisson's ratio ν", value: $vm.pfPoissonNu)
+                    Picker("Material", selection: Binding(
+                        get: { vm.pfIsotropicPreset },
+                        set: { vm.applyIsotropicPreset($0) }
+                    )) {
+                        ForEach(IsotropicMaterialPreset.allCases) { preset in
+                            Text(preset.rawValue).tag(preset)
+                        }
+                    }
+                    .pickerStyle(.menu)
+
+                    if vm.pfIsotropicPreset != .custom {
+                        Toggle("Keep E = 1 (normalized)", isOn: $vm.pfNormalizeIsoE)
+                            .font(.caption)
+                            .help("Use dimensionless E = 1 with the preset's Poisson's ratio ν, or switch off to use physical E (GPa).")
+                    }
+
+                    LabeledNumberRow(label: "Young's modulus E", value: Binding(
+                        get: { vm.pfYoungE },
+                        set: { v in vm.pfYoungE = v; vm.pfIsotropicPreset = .custom }
+                    ))
+                    LabeledNumberRow(label: "Poisson's ratio ν", value: Binding(
+                        get: { vm.pfPoissonNu },
+                        set: { v in vm.pfPoissonNu = v; vm.pfIsotropicPreset = .custom }
+                    ))
                 }
                 LabeledNumberRow(label: "Toughness G_c", value: $vm.pfGc)
                 LabeledNumberRow(label: "Length scale ℓ", value: $vm.pfEll)
@@ -408,7 +502,7 @@ public struct SidebarInspector: View {
     private var phaseFieldDomainAndMeshSection: some View {
         let minNx = (vm.pfBCX == .periodic) ? 3 : 4
         let minNy = (vm.pfBCY == .periodic) ? 3 : 4
-        let maxMesh = (vm.pfSolverMode == .quasiStaticLBFGS) ? 256 : 64
+        let maxMesh = (vm.pfSolverMode == .quasiStaticLBFGS) ? 1024 : 64
         let cNx = max(minNx, min(maxMesh, vm.pfNx))
         let cNy = max(minNy, min(maxMesh, vm.pfNy))
         let hMax = max(max(0.1, vm.pfLx) / Double(cNx), max(0.1, vm.pfLy) / Double(cNy))
@@ -496,28 +590,46 @@ public struct SidebarInspector: View {
                     Spacer()
                     TextField("Nx", value: $vm.pfNx, formatter: POSIXFormatters.integer)
                         .font(.system(.caption, design: .monospaced))
-                        .frame(width: 44)
+                        .frame(width: 52)
                         .textFieldStyle(.roundedBorder)
                     Text("×").font(.caption).foregroundStyle(.secondary)
                     TextField("Ny", value: $vm.pfNy, formatter: POSIXFormatters.integer)
                         .font(.system(.caption, design: .monospaced))
-                        .frame(width: 44)
+                        .frame(width: 52)
                         .textFieldStyle(.roundedBorder)
                 }
 
-                HStack(spacing: 6) {
-                    Text("Mesh jitter")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Slider(value: $vm.pfMeshJitter, in: 0.0...0.25, step: 0.05)
-                        .frame(width: 92)
-                    Text(String(format: "%.0f%%", vm.pfMeshJitter * 100.0))
-                        .font(.system(.caption, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 30, alignment: .trailing)
+                Toggle("Non-uniform mesh jitter", isOn: Binding(
+                    get: { vm.pfUseMeshJitter },
+                    set: { newVal in
+                        vm.setUseMeshJitter(newVal)
+                        vm.noteUserConfigEdit()
+                    }
+                ))
+                .font(.callout)
+                .help("Perturb Q1 quad corners (periodic- and boundary-safe) to eliminate Cartesian 0°/90° grid bias in crack angles.")
+
+                if vm.pfUseMeshJitter {
+                    HStack(spacing: 6) {
+                        Text("Jitter amplitude")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Slider(value: Binding(
+                            get: { max(0.05, vm.pfMeshJitter) },
+                            set: { newVal in
+                                vm.pfMeshJitter = newVal
+                                vm.pfLastMeshJitter = newVal
+                                vm.noteUserConfigEdit()
+                            }
+                        ), in: 0.05...0.25, step: 0.05)
+                            .frame(width: 92)
+                        Text(String(format: "%.0f%%", vm.pfMeshJitter * 100.0))
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 30, alignment: .trailing)
+                    }
                 }
-                .help("Perturb Q1 quad corners (periodic-safe) to eliminate Cartesian 0°/90° grid bias in crack angles")
 
                 Text(String(format: "Q1 FEM · ~%d DOFs · ℓ/h = %.2f", nNodesEst * 3, ellOverH))
                     .font(.caption2)
@@ -995,8 +1107,9 @@ public struct SidebarInspector: View {
 
     private var recursionAndContinuationSection: some View {
         let isLBFGS = vm.isPhaseField2DMode && vm.pfSolverMode == .quasiStaticLBFGS
-        let cardTitle = isLBFGS ? "Quasi-Static L-BFGS Solver" : "Continuation Engine"
-        let cardIcon = isLBFGS ? "bolt.fill" : "point.3.connected.trianglepath.dotted"
+        let isIrrevPDAS = vm.isPhaseField2DMode && vm.pfSolverMode == .continuation && (vm.pfIrreversible || vm.pfKind == .at1)
+        let cardTitle = isLBFGS ? "Quasi-Static L-BFGS Solver" : (isIrrevPDAS ? "Irreversible PDAS Solver" : "Continuation Engine")
+        let cardIcon = isLBFGS ? "bolt.fill" : (isIrrevPDAS ? "dial.medium.fill" : "point.3.connected.trianglepath.dotted")
 
         return SidebarCard(title: cardTitle, icon: cardIcon) {
             VStack(alignment: .leading, spacing: 8) {
@@ -1011,7 +1124,7 @@ public struct SidebarInspector: View {
                 }
 
                 if isLBFGS {
-                    Text("MTM Cholesky Hessian-scaled L-BFGS · Augmented Lagrangian bounds · Multi-core Q1 (up to 256×256)")
+                    Text("MTM Cholesky Hessian-scaled L-BFGS · Augmented Lagrangian bounds · Multi-core Q1 (up to 1024×1024)")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -1044,31 +1157,7 @@ public struct SidebarInspector: View {
                         .controlSize(.small)
                     }
 
-                    HStack(spacing: 6) {
-                        Text("μ bounds")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        TextField("min", value: $vm.muMin, formatter: POSIXFormatters.decimal)
-                            .font(.system(.caption, design: .monospaced))
-                            .textFieldStyle(.roundedBorder)
-                        Text("–")
-                        TextField("max", value: $vm.muMax, formatter: POSIXFormatters.decimal)
-                            .font(.system(.caption, design: .monospaced))
-                            .textFieldStyle(.roundedBorder)
-                    }
-
-                    HStack {
-                        Text("Load steps")
-                            .font(.callout)
-                        Spacer()
-                        TextField("", value: $vm.pfLBFGSLoadSteps, formatter: POSIXFormatters.integer)
-                            .font(.system(.callout, design: .monospaced))
-                            .multilineTextAlignment(.trailing)
-                            .frame(width: 54)
-                            .textFieldStyle(.roundedBorder)
-                        Stepper("", value: $vm.pfLBFGSLoadSteps, in: 8...400, step: 8)
-                            .labelsHidden()
-                    }
+                    pfBoundsAndLoadStepsControls
 
                     HStack {
                         Text("L-BFGS history m")
@@ -1100,6 +1189,62 @@ public struct SidebarInspector: View {
                         .font(.caption)
                         .disabled(vm.pfNx * vm.pfNy * 3 > 3600)
                         .help(vm.pfNx * vm.pfNy * 3 > 3600 ? "Disabled automatically above 3,600 DOFs (~32×32)" : "Evaluate exact sparse Sylvester inertia n₋ at each load step")
+
+                    Divider().padding(.vertical, 2)
+
+                    Toggle("Live inner-step preview", isOn: $vm.pfLiveInnerPreview)
+                        .font(.caption)
+                        .help("Stream evolving phase-field states and load curves live during inner L-BFGS minimization iterations")
+
+                    Toggle("Record inner minimization steps", isOn: $vm.pfRecordInnerSteps)
+                        .font(.caption)
+                        .help("Store inner L-BFGS convergence history and snapshot frames for playback & CSV/PNG export")
+
+                    if vm.pfRecordInnerSteps {
+                        HStack {
+                            Text("Frame stride")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text("every \(vm.pfInnerFrameStride) iters")
+                                .font(.system(.caption, design: .monospaced))
+                            Stepper("", value: $vm.pfInnerFrameStride, in: 1...50)
+                                .labelsHidden()
+                        }
+                    }
+                } else if isIrrevPDAS {
+                    Text("Incremental AM + Exact Sparse PDAS · Discrete Q1 Conic Escape")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    pfBoundsAndLoadStepsControls
+
+                    Toggle("Compute generalized κ_H¹ (slower)", isOn: $vm.computeH1)
+                        .font(.caption)
+
+                    Divider().padding(.vertical, 2)
+
+                    Toggle("Live inner-step preview", isOn: $vm.pfLiveInnerPreview)
+                        .font(.caption)
+                        .help("Stream evolving phase-field states live during inner Alternating Minimization iterations")
+
+                    Toggle("Record inner minimization steps", isOn: $vm.pfRecordInnerSteps)
+                        .font(.caption)
+                        .help("Store inner AM/PDAS convergence logs and snapshot frames for playback & CSV/PNG export")
+
+                    if vm.pfRecordInnerSteps {
+                        HStack {
+                            Text("Frame stride")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text("every \(vm.pfInnerFrameStride) iters")
+                                .font(.system(.caption, design: .monospaced))
+                            Stepper("", value: $vm.pfInnerFrameStride, in: 1...50)
+                                .labelsHidden()
+                        }
+                    }
                 } else {
                     Text("Unified Keller arclength · Exact Morse index")
                         .font(.caption2)
@@ -1201,6 +1346,43 @@ public struct SidebarInspector: View {
         }
     }
 
+    @ViewBuilder
+    private var pfBoundsAndLoadStepsControls: some View {
+        HStack(spacing: 6) {
+            Text("μ bounds")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            TextField("min", value: $vm.muMin, formatter: POSIXFormatters.decimal)
+                .font(.system(.caption, design: .monospaced))
+                .textFieldStyle(.roundedBorder)
+            Text("–")
+            TextField("max", value: $vm.muMax, formatter: POSIXFormatters.decimal)
+                .font(.system(.caption, design: .monospaced))
+                .textFieldStyle(.roundedBorder)
+        }
+
+        HStack {
+            Text("Load steps")
+                .font(.callout)
+            Spacer()
+            TextField("", value: $vm.pfLBFGSLoadSteps, formatter: POSIXFormatters.integer)
+                .font(.system(.callout, design: .monospaced))
+                .multilineTextAlignment(.trailing)
+                .frame(width: 64)
+                .textFieldStyle(.roundedBorder)
+            Stepper("", value: $vm.pfLBFGSLoadSteps, in: 4...5000, step: 10)
+                .labelsHidden()
+        }
+
+        let safeSteps = max(4, min(5000, vm.pfLBFGSLoadSteps))
+        let lo = max(0.0, min(vm.muMin, vm.muMax))
+        let hi = max(lo + 1e-3, max(vm.muMin, vm.muMax))
+        let dEps = (hi - lo) / Double(safeSteps)
+        Text(String(format: "Δε̄ = %.4g per step (%d uniform increments)", dEps, safeSteps))
+            .font(.system(size: 9.5, design: .monospaced))
+            .foregroundStyle(.secondary)
+    }
+
     private func applyCustomExample(_ formula: String, params: [(String, Double)] = []) {
         vm.customFormula = formula
         for (pName, pVal) in params {
@@ -1252,9 +1434,15 @@ private struct RunFooterBar: View {
                 } label: {
                     HStack {
                         Image(systemName: vm.isSolving ? "stop.fill" : "play.fill")
-                        let runLabel = (vm.isPhaseField2DMode && vm.pfSolverMode == .quasiStaticLBFGS)
-                            ? "Run Quasi-Static L-BFGS"
-                            : "Run Continuation"
+                        let runLabel: String = {
+                            if vm.isPhaseField2DMode && vm.pfSolverMode == .quasiStaticLBFGS {
+                                return "Run Quasi-Static L-BFGS"
+                            } else if vm.isPhaseField2DMode && vm.pfSolverMode == .continuation && (vm.pfIrreversible || vm.pfKind == .at1) {
+                                return "Run Irreversible PDAS"
+                            } else {
+                                return "Run Continuation"
+                            }
+                        }()
                         Text(vm.isSolving ? "Cancel" : runLabel)
                             .fontWeight(.semibold)
                     }
@@ -1263,7 +1451,7 @@ private struct RunFooterBar: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(vm.isSolving ? .red : .accentColor)
-                .disabled(vm.formulaError != nil && !vm.isSolving)
+                .disabled((vm.formulaError != nil || vm.isExporting) && !vm.isSolving)
             }
             Text(vm.statusText)
                 .font(.caption2)

@@ -18,6 +18,14 @@ typedef void (*vc_wolfe_fg_callback)(
     void *ctx
 );
 
+/// Optional callback invoked at each accepted inner optimization step (`z[0..<n]`).
+typedef void (*vc_wolfe_step_callback)(
+    const double *z,
+    int32_t n,
+    double f_val,
+    void *ctx
+);
+
 /// Returns `1` when the optional local Wolfe L-BFGS backend is compiled in, `0` on public builds.
 __attribute__((visibility("default")))
 int32_t vc_wolfe_is_available(void);
@@ -27,6 +35,7 @@ int32_t vc_wolfe_is_available(void);
 /// - `z`: initial guess on input, last accepted iterate on output (length `n`).
 /// - `corrections`: L-BFGS history depth `m` (clamped to `[1, n]`).
 /// - `epsg`, `epsf`, `epsx`, `maxits`: optimizer stopping tolerances.
+/// - `step_cb`: optional per-iteration callback at accepted iterates (pass `NULL` when unused).
 /// - Returns `0` on success, non-zero if an error or exception occurred.
 __attribute__((visibility("default")))
 int32_t vc_wolfe_minlbfgs(
@@ -38,6 +47,7 @@ int32_t vc_wolfe_minlbfgs(
     double epsx,
     int32_t maxits,
     vc_wolfe_fg_callback cb,
+    vc_wolfe_step_callback step_cb,
     void *ctx,
     int32_t *out_iters,
     int32_t *out_nfev,

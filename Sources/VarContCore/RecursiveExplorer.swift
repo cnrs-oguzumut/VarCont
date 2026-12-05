@@ -125,6 +125,10 @@ public struct ExplorerOptions: Sendable, Equatable {
     public var autoPinEvenInteriorModes: Bool
     public var continuation: ContinuationOptions
     public var initialMuForNoTrivial: Double? // Used when c_sym > 0 (no trivial branch)
+    public var irreversibleLoadSteps: Int?    // Explicit uniform load step count for irreversible 2D phase-field runs
+    public var recordInnerHistory: Bool       // Record inner AM/PDAS iterations for playback & CSV export
+    public var innerFrameStride: Int          // Save one DOF frame every N inner iterations
+    public var emitLiveInnerStates: Bool      // Stream live intermediate AM/PDAS iterates while solving
 
     public init(
         muScanMin: Double = 0.5,
@@ -139,7 +143,11 @@ public struct ExplorerOptions: Sendable, Equatable {
         deduplicateMirrorTwins: Bool = false,
         autoPinEvenInteriorModes: Bool = true,
         continuation: ContinuationOptions = ContinuationOptions(),
-        initialMuForNoTrivial: Double? = nil
+        initialMuForNoTrivial: Double? = nil,
+        irreversibleLoadSteps: Int? = nil,
+        recordInnerHistory: Bool = false,
+        innerFrameStride: Int = 2,
+        emitLiveInnerStates: Bool = false
     ) {
         self.muScanMin = muScanMin
         self.muScanMax = muScanMax
@@ -154,6 +162,10 @@ public struct ExplorerOptions: Sendable, Equatable {
         self.autoPinEvenInteriorModes = autoPinEvenInteriorModes
         self.continuation = continuation
         self.initialMuForNoTrivial = initialMuForNoTrivial
+        self.irreversibleLoadSteps = irreversibleLoadSteps
+        self.recordInnerHistory = recordInnerHistory
+        self.innerFrameStride = max(1, innerFrameStride)
+        self.emitLiveInnerStates = emitLiveInnerStates
     }
 }
 

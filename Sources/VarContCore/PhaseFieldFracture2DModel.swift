@@ -117,7 +117,7 @@ public struct PhaseFieldFracture2DModel: VariationalModel {
         switch loadingKind {
         case .uniaxialStress:
             self.e0_11 = 1.0
-            if material.split == .cubic {
+            if material.split.isCubicAnisotropic {
                 // Exact traction-free transverse response sigma_22 = 0, sigma_12 = 0 for cubic C*(phi)
                 let c = material.cubicVoigt
                 let det = c.c11 * c.c22 - c.c12 * c.c12
@@ -999,7 +999,7 @@ public struct PhaseFieldFracture2DModel: VariationalModel {
 
     /// Evaluate exact energy `E(z; mu)` and gradient `grad E(z; mu)` with zero Jacobian assembly.
     /// Automatically uses multi-core `DispatchQueue.concurrentPerform` chunked assembly for `>= 512` elements
-    /// so `64x64`–`256x256` Q1 meshes scale cleanly across Apple Silicon performance cores.
+    /// so `64x64`–`1024x1024` Q1 meshes scale cleanly across Apple Silicon performance cores.
     public func evalEnergyAndGradient(zFree: [Double], mu: Double) -> GradientEval {
         let nFree = mesh.nFree
         guard mu.isFinite, zFree.count == nFree, zFree.allSatisfy(\.isFinite) else {
@@ -1364,6 +1364,11 @@ public struct PhaseFieldFracture2DModel: VariationalModel {
                 if material.split == .cubic {
                     // Out-of-plane cubic plane-strain stress: sigma_33 = g(a) * c12 * (e11 + e22)
                     s33 = gDeg * material.cubicC12 * (e11 + e22)
+                } else if material.split == .cubicNoTension {
+                    let eMinus = material.cubicCompliance.matVec(ev.sigMinus.0, ev.sigMinus.1, ev.sigMinus.2)
+                    let trMinus = eMinus.0 + eMinus.1
+                    let trPlus = (e11 + e22) - trMinus
+                    s33 = material.cubicC12 * (gDeg * trPlus + trMinus)
                 } else {
                     s33 = material.poissonNu * (s11 + s22)
                 }
@@ -1431,5 +1436,24 @@ public struct PhaseFieldFracture2DModel: VariationalModel {
             meshKindLabel: meshLabel,
             meshGeometryTag: geomTag
         )
+    }
+
+    /// Map a nodal scalar field (`count == mesh.nNodes`, e.g. conic mode `delta_alpha* >= 0`)
+    /// onto the `(mesh.nx + 1) * (mesh.ny + 1)` display grid with exact periodic seam wraparound.
+    public func extractAlphaDisplayGrid(_ alphaNodes: [Double]) -> [Double] {
+        let gnx = mesh.nx + 1
+        let gny = mesh.ny + 1
+        var out = [Double](repeating: 0.0, count: gnx * gny)
+        guard alphaNodes.count == mesh.nNodes else { return out }
+        for iy in 0..<gny {
+            let uy = (mesh.bcY == .periodic) ? (iy % mesh.nNodeY) : iy
+            let row = iy * gnx
+            for ix in 0..<gnx {
+                let ux = (mesh.bcX == .periodic) ? (ix % mesh.nNodeX) : ix
+                let nd = ux * mesh.nNodeY + uy
+                out[row + ix] = alphaNodes[nd]
+            }
+        }
+        return out
     }
 }

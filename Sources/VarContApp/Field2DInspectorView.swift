@@ -81,11 +81,12 @@ public struct Field2DInspectorView: View {
     let snapshot: FieldSnapshot2D
     let snapshotKey: Int
     @Binding var deformScale: Double
+    @Binding var displayMode: Field2DDisplayMode
+    @Binding var colormap: MeshColormap
+    @Binding var showWireframe: Bool
+    @Binding var showQuiver: Bool
+    var autoSelectConicToken: Int = 0
 
-    @State private var displayMode: Field2DDisplayMode
-    @State private var colormap: MeshColormap
-    @State private var showWireframe: Bool
-    @State private var showQuiver: Bool = false
     @State private var boxZoomActive: Bool = false
     @State private var fitToken: Int = 0
     @State private var zoomInToken: Int = 0
@@ -93,14 +94,24 @@ public struct Field2DInspectorView: View {
     @State private var hud = Field2DHUDState()
     @State private var cache = Field2DMeshCache()
 
-    public init(snapshot: FieldSnapshot2D, snapshotKey: Int, deformScale: Binding<Double> = .constant(0.0)) {
+    public init(
+        snapshot: FieldSnapshot2D,
+        snapshotKey: Int,
+        deformScale: Binding<Double> = .constant(0.0),
+        displayMode: Binding<Field2DDisplayMode> = .constant(.damageAlpha),
+        colormap: Binding<MeshColormap> = .constant(.inferno),
+        showWireframe: Binding<Bool> = .constant(true),
+        showQuiver: Binding<Bool> = .constant(false),
+        autoSelectConicToken: Int = 0
+    ) {
         self.snapshot = snapshot
         self.snapshotKey = snapshotKey
         self._deformScale = deformScale
-        let initMode: Field2DDisplayMode = snapshot.isPhaseField ? .damageAlpha : .gradNorm
-        self._displayMode = State(initialValue: initMode)
-        self._colormap = State(initialValue: initMode.defaultColormap)
-        self._showWireframe = State(initialValue: (snapshot.nx * snapshot.ny) <= 3600)
+        self._displayMode = displayMode
+        self._colormap = colormap
+        self._showWireframe = showWireframe
+        self._showQuiver = showQuiver
+        self.autoSelectConicToken = autoSelectConicToken
     }
 
     private var availableModes: [Field2DDisplayMode] {
@@ -145,7 +156,9 @@ public struct Field2DInspectorView: View {
                     get: { effectiveMode },
                     set: { newMode in
                         displayMode = newMode
-                        colormap = newMode.defaultColormap
+                        colormap = (newMode == .conicMode && ((snapshot.conicMode?.min() ?? 0.0) < -1e-4))
+                            ? .coolwarm
+                            : newMode.defaultColormap
                     }
                 )) {
                     ForEach(availableModes) { m in
@@ -253,10 +266,10 @@ public struct Field2DInspectorView: View {
             }
         }
         .onAppear {
-            syncDefaultDisplayMode()
+            syncDefaultDisplayMode(forceReset: false)
         }
         .onChange(of: snapshot.isPhaseField) { _, _ in
-            syncDefaultDisplayMode()
+            syncDefaultDisplayMode(forceReset: true)
         }
         .onChange(of: snapshot.nx * snapshot.ny) { oldCount, newCount in
             if newCount > 3600 {
@@ -265,13 +278,34 @@ public struct Field2DInspectorView: View {
                 showWireframe = true
             }
         }
+        .onChange(of: snapshot.conicMode != nil) { _, hasConic in
+            if !hasConic && displayMode == .conicMode {
+                let fallback: Field2DDisplayMode = snapshot.isPhaseField ? .damageAlpha : .gradNorm
+                displayMode = fallback
+                colormap = fallback.defaultColormap
+            }
+        }
+        .onChange(of: autoSelectConicToken) { _, _ in
+            if let cm = snapshot.conicMode {
+                displayMode = .conicMode
+                colormap = ((cm.min() ?? 0.0) < -1e-4) ? .coolwarm : .inferno
+            }
+        }
     }
 
-    private func syncDefaultDisplayMode() {
-        let target: Field2DDisplayMode = snapshot.isPhaseField ? .damageAlpha : .gradNorm
-        displayMode = target
-        colormap = target.defaultColormap
-        showWireframe = (snapshot.nx * snapshot.ny) <= 3600
+    private func syncDefaultDisplayMode(forceReset: Bool) {
+        let wantConic = (snapshot.isPhaseField && snapshot.conicMode != nil && autoSelectConicToken > 0)
+        if wantConic {
+            displayMode = .conicMode
+            colormap = ((snapshot.conicMode?.min() ?? 0.0) < -1e-4) ? .coolwarm : .inferno
+        } else if forceReset || !availableModes.contains(displayMode) {
+            let target: Field2DDisplayMode = snapshot.isPhaseField ? .damageAlpha : .gradNorm
+            displayMode = target
+            colormap = target.defaultColormap
+        }
+        if forceReset {
+            showWireframe = (snapshot.nx * snapshot.ny) <= 3600
+        }
     }
 }
 

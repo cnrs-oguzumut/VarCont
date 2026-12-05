@@ -31,7 +31,7 @@ struct VarContApp: App {
                     vm.runContinuation()
                 }
                 .keyboardShortcut("r", modifiers: .command)
-                .disabled(vm.isSolving || vm.formulaError != nil)
+                .disabled(vm.isSolving || vm.isExporting || vm.formulaError != nil)
 
                 Button("Cancel Run") {
                     vm.cancelSolve()
@@ -90,12 +90,26 @@ struct VarContApp: App {
 
                 Divider()
 
-                Button("Export Vector PDF…") { VectorExporter.exportPDF(vm: vm) }
+                Button("Export Diagram Vector PDF…") { VectorExporter.exportPDF(vm: vm) }
                     .keyboardShortcut("e", modifiers: .command)
-                    .disabled(!vm.hasExportableData || vm.isSolving)
+                    .disabled(!vm.hasExportableData || vm.isSolving || vm.isExporting)
+                Button("Export Active Field / Profile PDF…") { VectorExporter.exportActiveSpatialPDF(vm: vm) }
+                    .keyboardShortcut("e", modifiers: [.command, .shift])
+                    .disabled(vm.resolvedActiveSpatialSnapshot() == nil || vm.isSolving || vm.isExporting)
+                Button("Export Simulation Animation Movie (.mp4)…") {
+                    VectorExporter.exportAnimationMovieMP4(vm: vm, includeInner: true, innerOnly: false, composite: true)
+                }
+                .keyboardShortcut("m", modifiers: [.command, .option])
+                .disabled(((vm.activeInspectedBranchInfo?.branch.points.count ?? 0) < 2 && vm.innerFrames.isEmpty) || vm.isSolving || vm.isExporting)
+                Button("Export All Animation Images (PNG Sequence)…") {
+                    VectorExporter.exportAllAnimationImagesFolder(vm: vm, includeInner: true, composite: false)
+                }
+                .disabled(((vm.activeInspectedBranchInfo?.branch.points.count ?? 0) < 2 && vm.innerFrames.isEmpty) || vm.isSolving || vm.isExporting)
+                Button("Export Full Simulation Results Folder…") { VectorExporter.exportSimulationBundleFolder(vm: vm) }
+                    .disabled(!vm.hasExportableData || vm.isSolving || vm.isExporting)
                 Button("Copy LaTeX Table") { VectorExporter.copyLaTeXToClipboard(vm: vm) }
                     .keyboardShortcut("l", modifiers: [.command, .shift])
-                    .disabled(vm.tree.branches.isEmpty || vm.isSolving)
+                    .disabled(vm.tree.branches.isEmpty || vm.isSolving || vm.isExporting)
                 #if VARCONT_DIRECT_LICENSING
 
                 Divider()

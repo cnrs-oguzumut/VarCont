@@ -12,10 +12,16 @@ public enum PlaneElasticityKind: String, CaseIterable, Identifiable, Sendable, C
 public enum ElasticEnergySplit: String, CaseIterable, Identifiable, Sendable, Codable {
     case isotropic = "Isotropic (No Split)"
     case cubic = "Cubic (Anisotropic)"
+    case cubicNoTension = "Cubic (No-Tension Split)"
     case amor = "Amor (Vol–Dev)"
     case miehe = "Miehe (Spectral)"
 
     public var id: String { rawValue }
+
+    @inlinable
+    public var isCubicAnisotropic: Bool {
+        self == .cubic || self == .cubicNoTension
+    }
 }
 
 /// Phase-field fracture regularization family (`AT2` smooth vs `AT1` with elastic threshold).
@@ -74,6 +80,105 @@ public struct Voigt3x3: Sendable, Equatable {
             c02 * v0 + c12 * v1 + c22 * v2
         )
     }
+
+    /// Exact symmetric 3×3 Voigt compliance inverse `S = C^(-1)` via scale-normalized analytical cofactors.
+    @inlinable
+    public func symmetricInverse() -> Voigt3x3 {
+        let scale = max(abs(c00), max(abs(c11), abs(c22)))
+        guard scale > 0.0 else { return .zero }
+        let invS = 1.0 / scale
+        let x00 = c00 * invS, x01 = c01 * invS, x02 = c02 * invS
+        let x11 = c11 * invS, x12 = c12 * invS, x22 = c22 * invS
+        let a00 = x11 * x22 - x12 * x12
+        let a01 = x02 * x12 - x01 * x22
+        let a02 = x01 * x12 - x02 * x11
+        let a11 = x00 * x22 - x02 * x02
+        let a12 = x01 * x02 - x00 * x12
+        let a22 = x00 * x11 - x01 * x01
+        let detHat = x00 * a00 + x01 * a01 + x02 * a02
+        guard abs(detHat) > 1e-30 else { return .zero }
+        let invDet = invS / detHat
+        return Voigt3x3(
+            c00: a00 * invDet, c01: a01 * invDet, c02: a02 * invDet,
+            c11: a11 * invDet, c12: a12 * invDet, c22: a22 * invDet
+        )
+    }
+}
+
+/// Single-crystal cubic elasticity presets `(C₁₁, C₁₂, C₄₄)` in GPa.
+public enum CubicCrystalPreset: String, CaseIterable, Identifiable, Sendable, Codable {
+    case nickel = "Nickel (Ni · A = 2.60)"
+    case copper = "Copper (Cu · A = 3.21)"
+    case silver = "Silver (Ag · A = 3.01)"
+    case gold = "Gold (Au · A = 2.85)"
+    case ironBCC = "Iron (α-Fe · A = 2.41)"
+    case silicon = "Silicon (Si · A = 1.56)"
+    case mgo = "Periclase (MgO · A = 1.55)"
+    case aluminum = "Aluminum (Al · A = 1.22)"
+    case tungsten = "Tungsten (W · A = 1.00)"
+    case molybdenum = "Molybdenum (Mo · A = 0.71)"
+    case nacl = "Halite (NaCl · A = 0.70)"
+    case niobium = "Niobium (Nb · A = 0.51)"
+    case kcl = "Sylvite (KCl · A = 0.37)"
+    case lithium = "Lithium (Li · A = 8.38)"
+    case custom = "Custom (C₁₁, C₁₂, C₄₄)"
+
+    public var id: String { rawValue }
+
+    /// Single-crystal elastic constants `(C₁₁, C₁₂, C₄₄)` in GPa (`nil` for `.custom`).
+    public var singleCrystalConstantsGPa: (c11: Double, c12: Double, c44: Double)? {
+        switch self {
+        case .nickel:     return (247.0, 153.0, 122.0)
+        case .copper:     return (168.4, 121.4, 75.4)
+        case .silver:     return (124.0, 93.4, 46.1)
+        case .gold:       return (192.9, 163.8, 41.5)
+        case .ironBCC:    return (231.4, 134.7, 116.4)
+        case .silicon:    return (165.7, 63.9, 79.6)
+        case .mgo:        return (297.0, 95.3, 155.7)
+        case .aluminum:   return (107.3, 60.9, 28.3)
+        case .tungsten:   return (522.4, 204.4, 159.0)
+        case .molybdenum: return (463.7, 157.8, 109.2)
+        case .nacl:       return (49.1, 12.8, 12.8)
+        case .niobium:    return (246.5, 134.5, 28.7)
+        case .kcl:        return (40.5, 6.6, 6.3)
+        case .lithium:    return (13.5, 11.4, 8.8)
+        case .custom:     return nil
+        }
+    }
+}
+
+/// Isotropic linear elasticity material presets `(E in GPa, ν)`. Any custom `(E, ν)` can also be entered directly.
+public enum IsotropicMaterialPreset: String, CaseIterable, Identifiable, Sendable, Codable {
+    case custom = "Custom (Any E, ν)"
+    case normalizedDefault = "Normalized Reference (E=1, ν=0.25)"
+    case fusedSilica = "Fused Silica Glass (ν=0.17, E=72)"
+    case ceramicSiC = "Silicon Carbide SiC (ν=0.19, E=410)"
+    case granite = "Granite / Rock (ν=0.20, E=50)"
+    case sodaLimeGlass = "Soda-Lime Glass (ν=0.23, E=70)"
+    case nickelAggregate = "Nickel Polycrystal (ν=0.289, E=217.8)"
+    case steel = "Structural Steel (ν=0.30, E=200)"
+    case aluminumAlloy = "Aluminum Alloy (ν=0.33, E=70)"
+    case pmma = "PMMA Acrylic (ν=0.37, E=3.2)"
+    case auxetic = "Auxetic Metamaterial (ν=−0.30, E=1)"
+
+    public var id: String { rawValue }
+
+    /// Reference `(E in GPa, ν)` (`nil` for `.custom`).
+    public var constants: (eGPa: Double, nu: Double)? {
+        switch self {
+        case .custom:            return nil
+        case .normalizedDefault: return (1.0, 0.25)
+        case .fusedSilica:       return (72.0, 0.17)
+        case .ceramicSiC:        return (410.0, 0.19)
+        case .granite:           return (50.0, 0.20)
+        case .sodaLimeGlass:     return (70.0, 0.23)
+        case .nickelAggregate:   return (217.79875, 0.28875)
+        case .steel:             return (200.0, 0.30)
+        case .aluminumAlloy:     return (70.0, 0.33)
+        case .pmma:              return (3.2, 0.37)
+        case .auxetic:           return (1.0, -0.30)
+        }
+    }
 }
 
 /// Result of evaluating an elastic tension–compression split at engineering strain `(e11, e22, g12)`.
@@ -116,10 +221,10 @@ public struct ElasticMaterial2D: Sendable, Equatable {
     public let planeKind: PlaneElasticityKind
     public let split: ElasticEnergySplit
 
-    /// In-plane cubic texture order parameter `f in [0, 1]` (used when `split == .cubic`).
+    /// In-plane cubic texture order parameter `f in [0, 1]` (used when `split.isCubicAnisotropic`).
     /// Interpolates between isotropic Ni aggregate (`f = 0`, Zener `A = 1.00`) and single-crystal Ni (`f = 1`, `A = 2.60`).
     public let cubicTextureF: Double
-    /// In-plane crystal cube-axis rotation angle `phi` in degrees (used when `split == .cubic`).
+    /// In-plane crystal cube-axis rotation angle `phi` in degrees (used when `split.isCubicAnisotropic`).
     public let cubicAngleDeg: Double
 
     /// Shear modulus `G = E / (2 (1 + nu))`.
@@ -129,18 +234,34 @@ public struct ElasticMaterial2D: Sendable, Equatable {
     /// 2D plane bulk modulus `K_2D = lambda + G`.
     public let bulkK2D: Double
 
-    /// Scaled 3D cubic elastic moduli `(c11, c12, c44)` (matching `youngE` scale; in GPa if `youngE = 217.79875`).
+    /// Base single-crystal 3D cubic constants `(C₁₁, C₁₂, C₄₄)` supplied before texture blending / `youngE` scaling.
+    public let singleCrystalC11: Double
+    public let singleCrystalC12: Double
+    public let singleCrystalC44: Double
+    /// When `true`, scales the cubic aggregate modulus `E_iso` to match `youngE`; when `false`, uses unscaled `(C₁₁, C₁₂, C₄₄)`.
+    public let normalizeCubicByYoungE: Bool
+    /// Unscaled isotropic aggregate Young's modulus `E_iso` computed from `(singleCrystalC11, singleCrystalC12, singleCrystalC44)`.
+    public let cubicIsoYoungE: Double
+
+    /// Scaled 3D cubic elastic moduli `(c11, c12, c44)` (matching `youngE` scale when `normalizeCubicByYoungE == true`).
     public let cubicC11: Double
     public let cubicC12: Double
     public let cubicC44: Double
     /// Reduced 2D cubic stiffness matrix `C*(phi)` (plane stress Eq. 7 or plane strain), rotated by `cubicAngleDeg`.
     public let cubicVoigt: Voigt3x3
+    /// Exact 2D cubic compliance matrix `S*(phi) = C*(phi)^(-1)`.
+    public let cubicCompliance: Voigt3x3
 
-    /// Zener elastic anisotropy ratio `A = 2 c44 / (c11 - c12)` (`1.0` when isotropic, `1.0 .. 2.60` for cubic Ni).
+    /// Zener elastic anisotropy ratio `A = 2 c44 / (c11 - c12)` (`1.0` when isotropic, interpolating toward single-crystal `A` with `f`).
     public var zenerRatio: Double {
-        guard split == .cubic else { return 1.0 }
+        guard split.isCubicAnisotropic else { return 1.0 }
         let denom = max(1e-12, cubicC11 - cubicC12)
         return (2.0 * cubicC44) / denom
+    }
+
+    /// Single-crystal Zener anisotropy ratio `A_sc = 2 C44 / (C11 - C12)` (`f = 1`).
+    public var singleCrystalZenerRatio: Double {
+        (2.0 * singleCrystalC44) / max(1e-12, singleCrystalC11 - singleCrystalC12)
     }
 
     public init(
@@ -149,37 +270,63 @@ public struct ElasticMaterial2D: Sendable, Equatable {
         planeKind: PlaneElasticityKind = .planeStress,
         split: ElasticEnergySplit = .isotropic,
         cubicTextureF: Double = 0.0,
-        cubicAngleDeg: Double = 0.0
+        cubicAngleDeg: Double = 0.0,
+        cubicSingleCrystal: (c11: Double, c12: Double, c44: Double)? = nil,
+        normalizeCubicByYoungE: Bool = true
     ) {
         let safeE = max(1e-6, youngE.isFinite ? youngE : 1.0)
-        // Non-negative nu in [0, 0.499] guarantees convexity of psi+ across all 3 splits (including Miehe)
-        let safeNu = min(0.499, max(0.0, poissonNu.isFinite ? poissonNu : 0.25))
+        // Allow arbitrary physical isotropic nu in [-0.95, 0.499]; Miehe requires nu >= 0 for spectral psi+ convexity
+        let minNu = (split == .miehe) ? 0.0 : -0.95
+        let safeNu = min(0.499, max(minNu, poissonNu.isFinite ? poissonNu : 0.25))
         let safeF = min(1.0, max(0.0, cubicTextureF.isFinite ? cubicTextureF : 0.0))
         let safePhi = cubicAngleDeg.isFinite ? cubicAngleDeg : 0.0
-        self.youngE = safeE
         self.poissonNu = safeNu
         self.planeKind = planeKind
         self.split = split
         self.cubicTextureF = safeF
         self.cubicAngleDeg = safePhi
+        self.normalizeCubicByYoungE = normalizeCubicByYoungE
 
-        let g = safeE / (2.0 * (1.0 + safeNu))
+        let raw11 = cubicSingleCrystal?.c11 ?? 247.0
+        let raw12 = cubicSingleCrystal?.c12 ?? 153.0
+        let raw44 = cubicSingleCrystal?.c44 ?? 122.0
+        // Enforce 3D cubic Born stability: c11 > 0, c44 > 0, -0.5*c11 < c12 < c11
+        let scC11 = max(1e-6, raw11.isFinite ? raw11 : 247.0)
+        let scC44 = max(1e-6, raw44.isFinite ? raw44 : 122.0)
+        let scC12 = min(0.995 * scC11, max(-0.495 * scC11, raw12.isFinite ? raw12 : 153.0))
+        self.singleCrystalC11 = scC11
+        self.singleCrystalC12 = scC12
+        self.singleCrystalC44 = scC44
+
+        // General [001]-fiber Voigt isotropic aggregate and cubic texture interpolation (Degeiter & Salman, Eq. 4)
+        let rawDeltaC = 0.25 * (2.0 * scC44 - (scC11 - scC12))
+        let deltaC = min(rawDeltaC, 0.98 * (scC11 + 2.0 * scC12))
+        let c11Iso = max(1e-9, scC11 + deltaC)
+        let c12Iso = scC12 - deltaC
+        // Enforce exact Zener isotropy c11Iso - c12Iso == 2*c44Iso at f = 0 (equals scC44 - rawDeltaC when unclamped)
+        let c44Iso = max(1e-9, 0.5 * (c11Iso - c12Iso))
+        let eIso = max(1e-12, ((c11Iso - c12Iso) * (c11Iso + 2.0 * c12Iso)) / max(1e-12, c11Iso + c12Iso))
+        self.cubicIsoYoungE = eIso
+
+        let effE = (split.isCubicAnisotropic && !normalizeCubicByYoungE) ? eIso : safeE
+        self.youngE = effE
+
+        let g = effE / (2.0 * (1.0 + safeNu))
         let lam: Double
         switch planeKind {
         case .planeStress:
-            lam = (safeE * safeNu) / (1.0 - safeNu * safeNu)
+            lam = (effE * safeNu) / (1.0 - safeNu * safeNu)
         case .planeStrain:
-            lam = (safeE * safeNu) / ((1.0 + safeNu) * (1.0 - 2.0 * safeNu))
+            lam = (effE * safeNu) / ((1.0 + safeNu) * (1.0 - 2.0 * safeNu))
         }
         self.shearG = g
         self.lameLambda = lam
         self.bulkK2D = lam + g
 
-        // Cubic Ni texture parametrization (Degeiter & Salman, Eq. 4) scaled so that f = 0 has E = safeE
-        let scale = safeE / Self.niIsoYoungGPa
-        let c11 = scale * (Self.niC11IsoGPa - Self.niDeltaCGPa * safeF)
-        let c12 = scale * (Self.niC12IsoGPa + Self.niDeltaCGPa * safeF)
-        let c44 = scale * (Self.niC44IsoGPa + Self.niDeltaCGPa * safeF)
+        let scale = normalizeCubicByYoungE ? (safeE / eIso) : 1.0
+        let c11 = scale * (c11Iso - deltaC * safeF)
+        let c12 = scale * (c12Iso + deltaC * safeF)
+        let c44 = scale * (c44Iso + deltaC * safeF)
         self.cubicC11 = c11
         self.cubicC12 = c12
         self.cubicC44 = c44
@@ -200,10 +347,12 @@ public struct ElasticMaterial2D: Sendable, Equatable {
             c12Red = c12
         }
 
-        self.cubicVoigt = Self.rotateVoigt(
+        let cMat = Self.rotateVoigt(
             Voigt3x3(c00: c11Red, c01: c12Red, c02: 0.0, c11: c11Red, c12: 0.0, c22: c44Red),
             angleDeg: safePhi
         )
+        self.cubicVoigt = cMat
+        self.cubicCompliance = cMat.symmetricInverse()
     }
 
     /// Rotate a 2D Voigt stiffness matrix `C` by crystal angle `phi` (degrees):
@@ -253,6 +402,8 @@ public struct ElasticMaterial2D: Sendable, Equatable {
             return evalIsotropic(e11: e11, e22: e22, g12: g12)
         case .cubic:
             return evalCubic(e11: e11, e22: e22, g12: g12)
+        case .cubicNoTension:
+            return evalCubicNoTension(e11: e11, e22: e22, g12: g12)
         case .amor:
             return evalAmor(e11: e11, e22: e22, g12: g12)
         case .miehe:
@@ -270,6 +421,215 @@ public struct ElasticMaterial2D: Sendable, Equatable {
             sigMinus: (0.0, 0.0, 0.0),
             cPlus: cubicVoigt,
             cMinus: .zero
+        )
+    }
+
+    /// Exact C-orthogonal / no-tension split (Freddi & Royer-Carfagni 2010; Vicentini et al. 2024)
+    /// for 2D rotated cubic elasticity: `eps = eps+ + eps-`, `eps+ >= 0`, `sig- = C eps- <= 0`, `sig- : eps+ = 0`.
+    private func evalCubicNoTension(e11: Double, e22: Double, g12: Double) -> ElasticSplitEval {
+        let (s11, s22, s12) = cubicVoigt.matVec(e11, e22, g12)
+        let psiTotal = 0.5 * (s11 * e11 + s22 * e22 + s12 * g12)
+
+        // 1. All-tension cone: lambda_min(eps) >= 0 => eps- = 0, sig- = 0, psi- = 0
+        let eMean = 0.5 * (e11 + e22)
+        let eRad = hypot(0.5 * (e11 - e22), 0.5 * g12)
+        if eMean - eRad >= 0.0 {
+            return ElasticSplitEval(
+                psiPlus: psiTotal,
+                psiMinus: 0.0,
+                sigPlus: (s11, s22, s12),
+                sigMinus: (0.0, 0.0, 0.0),
+                cPlus: cubicVoigt,
+                cMinus: .zero
+            )
+        }
+
+        // 2. All-compression dual cone: lambda_max(C * eps) <= 0 => eps+ = 0, psi+ = 0, sig- = C eps
+        let sMean = 0.5 * (s11 + s22)
+        let sRad = hypot(0.5 * (s11 - s22), s12)
+        if sMean + sRad <= 0.0 {
+            return ElasticSplitEval(
+                psiPlus: 0.0,
+                psiMinus: psiTotal,
+                sigPlus: (0.0, 0.0, 0.0),
+                sigMinus: (s11, s22, s12),
+                cPlus: .zero,
+                cMinus: cubicVoigt
+            )
+        }
+
+        // 3. Mixed tension-compression cone: rank-1 eps+ = gamma (n x n), sig- = -p (t x t),
+        //    normalized to strictly 0-homogeneous dimensionless variables (u = e / ||e||, sHat = cScale * S).
+        let eNorm = hypot(e11, hypot(e22, g12))
+        let cScale = max(cubicVoigt.c00, max(cubicVoigt.c11, cubicVoigt.c22))
+        guard eNorm > 0.0, cScale > 0.0 else {
+            return ElasticSplitEval(
+                psiPlus: psiTotal,
+                psiMinus: 0.0,
+                sigPlus: (s11, s22, s12),
+                sigMinus: (0.0, 0.0, 0.0),
+                cPlus: cubicVoigt,
+                cMinus: .zero
+            )
+        }
+        let invENorm = 1.0 / eNorm
+        let u0 = e11 * invENorm
+        let u1 = e22 * invENorm
+        let u2 = g12 * invENorm
+        let sHat = Voigt3x3(
+            c00: cubicCompliance.c00 * cScale,
+            c01: cubicCompliance.c01 * cScale,
+            c02: cubicCompliance.c02 * cScale,
+            c11: cubicCompliance.c11 * cScale,
+            c12: cubicCompliance.c12 * cScale,
+            c22: cubicCompliance.c22 * cScale
+        )
+
+        @inline(__always) func stressBasis(_ th: Double) -> (
+            m: (Double, Double, Double),
+            mp: (Double, Double, Double),
+            mpp: (Double, Double, Double)
+        ) {
+            let twoT = 2.0 * th
+            let c2 = cos(twoT)
+            let s2 = sin(twoT)
+            return (
+                m: (0.5 * (1.0 - c2), 0.5 * (1.0 + c2), -0.5 * s2),
+                mp: (s2, -s2, -c2),
+                mpp: (2.0 * c2, -2.0 * c2, 2.0 * s2)
+            )
+        }
+
+        @inline(__always) func dualObj(_ th: Double) -> (w: Double, a: Double, f: Double) {
+            let m = stressBasis(th).m
+            let w = -(m.0 * u0 + m.1 * u1 + m.2 * u2)
+            guard w > 0.0 else { return (w, 1.0, -1.0) }
+            let sm = sHat.matVec(m.0, m.1, m.2)
+            let a = max(1e-30, m.0 * sm.0 + m.1 * sm.1 + m.2 * sm.2)
+            return (w, a, (0.5 * w * w) / a)
+        }
+
+        @inline(__always) func wrapPi(_ x: Double) -> Double {
+            var r = x.truncatingRemainder(dividingBy: Double.pi)
+            if r < 0.0 { r += Double.pi }
+            return r
+        }
+
+        // Seed from compressive principal strain direction + uniform 24-angle grid on [0, pi)
+        var theta = wrapPi(0.5 * atan2(u2, u0 - u1))
+        var bestF = dualObj(theta).f
+        for k in 0..<24 {
+            let thCand = Double(k) * (Double.pi / 24.0)
+            let fCand = dualObj(thCand).f
+            if fCand > bestF {
+                bestF = fCand
+                theta = thCand
+            }
+        }
+        guard bestF > 0.0 else {
+            return ElasticSplitEval(
+                psiPlus: psiTotal,
+                psiMinus: 0.0,
+                sigPlus: (s11, s22, s12),
+                sigMinus: (0.0, 0.0, 0.0),
+                cPlus: cubicVoigt,
+                cMinus: .zero
+            )
+        }
+
+        // Safeguarded 1D Newton maximization of dimensionless dual objective f(th) to machine precision
+        for _ in 0..<16 {
+            let basis = stressBasis(theta)
+            let m = basis.m
+            let mp = basis.mp
+            let mpp = basis.mpp
+            let smHat = sHat.matVec(m.0, m.1, m.2)
+            let smpHat = sHat.matVec(mp.0, mp.1, mp.2)
+            let aHat = max(1e-30, m.0 * smHat.0 + m.1 * smHat.1 + m.2 * smHat.2)
+            let bHat = mp.0 * smHat.0 + mp.1 * smHat.1 + mp.2 * smHat.2
+            let cHat = mp.0 * smpHat.0 + mp.1 * smpHat.1 + mp.2 * smpHat.2
+            let wHat = -(m.0 * u0 + m.1 * u1 + m.2 * u2)
+            guard wHat > 0.0 else { break }
+            let pHat = wHat / aHat
+            let fCur = 0.5 * pHat * wHat
+            let g = -(mp.0 * u0 + mp.1 * u1 + mp.2 * u2) - pHat * bHat
+            if abs(g) <= 1e-14 {
+                break
+            }
+
+            let ep0 = u0 + pHat * smHat.0
+            let ep1 = u1 + pHat * smHat.1
+            let ep2 = u2 + pHat * smHat.2
+            let schurCHat = max(0.0, cHat - (bHat * bHat) / aHat)
+            let kappaHat = (mpp.0 * ep0 + mpp.1 * ep1 + mpp.2 * ep2) + pHat * schurCHat
+            let denom = kappaHat + (bHat / aHat) * g
+            var step = (denom > 1e-12) ? max(-0.35, min(0.35, g / denom)) : (g >= 0.0 ? 0.05 : -0.05)
+
+            var accepted = false
+            for _ in 0..<12 {
+                let fTry = dualObj(theta + step).f
+                if fTry >= fCur * (1.0 - 1e-15) {
+                    accepted = true
+                    break
+                }
+                step *= 0.5
+            }
+            guard accepted else { break }
+            theta = wrapPi(theta + step)
+            if abs(step) < 1e-15 { break }
+        }
+
+        // Evaluate exact primal/dual fields and scale-invariant PSD consistent tangent
+        let finalBasis = stressBasis(theta)
+        let m = finalBasis.m
+        let mp = finalBasis.mp
+        let mpp = finalBasis.mpp
+        let smHat = sHat.matVec(m.0, m.1, m.2)
+        let smpHat = sHat.matVec(mp.0, mp.1, mp.2)
+        let aHat = max(1e-30, m.0 * smHat.0 + m.1 * smHat.1 + m.2 * smHat.2)
+        let bHat = mp.0 * smHat.0 + mp.1 * smHat.1 + mp.2 * smHat.2
+        let cHat = mp.0 * smpHat.0 + mp.1 * smpHat.1 + mp.2 * smpHat.2
+        let wHat = max(0.0, -(m.0 * u0 + m.1 * u1 + m.2 * u2))
+        let pHat = wHat / aHat
+
+        let p = pHat * (eNorm * cScale)
+        let sigMin0 = -p * m.0
+        let sigMin1 = -p * m.1
+        let sigMin2 = -p * m.2
+        let psiMinus = min(max(0.0, psiTotal), 0.5 * p * (wHat * eNorm))
+        let psiPlus = max(0.0, psiTotal - psiMinus)
+        let sigPlus = (s11 - sigMin0, s22 - sigMin1, s12 - sigMin2)
+
+        let ep0 = u0 + pHat * smHat.0
+        let ep1 = u1 + pHat * smHat.1
+        let ep2 = u2 + pHat * smHat.2
+        let curvHat = max(0.0, mpp.0 * ep0 + mpp.1 * ep1 + mpp.2 * ep2)
+        let schurCHat = max(1e-30, cHat - (bHat * bHat) / aHat)
+        let kappaHat = curvHat + pHat * schurCHat
+        let ba = bHat / aHat
+        let v0 = mp.0 - ba * m.0
+        let v1 = mp.1 - ba * m.1
+        let v2 = mp.2 - ba * m.2
+
+        let invAScale = cScale / aHat
+        let pkScale = (kappaHat > 0.0) ? (cScale * (pHat / kappaHat)) : 0.0
+        let cMinus = Voigt3x3(
+            c00: invAScale * m.0 * m.0 + pkScale * v0 * v0,
+            c01: invAScale * m.0 * m.1 + pkScale * v0 * v1,
+            c02: invAScale * m.0 * m.2 + pkScale * v0 * v2,
+            c11: invAScale * m.1 * m.1 + pkScale * v1 * v1,
+            c12: invAScale * m.1 * m.2 + pkScale * v1 * v2,
+            c22: invAScale * m.2 * m.2 + pkScale * v2 * v2
+        )
+        let cPlus = cubicVoigt.combined(scaleA: 1.0, with: cMinus, scaleB: -1.0)
+
+        return ElasticSplitEval(
+            psiPlus: psiPlus,
+            psiMinus: psiMinus,
+            sigPlus: sigPlus,
+            sigMinus: (sigMin0, sigMin1, sigMin2),
+            cPlus: cPlus,
+            cMinus: cMinus
         )
     }
 

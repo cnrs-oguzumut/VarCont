@@ -560,6 +560,158 @@ public enum PhaseFieldStabilityAnalyzer {
         return (bestLambda, bestMode)
     }
 
+    /// Minimize Rayleigh quotient `R(v) = v^T S v / ||v||^2` over a per-node mixed cone
+    /// `coneKind[i] == 0` (`v_i = 0`), `1` (`v_i >= 0`), `2` (`v_i in R`), `||v||_2 = 1`,
+    /// screening all candidate seeds with 5 SPG steps then polishing the top 2 seeds for `maxIters`.
+    public static func minimizeGeneralConicRayleigh(
+        n: Int,
+        coneKind: [UInt8],
+        sMax: Double,
+        maxIters: Int = 40,
+        kktTol: Double = 1e-7,
+        seeds: [[Double]],
+        applyS: ([Double]) -> [Double]
+    ) -> (lambda: Double, mode: [Double]) {
+        guard n > 0, coneKind.count == n else { return (.infinity, []) }
+        func projectNormalize(_ raw: [Double]) -> [Double]? {
+            var out = [Double](repeating: 0.0, count: n)
+            var sq = 0.0
+            for i in 0..<n {
+                let x: Double
+                switch coneKind[i] {
+                case 0: x = 0.0
+                case 1: x = max(0.0, raw[i])
+                default: x = raw[i]
+                }
+                out[i] = x
+                sq += x * x
+            }
+            if sq <= 1e-30 {
+                // Uniform fallback inside active cone
+                var fallbackSq = 0.0
+                for i in 0..<n where coneKind[i] != 0 {
+                    out[i] = 1.0
+                    fallbackSq += 1.0
+                }
+                guard fallbackSq > 0.0 else { return nil }
+                let inv = 1.0 / sqrt(fallbackSq)
+                for i in 0..<n { out[i] *= inv }
+                return out
+            }
+            let inv = 1.0 / sqrt(sq)
+            for i in 0..<n { out[i] *= inv }
+            return out
+        }
+
+        func runSPG(initial: [Double], iters: Int) -> (lambda: Double, mode: [Double]) {
+            var v = initial
+            var sv = applyS(v)
+            var r = 0.0
+            for i in 0..<n { r += v[i] * sv[i] }
+
+            var grad = [Double](repeating: 0.0, count: n)
+            var cand = [Double](repeating: 0.0, count: n)
+            var prevEta = 0.0
+
+            for _ in 0..<iters {
+                let eta0 = 1.0 / max(1e-6, sMax - r)
+                for i in 0..<n { grad[i] = sv[i] - r * v[i] }
+
+                // Projected-gradient KKT optimality residual
+                var sqW0 = 0.0
+                for i in 0..<n {
+                    let raw = v[i] - eta0 * grad[i]
+                    let wi: Double
+                    switch coneKind[i] {
+                    case 0: wi = 0.0
+                    case 1: wi = max(0.0, raw)
+                    default: wi = raw
+                    }
+                    cand[i] = wi
+                    sqW0 += wi * wi
+                }
+                if sqW0 > 1e-30 {
+                    let invW = 1.0 / sqrt(sqW0)
+                    var diffSq = 0.0
+                    for i in 0..<n {
+                        let d = v[i] - cand[i] * invW
+                        diffSq += d * d
+                    }
+                    if sqrt(diffSq) / eta0 <= kktTol * max(1.0, abs(r)) {
+                        break
+                    }
+                }
+
+                var etaTry = (prevEta > 0.0) ? min(max(prevEta, 0.5 * eta0), 200.0 * eta0) : eta0
+                var accepted = false
+                var vNext = v
+                var svNext = sv
+                var rNext = r
+
+                for attempt in 0..<5 {
+                    let step = (attempt < 4) ? etaTry : eta0
+                    for i in 0..<n { cand[i] = v[i] - step * grad[i] }
+                    guard let vn = projectNormalize(cand) else { break }
+                    let svn = applyS(vn)
+                    var rn = 0.0
+                    for i in 0..<n { rn += vn[i] * svn[i] }
+                    if rn <= r - 1e-13 * max(1.0, abs(r)) || attempt == 4 {
+                        vNext = vn
+                        svNext = svn
+                        rNext = rn
+                        accepted = true
+                        break
+                    }
+                    etaTry *= 0.45
+                }
+                if !accepted { break }
+
+                var num = 0.0
+                var den = 0.0
+                for i in 0..<n {
+                    let dv = vNext[i] - v[i]
+                    let dg = (svNext[i] - rNext * vNext[i]) - grad[i]
+                    num += dv * dv
+                    den += dv * dg
+                }
+                prevEta = (den > 1e-20) ? (num / den) : eta0
+
+                let improved = (r - rNext) > 1e-12 * max(1.0, abs(r))
+                v = vNext
+                sv = svNext
+                r = rNext
+                if !improved && prevEta <= eta0 * 1.1 { break }
+            }
+            return (r, v)
+        }
+
+        var screened: [(lambda: Double, mode: [Double])] = []
+        screened.reserveCapacity(seeds.count)
+        let screenIters = min(5, max(1, maxIters / 4))
+        for rawSeed in seeds where rawSeed.count == n {
+            guard let v0 = projectNormalize(rawSeed) else { continue }
+            screened.append(runSPG(initial: v0, iters: screenIters))
+        }
+        if screened.isEmpty {
+            guard let vFallback = projectNormalize([Double](repeating: 1.0, count: n)) else {
+                return (.infinity, [Double](repeating: 0.0, count: n))
+            }
+            return runSPG(initial: vFallback, iters: maxIters)
+        }
+        screened.sort { $0.lambda < $1.lambda }
+
+        let remainIters = max(1, maxIters - screenIters)
+        var best = screened[0]
+        let polishCount = min(2, screened.count)
+        for idx in 0..<polishCount {
+            let polished = runSPG(initial: screened[idx].mode, iters: remainIters)
+            if polished.lambda < best.lambda {
+                best = polished
+            }
+        }
+        return best
+    }
+
     /// Evaluate the exact unilateral conic second-variation infimum `min_{delta_alpha >= 0, ||delta_alpha||=1} F_2[delta_alpha]`
     /// including the strictly positive homogeneous zero-mode penalty `S(0) = H_aa(0) > 0`.
     public static func evalUnilateralConicMin(
@@ -569,6 +721,7 @@ public enum PhaseFieldStabilityAnalyzer {
         lambdaRef: Double,
         thetaRef: Double,
         domainSize: (Double, Double)? = nil,
+        latticeRayPeriod: Double? = nil,
         grid2DSize: Int = 32,
         maxIters: Int = 45
     ) -> (lambdaCone: Double, fwhmWidth: Double) {
@@ -586,21 +739,40 @@ public enum PhaseFieldStabilityAnalyzer {
 
         var bestLam = Double.infinity
         var bestWidth = Double.nan
-        let isAxialRay = abs(sin(thetaRef)) < 1e-4 || abs(cos(thetaRef)) < 1e-4
 
-        // 1. High-resolution 1D ray conic solver along thetaRef (unbounded domain or axial finite domain without substrate)
-        if domainSize == nil || (!hasFinite && isAxialRay) {
-            let n1 = (grid2DSize <= 16) ? 64 : 128
-            let l1: Double
-            let ratio1D: Double
-            if !hasFinite, let domBox = domainSize {
-                let domAxisLen = (abs(cos(thetaRef)) >= abs(sin(thetaRef))) ? domBox.0 : domBox.1
-                l1 = min(domAxisLen, 36.0 * safeEll)
-                ratio1D = l1 / max(1e-9, domAxisLen)
+        // 1. High-resolution 1D ray conic solver along thetaRef (unbounded domain or admissible reciprocal-lattice ray)
+        let runBlock1: Bool
+        let l1Box: Double
+        let ratio1DBox: Double
+        if domainSize == nil {
+            runBlock1 = true
+            l1Box = max(2.5 * validLam, min(4.0 * validLam, 20.0 * safeEll))
+            ratio1DBox = 1.0
+        } else if !hasFinite, let domBox = domainSize {
+            if let period = latticeRayPeriod, period.isFinite, period > 1e-6 {
+                runBlock1 = true
+                l1Box = min(period, 36.0 * safeEll)
+                ratio1DBox = l1Box / max(1e-9, period)
+            } else if abs(st) < 1e-4 || abs(ct) < 1e-4 {
+                runBlock1 = true
+                let domAxisLen = (abs(ct) >= abs(st)) ? domBox.0 : domBox.1
+                l1Box = min(domAxisLen, 36.0 * safeEll)
+                ratio1DBox = l1Box / max(1e-9, domAxisLen)
             } else {
-                l1 = max(2.5 * validLam, min(4.0 * validLam, 20.0 * safeEll))
-                ratio1D = 1.0
+                runBlock1 = false
+                l1Box = 1.0
+                ratio1DBox = 1.0
             }
+        } else {
+            runBlock1 = false
+            l1Box = 1.0
+            ratio1DBox = 1.0
+        }
+
+        if runBlock1 {
+            let n1 = (grid2DSize <= 16) ? 64 : 128
+            let l1 = l1Box
+            let ratio1D = ratio1DBox
             var s1D = [Double](repeating: 0.0, count: n1)
             var sMax1 = -Double.infinity
             for k in 0..<n1 {
@@ -744,10 +916,10 @@ public enum PhaseFieldStabilityAnalyzer {
         var bestS = Double.infinity
         var bestQ = 0.0
         var bestTheta = 0.0
-        for mx in 0...16 {
-            let myStart = (mx == 0) ? 1 : -16
+        for mx in 0...32 {
+            let myStart = (mx == 0) ? 1 : -32
             let qx = Double(mx) * invX
-            for my in myStart...16 {
+            for my in myStart...32 {
                 let qy = Double(my) * invY
                 let sv = state.evalSchurAndDetA(qx: qx, qy: qy).schur
                 if sv < bestS {
@@ -776,6 +948,8 @@ public enum PhaseFieldStabilityAnalyzer {
         overdrive: Double = 0.03,
         gridN: Int = 65,
         irreversible: Bool = false,
+        irreversibilityMode: PhaseFieldIrreversibilityMode = .monotoneEverywhere,
+        crackLockThreshold: Double = 0.95,
         domainSize: (Double, Double)? = nil,
         finiteDomain: (lx: Double, ly: Double, bcX: EdgeBC2D, bcY: EdgeBC2D)? = nil
     ) -> PhaseFieldGrowthRateMap2D {
@@ -911,12 +1085,20 @@ public enum PhaseFieldStabilityAnalyzer {
         var lambdaUnilateral = Double.nan
         var widthUnilateral = Double.nan
         if effectiveIrreversible {
-            if !hasFinite && effectiveConicDomain == nil {
+            if pfKind == .at2 && irreversibilityMode == .crackSetThreshold && stThresh.alpha0 > 1e-6 && stThresh.alpha0 < crackLockThreshold - 1e-6 {
+                // Interior crack-set mode is unconstrained/bilateral around alpha_0(mu_b) until alpha >= crackLockThreshold
+                muUnilateral = muThreshold
+                lambdaUnilateral = lambdaThresh
+                widthUnilateral = .nan
+            } else if !hasFinite && effectiveConicDomain == nil {
                 muUnilateral = muThreshold
                 lambdaUnilateral = .infinity
                 widthUnilateral = .infinity
             } else {
                 let lamRef = lambdaThresh.isFinite ? lambdaThresh : (8.0 * safeEll)
+                let latticePeriod: Double? = (!hasFinite && effectiveConicDomain != nil && resThresh.qMag > 1e-9)
+                    ? (2.0 * Double.pi / resThresh.qMag)
+                    : nil
                 func evalConeAt(_ mu: Double, fine: Bool) -> (lambdaCone: Double, fwhmWidth: Double, qDominant: Double) {
                     let st = HomogeneousPointState(
                         mu: mu, material: material, pfKind: pfKind, gc: safeGc, ell: safeEll,
@@ -929,6 +1111,7 @@ public enum PhaseFieldStabilityAnalyzer {
                     let cone = evalUnilateralConicMin(
                         state: st, hasFinite: hasFinite, safeEll: safeEll,
                         lambdaRef: lamDom, thetaRef: resThresh.theta, domainSize: effectiveConicDomain,
+                        latticeRayPeriod: latticePeriod,
                         grid2DSize: fine ? 32 : 16, maxIters: fine ? 42 : 28
                     )
                     return (cone.lambdaCone, cone.fwhmWidth, dom.qMag)
@@ -1137,6 +1320,17 @@ public enum PhaseFieldStabilityAnalyzer {
     }
 }
 
+/// Result of a discrete Q1 FEM unilateral conic stability check on an arbitrary (possibly inhomogeneous/notched/jittered) state.
+public struct DiscreteConicStabilityResult: Sendable {
+    public let lambdaCone: Double
+    public let nNegUnconstrained: Int
+    public let isUnilaterallyStable: Bool
+    public let isPurelyBilateral: Bool
+    public let modeDeltaAlpha: [Double]
+    public let modeCoupled: [Double]
+    public let freeConeNodes: Int
+}
+
 extension PhaseFieldFracture2DModel {
     /// Compute the exact Fourier Schur-complement growth-rate map `sigma(qx, qy) = -S(q)` for this model.
     public func stabilityMap(overdrive: Double = 0.03, gridN: Int = 65) -> PhaseFieldGrowthRateMap2D {
@@ -1151,7 +1345,378 @@ extension PhaseFieldFracture2DModel {
             overdrive: overdrive,
             gridN: gridN,
             irreversible: irreversible,
+            irreversibilityMode: irreversibilityMode,
+            crackLockThreshold: crackLockThreshold,
             finiteDomain: kFound > 1e-12 ? nil : (mesh.lx, mesh.ly, mesh.bcX, mesh.bcY)
+        )
+    }
+
+    /// Solve the discrete Q1 FEM conic Rayleigh stability problem directly on the assembled sparse Hessian:
+    ///   `lambda_cone = min_{da in C} (da^T (K_aa - K_au K_uu^(-1) K_ua) da) / (da^T W da)`
+    /// where `K_uu` is factored once and active nodal bounds are enforced via first-order KKT multipliers.
+    public func evalDiscreteConicStability(
+        zFree: [Double],
+        mu: Double,
+        state: EvalState? = nil,
+        alphaLower: [Double]? = nil,
+        skipWhenUnconstrainedStable: Bool = false
+    ) -> DiscreteConicStabilityResult {
+        let nNodes = mesh.nNodes
+        let nFree = mesh.nFree
+        let zerosA = [Double](repeating: 0.0, count: nNodes)
+        let zerosCoupled = [Double](repeating: 0.0, count: nFree)
+
+        let st = state ?? evalState(wFree: zFree, mu: mu, needJac: true)
+        guard st.valid, case .sparse(let kFull) = st.stiffness, st.residual.count == nFree else {
+            return DiscreteConicStabilityResult(
+                lambdaCone: .nan, nNegUnconstrained: -1, isUnilaterallyStable: true,
+                isPurelyBilateral: false, modeDeltaAlpha: zerosA, modeCoupled: zerosCoupled, freeConeNodes: 0
+            )
+        }
+
+        // Exact analytical lock below AT1 homogeneous elastic threshold when alpha == 0 everywhere
+        if pfKind == .at1 && hasTrivialBranch && mu < elasticThresholdMu * (1.0 - 1e-12) {
+            var maxAlphaZ = 0.0
+            for nd in 0..<nNodes {
+                let a = zFree[mesh.alphaNodeToCoupled[nd]]
+                if a > maxAlphaZ { maxAlphaZ = a }
+            }
+            if maxAlphaZ <= 1e-7 {
+                return DiscreteConicStabilityResult(
+                    lambdaCone: .infinity, nNegUnconstrained: 0, isUnilaterallyStable: true,
+                    isPurelyBilateral: false, modeDeltaAlpha: zerosA, modeCoupled: zerosCoupled, freeConeNodes: 0
+                )
+            }
+        }
+
+        // Calibrate KKT tolerance against measured equilibrium residual density on unconstrained DOFs
+        var maxEqResDensity = 0.0
+        for iu in 0..<mesh.nFreeU {
+            let rD = abs(st.residual[mesh.uSubToCoupled[iu]]) * Double(max(1, nNodes))
+            if rD > maxEqResDensity { maxEqResDensity = rD }
+        }
+        let hasAlphaLower = (alphaLower != nil && alphaLower!.count == nNodes)
+        for nd in 0..<nNodes {
+            let daIdx = mesh.alphaNodeToCoupled[nd]
+            let aVal = zFree[daIdx]
+            let lb = hasAlphaLower ? alphaLower![nd] : 0.0
+            if aVal > lb + 1e-5 && aVal < 1.0 - 1e-5 {
+                let wNd = max(1e-14, mesh.nodalAreaWeights[nd])
+                let rD = abs(st.residual[daIdx]) / wNd
+                if rD > maxEqResDensity { maxEqResDensity = rD }
+            }
+        }
+        let fracScale = gc / max(1e-8, pfKind.cw * ell)
+        let kktTol = max(1e-9 * fracScale, 12.0 * maxEqResDensity)
+
+        // Classify per-node admissible perturbation cone using exact KKT optimality at bounds
+        var coneKind = [UInt8](repeating: 1, count: nNodes)
+        var fixedMask = [Bool](repeating: false, count: nFree)
+        var freeConeNodes = 0
+        var hasUnilateralNode = false
+        var minA = Double.infinity
+        var maxA = -Double.infinity
+        var bestTipNd = -1
+        var bestTipScore = Double.infinity
+
+        for nd in 0..<nNodes {
+            let daIdx = mesh.alphaNodeToCoupled[nd]
+            let aVal = zFree[daIdx]
+            if aVal < minA { minA = aVal }
+            if aVal > maxA { maxA = aVal }
+
+            let wNd = max(1e-14, mesh.nodalAreaWeights[nd])
+            let gNd = st.residual[daIdx] / wNd
+
+            if aVal >= 1.0 - 1e-6 {
+                coneKind[nd] = 0
+                fixedMask[daIdx] = true
+            } else {
+                let lb = hasAlphaLower ? alphaLower![nd] : 0.0
+                let atLowerBound = (aVal <= lb + 1e-5)
+                let lowerUnilateralActive: Bool
+                if !irreversible {
+                    lowerUnilateralActive = (aVal <= 1e-6)
+                } else if irreversibilityMode == .monotoneEverywhere {
+                    lowerUnilateralActive = true
+                } else {
+                    lowerUnilateralActive = (aVal <= 1e-6 || aVal >= crackLockThreshold - 1e-6)
+                }
+
+                // Only KKT-lock lower bound when node is actually resting on its active lower bound
+                if lowerUnilateralActive && atLowerBound && gNd > kktTol {
+                    coneKind[nd] = 0
+                    fixedMask[daIdx] = true
+                } else {
+                    coneKind[nd] = lowerUnilateralActive ? 1 : 2
+                    if lowerUnilateralActive { hasUnilateralNode = true }
+                    freeConeNodes += 1
+                    let diagScore = abs(kFull.diagonal(daIdx)) / wNd + gNd
+                    if diagScore < bestTipScore {
+                        bestTipScore = diagScore
+                        bestTipNd = nd
+                    }
+                }
+            }
+        }
+        let isPurelyBilateral = !hasUnilateralNode
+
+        guard freeConeNodes > 0 else {
+            return DiscreteConicStabilityResult(
+                lambdaCone: .infinity, nNegUnconstrained: 0, isUnilaterallyStable: true,
+                isPurelyBilateral: false, modeDeltaAlpha: zerosA, modeCoupled: zerosCoupled, freeConeNodes: 0
+            )
+        }
+
+        var nNegUnconstrained = -1
+        var eigSeedV0: [Double]? = nil
+        if nFree <= 20_000 {
+            let kRed = kFull.withFixedDOFs(fixedMask)
+            nNegUnconstrained = AccelerateLA.countNegativeEigenvalues(.sparse(kRed)) ?? -1
+
+            // Neutralize pure Goldstone rigid translations on inhomogeneous periodic domains (with full S-orthonormalization)
+            if nFree <= 7500 && nNegUnconstrained > 0 && supportsGoldstoneTranslation && (maxA - minA > 1e-3) {
+                let rawTrans = translationModes(of: zFree)
+                var qTrans: [[Double]] = []
+                for raw in rawTrans {
+                    var g = raw
+                    for i in 0..<g.count where fixedMask[i] { g[i] = 0.0 }
+                    for q in qTrans {
+                        let c = dotS(g, q)
+                        for i in 0..<g.count { g[i] -= c * q[i] }
+                    }
+                    let ng = normS(g)
+                    if ng > 1e-8 {
+                        let inv = 1.0 / ng
+                        for i in 0..<g.count { g[i] *= inv }
+                        qTrans.append(g)
+                    }
+                }
+                if !qTrans.isEmpty {
+                    let checkK = min(nNegUnconstrained, 4)
+                    let (vals, vecs) = AccelerateLA.smallestEigenpairs(.sparse(kRed), k: checkK, computeVectors: true)
+                    let refPos = vals.first(where: { $0 > 1e-10 }) ?? 0.0
+                    let tinyTol = max(1e-5, 1e-3 * refPos)
+                    var neutralized = 0
+                    for j in 0..<min(checkK, vecs.count) {
+                        guard vals[j] < 0.0 else { continue }
+                        if abs(vals[j]) < tinyTol, neutralized < qTrans.count {
+                            var vj = vecs[j]
+                            for i in 0..<vj.count where fixedMask[i] { vj[i] = 0.0 }
+                            let normV = normS(vj)
+                            if normV > 1e-12 {
+                                var projSq = 0.0
+                                for q in qTrans {
+                                    let c = dotS(vj, q)
+                                    projSq += c * c
+                                }
+                                if sqrt(max(0.0, projSq)) / normV > 0.85 {
+                                    neutralized += 1
+                                    continue
+                                }
+                            }
+                        }
+                        if eigSeedV0 == nil { eigSeedV0 = vecs[j] }
+                    }
+                    nNegUnconstrained = max(0, nNegUnconstrained - neutralized)
+                }
+            } else if nFree <= 7500 && nNegUnconstrained > 0 {
+                let (_, vecs) = AccelerateLA.smallestEigenpairs(.sparse(kRed), k: 1, computeVectors: true)
+                eigSeedV0 = vecs.first
+            }
+
+            if skipWhenUnconstrainedStable && nNegUnconstrained == 0 {
+                return DiscreteConicStabilityResult(
+                    lambdaCone: .nan, nNegUnconstrained: 0, isUnilaterallyStable: true,
+                    isPurelyBilateral: isPurelyBilateral, modeDeltaAlpha: zerosA, modeCoupled: zerosCoupled, freeConeNodes: freeConeNodes
+                )
+            }
+        }
+
+        // Factor K_uu once at current (u, alpha) state (regularizing rigid modes only if completely unpinned)
+        var uSub = [Double](repeating: 0.0, count: mesh.nFreeU)
+        for iu in 0..<mesh.nFreeU { uSub[iu] = zFree[mesh.uSubToCoupled[iu]] }
+        var aNodes = [Double](repeating: 0.0, count: nNodes)
+        for nd in 0..<nNodes { aNodes[nd] = min(1.0, max(0.0, zFree[mesh.alphaNodeToCoupled[nd]])) }
+        var (_, kU, _) = evalDisplacementSubproblem(uSub: uSub, alphaNodes: aNodes, mu: mu)
+        let needRigidFilter = (!mesh.pinRigidModes && kFound == 0.0 && mesh.bcX == .periodic && mesh.bcY == .periodic)
+        if !mesh.pinRigidModes && kFound == 0.0 && mesh.bcX != .dirichlet && mesh.bcY != .dirichlet && kU.n > 0 {
+            let regU = max(1e-10, 1e-9 * kU.maxAbsDiagonal())
+            for iu in 0..<kU.n {
+                kU.values[kU.pattern.diagOffsets[iu]] += regU
+            }
+        }
+        let cholU = SparseCholeskyFactor(matrix: kU)
+
+        // Exact area-weighted coordinates vTilde_nd = sqrt(w_nd) * da_nd so S_tilde = W^(-1/2) S_Q1 W^(-1/2) is symmetric in O(1) units
+        var sqrtW = [Double](repeating: 1.0, count: nNodes)
+        var invSqrtW = [Double](repeating: 1.0, count: nNodes)
+        var sDiagMax = 1e-12
+        for nd in 0..<nNodes {
+            let wNd = max(1e-14, mesh.nodalAreaWeights[nd])
+            let sw = sqrt(wNd)
+            sqrtW[nd] = sw
+            invSqrtW[nd] = 1.0 / sw
+            if coneKind[nd] != 0 {
+                let d = abs(kFull.diagonal(mesh.alphaNodeToCoupled[nd])) / wNd
+                if d > sDiagMax { sDiagMax = d }
+            }
+        }
+        let sBound = 3.5 * sDiagMax
+
+        func solveDisplacementRelax(_ rhsU: [Double]) -> [Double] {
+            var du: [Double]
+            if cholU.isCholeskyActive {
+                du = cholU.solve(rhsU)
+            } else if kU.n <= 50_000, let directDU = AccelerateLA.solveSymmetric(.sparse(kU), rhs: rhsU) {
+                du = directDU
+            } else {
+                du = [Double](repeating: 0.0, count: mesh.nFreeU)
+            }
+            if needRigidFilter && nNodes > 0 {
+                var sum1 = 0.0, sum2 = 0.0, wSum = 0.0
+                for nd in 0..<nNodes {
+                    let w = mesh.nodalAreaWeights[nd]
+                    let i1 = mesh.u1SubDOF[nd]
+                    let i2 = mesh.u2SubDOF[nd]
+                    if i1 >= 0 { sum1 += w * du[i1] }
+                    if i2 >= 0 { sum2 += w * du[i2] }
+                    wSum += w
+                }
+                if wSum > 1e-14 {
+                    let mean1 = sum1 / wSum
+                    let mean2 = sum2 / wSum
+                    for nd in 0..<nNodes {
+                        let i1 = mesh.u1SubDOF[nd]
+                        let i2 = mesh.u2SubDOF[nd]
+                        if i1 >= 0 { du[i1] -= mean1 }
+                        if i2 >= 0 { du[i2] -= mean2 }
+                    }
+                }
+            }
+            return du
+        }
+
+        func applySymS(_ tildeV: [Double]) -> (sTildeV: [Double], du: [Double]) {
+            var zA = [Double](repeating: 0.0, count: nFree)
+            for nd in 0..<nNodes where coneKind[nd] != 0 {
+                zA[mesh.alphaNodeToCoupled[nd]] = tildeV[nd] * invSqrtW[nd]
+            }
+            let kz = kFull.matVec(zA)
+            var rhsU = [Double](repeating: 0.0, count: mesh.nFreeU)
+            for iu in 0..<mesh.nFreeU {
+                rhsU[iu] = kz[mesh.uSubToCoupled[iu]]
+            }
+            let du = solveDisplacementRelax(rhsU)
+            var zFullVec = zA
+            for iu in 0..<mesh.nFreeU {
+                zFullVec[mesh.uSubToCoupled[iu]] = -du[iu]
+            }
+            let kTotal = kFull.matVec(zFullVec)
+            var sTildeV = [Double](repeating: 0.0, count: nNodes)
+            for nd in 0..<nNodes where coneKind[nd] != 0 {
+                sTildeV[nd] = invSqrtW[nd] * kTotal[mesh.alphaNodeToCoupled[nd]]
+            }
+            return (sTildeV, du)
+        }
+
+        // Build diverse localized, boundary-band, crack-tip, & eigenvector seeds in tildeV-space
+        var seeds: [[Double]] = []
+        if let vEig = eigSeedV0, vEig.count == nFree {
+            var sPlus = [Double](repeating: 0.0, count: nNodes)
+            var sMinus = [Double](repeating: 0.0, count: nNodes)
+            for nd in 0..<nNodes where coneKind[nd] != 0 {
+                let va = vEig[mesh.alphaNodeToCoupled[nd]] * sqrtW[nd]
+                sPlus[nd] = va
+                sMinus[nd] = -va
+            }
+            seeds.append(sPlus)
+            seeds.append(sMinus)
+        }
+
+        let w0 = max(1.5 * ell, 1.5 * max(mesh.hx, mesh.hy))
+        let invW2 = 0.5 / (w0 * w0)
+        var sBandX = [Double](repeating: 0.0, count: nNodes)
+        var sBandY = [Double](repeating: 0.0, count: nNodes)
+        var sBandLeft = [Double](repeating: 0.0, count: nNodes)
+        var sBandBottom = [Double](repeating: 0.0, count: nNodes)
+        var sSpotCenter = [Double](repeating: 0.0, count: nNodes)
+        var sSpotLeft = [Double](repeating: 0.0, count: nNodes)
+        var sSpotTip = [Double](repeating: 0.0, count: nNodes)
+        let hxMid = 0.5 * mesh.lx
+        let hyMid = 0.5 * mesh.ly
+        let tipX = bestTipNd >= 0 ? mesh.nodeX[bestTipNd] : hxMid
+        let tipY = bestTipNd >= 0 ? mesh.nodeY[bestTipNd] : hyMid
+
+        for nd in 0..<nNodes where coneKind[nd] != 0 {
+            let x = mesh.nodeX[nd]
+            let y = mesh.nodeY[nd]
+            let dxC = x - hxMid
+            let dyC = y - hyMid
+            let dx0 = (mesh.bcX == .periodic) ? min(x, mesh.lx - x) : x
+            let dy0 = (mesh.bcY == .periodic) ? min(y, mesh.ly - y) : y
+            var dxT = abs(x - tipX)
+            var dyT = abs(y - tipY)
+            if mesh.bcX == .periodic { dxT = min(dxT, mesh.lx - dxT) }
+            if mesh.bcY == .periodic { dyT = min(dyT, mesh.ly - dyT) }
+
+            let sw = sqrtW[nd]
+            sBandX[nd] = sw * exp(-dxC * dxC * invW2)
+            sBandY[nd] = sw * exp(-dyC * dyC * invW2)
+            sBandLeft[nd] = sw * exp(-dx0 * dx0 * invW2)
+            sBandBottom[nd] = sw * exp(-dy0 * dy0 * invW2)
+            sSpotCenter[nd] = sw * exp(-(dxC * dxC + dyC * dyC) * invW2)
+            sSpotLeft[nd] = sw * exp(-(dx0 * dx0 + dyC * dyC) * invW2)
+            sSpotTip[nd] = sw * exp(-(dxT * dxT + dyT * dyT) * invW2)
+        }
+        seeds.append(contentsOf: [sBandX, sBandY, sBandLeft, sBandBottom, sSpotCenter, sSpotLeft, sSpotTip])
+
+        let conicRes = PhaseFieldStabilityAnalyzer.minimizeGeneralConicRayleigh(
+            n: nNodes,
+            coneKind: coneKind,
+            sMax: sBound,
+            maxIters: 40,
+            kktTol: 1e-7,
+            seeds: seeds
+        ) { tv in
+            applySymS(tv).sTildeV
+        }
+
+        // Recover physical nodal mode scaled to max |delta_alpha| = 1 (with positive peak canonicalization if bilateral)
+        var daMode = [Double](repeating: 0.0, count: nNodes)
+        var maxAbsDA = 0.0
+        var peakSigned = 0.0
+        for nd in 0..<nNodes where coneKind[nd] != 0 {
+            let v = conicRes.mode[nd] * invSqrtW[nd]
+            daMode[nd] = v
+            let av = abs(v)
+            if av > maxAbsDA {
+                maxAbsDA = av
+                peakSigned = v
+            }
+        }
+        let signFlip = (isPurelyBilateral && peakSigned < 0.0) ? -1.0 : 1.0
+        let invScale = (maxAbsDA > 1e-18) ? (signFlip / maxAbsDA) : signFlip
+        for nd in 0..<nNodes { daMode[nd] *= invScale }
+
+        let (_, duRaw) = applySymS(conicRes.mode)
+        var modeCoupled = [Double](repeating: 0.0, count: nFree)
+        for nd in 0..<nNodes {
+            modeCoupled[mesh.alphaNodeToCoupled[nd]] = daMode[nd]
+        }
+        for iu in 0..<mesh.nFreeU {
+            modeCoupled[mesh.uSubToCoupled[iu]] = -duRaw[iu] * invScale
+        }
+
+        let stabTol = max(1e-5, 1e-5 * sDiagMax)
+        return DiscreteConicStabilityResult(
+            lambdaCone: conicRes.lambda,
+            nNegUnconstrained: nNegUnconstrained,
+            isUnilaterallyStable: conicRes.lambda >= -stabTol,
+            isPurelyBilateral: isPurelyBilateral,
+            modeDeltaAlpha: daMode,
+            modeCoupled: modeCoupled,
+            freeConeNodes: freeConeNodes
         )
     }
 }

@@ -14,6 +14,7 @@ public struct ProfileInspectorView: View {
             let is2DScalar = vm.activeFormulation == .lagrangian2D
             let is2DPF = vm.activeFormulation == .phaseField2D
             let is2DActive = is2DScalar || is2DPF
+            let resolvedSpatial = vm.resolvedActiveSpatialSnapshot()
             HStack(spacing: 10) {
                 Label(
                     is2DPF ? "2D Fracture Field" : (is2DScalar ? "2D Field" : "Profile & Bar"),
@@ -23,7 +24,35 @@ public struct ProfileInspectorView: View {
                     .foregroundStyle(.secondary)
                     .fixedSize()
 
-                if let target = vm.inspection.active {
+                if vm.isSolving, vm.pfLiveInnerPreview, let liveRec = vm.liveInnerRecord {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            Label("LIVE", systemImage: "record.circle")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(.red)
+                            Text(String(format: "step %d · %@ = %.4f · iter %d · E = %.5f · max α = %.3f · ‖g‖ = %.2e",
+                                        liveRec.loadStep, vm.activeParamLabel, liveRec.mu, liveRec.innerIter,
+                                        liveRec.energy, liveRec.maxAlpha, liveRec.gradNorm))
+                        }
+                        .font(.system(.caption, design: .monospaced))
+                    }
+                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                } else if vm.inspectingInnerSteps, (vm.isPlayingTimeline || vm.inspection.hovered == nil), !vm.innerFrames.isEmpty {
+                    let idx = min(max(0, vm.selectedInnerFrameIndex), vm.innerFrames.count - 1)
+                    let fr = vm.innerFrames[idx]
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            Label("Inner \(idx + 1)/\(vm.innerFrames.count)", systemImage: "film")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Color.accentColor)
+                            Text(String(format: "step %d · %@ = %.4f · iter %d · E = %.5f · max α = %.3f · ‖g‖ = %.2e",
+                                        fr.loadStep, vm.activeParamLabel, fr.mu, fr.innerIter,
+                                        fr.energy, fr.maxAlpha, fr.gradNorm))
+                        }
+                        .font(.system(.caption, design: .monospaced))
+                    }
+                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                } else if let target = vm.inspection.active {
                     let pt = target.point
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
@@ -65,6 +94,40 @@ public struct ProfileInspectorView: View {
                         .toggleStyle(.checkbox)
                         .fixedSize()
                         .help("Overlay deformation gradient F(X) = 1/η on the profile plot")
+                } else if is2DPF, !vm.isSolving, (vm.inspection.hovered != nil || !vm.inspectingInnerSteps), let target = vm.inspection.active {
+                    if let ci = vm.conicInspection, ci.pointID == target.point.id {
+                        let statusTag = ci.isStable
+                            ? (ci.isPurelyBilateral ? "C Stable" : "δα≥0 Stable")
+                            : "Snap!"
+                        Text(String(format: "λ_c=%+.2e (%@)", ci.lambdaCone, statusTag))
+                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(ci.isStable ? Color.green : Color.red)
+                            .fixedSize()
+                    }
+                    Button {
+                        vm.runOnDemandConicCheck()
+                    } label: {
+                        Label(vm.isCheckingConic ? "Checking..." : "Check δα≥0", systemImage: "bolt.shield")
+                            .font(.caption2.weight(.medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .disabled(vm.isCheckingConic || (vm.activeModel?.nFreeDOFs ?? 0) > 20_000)
+                    .fixedSize()
+                    .help((vm.activeModel?.nFreeDOFs ?? 0) > 20_000 ? "Discrete conic check is limited to ≤ 20,000 DOFs" : "Solve exact discrete Q1 conic Rayleigh problem min_{δα ≥ 0} F₂[δα] on this FEM mesh state and preview δα*(x)")
+                }
+
+                if resolvedSpatial != nil || vm.hasExportableData {
+                    Menu {
+                        VarContExportMenuContent(vm: vm)
+                    } label: {
+                        Label("Export", systemImage: "square.and.arrow.up")
+                            .font(.caption2.weight(.medium))
+                    }
+                    .menuStyle(.borderedButton)
+                    .controlSize(.mini)
+                    .fixedSize()
+                    .disabled(vm.isSolving || vm.isExporting)
                 }
             }
             .frame(maxWidth: .infinity)
@@ -72,17 +135,140 @@ public struct ProfileInspectorView: View {
             .padding(.vertical, 6)
             .background(Color(nsColor: .controlBackgroundColor))
 
+            let timelineEntries = vm.currentPlaybackEntries()
+            let stepCount = vm.activeInspectedBranchInfo?.branch.points.count ?? 0
+            let hasInner = !vm.innerFrames.isEmpty
+            if !vm.isSolving && (timelineEntries.count > 1 || stepCount > 1 || hasInner || !vm.innerRecords.isEmpty) {
+                let activeIdx = vm.activeTimelineIndex(in: timelineEntries)
+                Divider()
+                HStack(spacing: 8) {
+                    if hasInner {
+                        Picker("Timeline", selection: Binding(
+                            get: { vm.playbackMode },
+                            set: { newMode in
+                                vm.stopTimelinePlayback()
+                                vm.playbackMode = newMode
+                                let nextEntries = vm.currentPlaybackEntries(modeOverride: newMode)
+                                if !nextEntries.isEmpty {
+                                    let clamped = min(max(0, vm.activeTimelineIndex(in: nextEntries)), nextEntries.count - 1)
+                                    vm.selectTimelineIndex(clamped, in: nextEntries)
+                                }
+                            }
+                        )) {
+                            let allCount = vm.currentPlaybackEntries(modeOverride: .combined).count
+                            Text("All (\(allCount))").tag(PlaybackTimelineMode.combined)
+                            Text("Steps (\(stepCount))").tag(PlaybackTimelineMode.loadStepsOnly)
+                            Text("Inner (\(vm.innerFrames.count))").tag(PlaybackTimelineMode.innerOnly)
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .controlSize(.mini)
+                        .frame(width: 230)
+                    } else if stepCount > 1 {
+                        Label("Steps (\(stepCount))", systemImage: "film.stack")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("Recorded \(vm.innerRecords.count) inner iterations")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    if timelineEntries.count > 1 {
+                        Button { vm.toggleTimelinePlayback() } label: {
+                            Image(systemName: vm.isPlayingTimeline ? "pause.fill" : "play.fill")
+                                .font(.caption2)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .help(vm.isPlayingTimeline ? "Pause Animation" : "Play Chronological Animation")
+
+                        Button {
+                            vm.stopTimelinePlayback()
+                            vm.selectTimelineIndex(max(0, activeIdx - 1), in: timelineEntries)
+                        } label: {
+                            Image(systemName: "chevron.left").font(.caption2)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .disabled(activeIdx <= 0)
+
+                        Slider(
+                            value: Binding(
+                                get: { Double(activeIdx) },
+                                set: { val in
+                                    vm.stopTimelinePlayback()
+                                    vm.selectTimelineIndex(Int(val.rounded()), in: timelineEntries)
+                                }
+                            ),
+                            in: 0...Double(max(1, timelineEntries.count - 1)),
+                            step: 1
+                        )
+                        .controlSize(.small)
+
+                        Button {
+                            vm.stopTimelinePlayback()
+                            vm.selectTimelineIndex(min(timelineEntries.count - 1, activeIdx + 1), in: timelineEntries)
+                        } label: {
+                            Image(systemName: "chevron.right").font(.caption2)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .disabled(activeIdx >= timelineEntries.count - 1)
+
+                        Text("\(activeIdx + 1)/\(timelineEntries.count)")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .fixedSize()
+                    }
+
+                    Spacer(minLength: 4)
+
+                    let canExportMovie = ((vm.playbackMode == .innerOnly && hasInner)
+                        || (vm.playbackMode == .loadStepsOnly && stepCount >= 2)
+                        || (vm.playbackMode == .combined && (stepCount >= 2 || hasInner)))
+                    if stepCount >= 2 || hasInner {
+                        Button {
+                            VectorExporter.exportAnimationMovieMP4(
+                                vm: vm,
+                                includeInner: vm.playbackMode != .loadStepsOnly,
+                                innerOnly: vm.playbackMode == .innerOnly,
+                                composite: true
+                            )
+                        } label: {
+                            Label("Movie (.mp4)", systemImage: "film")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .disabled(vm.isExporting || !canExportMovie)
+                        .help("Export H.264 .mp4 animation covering the selected timeline (load steps + inner minimizations if saved)")
+                    }
+
+                    if !vm.innerRecords.isEmpty {
+                        Button("Inner CSV") { VectorExporter.exportInnerMinimizationCSV(vm: vm) }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                    }
+                    if stepCount >= 2 || hasInner {
+                        Button("Save Images…") {
+                            VectorExporter.exportAllAnimationImagesFolder(vm: vm, includeInner: vm.playbackMode != .loadStepsOnly, composite: false)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .disabled(vm.isExporting || !canExportMovie)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(Color(nsColor: .windowBackgroundColor).opacity(0.7))
+            }
+
             Divider()
 
-            if let target = vm.inspection.active,
-               let model = vm.activeModel,
-               let resolvedW: [Double] = (target.point.w.count == model.nFreeDOFs)
-                    ? target.point.w
-                    : (target.point.w.isEmpty ? model.homogeneousState(mu: target.point.mu) : nil) {
-                let snapshot = model.spatialSnapshot(wFree: resolvedW, mu: target.point.mu)
+            if let resolved = resolvedSpatial, let model = vm.activeModel {
                 let spinodal = model.spinodalInterval1D
 
-                switch snapshot {
+                switch resolved.snapshot {
                 case .profile1D(let profile):
                     VStack(spacing: 4) {
                         ProfileCurveCanvas(
@@ -102,10 +288,23 @@ public struct ProfileInspectorView: View {
                 case .field2D(let snap):
                     let snapKey: Int = {
                         var hasher = Hasher()
-                        hasher.combine(target.point.id)
-                        hasher.combine(target.branchID)
-                        hasher.combine(target.point.mu.bitPattern)
+                        if vm.isSolving, vm.pfLiveInnerPreview, let lr = vm.liveInnerRecord {
+                            hasher.combine("live")
+                            hasher.combine(lr.id)
+                        } else if vm.inspectingInnerSteps, (vm.isPlayingTimeline || vm.inspection.hovered == nil), !vm.innerFrames.isEmpty {
+                            let idx = min(max(0, vm.selectedInnerFrameIndex), vm.innerFrames.count - 1)
+                            hasher.combine("inner")
+                            hasher.combine(vm.innerFrames[idx].id)
+                        } else if let target = vm.inspection.active {
+                            hasher.combine(target.point.id)
+                            hasher.combine(target.branchID)
+                            hasher.combine(target.point.mu.bitPattern)
+                        }
                         hasher.combine(snap.isPhaseField)
+                        hasher.combine(snap.conicMode != nil)
+                        if snap.conicMode != nil {
+                            hasher.combine(vm.conicAutoSwitchToken)
+                        }
                         hasher.combine(snap.meshGeometryTag)
                         hasher.combine(snap.nx)
                         hasher.combine(snap.ny)
@@ -114,7 +313,16 @@ public struct ProfileInspectorView: View {
                         hasher.combine(snap.ly.bitPattern)
                         return hasher.finalize()
                     }()
-                    Field2DInspectorView(snapshot: snap, snapshotKey: snapKey, deformScale: $vm.field2DDeformScale)
+                    Field2DInspectorView(
+                        snapshot: snap,
+                        snapshotKey: snapKey,
+                        deformScale: $vm.field2DDeformScale,
+                        displayMode: $vm.field2DDisplayMode,
+                        colormap: $vm.field2DColormap,
+                        showWireframe: $vm.field2DShowWireframe,
+                        showQuiver: $vm.field2DShowQuiver,
+                        autoSelectConicToken: vm.conicAutoSwitchToken
+                    )
                 }
             } else {
                 Text("No active equilibrium state selected.")

@@ -19,10 +19,12 @@ public enum PhaseFieldSolvers {
         if model.irreversible {
             return runIrreversibleEvolution(model: model, options: options, onProgress: onProgress)
         }
+        // Reversible AT2 smooth Keller continuation + recursive tree.
+        // Note: AT1 models always enforce irreversible = true in PhaseFieldFracture2DModel.init;
+        // runReversibleAT1Exploration remains exposed for direct reversible-cone benchmarks.
         if model.pfKind == .at1 {
             return runReversibleAT1Exploration(model: model, options: options, onProgress: onProgress)
         }
-        // Reversible AT2: smooth unconstrained monolithic Keller continuation + recursive tree!
         return RecursiveExplorer.explore(model: model, options: options, onProgress: onProgress)
     }
 
@@ -383,6 +385,23 @@ public enum PhaseFieldSolvers {
         maxAMIter: Int = 120,
         tol: Double = 1e-6
     ) -> (z: [Double], state: EvalState, fixedMask: [Bool]) {
+        solveFixedMuAMImpl(
+            model: model, zInit: zInit, alphaLower: alphaLower, mu: mu,
+            maxAMIter: maxAMIter, tol: tol, loadStep: 0, outerPass: 0, trace: nil
+        )
+    }
+
+    private static func solveFixedMuAMImpl(
+        model: PhaseFieldFracture2DModel,
+        zInit: [Double],
+        alphaLower: [Double],
+        mu: Double,
+        maxAMIter: Int = 120,
+        tol: Double = 1e-6,
+        loadStep: Int = 0,
+        outerPass: Int = 0,
+        trace: InnerTraceCollector? = nil
+    ) -> (z: [Double], state: EvalState, fixedMask: [Bool]) {
         let mesh = model.mesh
         var (uSub, alpha) = unpackCoupled(mesh: mesh, zFree: zInit)
         for nd in 0..<mesh.nNodes {
@@ -408,13 +427,59 @@ public enum PhaseFieldSolvers {
             uSub = uNext
             alpha = aNext
 
-            if max(maxDA, maxDU) < tol && iter >= 1 {
+            let convergedAM = (max(maxDA, maxDU) < tol && iter >= 1)
+            if let trace, trace.isActive {
+                trace.totalFEvalsCount += 1
+                let zStep = packCoupled(mesh: mesh, uSub: uSub, alphaNodes: alpha)
+                let stStep = model.evalEnergyAndGradient(zFree: zStep, mu: mu)
+                trace.recordStep(
+                    model: model,
+                    loadStep: loadStep,
+                    mu: mu,
+                    outerPass: outerPass,
+                    innerIter: iter,
+                    funcEvals: trace.totalFEvalsCount,
+                    energy: stStep.valid ? stStep.energy : .nan,
+                    alEnergy: stStep.valid ? stStep.energy : .nan,
+                    gradNorm: max(maxDA, maxDU),
+                    gammaAL: 0.0,
+                    z: zStep,
+                    alphaLower: alphaLower,
+                    forceFrame: convergedAM
+                )
+            }
+
+            if convergedAM {
                 break
             }
         }
 
         let zAM = packCoupled(mesh: mesh, uSub: uSub, alphaNodes: alpha)
-        return polishMonolithicPDAS(model: model, zInit: zAM, alphaLower: alphaLower, mu: mu)
+        let pol = polishMonolithicPDAS(model: model, zInit: zAM, alphaLower: alphaLower, mu: mu)
+        if let trace, trace.isActive, pol.state.valid {
+            trace.totalFEvalsCount += 1
+            var maxProjRes = 0.0
+            for i in 0..<min(pol.z.count, pol.state.residual.count) where i >= pol.fixedMask.count || !pol.fixedMask[i] {
+                let ar = abs(pol.state.residual[i])
+                if ar > maxProjRes { maxProjRes = ar }
+            }
+            trace.recordStep(
+                model: model,
+                loadStep: loadStep,
+                mu: mu,
+                outerPass: outerPass + 1,
+                innerIter: 0,
+                funcEvals: trace.totalFEvalsCount,
+                energy: pol.state.energy,
+                alEnergy: pol.state.energy,
+                gradNorm: maxProjRes,
+                gammaAL: 0.0,
+                z: pol.z,
+                alphaLower: alphaLower,
+                forceFrame: true
+            )
+        }
+        return pol
     }
 
     /// Construct a `BranchPoint` using the exact reduced Sylvester inertia of `K_II` on the PDAS free set,
@@ -425,6 +490,7 @@ public enum PhaseFieldSolvers {
         mu: Double,
         state: EvalState,
         fixedMask: [Bool],
+        alphaLower: [Double]? = nil,
         tMu: Double,
         computeH1: Bool,
         trackedEigsCount: Int
@@ -496,9 +562,53 @@ public enum PhaseFieldSolvers {
             }
         }
 
-        let kappaRaw = vals.first ?? .nan
+        var kappaRaw = vals.first ?? .nan
+        var overrideConicH1: Double? = nil
+        if model.irreversible && nNegExact > 0 && model.mesh.nFree <= 20_000 {
+            let conic = model.evalDiscreteConicStability(
+                zFree: z, mu: mu, state: state, alphaLower: alphaLower, skipWhenUnconstrainedStable: false
+            )
+            var conicKappaRaw = Double.nan
+            var conicKappaH1 = Double.nan
+            if conic.lambdaCone.isFinite, conic.modeCoupled.count == kFull.n {
+                let vC = conic.modeCoupled
+                let kv = kFull.matVec(vC)
+                var vKv = 0.0
+                var vNorm2Sq = 0.0
+                for i in 0..<vC.count {
+                    vKv += vC[i] * kv[i]
+                    vNorm2Sq += vC[i] * vC[i]
+                }
+                if vNorm2Sq > 1e-24 {
+                    conicKappaRaw = vKv / vNorm2Sq
+                }
+                let vNormS = model.normS(vC)
+                if vNormS > 1e-12 {
+                    conicKappaH1 = vKv / (vNormS * vNormS)
+                } else {
+                    conicKappaH1 = conicKappaRaw
+                }
+            }
+            if conic.isUnilaterallyStable {
+                nNegExact = 0
+                if conicKappaRaw.isFinite {
+                    kappaRaw = max(0.0, conicKappaRaw)
+                } else if kappaRaw.isFinite && kappaRaw < 0.0 {
+                    kappaRaw = 0.0
+                }
+                if conicKappaH1.isFinite {
+                    overrideConicH1 = max(0.0, conicKappaH1)
+                } else {
+                    overrideConicH1 = 0.0
+                }
+            } else if conicKappaRaw.isFinite {
+                kappaRaw = min(kappaRaw.isFinite ? kappaRaw : conicKappaRaw, conicKappaRaw)
+            }
+        }
         let kappaH1: Double
-        if computeH1, case .sparse(let sFull) = model.metricMatrix {
+        if let ch1 = overrideConicH1 {
+            kappaH1 = ch1
+        } else if computeH1, case .sparse(let sFull) = model.metricMatrix {
             let sRedEig = sFull.withFixedDOFs(fixedMask, diagonal: 1.0)
             let h1Val = AccelerateLA.smallestGeneralizedEigenvalue(.sparse(kRedEig), metric: .sparse(sRedEig))
             kappaH1 = (h1Val.isFinite && h1Val < 0.5 * fixedDiag) ? h1Val : kappaRaw
@@ -519,6 +629,15 @@ public enum PhaseFieldSolvers {
         options: ExplorerOptions,
         onProgress: (@Sendable (ExplorationProgress) -> Void)? = nil
     ) -> BifurcationTree {
+        runIrreversibleEvolutionWithTrace(model: model, options: options, onProgress: onProgress).tree
+    }
+
+    public static func runIrreversibleEvolutionWithTrace(
+        model: PhaseFieldFracture2DModel,
+        options: ExplorerOptions,
+        onProgress: (@Sendable (ExplorationProgress) -> Void)? = nil,
+        onInnerEvent: (@Sendable (InnerStepLiveEvent) -> Void)? = nil
+    ) -> (tree: BifurcationTree, innerRecords: [InnerIterationRecord], innerFrames: [InnerMinimizationFrame]) {
         let t0 = Date()
         var tree = BifurcationTree()
         let mesh = model.mesh
@@ -562,85 +681,81 @@ public enum PhaseFieldSolvers {
             muStart: muLo
         )
 
-        let nBaseSteps = max(24, min(140, Int(ceil((muHi - muLo) / max(0.01, options.continuation.dsInit)))))
-        var dMu = (muHi - muLo) / Double(nBaseSteps)
-        let dMuMin = max(1e-4, dMu * 0.05)
-        let dMuMax = dMu * 1.5
-        var muCur = muLo
+        let nSteps: Int
+        if let explicitSteps = options.irreversibleLoadSteps {
+            nSteps = max(4, min(5000, explicitSteps))
+        } else {
+            let rawSteps = Int(round((muHi - muLo) / max(1e-5, options.continuation.dsInit)))
+            nSteps = max(4, min(max(4, options.continuation.maxSteps), min(5000, rawSteps)))
+        }
         var muPrev = muLo
-        var stepIdx = 0
-        let maxTotalSteps = max(260, options.continuation.maxSteps)
+        let trace = (options.recordInnerHistory || (options.emitLiveInnerStates && onInnerEvent != nil))
+            ? InnerTraceCollector(
+                recordHistory: options.recordInnerHistory,
+                emitLive: options.emitLiveInnerStates && onInnerEvent != nil,
+                frameStride: options.innerFrameStride,
+                onLive: onInnerEvent
+            )
+            : nil
 
-        while muCur <= muHi + 1e-9 && stepIdx < maxTotalSteps {
+        for stepIdx in 0...nSteps {
             if Task.isCancelled {
                 branch.stopReason = "cancelled"
                 break
             }
-            let frac = (muCur - muLo) / max(1e-9, muHi - muLo)
+            let muCur = (stepIdx == nSteps)
+                ? muHi
+                : (muLo + (muHi - muLo) * Double(stepIdx) / Double(nSteps))
+            let frac = Double(stepIdx) / Double(max(1, nSteps))
             onProgress?(ExplorationProgress(
-                fraction: 0.05 + 0.90 * min(1.0, max(0.0, frac)),
-                statusText: String(format: "Irreversible %@ step %d (ε̄ = %.3f)...", model.pfKind == .at1 ? "AT1" : "AT2", stepIdx, muCur),
+                fraction: 0.05 + 0.90 * frac,
+                statusText: String(format: "Irreversible %@ step %d/%d (ε̄ = %.3f)...", model.pfKind == .at1 ? "AT1" : "AT2", stepIdx, nSteps, muCur),
                 branchesFound: 1,
                 secondaryBPsFound: 0
             ))
 
-            var (zSol, stSol, maskSol) = solveFixedMuAM(
-                model: model, zInit: zCur, alphaLower: alphaLower, mu: muCur
+            var (zSol, stSol, maskSol) = solveFixedMuAMImpl(
+                model: model, zInit: zCur, alphaLower: alphaLower, mu: muCur,
+                loadStep: stepIdx, outerPass: 0, trace: trace
             )
+            if !stSol.valid && stepIdx > 0 {
+                let muMid = 0.5 * (muPrev + muCur)
+                let (zMid, stMid, _) = solveFixedMuAMImpl(
+                    model: model, zInit: zCur, alphaLower: alphaLower, mu: muMid,
+                    loadStep: stepIdx, outerPass: 1, trace: trace
+                )
+                if stMid.valid {
+                    (zSol, stSol, maskSol) = solveFixedMuAMImpl(
+                        model: model, zInit: zMid, alphaLower: alphaLower, mu: muCur,
+                        loadStep: stepIdx, outerPass: 2, trace: trace
+                    )
+                }
+            }
 
-            // Variational second-order stability escape: if the converged state has a strictly negative
-            // reduced Hessian eigenvalue (e.g. defect-free homogeneous branch losing stability),
-            // construct an unclipped feasible energy-decreasing step along the unstable eigenmode v0
-            // (so E(z_pert) < E(z_sol) strictly by Taylor's theorem) and re-converge AM+PDAS!
+            // Variational second-order unilateral conic stability escape:
+            // check exact discrete Q1 conic form min_{da in C} F_2[da]; do not jump prematurely
+            // in the metastable window [eps_b, eps_s) where unconstrained nNeg > 0 yet da >= 0 is still stable.
             if stSol.valid {
                 for _ in 0..<3 {
-                    guard case .sparse(let kCheck) = stSol.stiffness else { break }
-                    let kRed = kCheck.withFixedDOFs(maskSol)
-                    guard let nNeg = AccelerateLA.countNegativeEigenvalues(.sparse(kRed)), nNeg > 0 else { break }
-                    let (eVals, eVecs) = AccelerateLA.smallestEigenpairs(.sparse(kRed), k: 1, computeVectors: true)
-                    guard let lam0 = eVals.first, lam0 < -1e-7, var v0 = eVecs.first else { break }
-                    model.canonicalizeEigenvectorSign(&v0)
+                    let conic = model.evalDiscreteConicStability(
+                        zFree: zSol, mu: muCur, state: stSol, alphaLower: alphaLower, skipWhenUnconstrainedStable: true
+                    )
+                    if conic.isUnilaterallyStable { break }
 
-                    // Normalize v0 by max(|v0_alpha|) when nonzero, else full infinity norm
-                    var vAlphaInf = 0.0
+                    var maxAlphaCur = 0.0
                     for nd in 0..<mesh.nNodes {
-                        let da = mesh.alphaNodeToCoupled[nd]
-                        let av = abs(v0[da])
-                        if av > vAlphaInf { vAlphaInf = av }
+                        let a = zSol[mesh.alphaNodeToCoupled[nd]]
+                        if a > maxAlphaCur { maxAlphaCur = a }
                     }
-                    let vScale = vAlphaInf > 1e-10 ? vAlphaInf : v0.reduce(0.0) { max($0, abs($1)) }
-                    guard vScale > 1e-12 else { break }
-                    for i in 0..<v0.count { v0[i] /= vScale }
-
-                    // Compute exact unclipped headroom along +v0 and -v0 on all free alpha DOFs
-                    func maxUnclippedEps(sign sgn: Double) -> Double {
-                        var epsCap = 0.25
-                        for nd in 0..<mesh.nNodes {
-                            let da = mesh.alphaNodeToCoupled[nd]
-                            if maskSol[da] { continue }
-                            let stepA = sgn * v0[da]
-                            if stepA < -1e-14 {
-                                let room = max(0.0, zSol[da] - alphaLower[nd])
-                                epsCap = min(epsCap, 0.85 * room / (-stepA))
-                            } else if stepA > 1e-14 {
-                                let room = max(0.0, 1.0 - zSol[da])
-                                epsCap = min(epsCap, 0.85 * room / stepA)
-                            }
-                        }
-                        return epsCap
-                    }
-
+                    let headroom = max(0.05, 1.0 - maxAlphaCur)
+                    let signs: [Double] = conic.isPurelyBilateral ? [1.0, -1.0] : [1.0]
                     var escaped = false
-                    for sgn in [1.0, -1.0] {
-                        let epsSafe = maxUnclippedEps(sign: sgn)
-                        // 1. Try unclipped linear eigenmode descent first (exact for smooth saddles)
-                        var epsLadder: [Double] = []
-                        if epsSafe > 1e-6 {
-                            epsLadder.append(epsSafe)
-                            epsLadder.append(0.35 * epsSafe)
-                        }
-                        for eps in epsLadder {
-                            var zPert = zip(zSol, v0).map { $0 + sgn * eps * $1 }
+
+                    // 1. Feasible conic descent along (du*, da*)
+                    for sgn in signs where !escaped {
+                        for scale in [0.25, 0.08, 0.02] {
+                            let eps = sgn * headroom * scale
+                            var zPert = zip(zSol, conic.modeCoupled).map { $0 + eps * $1 }
                             for nd in 0..<mesh.nNodes {
                                 let da = mesh.alphaNodeToCoupled[nd]
                                 zPert[da] = min(1.0, max(alphaLower[nd], zPert[da]))
@@ -650,8 +765,9 @@ public enum PhaseFieldSolvers {
                             let zRelax = packCoupled(mesh: mesh, uSub: uP1, alphaNodes: aP0)
                             let stRelax = model.evalState(wFree: zRelax, mu: muCur, needJac: false)
                             guard stRelax.valid && stRelax.energy < stSol.energy - 1e-11 else { continue }
-                            let (zCand, stCand, maskCand) = solveFixedMuAM(
-                                model: model, zInit: zRelax, alphaLower: alphaLower, mu: muCur
+                            let (zCand, stCand, maskCand) = solveFixedMuAMImpl(
+                                model: model, zInit: zRelax, alphaLower: alphaLower, mu: muCur,
+                                loadStep: stepIdx, outerPass: 3, trace: trace
                             )
                             if stCand.valid && stCand.energy < stSol.energy - 1e-9 {
                                 zSol = zCand
@@ -661,48 +777,41 @@ public enum PhaseFieldSolvers {
                                 break
                             }
                         }
-                        if escaped { break }
+                    }
+                    if escaped { continue }
 
-                        // 2. Focused narrow crack-band seed along the peak ridge of sgn * v0_alpha
-                        // (escapes subcritical nucleation barriers & Amor/Miehe tr == 0 kinks where a wide sine
-                        // wave has higher initial energy than a narrow ell-wide crack, accepting strictly iff converged E drops!)
+                    // 2. Focused narrow crack-band seed along peak ridge of conic mode da*
+                    for sgn in signs where !escaped {
                         var zNarrow = zSol
                         for nd in 0..<mesh.nNodes {
                             let da = mesh.alphaNodeToCoupled[nd]
-                            let posPart = max(0.0, sgn * v0[da])
-                            let ridge = posPart * posPart * posPart * posPart
+                            let posPart = max(0.0, sgn * conic.modeDeltaAlpha[nd])
+                            let ridge = posPart * posPart * posPart
                             let aNew = zSol[da] + 0.9 * (1.0 - zSol[da]) * ridge
                             zNarrow[da] = min(1.0, max(alphaLower[nd], aNew))
                         }
-                        let (zCand, stCand, maskCand) = solveFixedMuAM(
-                            model: model, zInit: zNarrow, alphaLower: alphaLower, mu: muCur, maxAMIter: 90
+                        let (zCand, stCand, maskCand) = solveFixedMuAMImpl(
+                            model: model, zInit: zNarrow, alphaLower: alphaLower, mu: muCur, maxAMIter: 90,
+                            loadStep: stepIdx, outerPass: 4, trace: trace
                         )
                         if stCand.valid && stCand.energy < stSol.energy - 1e-9 {
                             zSol = zCand
                             stSol = stCand
                             maskSol = maskCand
                             escaped = true
-                            break
                         }
                     }
                     if !escaped { break }
                 }
             }
 
-            // Adaptive step halving if a huge damage jump occurred (never stepping below muPrev!)
-            var maxDeltaA = 0.0
-            for nd in 0..<mesh.nNodes {
-                let da = zSol[mesh.alphaNodeToCoupled[nd]] - alphaLower[nd]
-                if da > maxDeltaA { maxDeltaA = da }
-            }
-            let actualStep = muCur - muPrev
-            if stepIdx > 0 && maxDeltaA > 0.35 && actualStep > dMuMin * 1.5 {
-                dMu = max(dMuMin, actualStep * 0.4)
-                muCur = muPrev + dMu
-                continue
+            guard stSol.valid else {
+                branch.stopReason = "eval_failed"
+                break
             }
 
             // Accept step & update irreversible lower bound
+            let preStepAlphaLower = alphaLower
             muPrev = muCur
             zCur = zSol
             switch model.irreversibilityMode {
@@ -725,27 +834,22 @@ public enum PhaseFieldSolvers {
             }
 
             if stSol.valid {
-                branch.points.append(makeActiveSetBranchPoint(
+                let bp = makeActiveSetBranchPoint(
                     model: model, z: zCur, mu: muCur, state: stSol, fixedMask: maskSol,
-                    tMu: 1.0, computeH1: options.continuation.computeH1,
+                    alphaLower: preStepAlphaLower, tMu: 1.0, computeH1: options.continuation.computeH1,
                     trackedEigsCount: options.continuation.trackedEigsCount
-                ))
+                )
+                branch.points.append(bp)
+                trace?.emitCompletedBranchPoint(bp, loadStep: stepIdx)
             }
-
-            if abs(muCur - muHi) < 1e-9 { break }
-            if maxDeltaA < 0.04 {
-                dMu = min(dMuMax, dMu * 1.2)
-            }
-            muCur = min(muHi, muCur + dMu)
-            stepIdx += 1
         }
 
         if branch.stopReason.isEmpty {
-            branch.stopReason = (muCur < muHi - 1e-6) ? "max_steps" : "mu_bounds"
+            branch.stopReason = "mu_bounds"
         }
         tree.branches.append(branch)
         tree.elapsedSeconds = Date().timeIntervalSince(t0)
-        return tree
+        return (tree, trace?.records ?? [], trace?.frames ?? [])
     }
 
     // MARK: - 4. Reversible AT1 PDAS-Keller Arclength Continuation

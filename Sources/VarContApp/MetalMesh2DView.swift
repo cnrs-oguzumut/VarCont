@@ -196,12 +196,17 @@ public enum Field2DDisplayMode: String, CaseIterable, Identifiable, Sendable {
     case dispMag = "|w| (Fluct. Disp)"
     case dispU1 = "u₁ (X₁ Displacement)"
     case dispU2 = "u₂ (X₂ Displacement)"
+    case conicMode = "δα* (Critical Mode)"
 
     public var id: String { rawValue }
 
     public static func modes(for snap: FieldSnapshot2D) -> [Field2DDisplayMode] {
         if snap.isPhaseField {
-            return [.damageAlpha, .vonMises, .psiPlus, .dispMag, .dispU1, .dispU2]
+            var list: [Field2DDisplayMode] = [.damageAlpha, .vonMises, .psiPlus, .dispMag, .dispU1, .dispU2]
+            if snap.conicMode != nil {
+                list.append(.conicMode)
+            }
+            return list
         }
         return [.gradNorm, .gx, .gy, .perturbationW, .totalU, .ellipticity]
     }
@@ -220,13 +225,14 @@ public enum Field2DDisplayMode: String, CaseIterable, Identifiable, Sendable {
         case .dispMag: return "|w|"
         case .dispU1: return "u₁"
         case .dispU2: return "u₂"
+        case .conicMode: return "δα*"
         }
     }
 
     public var defaultColormap: MeshColormap {
         switch self {
         case .gradNorm, .vonMises, .dispMag: return .viridis
-        case .damageAlpha, .psiPlus: return .inferno
+        case .damageAlpha, .psiPlus, .conicMode: return .inferno
         case .gx, .gy, .perturbationW, .totalU, .ellipticity, .dispU1, .dispU2: return .coolwarm
         }
     }
@@ -256,6 +262,7 @@ public enum Field2DDisplayMode: String, CaseIterable, Identifiable, Sendable {
         case .dispMag: return snap.w
         case .dispU1: return snap.u1 ?? snap.gx
         case .dispU2: return snap.u2 ?? snap.gy
+        case .conicMode: return snap.conicMode ?? snap.w
         }
     }
 }
@@ -441,14 +448,19 @@ public enum Field2DMeshBuilder {
         if mode.fixedUnitRange {
             lo = 0.0
             hi = 1.0
-        } else if mode.prefersSymmetricRange {
+        } else if mode.prefersSymmetricRange || (mode == .conicMode && lo < -1e-4) {
             let m = max(abs(lo), abs(hi), 1e-4)
             lo = -m
             hi = m
         } else if hi - lo < 1e-6 {
-            let mid = 0.5 * (lo + hi)
-            lo = mid - 0.5
-            hi = mid + 0.5
+            if mode == .conicMode && lo >= -1e-6 && hi <= 1e-6 {
+                lo = 0.0
+                hi = 1.0
+            } else {
+                let mid = 0.5 * (lo + hi)
+                lo = mid - 0.5
+                hi = mid + 0.5
+            }
         }
 
         var perV: [Float] = []
@@ -603,12 +615,37 @@ public enum Field2DMeshBuilder {
             let ds = Double(deformScale)
             let hx = snap.lx / Double(max(1, gnx - 1))
             let hy = snap.ly / Double(max(1, gny - 1))
-            let padX = abs(ds) * snap.maxAbsU1 + 0.30 * hx
-            let padY = abs(ds) * snap.maxAbsU2 + 0.30 * hy
-            let xLo = max(0, Int(floor(((px - padX) / max(1e-12, snap.lx)) * Double(gnx - 1))))
-            let xHi = min(gnx - 2, Int(ceil(((px + padX) / max(1e-12, snap.lx)) * Double(gnx - 1))))
-            let yLo = max(0, Int(floor(((py - padY) / max(1e-12, snap.ly)) * Double(gny - 1))))
-            let yHi = min(gny - 2, Int(ceil(((py + padY) / max(1e-12, snap.ly)) * Double(gny - 1))))
+            let xLo: Int
+            let xHi: Int
+            let yLo: Int
+            let yHi: Int
+            if gnx * gny > 32_768 {
+                // O(1) inverse-affine estimate + local neighborhood window keeps 120 Hz hover responsive up to 1024x1024
+                let i00 = 0
+                let i10 = gnx - 1
+                let i01 = (gny - 1) * gnx
+                let i11 = gny * gnx - 1
+                let dXMin = min(min(u1[i00], u1[i10]), min(u1[i01], u1[i11])) * ds
+                let dXSpan = max(1e-6, (snap.lx + max(u1[i10], u1[i11]) * ds) - dXMin)
+                let dYMin = min(min(u2[i00], u2[i10]), min(u2[i01], u2[i11])) * ds
+                let dYSpan = max(1e-6, (snap.ly + max(u2[i01], u2[i11]) * ds) - dYMin)
+                let fx = ((px - dXMin) / dXSpan) * Double(gnx - 1)
+                let fy = ((py - dYMin) / dYSpan) * Double(gny - 1)
+                let cx = min(gnx - 2, max(0, Int(floor(fx))))
+                let cy = min(gny - 2, max(0, Int(floor(fy))))
+                let rad = 28
+                xLo = max(0, cx - rad)
+                xHi = min(gnx - 2, cx + rad)
+                yLo = max(0, cy - rad)
+                yHi = min(gny - 2, cy + rad)
+            } else {
+                let padX = abs(ds) * snap.maxAbsU1 + 0.30 * hx
+                let padY = abs(ds) * snap.maxAbsU2 + 0.30 * hy
+                xLo = max(0, Int(floor(((px - padX) / max(1e-12, snap.lx)) * Double(gnx - 1))))
+                xHi = min(gnx - 2, Int(ceil(((px + padX) / max(1e-12, snap.lx)) * Double(gnx - 1))))
+                yLo = max(0, Int(floor(((py - padY) / max(1e-12, snap.ly)) * Double(gny - 1))))
+                yHi = min(gny - 2, Int(ceil(((py + padY) / max(1e-12, snap.ly)) * Double(gny - 1))))
+            }
             guard xLo <= xHi, yLo <= yHi else { return nil }
             for iy in yLo...yHi {
                 let r0 = iy * gnx

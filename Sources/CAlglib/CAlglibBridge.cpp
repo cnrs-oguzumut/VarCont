@@ -19,11 +19,23 @@ namespace {
 
 struct BridgeContext {
     vc_wolfe_fg_callback cb;
+    vc_wolfe_step_callback step_cb;
     void *user_ctx;
     alglib::minlbfgsstate *state;
     int32_t n;
     int32_t stopped;
 };
+
+static void wolfe_step_trampoline(
+    const alglib::real_1d_array &z,
+    double func,
+    void *ptr
+) {
+    auto *b = static_cast<BridgeContext *>(ptr);
+    if (b->step_cb) {
+        b->step_cb(z.getcontent(), b->n, func, b->user_ctx);
+    }
+}
 
 static void wolfe_eval_trampoline(
     const alglib::real_1d_array &z,
@@ -54,13 +66,14 @@ extern "C" int32_t vc_wolfe_minlbfgs(
     double epsx,
     int32_t maxits,
     vc_wolfe_fg_callback cb,
+    vc_wolfe_step_callback step_cb,
     void *ctx,
     int32_t *out_iters,
     int32_t *out_nfev,
     int32_t *out_term_type
 ) {
 #if !VARCONT_HAS_WOLFE_BACKEND
-    (void)n; (void)z; (void)corrections; (void)epsg; (void)epsf; (void)epsx; (void)maxits; (void)cb; (void)ctx;
+    (void)n; (void)z; (void)corrections; (void)epsg; (void)epsf; (void)epsx; (void)maxits; (void)cb; (void)step_cb; (void)ctx;
     if (out_iters) *out_iters = 0;
     if (out_nfev) *out_nfev = 0;
     if (out_term_type) *out_term_type = -1;
@@ -79,10 +92,18 @@ extern "C" int32_t vc_wolfe_minlbfgs(
 
         alglib::minlbfgscreate(m, z_arr, state);
         alglib::minlbfgssetcond(state, epsg, epsf, epsx, static_cast<alglib::ae_int_t>(std::max<int32_t>(1, maxits)));
+        if (step_cb != nullptr) {
+            alglib::minlbfgssetxrep(state, true);
+        }
 
-        BridgeContext bctx{cb, ctx, &state, n, 0};
+        BridgeContext bctx{cb, step_cb, ctx, &state, n, 0};
 
-        alglib::minlbfgsoptimize(state, wolfe_eval_trampoline, nullptr, &bctx);
+        alglib::minlbfgsoptimize(
+            state,
+            wolfe_eval_trampoline,
+            step_cb ? wolfe_step_trampoline : nullptr,
+            &bctx
+        );
         alglib::minlbfgsresults(state, z_arr, rep);
 
         // Always copy the last accepted Wolfe iterate from z_arr.

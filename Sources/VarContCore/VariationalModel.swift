@@ -170,12 +170,19 @@ public struct FieldSnapshot2D: Sendable, Equatable {
     public let psiPlus: [Double]?        // Tensile elastic energy density psi+
     public let vertexX: [Double]?        // Optional explicit per-vertex X coords (length gridNx * gridNy) for non-uniform/jittered quads
     public let vertexY: [Double]?        // Optional explicit per-vertex Y coords (length gridNx * gridNy) for non-uniform/jittered quads
+    public var conicMode: [Double]?      // Optional discrete Q1 unilateral instability mode δα*(x) >= 0 on display grid
     public let maxAbsU1: Double          // Max |u1| across grid for O(1) deformed hover lookup
     public let maxAbsU2: Double          // Max |u2| across grid for O(1) deformed hover lookup
     public let meshKindLabel: String     // "C¹ B-spline" or "C⁰ Q1 FEM"
     public let meshGeometryTag: String   // Cache-invalidation tag for non-uniform mesh geometry
 
     public var isPhaseField: Bool { alpha != nil }
+
+    public func withConicMode(_ mode: [Double]?) -> FieldSnapshot2D {
+        var copy = self
+        copy.conicMode = mode
+        return copy
+    }
 
     public init(
         nx: Int, ny: Int, subdivisions: Int,
@@ -191,6 +198,7 @@ public struct FieldSnapshot2D: Sendable, Equatable {
         psiPlus: [Double]? = nil,
         vertexX: [Double]? = nil,
         vertexY: [Double]? = nil,
+        conicMode: [Double]? = nil,
         maxAbsU1: Double = 0.0,
         maxAbsU2: Double = 0.0,
         meshKindLabel: String = "C¹ B-spline",
@@ -220,6 +228,7 @@ public struct FieldSnapshot2D: Sendable, Equatable {
         self.psiPlus = psiPlus
         self.vertexX = vertexX
         self.vertexY = vertexY
+        self.conicMode = conicMode
         self.maxAbsU1 = maxAbsU1
         self.maxAbsU2 = maxAbsU2
         self.meshKindLabel = meshKindLabel

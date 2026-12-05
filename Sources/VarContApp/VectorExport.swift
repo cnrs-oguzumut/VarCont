@@ -1,16 +1,53 @@
 import Foundation
 import AppKit
+import SwiftUI
 import CoreGraphics
 import UniformTypeIdentifiers
+import simd
 import VarContCore
 
-/// Publication-ready Vector PDF, High-DPI PNG, CSV, JSON, and LaTeX exporters using native macOS panels.
+/// Publication-ready Vector PDF, High-DPI 3× PNG, H.264 `.mp4` Animation, Autoplot-ready CSV, JSON, LaTeX,
+/// and complete simulation bundle exporters using native macOS panels.
 @MainActor
 public enum VectorExporter {
 
-    /// Immutable snapshot taken BEFORE opening any modal `NSSavePanel` so exports can never race with UI/solver mutations.
-    @MainActor
-    private struct ExportSnapshot {
+    private final class WeakVMBox: @unchecked Sendable {
+        weak var value: StudioViewModel?
+        init(_ value: StudioViewModel?) { self.value = value }
+    }
+
+    nonisolated private static func resolvedExportFieldAppearance(
+        for model: (any VariationalModel)?,
+        snapshot: FieldSnapshot2D? = nil,
+        mode: Field2DDisplayMode,
+        colormap: MeshColormap
+    ) -> (Field2DDisplayMode, MeshColormap) {
+        if let snap = snapshot {
+            let valid = Field2DDisplayMode.modes(for: snap)
+            if valid.contains(mode) { return (mode, colormap) }
+            let defMode: Field2DDisplayMode = snap.isPhaseField ? .damageAlpha : .gradNorm
+            return (defMode, defMode.defaultColormap)
+        }
+        if let f = model?.formulation {
+            switch f {
+            case .lagrangian2D:
+                let validScalar: [Field2DDisplayMode] = [.gradNorm, .gx, .gy, .perturbationW, .totalU, .ellipticity]
+                if validScalar.contains(mode) { return (mode, colormap) }
+                return (.gradNorm, Field2DDisplayMode.gradNorm.defaultColormap)
+            case .phaseField2D:
+                let validPF: [Field2DDisplayMode] = [.damageAlpha, .vonMises, .psiPlus, .dispMag, .dispU1, .dispU2, .conicMode]
+                if validPF.contains(mode) { return (mode, colormap) }
+                return (.damageAlpha, Field2DDisplayMode.damageAlpha.defaultColormap)
+            default:
+                break
+            }
+        }
+        return (mode, colormap)
+    }
+
+    // MARK: - Immutable Diagram Snapshot
+
+    private struct ExportSnapshot: Sendable {
         let tree: BifurcationTree
         let ne: Int
         let formulation: FormulationKind
@@ -26,6 +63,39 @@ public enum VectorExporter {
         let showLegend: Bool
         let colorByDepth: Bool
 
+        nonisolated init(
+            tree: BifurcationTree,
+            ne: Int,
+            formulation: FormulationKind,
+            paramLabel: String,
+            layoutMode: DiagramLayoutMode,
+            panels: [PanelConfig],
+            hiddenBranchIDs: Set<UUID>,
+            showTrivialBranch: Bool,
+            showFolds: Bool,
+            showMaxwells: Bool,
+            showTrivialBPs: Bool,
+            showSecondaryBPs: Bool,
+            showLegend: Bool,
+            colorByDepth: Bool
+        ) {
+            self.tree = tree
+            self.ne = ne
+            self.formulation = formulation
+            self.paramLabel = paramLabel
+            self.layoutMode = layoutMode
+            self.panels = panels
+            self.hiddenBranchIDs = hiddenBranchIDs
+            self.showTrivialBranch = showTrivialBranch
+            self.showFolds = showFolds
+            self.showMaxwells = showMaxwells
+            self.showTrivialBPs = showTrivialBPs
+            self.showSecondaryBPs = showSecondaryBPs
+            self.showLegend = showLegend
+            self.colorByDepth = colorByDepth
+        }
+
+        @MainActor
         init(vm: StudioViewModel) {
             self.tree = vm.tree
             self.ne = vm.activeNe
@@ -44,76 +114,27 @@ public enum VectorExporter {
         }
     }
 
-    public static func exportPDF(vm: StudioViewModel) {
-        guard !vm.isSolving, vm.hasExportableData else { return }
-        let snap = ExportSnapshot(vm: vm)
+    // MARK: - Shared PDF & PNG Rasterization Helpers
 
-        let panel = NSSavePanel()
-        panel.allowedContentTypes = [.pdf]
-        panel.nameFieldStringValue = "VarCont_Diagram.pdf"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-
-        let pageSize: CGSize
-        let cols: Int
-        let rows: Int
-        switch snap.layoutMode {
-        case .single:
-            pageSize = CGSize(width: 680, height: 460); cols = 1; rows = 1
-        case .dual:
-            pageSize = CGSize(width: 980, height: 430); cols = 2; rows = 1
-        case .quad:
-            pageSize = CGSize(width: 980, height: 700); cols = 2; rows = 2
-        }
-
+    nonisolated private static func makePDFData(pageSize: CGSize, drawFlipped: (CGContext) -> Void) -> Data? {
         let pdfData = NSMutableData()
         var mediaBox = CGRect(origin: .zero, size: pageSize)
         guard let consumer = CGDataConsumer(data: pdfData as CFMutableData),
-              let cg = CGContext(consumer: consumer, mediaBox: &mediaBox, nil)
-        else {
-            vm.statusText = "Export failed: could not allocate PDF writer"
-            return
+              let cg = CGContext(consumer: consumer, mediaBox: &mediaBox, nil) else {
+            return nil
         }
-
         cg.beginPDFPage(nil)
-        // Flip entire page to top-left origin so DiagramRenderer matches SwiftUI Canvas 1:1
         cg.translateBy(x: 0, y: pageSize.height)
         cg.scaleBy(x: 1, y: -1)
-
-        renderGridIntoContext(cg: cg, pageSize: pageSize, cols: cols, rows: rows, snap: snap)
+        drawFlipped(cg)
         cg.endPDFPage()
         cg.closePDF()
-
-        do {
-            try (pdfData as Data).write(to: url, options: .atomic)
-            vm.statusText = "Exported vector PDF to \(url.lastPathComponent)"
-        } catch {
-            vm.statusText = "PDF export failed: \(error.localizedDescription)"
-        }
+        return pdfData as Data
     }
 
-    public static func exportPNG(vm: StudioViewModel, scale: CGFloat = 3.0) {
-        guard !vm.isSolving, vm.hasExportableData else { return }
-        let snap = ExportSnapshot(vm: vm)
-
-        let panel = NSSavePanel()
-        panel.allowedContentTypes = [.png]
-        panel.nameFieldStringValue = "VarCont_Diagram.png"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-
-        let pageSize: CGSize
-        let cols: Int
-        let rows: Int
-        switch snap.layoutMode {
-        case .single:
-            pageSize = CGSize(width: 680, height: 460); cols = 1; rows = 1
-        case .dual:
-            pageSize = CGSize(width: 980, height: 430); cols = 2; rows = 1
-        case .quad:
-            pageSize = CGSize(width: 980, height: 700); cols = 2; rows = 2
-        }
-
-        let pxW = Int(pageSize.width * scale)
-        let pxH = Int(pageSize.height * scale)
+    nonisolated private static func makePNGData(pageSize: CGSize, scale: CGFloat = 3.0, drawFlipped: (CGContext) -> Void) -> Data? {
+        let pxW = max(16, Int((pageSize.width * scale).rounded()))
+        let pxH = max(16, Int((pageSize.height * scale).rounded()))
         guard let rep = NSBitmapImageRep(
             bitmapDataPlanes: nil,
             pixelsWide: pxW,
@@ -126,30 +147,90 @@ public enum VectorExporter {
             bytesPerRow: 0,
             bitsPerPixel: 0
         ), let ctx = NSGraphicsContext(bitmapImageRep: rep) else {
-            vm.statusText = "Export failed: could not allocate PNG bitmap context"
-            return
+            return nil
         }
-
         let cg = ctx.cgContext
         cg.saveGState()
         cg.translateBy(x: 0, y: CGFloat(pxH))
         cg.scaleBy(x: scale, y: -scale)
-        renderGridIntoContext(cg: cg, pageSize: pageSize, cols: cols, rows: rows, snap: snap)
+        drawFlipped(cg)
         cg.restoreGState()
+        return rep.representation(using: .png, properties: [:])
+    }
 
-        guard let data = rep.representation(using: .png, properties: [:]) else {
-            vm.statusText = "Export failed: could not encode PNG image"
+    private static func saveDataWithPanel(
+        data: Data?,
+        defaultName: String,
+        contentType: UTType,
+        vm: StudioViewModel,
+        successLabel: String
+    ) {
+        guard let data else {
+            vm.statusText = "Export failed: could not generate \(defaultName)"
             return
         }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [contentType]
+        panel.nameFieldStringValue = defaultName
+        guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
             try data.write(to: url, options: .atomic)
-            vm.statusText = "Exported 3× PNG to \(url.lastPathComponent)"
+            vm.statusText = "Exported \(successLabel) to \(url.lastPathComponent)"
         } catch {
             vm.statusText = "Export failed: \(error.localizedDescription)"
         }
     }
 
-    private static func renderGridIntoContext(
+    private static func saveTextWithPanel(
+        text: String,
+        defaultName: String,
+        contentType: UTType,
+        vm: StudioViewModel,
+        successLabel: String
+    ) {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [contentType]
+        panel.nameFieldStringValue = defaultName
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try text.write(to: url, atomically: true, encoding: .utf8)
+            vm.statusText = "Exported \(successLabel) to \(url.lastPathComponent)"
+        } catch {
+            vm.statusText = "Export failed: \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - 1. Bifurcation Diagram Exports
+
+    nonisolated private static func diagramPageLayout(for mode: DiagramLayoutMode) -> (CGSize, Int, Int) {
+        switch mode {
+        case .single: return (CGSize(width: 680, height: 460), 1, 1)
+        case .dual:   return (CGSize(width: 980, height: 430), 2, 1)
+        case .quad:   return (CGSize(width: 980, height: 700), 2, 2)
+        }
+    }
+
+    public static func exportPDF(vm: StudioViewModel) {
+        guard !vm.isSolving, vm.hasExportableData else { return }
+        let snap = ExportSnapshot(vm: vm)
+        let (pageSize, cols, rows) = diagramPageLayout(for: snap.layoutMode)
+        let data = makePDFData(pageSize: pageSize) { cg in
+            renderGridIntoContext(cg: cg, pageSize: pageSize, cols: cols, rows: rows, snap: snap)
+        }
+        saveDataWithPanel(data: data, defaultName: "VarCont_Diagram.pdf", contentType: .pdf, vm: vm, successLabel: "vector PDF")
+    }
+
+    public static func exportPNG(vm: StudioViewModel, scale: CGFloat = 3.0) {
+        guard !vm.isSolving, vm.hasExportableData else { return }
+        let snap = ExportSnapshot(vm: vm)
+        let (pageSize, cols, rows) = diagramPageLayout(for: snap.layoutMode)
+        let data = makePNGData(pageSize: pageSize, scale: scale) { cg in
+            renderGridIntoContext(cg: cg, pageSize: pageSize, cols: cols, rows: rows, snap: snap)
+        }
+        saveDataWithPanel(data: data, defaultName: "VarCont_Diagram.png", contentType: .png, vm: vm, successLabel: "3× PNG")
+    }
+
+    nonisolated private static func renderGridIntoContext(
         cg: CGContext,
         pageSize: CGSize,
         cols: Int,
@@ -195,20 +276,770 @@ public enum VectorExporter {
         }
     }
 
-    public static func exportCSV(vm: StudioViewModel) {
-        guard !vm.isSolving, !vm.tree.branches.isEmpty else { return }
-        let snap = ExportSnapshot(vm: vm)
-        let panel = NSSavePanel()
-        panel.allowedContentTypes = [.commaSeparatedText]
-        panel.nameFieldStringValue = "VarCont_Branches.csv"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        let csv = BranchExporter.exportCSV(tree: snap.tree, ne: snap.ne)
-        do {
-            try csv.write(to: url, atomically: true, encoding: .utf8)
-            vm.statusText = "Exported CSV to \(url.lastPathComponent)"
-        } catch {
-            vm.statusText = "CSV export failed: \(error.localizedDescription)"
+    // MARK: - 2. 2D Spatial Field Publication Renderer (PDF + 3× PNG)
+
+    nonisolated private static func rasterizeTriangleSoupCGImage(
+        triPositions: [SIMD2<Float>],
+        vertexValues: [Float],
+        vmin: Float,
+        vmax: Float,
+        colormap: MeshColormap,
+        xMin: Float,
+        xMax: Float,
+        yMin: Float,
+        yMax: Float,
+        imgW: Int,
+        imgH: Int
+    ) -> CGImage? {
+        guard imgW >= 8, imgH >= 8, triPositions.count >= 3, vertexValues.count == triPositions.count else {
+            return nil
         }
+        let lut = colormap.lut()
+        var pixels = [UInt8](repeating: 255, count: imgW * imgH * 4)
+        // Subtle light-paper background behind empty margins
+        for idx in 0..<(imgW * imgH) {
+            pixels[4 * idx] = 248
+            pixels[4 * idx + 1] = 249
+            pixels[4 * idx + 2] = 251
+            pixels[4 * idx + 3] = 255
+        }
+
+        let spanX = max(1e-12, xMax - xMin)
+        let spanY = max(1e-12, yMax - yMin)
+        let scaleX = Float(imgW) / spanX
+        let scaleY = Float(imgH) / spanY
+        let invValSpan = 1.0 / max(1e-20, vmax - vmin)
+
+        @inline(__always) func sampleLUT(_ tRaw: Float) -> (UInt8, UInt8, UInt8) {
+            let t = tRaw.isFinite ? min(1.0, max(0.0, tRaw)) : 0.0
+            let pos = t * 255.0
+            let i0 = min(255, max(0, Int(pos)))
+            let i1 = min(255, i0 + 1)
+            let f = pos - Float(i0)
+            let o0 = 4 * i0
+            let o1 = 4 * i1
+            let r = UInt8(min(255, max(0, Int((Float(lut[o0]) * (1.0 - f) + Float(lut[o1]) * f).rounded()))))
+            let g = UInt8(min(255, max(0, Int((Float(lut[o0 + 1]) * (1.0 - f) + Float(lut[o1 + 1]) * f).rounded()))))
+            let b = UInt8(min(255, max(0, Int((Float(lut[o0 + 2]) * (1.0 - f) + Float(lut[o1 + 2]) * f).rounded()))))
+            return (r, g, b)
+        }
+
+        let nTris = triPositions.count / 3
+        let epsEdge: Float = -2e-3
+        for tIdx in 0..<nTris {
+            let v0 = triPositions[3 * tIdx]
+            let v1 = triPositions[3 * tIdx + 1]
+            let v2 = triPositions[3 * tIdx + 2]
+
+            let x0 = (v0.x - xMin) * scaleX
+            let y0 = Float(imgH) - (v0.y - yMin) * scaleY
+            let x1 = (v1.x - xMin) * scaleX
+            let y1 = Float(imgH) - (v1.y - yMin) * scaleY
+            let x2 = (v2.x - xMin) * scaleX
+            let y2 = Float(imgH) - (v2.y - yMin) * scaleY
+            guard x0.isFinite, y0.isFinite, x1.isFinite, y1.isFinite, x2.isFinite, y2.isFinite else { continue }
+
+            let area2 = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
+            if abs(area2) < 1e-9 { continue }
+            let invArea = 1.0 / area2
+
+            let tVal0 = (vertexValues[3 * tIdx] - vmin) * invValSpan
+            let tVal1 = (vertexValues[3 * tIdx + 1] - vmin) * invValSpan
+            let tVal2 = (vertexValues[3 * tIdx + 2] - vmin) * invValSpan
+
+            let minPx = max(0, Int(floor(min(x0, min(x1, x2)))))
+            let maxPx = min(imgW - 1, Int(ceil(max(x0, max(x1, x2)))))
+            let minPy = max(0, Int(floor(min(y0, min(y1, y2)))))
+            let maxPy = min(imgH - 1, Int(ceil(max(y0, max(y1, y2)))))
+            if minPx > maxPx || minPy > maxPy { continue }
+
+            for py in minPy...maxPy {
+                let pY = Float(py) + 0.5
+                let rowOff = py * imgW
+                for px in minPx...maxPx {
+                    let pX = Float(px) + 0.5
+                    let w0 = ((x1 - pX) * (y2 - pY) - (y1 - pY) * (x2 - pX)) * invArea
+                    let w1 = ((x2 - pX) * (y0 - pY) - (y2 - pY) * (x0 - pX)) * invArea
+                    let w2 = 1.0 - w0 - w1
+                    if w0 >= epsEdge && w1 >= epsEdge && w2 >= epsEdge {
+                        let c = sampleLUT(w0 * tVal0 + w1 * tVal1 + w2 * tVal2)
+                        let o = (rowOff + px) * 4
+                        pixels[o] = c.0
+                        pixels[o + 1] = c.1
+                        pixels[o + 2] = c.2
+                        pixels[o + 3] = 255
+                    }
+                }
+            }
+        }
+
+        let cfData = Data(pixels) as CFData
+        guard let provider = CGDataProvider(data: cfData) else { return nil }
+        return CGImage(
+            width: imgW,
+            height: imgH,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: imgW * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        )
+    }
+
+    nonisolated private static func drawVerticalColorbar(
+        cg: CGContext,
+        barRect: CGRect,
+        colormap: MeshColormap,
+        label: String,
+        vmin: Double,
+        vmax: Double,
+        midValue: Double? = nil,
+        textColor: NSColor
+    ) {
+        let titleAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedSystemFont(ofSize: 10.5, weight: .semibold),
+            .foregroundColor: textColor
+        ]
+        let tickAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedSystemFont(ofSize: 9.5, weight: .regular),
+            .foregroundColor: textColor
+        ]
+        (label as NSString).draw(at: CGPoint(x: barRect.minX, y: barRect.minY - 18), withAttributes: titleAttrs)
+
+        let steps = 64
+        let stripW = min(16.0, barRect.width * 0.45)
+        let stripH = barRect.height / CGFloat(steps)
+        for i in 0..<steps {
+            let t = Float(steps - 1 - i) / Float(max(1, steps - 1))
+            let rgb = colormap.sample(t)
+            cg.setFillColor(CGColor(red: CGFloat(rgb.x), green: CGFloat(rgb.y), blue: CGFloat(rgb.z), alpha: 1.0))
+            cg.fill(CGRect(x: barRect.minX, y: barRect.minY + CGFloat(i) * stripH, width: stripW, height: stripH + 0.6))
+        }
+        cg.setStrokeColor(CGColor(gray: 0.25, alpha: 0.65))
+        cg.setLineWidth(0.8)
+        cg.stroke(CGRect(x: barRect.minX, y: barRect.minY, width: stripW, height: barRect.height))
+
+        func fmtBar(_ v: Double) -> String {
+            guard v.isFinite else { return "—" }
+            if abs(v) < 1e-12 { return "0" }
+            if abs(v) >= 100 || abs(v) < 1e-2 { return String(format: "%.2e", v) }
+            return String(format: "%.4g", v)
+        }
+        let mid = midValue ?? (0.5 * (vmin + vmax))
+        let ticks: [(Double, CGFloat)] = [
+            (vmax, barRect.minY - 5),
+            (mid, barRect.midY - 6),
+            (vmin, barRect.maxY - 7)
+        ]
+        for (val, py) in ticks {
+            (fmtBar(val) as NSString).draw(at: CGPoint(x: barRect.minX + stripW + 6, y: py), withAttributes: tickAttrs)
+        }
+    }
+
+    nonisolated private static func renderField2DFigure(
+        cg: CGContext,
+        pageSize: CGSize,
+        targetRect: CGRect? = nil,
+        snapshot: FieldSnapshot2D,
+        precomputedGeometry: MeshGeometry? = nil,
+        title: String,
+        mode: Field2DDisplayMode,
+        colormap: MeshColormap,
+        showWireframe: Bool,
+        showQuiver: Bool,
+        deformScale: Float,
+        rasterScale: CGFloat = 3.0
+    ) {
+        let localSize = targetRect?.size ?? pageSize
+        cg.saveGState()
+        if let tr = targetRect {
+            cg.clip(to: tr)
+            cg.translateBy(x: tr.minX, y: tr.minY)
+        }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: cg, flipped: true)
+
+        cg.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        cg.fill(CGRect(origin: .zero, size: localSize))
+
+        let titleAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 12.0, weight: .semibold),
+            .foregroundColor: NSColor.black
+        ]
+        let axisAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 10.5, weight: .medium),
+            .foregroundColor: NSColor.darkGray
+        ]
+        let tickAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedSystemFont(ofSize: 9.0, weight: .regular),
+            .foregroundColor: NSColor.darkGray
+        ]
+        (title as NSString).draw(at: CGPoint(x: 56, y: 10), withAttributes: titleAttrs)
+
+        let geom: MeshGeometry = {
+            if let pre = precomputedGeometry,
+               pre.triPositions.count == max(0, (snapshot.gridNx - 1) * (snapshot.gridNy - 1)) * 6 {
+                return pre
+            }
+            return Field2DMeshBuilder.buildGeometry(for: snapshot)
+        }()
+        let (values, vmin, vmax) = Field2DMeshBuilder.buildValues(for: snapshot, mode: mode, version: 1)
+        let disps = snapshot.isPhaseField ? Field2DMeshBuilder.buildDisplacements(for: snapshot, version: 1) : nil
+        let quiver = showQuiver ? Field2DMeshBuilder.buildStrainQuiver(for: snapshot, version: 1, deformScale: deformScale) : nil
+
+        var deformedTris = geom.triPositions
+        if snapshot.isPhaseField, deformScale != 0.0, let td = disps?.triDisplacements, td.count == deformedTris.count {
+            for i in 0..<deformedTris.count {
+                deformedTris[i] += deformScale * td[i]
+            }
+        }
+        var deformedEdges = geom.edgePositions
+        if snapshot.isPhaseField, deformScale != 0.0, let ed = disps?.edgeDisplacements, ed.count == deformedEdges.count {
+            for i in 0..<deformedEdges.count {
+                deformedEdges[i] += deformScale * ed[i]
+            }
+        }
+        var deformedOutline = geom.outlineSegments
+        if snapshot.isPhaseField, deformScale != 0.0, let od = disps?.outlineDisplacements, od.count == deformedOutline.count {
+            for i in 0..<deformedOutline.count {
+                deformedOutline[i] += deformScale * od[i]
+            }
+        }
+
+        var wMin = SIMD2<Float>(Float.infinity, Float.infinity)
+        var wMax = SIMD2<Float>(-Float.infinity, -Float.infinity)
+        for p in deformedTris { wMin = simd_min(wMin, p); wMax = simd_max(wMax, p) }
+        for p in deformedOutline { wMin = simd_min(wMin, p); wMax = simd_max(wMax, p) }
+        if !wMin.x.isFinite || !wMax.x.isFinite {
+            wMin = SIMD2<Float>(0, 0)
+            wMax = SIMD2<Float>(Float(max(0.1, snapshot.lx)), Float(max(0.1, snapshot.ly)))
+        }
+        let spanX = max(1e-5, wMax.x - wMin.x)
+        let spanY = max(1e-5, wMax.y - wMin.y)
+
+        let padL: CGFloat = 56
+        let padR: CGFloat = 104
+        let padT: CGFloat = 36
+        let padB: CGFloat = 44
+        let availW = max(80, localSize.width - padL - padR)
+        let availH = max(80, localSize.height - padT - padB)
+
+        // Preserve physical aspect ratio 1:1
+        let pxPerWorld = min(availW / CGFloat(spanX), availH / CGFloat(spanY))
+        let plotW = CGFloat(spanX) * pxPerWorld
+        let plotH = CGFloat(spanY) * pxPerWorld
+        let plotRect = CGRect(
+            x: padL + 0.5 * (availW - plotW),
+            y: padT + 0.5 * (availH - plotH),
+            width: plotW,
+            height: plotH
+        )
+
+        let imgW = max(32, Int((plotRect.width * rasterScale).rounded()))
+        let imgH = max(32, Int((plotRect.height * rasterScale).rounded()))
+        if let cgImg = rasterizeTriangleSoupCGImage(
+            triPositions: deformedTris,
+            vertexValues: values.perVertex,
+            vmin: vmin,
+            vmax: vmax,
+            colormap: colormap,
+            xMin: wMin.x, xMax: wMax.x,
+            yMin: wMin.y, yMax: wMax.y,
+            imgW: imgW, imgH: imgH
+        ) {
+            cg.saveGState()
+            cg.translateBy(x: 0, y: plotRect.minY + plotRect.maxY)
+            cg.scaleBy(x: 1, y: -1)
+            cg.draw(cgImg, in: plotRect)
+            cg.restoreGState()
+        }
+
+        @inline(__always) func toPage(_ p: SIMD2<Float>) -> CGPoint {
+            CGPoint(
+                x: plotRect.minX + CGFloat(p.x - wMin.x) * pxPerWorld,
+                y: plotRect.maxY - CGFloat(p.y - wMin.y) * pxPerWorld
+            )
+        }
+
+        // Vector wireframe (drawn sharply up to 65,536 elements)
+        if showWireframe && snapshot.nx * snapshot.ny <= 65_536 && deformedEdges.count >= 2 {
+            cg.saveGState()
+            cg.clip(to: plotRect)
+            let isBrightCmap = (colormap == .viridis || colormap == .turbo || colormap == .coolwarm)
+            cg.setStrokeColor(isBrightCmap ? CGColor(gray: 0.0, alpha: 0.22) : CGColor(gray: 1.0, alpha: 0.28))
+            cg.setLineWidth(snapshot.nx * snapshot.ny > 3600 ? 0.25 : 0.45)
+            cg.beginPath()
+            var i = 0
+            while i + 1 < deformedEdges.count {
+                cg.move(to: toPage(deformedEdges[i]))
+                cg.addLine(to: toPage(deformedEdges[i + 1]))
+                i += 2
+            }
+            cg.strokePath()
+            cg.restoreGState()
+        }
+
+        // Domain outline segments
+        if deformedOutline.count >= 2 {
+            cg.saveGState()
+            cg.setStrokeColor(CGColor(red: 0.12, green: 0.16, blue: 0.24, alpha: 0.90))
+            cg.setLineWidth(1.2)
+            cg.beginPath()
+            var i = 0
+            while i + 1 < deformedOutline.count {
+                cg.move(to: toPage(deformedOutline[i]))
+                cg.addLine(to: toPage(deformedOutline[i + 1]))
+                i += 2
+            }
+            cg.strokePath()
+            cg.restoreGState()
+        }
+
+        // Quiver arrows (vector triangles)
+        if let qv = quiver, qv.arrowTriangles.count >= 3 {
+            cg.saveGState()
+            cg.clip(to: plotRect)
+            cg.setFillColor(CGColor(gray: 1.0, alpha: 0.92))
+            cg.setStrokeColor(CGColor(gray: 0.05, alpha: 0.85))
+            cg.setLineWidth(0.5)
+            var t = 0
+            while t + 2 < qv.arrowTriangles.count {
+                let p0 = toPage(qv.arrowTriangles[t])
+                let p1 = toPage(qv.arrowTriangles[t + 1])
+                let p2 = toPage(qv.arrowTriangles[t + 2])
+                cg.beginPath()
+                cg.move(to: p0); cg.addLine(to: p1); cg.addLine(to: p2); cg.closePath()
+                cg.drawPath(using: .fillStroke)
+                t += 3
+            }
+            cg.restoreGState()
+        }
+
+        // Outer axes frame + ticks
+        cg.setStrokeColor(CGColor(gray: 0.25, alpha: 0.85))
+        cg.setLineWidth(0.9)
+        cg.stroke(plotRect)
+
+        let nTicks = 4
+        for k in 0...nTicks {
+            let frac = CGFloat(k) / CGFloat(nTicks)
+            let xv = Double(wMin.x) + Double(frac) * Double(spanX)
+            let px = plotRect.minX + frac * plotRect.width
+            cg.move(to: CGPoint(x: px, y: plotRect.maxY))
+            cg.addLine(to: CGPoint(x: px, y: plotRect.maxY + 4))
+            cg.strokePath()
+            let xLbl = DiagramRenderer.formatTick(xv) as NSString
+            let xSz = xLbl.size(withAttributes: tickAttrs)
+            xLbl.draw(at: CGPoint(x: px - 0.5 * xSz.width, y: plotRect.maxY + 6), withAttributes: tickAttrs)
+
+            let yv = Double(wMin.y) + Double(frac) * Double(spanY)
+            let py = plotRect.maxY - frac * plotRect.height
+            cg.move(to: CGPoint(x: plotRect.minX - 4, y: py))
+            cg.addLine(to: CGPoint(x: plotRect.minX, y: py))
+            cg.strokePath()
+            let yLbl = DiagramRenderer.formatTick(yv) as NSString
+            let ySz = yLbl.size(withAttributes: tickAttrs)
+            yLbl.draw(at: CGPoint(x: plotRect.minX - ySz.width - 7, y: py - 0.5 * ySz.height), withAttributes: tickAttrs)
+        }
+
+        let xAxisLbl = "X₁" as NSString
+        let xAxisSz = xAxisLbl.size(withAttributes: axisAttrs)
+        xAxisLbl.draw(at: CGPoint(x: plotRect.midX - 0.5 * xAxisSz.width, y: plotRect.maxY + 23), withAttributes: axisAttrs)
+
+        let yAxisLbl = "X₂" as NSString
+        let yAxisSz = yAxisLbl.size(withAttributes: axisAttrs)
+        cg.saveGState()
+        cg.translateBy(x: 12, y: plotRect.midY + 0.5 * yAxisSz.width)
+        cg.rotate(by: -.pi / 2)
+        yAxisLbl.draw(at: .zero, withAttributes: axisAttrs)
+        cg.restoreGState()
+
+        let barRect = CGRect(x: plotRect.maxX + 16, y: plotRect.minY + 14, width: 76, height: max(40, plotRect.height - 20))
+        drawVerticalColorbar(cg: cg, barRect: barRect, colormap: colormap, label: mode.shortLabel, vmin: Double(vmin), vmax: Double(vmax), textColor: .black)
+
+        NSGraphicsContext.restoreGraphicsState()
+        cg.restoreGState()
+    }
+
+    // MARK: - 3. 1D Spatial Profile Vector Renderer (PDF + 3× PNG)
+
+    nonisolated private static func renderProfile1DFigure(
+        cg: CGContext,
+        pageSize: CGSize,
+        targetRect: CGRect? = nil,
+        profile: NodalProfile,
+        spinodal: (Double, Double)?,
+        showStretchF: Bool,
+        fieldLabel: String,
+        title: String
+    ) {
+        let localSize = targetRect?.size ?? pageSize
+        cg.saveGState()
+        if let tr = targetRect {
+            cg.clip(to: tr)
+            cg.translateBy(x: tr.minX, y: tr.minY)
+        }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: cg, flipped: true)
+
+        cg.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        cg.fill(CGRect(origin: .zero, size: localSize))
+
+        let titleAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 12.0, weight: .semibold),
+            .foregroundColor: NSColor.black
+        ]
+        let tickAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedSystemFont(ofSize: 9.5, weight: .regular),
+            .foregroundColor: NSColor.darkGray
+        ]
+        let axisAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 10.5, weight: .medium),
+            .foregroundColor: NSColor.darkGray
+        ]
+
+        (title as NSString).draw(at: CGPoint(x: 58, y: 10), withAttributes: titleAttrs)
+
+        let xs = profile.isEulerian ? profile.coordY : profile.coordX
+        let ys = profile.primaryField
+        let padL: CGFloat = 62, padR: CGFloat = 24, padT: CGFloat = 36, padB: CGFloat = 68
+        let rect = CGRect(x: padL, y: padT, width: max(80, localSize.width - padL - padR), height: max(80, localSize.height - padT - padB))
+
+        if xs.count >= 2, ys.count == xs.count,
+           let xMin = xs.filter(\.isFinite).min(),
+           let xMaxRaw = xs.filter(\.isFinite).max() {
+            let xMax = max(xMin + 1e-6, xMaxRaw)
+            var finiteYs = ys.filter(\.isFinite)
+            if showStretchF { finiteYs.append(contentsOf: profile.stretchF.filter(\.isFinite)) }
+            if var yLo = finiteYs.min(), var yHi = finiteYs.max() {
+                let dy = max(0.2, max(yHi - yLo, max(abs(yLo), abs(yHi)) * 1e-6))
+                yLo -= 0.1 * dy; yHi += 0.1 * dy
+
+                func pt(_ x: Double, _ y: Double) -> CGPoint {
+                    CGPoint(
+                        x: rect.minX + CGFloat((x - xMin) / (xMax - xMin)) * rect.width,
+                        y: rect.maxY - CGFloat((y - yLo) / (yHi - yLo)) * rect.height
+                    )
+                }
+
+                if let (sM, sP) = spinodal, sM.isFinite {
+                    let bLo = max(yLo, sM)
+                    let bHi = min(yHi, sP.isFinite ? sP : yHi)
+                    if bHi > bLo {
+                        let yTop = pt(xMin, bHi).y
+                        let yBot = pt(xMin, bLo).y
+                        cg.setFillColor(CGColor(red: 0.95, green: 0.55, blue: 0.1, alpha: 0.13))
+                        cg.fill(CGRect(x: rect.minX, y: yTop, width: rect.width, height: yBot - yTop))
+                    }
+                }
+
+                cg.setStrokeColor(CGColor(gray: 0.25, alpha: 0.85))
+                cg.setLineWidth(1.0)
+                cg.stroke(rect)
+
+                // Primary curve
+                cg.setStrokeColor(CGColor(red: 0.08, green: 0.36, blue: 0.82, alpha: 1.0))
+                cg.setLineWidth(2.2)
+                cg.beginPath()
+                var started = false
+                for i in 0..<xs.count where xs[i].isFinite && ys[i].isFinite {
+                    let p = pt(xs[i], ys[i])
+                    if !started { cg.move(to: p); started = true } else { cg.addLine(to: p) }
+                }
+                cg.strokePath()
+
+                if showStretchF {
+                    cg.setStrokeColor(CGColor(red: 0.0, green: 0.55, blue: 0.55, alpha: 0.95))
+                    cg.setLineWidth(1.6)
+                    cg.setLineDash(phase: 0, lengths: [5, 3])
+                    cg.beginPath()
+                    var fStart = false
+                    for i in 0..<min(xs.count, profile.stretchF.count) where xs[i].isFinite && profile.stretchF[i].isFinite {
+                        let p = pt(xs[i], profile.stretchF[i])
+                        if !fStart { cg.move(to: p); fStart = true } else { cg.addLine(to: p) }
+                    }
+                    cg.strokePath()
+                    cg.setLineDash(phase: 0, lengths: [])
+                }
+
+                // Ticks & axis labels
+                for k in 0...4 {
+                    let frac = CGFloat(k) / 4.0
+                    let xv = xMin + Double(frac) * (xMax - xMin)
+                    let px = rect.minX + frac * rect.width
+                    let yv = yLo + Double(frac) * (yHi - yLo)
+                    let py = rect.maxY - frac * rect.height
+                    let xsLbl = DiagramRenderer.formatTick(xv) as NSString
+                    let xsSz = xsLbl.size(withAttributes: tickAttrs)
+                    xsLbl.draw(at: CGPoint(x: px - 0.5 * xsSz.width, y: rect.maxY + 4), withAttributes: tickAttrs)
+                    let ysLbl = DiagramRenderer.formatTick(yv) as NSString
+                    let ysSz = ysLbl.size(withAttributes: tickAttrs)
+                    ysLbl.draw(at: CGPoint(x: rect.minX - ysSz.width - 7, y: py - 0.5 * ysSz.height), withAttributes: tickAttrs)
+                }
+
+                let xLbl = (profile.isEulerian ? "y ∈ [0, λ]" : "X ∈ [0, 1]") as NSString
+                xLbl.draw(at: CGPoint(x: rect.midX - 0.5 * xLbl.size(withAttributes: axisAttrs).width, y: rect.maxY + 19), withAttributes: axisAttrs)
+                (fieldLabel as NSString).draw(at: CGPoint(x: 12, y: rect.midY - 6), withAttributes: axisAttrs)
+
+                // Deformed bar strip underneath
+                let coordY = profile.coordY
+                if let yLoB = coordY.filter(\.isFinite).min(), let yHiB = coordY.filter(\.isFinite).max(),
+                   let fLoB = finiteYs.min(), let fHiB = finiteYs.max() {
+                    let ySpanB = max(1e-6, yHiB - yLoB)
+                    let fSpanB = fHiB - fLoB
+                    let barY = rect.maxY + 44
+                    for i in 0..<(coordY.count - 1) where coordY[i].isFinite && coordY[i + 1].isFinite && ys[i].isFinite && ys[i + 1].isFinite {
+                        let x0 = rect.minX + CGFloat((coordY[i] - yLoB) / ySpanB) * rect.width
+                        let x1 = rect.minX + CGFloat((coordY[i + 1] - yLoB) / ySpanB) * rect.width
+                        let t = fSpanB > 1e-12 ? min(1.0, max(0.0, (0.5 * (ys[i] + ys[i + 1]) - fLoB) / fSpanB)) : 0.5
+                        cg.setFillColor(CGColor(red: 0.12 + 0.80 * t, green: 0.45 - 0.18 * t, blue: 0.82 - 0.68 * t, alpha: 1.0))
+                        cg.fill(CGRect(x: min(x0, x1), y: barY, width: max(1.0, abs(x1 - x0)), height: 11))
+                    }
+                    cg.setStrokeColor(CGColor(gray: 0.25, alpha: 0.7))
+                    cg.stroke(CGRect(x: rect.minX, y: barY, width: rect.width, height: 11))
+                }
+            }
+        }
+
+        NSGraphicsContext.restoreGraphicsState()
+        cg.restoreGState()
+    }
+
+    // MARK: - 4. Stability / Growth-Rate Map Renderer (PDF + 3× PNG)
+
+    nonisolated private static func renderStabilityMapFigure(
+        cg: CGContext,
+        pageSize: CGSize,
+        map: PhaseFieldGrowthRateMap2D,
+        rasterScale: CGFloat = 3.0
+    ) {
+        cg.saveGState()
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: cg, flipped: true)
+
+        cg.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        cg.fill(CGRect(origin: .zero, size: pageSize))
+
+        let titleAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 12.0, weight: .semibold),
+            .foregroundColor: NSColor.black
+        ]
+        let tickAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedSystemFont(ofSize: 9.0, weight: .regular),
+            .foregroundColor: NSColor.darkGray
+        ]
+        let header = String(
+            format: "Schur Growth Rate σ(q) · ε̄_b=%.3f · ε̄_s=%@ · λ_g=%@ · max σ=%.3g",
+            map.muThreshold,
+            map.muUnilateral.isFinite ? String(format: "%.3f", map.muUnilateral) : "∞",
+            map.hasFiniteWavelength ? String(format: "%.3f", map.lambdaGrowth) : "∞",
+            map.maxGrowthRate
+        )
+        (header as NSString).draw(at: CGPoint(x: 56, y: 12), withAttributes: titleAttrs)
+
+        let padL: CGFloat = 58, padR: CGFloat = 104, padT: CGFloat = 38, padB: CGFloat = 46
+        let side = min(max(80, pageSize.width - padL - padR), max(80, pageSize.height - padT - padB))
+        let plotRect = CGRect(
+            x: padL + 0.5 * (max(80, pageSize.width - padL - padR) - side),
+            y: padT + 0.5 * (max(80, pageSize.height - padT - padB) - side),
+            width: side,
+            height: side
+        )
+
+        let gN = max(2, map.gridN)
+        let finiteSig = map.sigmaGrid.filter(\.isFinite)
+        let sMin = finiteSig.min() ?? -1.0
+        let sMax = max(1e-9, finiteSig.max() ?? 1.0)
+        let sNegSpan = max(1e-9, abs(min(0.0, sMin)))
+        var pixels = [UInt8](repeating: 255, count: gN * gN * 4)
+        for iy in 0..<gN {
+            let outRow = gN - 1 - iy
+            let srcRow = iy * gN
+            for ix in 0..<gN {
+                let s = map.sigmaGrid[srcRow + ix]
+                let rgb: (UInt8, UInt8, UInt8)
+                if !s.isFinite {
+                    rgb = (225, 225, 230)
+                } else {
+                    // Zero-anchored mapping into .coolwarm (t = 0.5 strictly at sigma = 0)
+                    let t: Float = (s >= 0.0)
+                        ? Float(0.5 + 0.5 * min(1.0, max(0.0, s / sMax)))
+                        : Float(0.5 * (1.0 - min(1.0, max(0.0, abs(s) / sNegSpan))))
+                    let c = MeshColormap.coolwarm.sample(t)
+                    rgb = (
+                        UInt8(max(0, min(255, Int((c.x * 255.0).rounded())))),
+                        UInt8(max(0, min(255, Int((c.y * 255.0).rounded())))),
+                        UInt8(max(0, min(255, Int((c.z * 255.0).rounded()))))
+                    )
+                }
+                let o = (outRow * gN + ix) * 4
+                pixels[o] = rgb.0; pixels[o + 1] = rgb.1; pixels[o + 2] = rgb.2; pixels[o + 3] = 255
+            }
+        }
+        let cfData = Data(pixels) as CFData
+        if let provider = CGDataProvider(data: cfData),
+           let cgImg = CGImage(
+               width: gN, height: gN, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: gN * 4,
+               space: CGColorSpaceCreateDeviceRGB(),
+               bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+               provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
+           ) {
+            cg.saveGState()
+            cg.translateBy(x: 0, y: plotRect.minY + plotRect.maxY)
+            cg.scaleBy(x: 1, y: -1)
+            cg.draw(cgImg, in: plotRect)
+            cg.restoreGState()
+        }
+
+        // Unstable contour outline & fastest-growing spots
+        cg.saveGState()
+        cg.setFillColor(CGColor(red: 0.9, green: 0.1, blue: 0.1, alpha: 0.95))
+        cg.setStrokeColor(CGColor(gray: 1.0, alpha: 0.95))
+        cg.setLineWidth(1.2)
+        for sp in map.peakSpots {
+            let fx = CGFloat((sp.qx + map.qMax) / max(1e-12, 2.0 * map.qMax))
+            let fy = CGFloat((sp.qy + map.qMax) / max(1e-12, 2.0 * map.qMax))
+            let px = plotRect.minX + fx * plotRect.width
+            let py = plotRect.maxY - fy * plotRect.height
+            let r = CGRect(x: px - 4.0, y: py - 4.0, width: 8.0, height: 8.0)
+            cg.fillEllipse(in: r)
+            cg.strokeEllipse(in: r)
+        }
+        cg.restoreGState()
+
+        cg.setStrokeColor(CGColor(gray: 0.25, alpha: 0.85))
+        cg.setLineWidth(1.0)
+        cg.stroke(plotRect)
+
+        for (frac, val) in [(0.0, -map.qMax), (0.5, 0.0), (1.0, map.qMax)] {
+            let s = DiagramRenderer.formatTick(val) as NSString
+            let sz = s.size(withAttributes: tickAttrs)
+            s.draw(at: CGPoint(x: plotRect.minX + CGFloat(frac) * plotRect.width - 0.5 * sz.width, y: plotRect.maxY + 5), withAttributes: tickAttrs)
+            s.draw(at: CGPoint(x: plotRect.minX - sz.width - 7, y: plotRect.maxY - CGFloat(frac) * plotRect.height - 0.5 * sz.height), withAttributes: tickAttrs)
+        }
+        ("qₓ" as NSString).draw(at: CGPoint(x: plotRect.midX - 6, y: plotRect.maxY + 21), withAttributes: tickAttrs)
+        ("qᵧ" as NSString).draw(at: CGPoint(x: 12, y: plotRect.midY - 6), withAttributes: tickAttrs)
+
+        let barRect = CGRect(x: plotRect.maxX + 16, y: plotRect.minY + 14, width: 76, height: max(40, plotRect.height - 20))
+        drawVerticalColorbar(cg: cg, barRect: barRect, colormap: .coolwarm, label: "σ(q)", vmin: min(0.0, sMin), vmax: sMax, midValue: 0.0, textColor: .black)
+
+        _ = rasterScale
+        NSGraphicsContext.restoreGraphicsState()
+        cg.restoreGState()
+    }
+
+    // MARK: - 5. Active Spatial Figure / Stability Map / Inner CSV Exports
+
+    public static func exportActiveSpatialPDF(vm: StudioViewModel) {
+        guard !vm.isSolving, let resolved = vm.resolvedActiveSpatialSnapshot() else { return }
+        switch resolved.snapshot {
+        case .field2D(let snap):
+            let app = resolvedExportFieldAppearance(for: vm.activeModel, snapshot: snap, mode: vm.field2DDisplayMode, colormap: vm.field2DColormap)
+            let pageSize = CGSize(width: 720, height: 520)
+            let title = "\(resolved.titleTag) · \(app.0.rawValue)"
+            let data = makePDFData(pageSize: pageSize) { cg in
+                renderField2DFigure(
+                    cg: cg, pageSize: pageSize, snapshot: snap, title: title,
+                    mode: app.0, colormap: app.1,
+                    showWireframe: vm.field2DShowWireframe, showQuiver: vm.field2DShowQuiver,
+                    deformScale: Float(vm.field2DDeformScale)
+                )
+            }
+            saveDataWithPanel(data: data, defaultName: "VarCont_Field2D.pdf", contentType: .pdf, vm: vm, successLabel: "2D field PDF")
+        case .profile1D(let profile):
+            let pageSize = CGSize(width: 680, height: 420)
+            let lbl = vm.activeModel?.fieldLabel ?? "ε"
+            let spin = vm.activeModel?.spinodalInterval1D
+            let data = makePDFData(pageSize: pageSize) { cg in
+                renderProfile1DFigure(cg: cg, pageSize: pageSize, profile: profile, spinodal: spin, showStretchF: vm.showStretchFInProfile, fieldLabel: lbl, title: resolved.titleTag)
+            }
+            saveDataWithPanel(data: data, defaultName: "VarCont_Profile1D.pdf", contentType: .pdf, vm: vm, successLabel: "1D profile PDF")
+        }
+    }
+
+    public static func exportActiveSpatialPNG(vm: StudioViewModel, scale: CGFloat = 3.0) {
+        guard !vm.isSolving, let resolved = vm.resolvedActiveSpatialSnapshot() else { return }
+        switch resolved.snapshot {
+        case .field2D(let snap):
+            let app = resolvedExportFieldAppearance(for: vm.activeModel, snapshot: snap, mode: vm.field2DDisplayMode, colormap: vm.field2DColormap)
+            let pageSize = CGSize(width: 720, height: 520)
+            let title = "\(resolved.titleTag) · \(app.0.rawValue)"
+            let data = makePNGData(pageSize: pageSize, scale: scale) { cg in
+                renderField2DFigure(
+                    cg: cg, pageSize: pageSize, snapshot: snap, title: title,
+                    mode: app.0, colormap: app.1,
+                    showWireframe: vm.field2DShowWireframe, showQuiver: vm.field2DShowQuiver,
+                    deformScale: Float(vm.field2DDeformScale), rasterScale: scale
+                )
+            }
+            saveDataWithPanel(data: data, defaultName: "VarCont_Field2D.png", contentType: .png, vm: vm, successLabel: "3× 2D field PNG")
+        case .profile1D(let profile):
+            let pageSize = CGSize(width: 680, height: 420)
+            let lbl = vm.activeModel?.fieldLabel ?? "ε"
+            let spin = vm.activeModel?.spinodalInterval1D
+            let data = makePNGData(pageSize: pageSize, scale: scale) { cg in
+                renderProfile1DFigure(cg: cg, pageSize: pageSize, profile: profile, spinodal: spin, showStretchF: vm.showStretchFInProfile, fieldLabel: lbl, title: resolved.titleTag)
+            }
+            saveDataWithPanel(data: data, defaultName: "VarCont_Profile1D.png", contentType: .png, vm: vm, successLabel: "3× 1D profile PNG")
+        }
+    }
+
+    public static func exportActiveSpatialCSV(vm: StudioViewModel) {
+        guard !vm.isSolving, let resolved = vm.resolvedActiveSpatialSnapshot() else { return }
+        switch resolved.snapshot {
+        case .field2D(let snap):
+            let csv = BranchExporter.exportFieldSnapshot2DCSV(snapshot: snap, deformScale: vm.field2DDeformScale)
+            saveTextWithPanel(text: csv, defaultName: "VarCont_Field2D.csv", contentType: .commaSeparatedText, vm: vm, successLabel: "2D field Autoplot CSV")
+        case .profile1D(let profile):
+            let csv = BranchExporter.exportProfile1DCSV(profile: profile)
+            saveTextWithPanel(text: csv, defaultName: "VarCont_Profile1D.csv", contentType: .commaSeparatedText, vm: vm, successLabel: "1D profile Autoplot CSV")
+        }
+    }
+
+    public static func exportStabilityMapPDF(vm: StudioViewModel) {
+        guard !vm.isSolving, let map = vm.pfStabilityMap, map.isValid else { return }
+        let pageSize = CGSize(width: 620, height: 540)
+        let data = makePDFData(pageSize: pageSize) { cg in
+            renderStabilityMapFigure(cg: cg, pageSize: pageSize, map: map)
+        }
+        saveDataWithPanel(data: data, defaultName: "VarCont_StabilityMap.pdf", contentType: .pdf, vm: vm, successLabel: "stability map PDF")
+    }
+
+    public static func exportStabilityMapPNG(vm: StudioViewModel, scale: CGFloat = 3.0) {
+        guard !vm.isSolving, let map = vm.pfStabilityMap, map.isValid else { return }
+        let pageSize = CGSize(width: 620, height: 540)
+        let data = makePNGData(pageSize: pageSize, scale: scale) { cg in
+            renderStabilityMapFigure(cg: cg, pageSize: pageSize, map: map, rasterScale: scale)
+        }
+        saveDataWithPanel(data: data, defaultName: "VarCont_StabilityMap.png", contentType: .png, vm: vm, successLabel: "3× stability map PNG")
+    }
+
+    public static func exportStabilityMapCSV(vm: StudioViewModel) {
+        guard !vm.isSolving else { return }
+        if vm.isPhaseField2DMode, let map = vm.pfStabilityMap, map.isValid {
+            let csv = BranchExporter.exportPhaseFieldStabilityMapCSV(map: map)
+            saveTextWithPanel(text: csv, defaultName: "VarCont_StabilityMap.csv", contentType: .commaSeparatedText, vm: vm, successLabel: "stability map CSV")
+        } else if vm.is2DMode, let sp = vm.spinodalMap2D {
+            let csv = BranchExporter.exportSpinodalMap2DCSV(gridN: sp.gridN, gMin: sp.gMin, gMax: sp.gMax, minEllipticity: sp.minEllipticity)
+            saveTextWithPanel(text: csv, defaultName: "VarCont_SpinodalMap.csv", contentType: .commaSeparatedText, vm: vm, successLabel: "spinodal map CSV")
+        }
+    }
+
+    public static func exportCSV(vm: StudioViewModel) {
+        guard !vm.isSolving, vm.hasExportableData else { return }
+        let snap = ExportSnapshot(vm: vm)
+        let csv = BranchExporter.exportCSV(tree: snap.tree, ne: snap.ne, includeTrivial: true)
+        saveTextWithPanel(text: csv, defaultName: "VarCont_Branches.csv", contentType: .commaSeparatedText, vm: vm, successLabel: "Autoplot CSV")
+    }
+
+    public static func exportInnerMinimizationCSV(vm: StudioViewModel) {
+        guard !vm.isSolving, !vm.innerRecords.isEmpty else { return }
+        let csv = BranchExporter.exportInnerMinimizationCSV(records: vm.innerRecords)
+        saveTextWithPanel(text: csv, defaultName: "VarCont_InnerMinimization.csv", contentType: .commaSeparatedText, vm: vm, successLabel: "inner minimization CSV")
     }
 
     public static func exportJSON(vm: StudioViewModel) {
@@ -227,6 +1058,24 @@ public enum VectorExporter {
         }
     }
 
+    public static func exportParametersJSON(vm: StudioViewModel) {
+        guard !vm.isSolving else { return }
+        let receipt = vm.makeSimulationParametersReceipt()
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.json]
+        panel.nameFieldStringValue = "VarCont_Parameters.json"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try encoder.encode(receipt)
+            try data.write(to: url, options: .atomic)
+            vm.statusText = "Exported simulation parameters JSON to \(url.lastPathComponent)"
+        } catch {
+            vm.statusText = "Parameters JSON export failed: \(error.localizedDescription)"
+        }
+    }
+
     public static func copyLaTeXToClipboard(vm: StudioViewModel) {
         guard !vm.isSolving, !vm.tree.branches.isEmpty else { return }
         let sym: String
@@ -242,5 +1091,1367 @@ public enum VectorExporter {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(tex, forType: .string)
         vm.statusText = "Copied LaTeX summary table to clipboard"
+    }
+
+    // MARK: - 6. Unified Chronological Animation Timeline & MP4 Movie Exporters
+
+    private struct ResolvedAnimationFrame: Sendable {
+        let kindLabel: String     // "load_step" or "inner_iter"
+        let isInner: Bool
+        let loadStep: Int
+        let innerIter: Int?
+        let mu: Double
+        let wFree: [Double]
+        let plotPoint: BranchPoint
+        let gradNorm: Double?
+        let titleHeader: String
+        let repeatTicks: Int
+    }
+
+    private struct ExportRenderSettings: Sendable {
+        let activeNe: Int
+        let field2DMode: Field2DDisplayMode
+        let field2DColormap: MeshColormap
+        let showWireframe: Bool
+        let showQuiver: Bool
+        let deformScale: Double
+        let showStretchF: Bool
+        let fieldLabel: String
+        let spinodal1D: (Double, Double)?
+        let paramLabel: String
+    }
+
+    nonisolated private static func csvEscape(_ raw: String) -> String {
+        if raw.contains(",") || raw.contains("\"") || raw.contains("\n") || raw.contains("\r") {
+            return "\"" + raw.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+        }
+        return raw
+    }
+
+    nonisolated private static func buildAnimationFrames(
+        branch: Branch?,
+        innerFrames: [InnerMinimizationFrame],
+        model: any VariationalModel,
+        paramLabel: String,
+        includeInner: Bool,
+        innerOnly: Bool,
+        evaluateInnerPlotMeasures: Bool
+    ) -> [ResolvedAnimationFrame] {
+        let pfModel = model as? PhaseFieldFracture2DModel
+        let nDOFs = model.nFreeDOFs
+
+        @inline(__always) func makeInnerPlotPoint(_ fr: InnerMinimizationFrame) -> BranchPoint {
+            if evaluateInnerPlotMeasures, let pfModel, fr.zFree.count == nDOFs {
+                let g = pfModel.evalEnergyAndGradient(zFree: fr.zFree, mu: fr.mu)
+                if g.valid {
+                    let ex = pfModel.stateExtra(from: g, zFree: fr.zFree, mu: fr.mu)
+                    return BranchPoint(
+                        mu: fr.mu,
+                        w: [],
+                        energy: g.energy,
+                        force: g.force,
+                        ampS: ex.normL2,
+                        kappaRaw: .nan,
+                        kappaH1: .nan,
+                        nNeg: -1,
+                        tMu: 1.0,
+                        isFold: false,
+                        extra: ex
+                    )
+                }
+            }
+            let exFallback = StateExtra(
+                eHom: pfModel?.homogeneousEnergy(mu: fr.mu) ?? 0.0,
+                dE: .nan,
+                maxField: fr.maxAlpha,
+                minField: 0.0,
+                phiL1: fr.meanAlpha,
+                normL2: 0.0,
+                fieldLeft: 0.0,
+                fieldRight: 0.0,
+                fieldMid: 0.0,
+                lam: 1.0,
+                p: fr.mu,
+                deviceForceP: .nan,
+                betaS: .nan,
+                nuS: .nan,
+                transverseNormL2: 0.0,
+                maxDamage: fr.maxAlpha,
+                crackLength: .nan,
+                elasticEnergy: .nan,
+                fractureEnergy: .nan
+            )
+            return BranchPoint(
+                mu: fr.mu,
+                w: [],
+                energy: fr.energy,
+                force: .nan,
+                ampS: 0.0,
+                kappaRaw: .nan,
+                kappaH1: .nan,
+                nNeg: -1,
+                tMu: 1.0,
+                isFold: false,
+                extra: exFallback
+            )
+        }
+
+        if innerOnly {
+            var out: [ResolvedAnimationFrame] = []
+            out.reserveCapacity(innerFrames.count)
+            for fr in innerFrames where fr.zFree.count == nDOFs {
+                let title = String(
+                    format: "Inner · step %d · %@=%.4g · iter %d · E=%.5g · ‖g‖=%.2e",
+                    fr.loadStep, paramLabel, fr.mu, fr.innerIter, fr.energy, fr.gradNorm
+                )
+                out.append(ResolvedAnimationFrame(
+                    kindLabel: "inner_iter",
+                    isInner: true,
+                    loadStep: fr.loadStep,
+                    innerIter: fr.innerIter,
+                    mu: fr.mu,
+                    wFree: fr.zFree,
+                    plotPoint: makeInnerPlotPoint(fr),
+                    gradNorm: fr.gradNorm,
+                    titleHeader: title,
+                    repeatTicks: 1
+                ))
+            }
+            return out
+        }
+
+        let brPoints = branch?.points ?? []
+        let brLabel = branch?.label ?? "Evolution"
+        let hasInner = includeInner && !innerFrames.isEmpty
+
+        if !hasInner {
+            var out: [ResolvedAnimationFrame] = []
+            out.reserveCapacity(brPoints.count)
+            for (idx, pt) in brPoints.enumerated() {
+                let wUse: [Double] = (pt.w.count == nDOFs) ? pt.w : (pt.w.isEmpty ? model.homogeneousState(mu: pt.mu) : [])
+                guard wUse.count == nDOFs else { continue }
+                let title = String(
+                    format: "%@ · step %d/%d · %@=%.4g · E=%.5g · %@=%.4g",
+                    brLabel, idx, max(0, brPoints.count - 1), paramLabel, pt.mu, pt.energy, model.forceLabel, pt.extra.deviceForceP
+                )
+                out.append(ResolvedAnimationFrame(
+                    kindLabel: "load_step",
+                    isInner: false,
+                    loadStep: idx,
+                    innerIter: nil,
+                    mu: pt.mu,
+                    wFree: wUse,
+                    plotPoint: pt,
+                    gradNorm: nil,
+                    titleHeader: title,
+                    repeatTicks: 1
+                ))
+            }
+            return out
+        }
+
+        var grouped: [Int: [InnerMinimizationFrame]] = [:]
+        var trailing: [InnerMinimizationFrame] = []
+        for fr in innerFrames where fr.zFree.count == nDOFs {
+            if fr.loadStep >= 0 && fr.loadStep < brPoints.count {
+                grouped[fr.loadStep, default: []].append(fr)
+            } else {
+                trailing.append(fr)
+            }
+        }
+
+        var out: [ResolvedAnimationFrame] = []
+        out.reserveCapacity(brPoints.count + innerFrames.count)
+        for (idx, pt) in brPoints.enumerated() {
+            if let list = grouped[idx] {
+                for (pos, fr) in list.enumerated() {
+                    if pos == list.count - 1, pt.w.count == nDOFs {
+                        var maxDiff = 0.0
+                        for k in 0..<nDOFs {
+                            let d = abs(pt.w[k] - fr.zFree[k])
+                            if d > maxDiff { maxDiff = d }
+                            if maxDiff > 1e-10 { break }
+                        }
+                        if maxDiff <= 1e-10 { continue }
+                    }
+                    let title = String(
+                        format: "%@ · step %d · inner %d · %@=%.4g · ‖g‖=%.2e",
+                        brLabel, idx, fr.innerIter, paramLabel, fr.mu, fr.gradNorm
+                    )
+                    out.append(ResolvedAnimationFrame(
+                        kindLabel: "inner_iter",
+                        isInner: true,
+                        loadStep: idx,
+                        innerIter: fr.innerIter,
+                        mu: fr.mu,
+                        wFree: fr.zFree,
+                        plotPoint: makeInnerPlotPoint(fr),
+                        gradNorm: fr.gradNorm,
+                        titleHeader: title,
+                        repeatTicks: 1
+                    ))
+                }
+            }
+            let wUse: [Double] = (pt.w.count == nDOFs) ? pt.w : (pt.w.isEmpty ? model.homogeneousState(mu: pt.mu) : [])
+            if wUse.count == nDOFs {
+                let title = String(
+                    format: "%@ · converged step %d/%d · %@=%.4g · %@=%.4g",
+                    brLabel, idx, max(0, brPoints.count - 1), paramLabel, pt.mu, model.forceLabel, pt.extra.deviceForceP
+                )
+                out.append(ResolvedAnimationFrame(
+                    kindLabel: "load_step",
+                    isInner: false,
+                    loadStep: idx,
+                    innerIter: nil,
+                    mu: pt.mu,
+                    wFree: wUse,
+                    plotPoint: pt,
+                    gradNorm: nil,
+                    titleHeader: title,
+                    repeatTicks: 3
+                ))
+            }
+        }
+
+        for fr in trailing {
+            let title = String(
+                format: "Inner · step %d · iter %d · %@=%.4g · ‖g‖=%.2e",
+                fr.loadStep, fr.innerIter, paramLabel, fr.mu, fr.gradNorm
+            )
+            out.append(ResolvedAnimationFrame(
+                kindLabel: "inner_iter",
+                isInner: true,
+                loadStep: fr.loadStep,
+                innerIter: fr.innerIter,
+                mu: fr.mu,
+                wFree: fr.zFree,
+                plotPoint: makeInnerPlotPoint(fr),
+                gradNorm: fr.gradNorm,
+                titleHeader: title,
+                repeatTicks: 1
+            ))
+        }
+        return out
+    }
+
+    nonisolated private static func resolvePrecomputedGeometry(
+        firstFrame: ResolvedAnimationFrame?,
+        model: any VariationalModel
+    ) -> MeshGeometry? {
+        guard let firstFrame else { return nil }
+        if case .field2D(let f2d) = model.spatialSnapshot(wFree: firstFrame.wFree, mu: firstFrame.mu) {
+            return Field2DMeshBuilder.buildGeometry(for: f2d)
+        }
+        return nil
+    }
+
+    nonisolated private static func resolveCompositeTopPanels(for snap: ExportSnapshot) -> (PanelConfig, PanelConfig) {
+        let p0 = snap.panels.first ?? PanelConfig(id: 0, xMeasure: .mu, yMeasure: .force)
+        if snap.layoutMode != .single && snap.panels.count > 1 &&
+            (snap.panels[1].xMeasure != p0.xMeasure || snap.panels[1].yMeasure != p0.yMeasure) {
+            return (p0, snap.panels[1])
+        }
+        let altY: BifurcationMeasure
+        if snap.formulation == .phaseField2D {
+            altY = (p0.yMeasure == .maxDamage) ? .force : .maxDamage
+        } else {
+            altY = (p0.yMeasure == .force) ? .deltaEnergy : .force
+        }
+        let p1 = PanelConfig(id: 99, xMeasure: p0.xMeasure, yMeasure: altY, xZoom: p0.xZoom, yZoom: nil)
+        return (p0, p1)
+    }
+
+    nonisolated private static func renderCompositeAnimationFrame(
+        cg: CGContext,
+        pageSize: CGSize,
+        frame: ResolvedAnimationFrame,
+        snap: ExportSnapshot,
+        model: any VariationalModel,
+        settings: ExportRenderSettings,
+        precomputedGeometry: MeshGeometry?,
+        rasterScale: CGFloat = 2.0
+    ) {
+        let printStyle = DiagramStyle(isDark: false, forPrint: true)
+        cg.setFillColor(printStyle.background)
+        cg.fill(CGRect(origin: .zero, size: pageSize))
+
+        // Top row: 2 side-by-side bifurcation panels with synchronized cursor tracking load + inner descent
+        let topH: CGFloat = min(306, pageSize.height * 0.375)
+        let margin: CGFloat = 12
+        let gap: CGFloat = 10
+        let cellW = max(120, (pageSize.width - 2 * margin - gap) * 0.5)
+        let cellH = max(120, topH - 16)
+        let cellSize = CGSize(width: cellW, height: cellH)
+        let (pA, pB) = resolveCompositeTopPanels(for: snap)
+
+        for (idx, panel) in [pA, pB].enumerated() {
+            let origin = CGPoint(x: margin + CGFloat(idx) * (cellW + gap), y: 8)
+            let input = DiagramRenderInput(
+                tree: snap.tree,
+                ne: snap.ne,
+                formulation: snap.formulation,
+                paramLabel: snap.paramLabel,
+                panel: panel,
+                hiddenBranchIDs: snap.hiddenBranchIDs,
+                showTrivialBranch: snap.showTrivialBranch,
+                showFolds: snap.showFolds,
+                showMaxwells: snap.showMaxwells,
+                showTrivialBPs: snap.showTrivialBPs,
+                showSecondaryBPs: snap.showSecondaryBPs,
+                showLegend: snap.showLegend && (idx == 0),
+                colorByDepth: snap.colorByDepth,
+                selectedBranchID: nil
+            )
+            cg.saveGState()
+            cg.translateBy(x: origin.x, y: origin.y)
+            DiagramRenderer.draw(in: cg, size: cellSize, input: input, style: printStyle)
+
+            let bounds = DiagramRenderer.computeBounds(size: cellSize, input: input)
+            let vx = panel.xMeasure.value(for: frame.plotPoint, ne: snap.ne)
+            let vy = panel.yMeasure.value(for: frame.plotPoint, ne: snap.ne)
+            if vx.isFinite && vy.isFinite {
+                let rawScreen = bounds.toScreen(x: vx, y: vy)
+                let clampedX = min(bounds.plotRect.maxX - 1, max(bounds.plotRect.minX + 1, rawScreen.x))
+                let clampedY = min(bounds.plotRect.maxY - 2, max(bounds.plotRect.minY + 2, rawScreen.y))
+
+                cg.saveGState()
+                cg.clip(to: bounds.plotRect)
+                cg.setStrokeColor(
+                    frame.isInner
+                        ? CGColor(red: 0.92, green: 0.45, blue: 0.08, alpha: 0.65)
+                        : CGColor(red: 0.05, green: 0.45, blue: 0.78, alpha: 0.55)
+                )
+                cg.setLineWidth(1.1)
+                cg.setLineDash(phase: 0, lengths: [4, 3])
+                cg.move(to: CGPoint(x: clampedX, y: bounds.plotRect.minY))
+                cg.addLine(to: CGPoint(x: clampedX, y: bounds.plotRect.maxY))
+                cg.strokePath()
+                cg.setLineDash(phase: 0, lengths: [])
+
+                let r: CGFloat = frame.isInner ? 4.2 : 4.8
+                let dotRect = CGRect(x: clampedX - r, y: clampedY - r, width: 2 * r, height: 2 * r)
+                cg.setFillColor(
+                    frame.isInner
+                        ? CGColor(red: 0.95, green: 0.48, blue: 0.08, alpha: 1.0)
+                        : CGColor(red: 0.05, green: 0.45, blue: 0.78, alpha: 1.0)
+                )
+                cg.fillEllipse(in: dotRect)
+                cg.setStrokeColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.95))
+                cg.setLineWidth(1.5)
+                cg.strokeEllipse(in: dotRect)
+                cg.restoreGState()
+            }
+            cg.restoreGState()
+        }
+
+        // Subtle divider between bifurcation curves and spatial state
+        cg.saveGState()
+        cg.setStrokeColor(CGColor(gray: 0.84, alpha: 1.0))
+        cg.setLineWidth(1.0)
+        cg.move(to: CGPoint(x: 16, y: topH + 2))
+        cg.addLine(to: CGPoint(x: pageSize.width - 16, y: topH + 2))
+        cg.strokePath()
+        cg.restoreGState()
+
+        let bottomRect = CGRect(
+            x: 0,
+            y: topH + 6,
+            width: pageSize.width,
+            height: max(120, pageSize.height - topH - 6)
+        )
+        switch model.spatialSnapshot(wFree: frame.wFree, mu: frame.mu) {
+        case .field2D(let f2d):
+            renderField2DFigure(
+                cg: cg,
+                pageSize: pageSize,
+                targetRect: bottomRect,
+                snapshot: f2d,
+                precomputedGeometry: precomputedGeometry,
+                title: "\(frame.titleHeader) · \(settings.field2DMode.shortLabel)",
+                mode: settings.field2DMode,
+                colormap: settings.field2DColormap,
+                showWireframe: settings.showWireframe,
+                showQuiver: settings.showQuiver,
+                deformScale: Float(settings.deformScale),
+                rasterScale: rasterScale
+            )
+        case .profile1D(let prof):
+            renderProfile1DFigure(
+                cg: cg,
+                pageSize: pageSize,
+                targetRect: bottomRect,
+                profile: prof,
+                spinodal: settings.spinodal1D,
+                showStretchF: settings.showStretchF,
+                fieldLabel: settings.fieldLabel,
+                title: frame.titleHeader
+            )
+        }
+    }
+
+    nonisolated private static func writeSingleCurveFigurePair(
+        dir: URL,
+        stem: String,
+        xMeasure: BifurcationMeasure,
+        yMeasure: BifurcationMeasure,
+        snap: ExportSnapshot
+    ) throws {
+        let singleSnap = ExportSnapshot(
+            tree: snap.tree,
+            ne: snap.ne,
+            formulation: snap.formulation,
+            paramLabel: snap.paramLabel,
+            layoutMode: .single,
+            panels: [PanelConfig(id: 0, xMeasure: xMeasure, yMeasure: yMeasure, xZoom: nil, yZoom: nil)],
+            hiddenBranchIDs: snap.hiddenBranchIDs,
+            showTrivialBranch: snap.showTrivialBranch,
+            showFolds: snap.showFolds,
+            showMaxwells: snap.showMaxwells,
+            showTrivialBPs: snap.showTrivialBPs,
+            showSecondaryBPs: snap.showSecondaryBPs,
+            showLegend: snap.showLegend,
+            colorByDepth: snap.colorByDepth
+        )
+        let pageSize = CGSize(width: 680, height: 460)
+        if let pdf = makePDFData(pageSize: pageSize, drawFlipped: {
+            renderGridIntoContext(cg: $0, pageSize: pageSize, cols: 1, rows: 1, snap: singleSnap)
+        }) {
+            try pdf.write(to: dir.appendingPathComponent("\(stem).pdf"), options: .atomic)
+        }
+        if let png = makePNGData(pageSize: pageSize, scale: 3.0, drawFlipped: {
+            renderGridIntoContext(cg: $0, pageSize: pageSize, cols: 1, rows: 1, snap: singleSnap)
+        }) {
+            try png.write(to: dir.appendingPathComponent("\(stem).png"), options: .atomic)
+        }
+    }
+
+    public static func exportAnimationMovieMP4(
+        vm: StudioViewModel,
+        includeInner: Bool = true,
+        innerOnly: Bool = false,
+        composite: Bool = true
+    ) {
+        guard !vm.isSolving, !vm.isExporting, let model = vm.activeModel else { return }
+        let br = vm.activeInspectedBranchInfo?.branch
+        let innerFrames = vm.innerFrames
+        if innerOnly && innerFrames.isEmpty {
+            vm.statusText = "No saved inner minimization frames to export (enable Record Inner Trajectory first)."
+            return
+        }
+        if !innerOnly && (br?.points.count ?? 0) < 1 && innerFrames.isEmpty {
+            vm.statusText = "No simulation frames available to animate."
+            return
+        }
+
+        let snap = ExportSnapshot(vm: vm)
+        let app2D = resolvedExportFieldAppearance(for: model, mode: vm.field2DDisplayMode, colormap: vm.field2DColormap)
+        let settings = ExportRenderSettings(
+            activeNe: vm.activeNe,
+            field2DMode: app2D.0,
+            field2DColormap: app2D.1,
+            showWireframe: vm.field2DShowWireframe,
+            showQuiver: vm.field2DShowQuiver,
+            deformScale: vm.field2DDeformScale,
+            showStretchF: vm.showStretchFInProfile,
+            fieldLabel: model.fieldLabel,
+            spinodal1D: model.spinodalInterval1D,
+            paramLabel: vm.activeParamLabel
+        )
+        let hasInner = includeInner && !innerFrames.isEmpty
+        let defaultName: String = {
+            if innerOnly { return "VarCont_InnerMinimization.mp4" }
+            if !includeInner { return composite ? "VarCont_LoadSteps.mp4" : "VarCont_FieldLoadSteps.mp4" }
+            return composite ? "VarCont_Simulation.mp4" : "VarCont_FieldAnimation.mp4"
+        }()
+
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.mpeg4Movie]
+        panel.nameFieldStringValue = defaultName
+        panel.title = innerOnly
+            ? "Export Inner Minimization Movie (.mp4)"
+            : (hasInner ? "Export Complete Animation Movie (Load Steps + Inner, .mp4)" : "Export Simulation Animation Movie (.mp4)")
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        vm.isExporting = true
+        vm.statusText = "Preparing frames for \(url.lastPathComponent)..."
+        let vmBox = WeakVMBox(vm)
+
+        Task.detached(priority: .userInitiated) {
+            let scopedFile = url.startAccessingSecurityScopedResource()
+            defer {
+                if scopedFile { url.stopAccessingSecurityScopedResource() }
+            }
+            do {
+                let frames = buildAnimationFrames(
+                    branch: br,
+                    innerFrames: innerFrames,
+                    model: model,
+                    paramLabel: settings.paramLabel,
+                    includeInner: includeInner,
+                    innerOnly: innerOnly,
+                    evaluateInnerPlotMeasures: composite
+                )
+                guard !frames.isEmpty else {
+                    throw NSError(domain: "VarContExport", code: 2, userInfo: [NSLocalizedDescriptionKey: "No valid simulation frames found to encode."])
+                }
+                let preGeom = resolvePrecomputedGeometry(firstFrame: frames.first, model: model)
+                let is2D = (model.spatialDimension == 2)
+                let logicalSize = composite
+                    ? CGSize(width: 780, height: 820)
+                    : (is2D ? CGSize(width: 720, height: 520) : CGSize(width: 680, height: 420))
+                let fps: Int32 = innerOnly ? 20 : (hasInner ? 18 : Int32(max(6, min(20, max(1, frames.count / 5)))))
+                let repeats: [Int]? = (hasInner && !innerOnly) ? frames.map(\.repeatTicks) : nil
+                let holdTail = Int(fps)
+                let filename = url.lastPathComponent
+
+                let progLock = NSLock()
+                nonisolated(unsafe) var lastUpdate = Date.distantPast
+                try MP4VideoEncoder.encode(
+                    to: url,
+                    logicalSize: logicalSize,
+                    scale: 2.0,
+                    fps: fps,
+                    frameCount: frames.count,
+                    frameRepeatCounts: repeats,
+                    holdFinalTicks: holdTail,
+                    onProgress: { done, total in
+                        progLock.lock()
+                        let now = Date()
+                        let push = (done == 1 || done == total || now.timeIntervalSince(lastUpdate) >= 0.25)
+                        if push { lastUpdate = now }
+                        progLock.unlock()
+                        if push {
+                            Task { @MainActor in
+                                vmBox.value?.statusText = "Encoding \(filename) (\(done)/\(total) frames)..."
+                            }
+                        }
+                    },
+                    drawFrameFlipped: { fIdx, cg, effSize in
+                        let fr = frames[fIdx]
+                        if composite {
+                            renderCompositeAnimationFrame(
+                                cg: cg,
+                                pageSize: effSize,
+                                frame: fr,
+                                snap: snap,
+                                model: model,
+                                settings: settings,
+                                precomputedGeometry: preGeom,
+                                rasterScale: 2.0
+                            )
+                        } else {
+                            switch model.spatialSnapshot(wFree: fr.wFree, mu: fr.mu) {
+                            case .field2D(let f2d):
+                                renderField2DFigure(
+                                    cg: cg,
+                                    pageSize: effSize,
+                                    snapshot: f2d,
+                                    precomputedGeometry: preGeom,
+                                    title: "\(fr.titleHeader) · \(settings.field2DMode.rawValue)",
+                                    mode: settings.field2DMode,
+                                    colormap: settings.field2DColormap,
+                                    showWireframe: settings.showWireframe,
+                                    showQuiver: settings.showQuiver,
+                                    deformScale: Float(settings.deformScale),
+                                    rasterScale: 2.0
+                                )
+                            case .profile1D(let prof):
+                                renderProfile1DFigure(
+                                    cg: cg,
+                                    pageSize: effSize,
+                                    profile: prof,
+                                    spinodal: settings.spinodal1D,
+                                    showStretchF: settings.showStretchF,
+                                    fieldLabel: settings.fieldLabel,
+                                    title: fr.titleHeader
+                                )
+                            }
+                        }
+                    }
+                )
+
+                await MainActor.run {
+                    vmBox.value?.isExporting = false
+                    vmBox.value?.statusText = "Exported MP4 movie (\(frames.count) frames) to \(url.lastPathComponent)"
+                    NSWorkspace.shared.activateFileViewerSelecting([url])
+                }
+            } catch {
+                await MainActor.run {
+                    vmBox.value?.isExporting = false
+                    vmBox.value?.statusText = "Movie export failed: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    // MARK: - 7. All-Image Sequence & Complete Simulation Results Bundle Folders
+
+    private static func chooseFolder(title: String) -> URL? {
+        let panel = NSOpenPanel()
+        panel.title = title
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Export Here"
+        return (panel.runModal() == .OK) ? panel.url : nil
+    }
+
+    nonisolated private static func timestampTag() -> String {
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.dateFormat = "yyyyMMdd_HHmmss"
+        return fmt.string(from: Date())
+    }
+
+    public static func exportAllAnimationImagesFolder(
+        vm: StudioViewModel,
+        includeInner: Bool = true,
+        composite: Bool = false
+    ) {
+        guard !vm.isSolving, !vm.isExporting, let model = vm.activeModel else { return }
+        let br = vm.activeInspectedBranchInfo?.branch
+        let innerFrames = vm.innerFrames
+        guard (br?.points.isEmpty == false) || (includeInner && !innerFrames.isEmpty) else { return }
+
+        let snap = ExportSnapshot(vm: vm)
+        let app2D = resolvedExportFieldAppearance(for: model, mode: vm.field2DDisplayMode, colormap: vm.field2DColormap)
+        let settings = ExportRenderSettings(
+            activeNe: vm.activeNe,
+            field2DMode: app2D.0,
+            field2DColormap: app2D.1,
+            showWireframe: vm.field2DShowWireframe,
+            showQuiver: vm.field2DShowQuiver,
+            deformScale: vm.field2DDeformScale,
+            showStretchF: vm.showStretchFInProfile,
+            fieldLabel: model.fieldLabel,
+            spinodal1D: model.spinodalInterval1D,
+            paramLabel: vm.activeParamLabel
+        )
+        guard let parentDir = chooseFolder(title: "Choose Destination for All Animation Images (PNG Sequence)") else { return }
+        vm.isExporting = true
+        vm.statusText = "Exporting animation PNG sequence..."
+        let vmBox = WeakVMBox(vm)
+
+        Task.detached(priority: .userInitiated) {
+            let scoped = parentDir.startAccessingSecurityScopedResource()
+            defer {
+                if scoped { parentDir.stopAccessingSecurityScopedResource() }
+            }
+            do {
+                let outDir = parentDir.appendingPathComponent("VarCont_Frames_\(timestampTag())", isDirectory: true)
+                try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+
+                let frames = buildAnimationFrames(
+                    branch: br,
+                    innerFrames: innerFrames,
+                    model: model,
+                    paramLabel: settings.paramLabel,
+                    includeInner: includeInner,
+                    innerOnly: false,
+                    evaluateInnerPlotMeasures: composite
+                )
+                let preGeom = resolvePrecomputedGeometry(firstFrame: frames.first, model: model)
+                let is2D = (model.spatialDimension == 2)
+                let frameSize = composite
+                    ? CGSize(width: 780, height: 820)
+                    : (is2D ? CGSize(width: 720, height: 520) : CGSize(width: 680, height: 420))
+
+                var manifest = "frame_index,kind,load_step,inner_iter,mu,energy,grad_norm,filename\n"
+                for (idx, fr) in frames.enumerated() {
+                    let fname = String(format: "frame_%05d.png", idx)
+                    try autoreleasepool {
+                        if let png = makePNGData(pageSize: frameSize, scale: 2.0, drawFlipped: { cg in
+                            if composite {
+                                renderCompositeAnimationFrame(
+                                    cg: cg, pageSize: frameSize, frame: fr, snap: snap, model: model,
+                                    settings: settings, precomputedGeometry: preGeom, rasterScale: 2.0
+                                )
+                            } else {
+                                switch model.spatialSnapshot(wFree: fr.wFree, mu: fr.mu) {
+                                case .field2D(let f2d):
+                                    renderField2DFigure(
+                                        cg: cg, pageSize: frameSize, snapshot: f2d, precomputedGeometry: preGeom,
+                                        title: "\(fr.titleHeader) · \(settings.field2DMode.rawValue)",
+                                        mode: settings.field2DMode, colormap: settings.field2DColormap,
+                                        showWireframe: settings.showWireframe, showQuiver: settings.showQuiver,
+                                        deformScale: Float(settings.deformScale), rasterScale: 2.0
+                                    )
+                                case .profile1D(let prof):
+                                    renderProfile1DFigure(
+                                        cg: cg, pageSize: frameSize, profile: prof, spinodal: settings.spinodal1D,
+                                        showStretchF: settings.showStretchF, fieldLabel: settings.fieldLabel, title: fr.titleHeader
+                                    )
+                                }
+                            }
+                        }) {
+                            try png.write(to: outDir.appendingPathComponent(fname), options: .atomic)
+                        }
+                    }
+                    let innerStr = fr.innerIter.map(String.init) ?? ""
+                    let gStr = fr.gradNorm.map { String(format: "%.6e", $0) } ?? ""
+                    manifest += "\(idx),\(fr.kindLabel),\(fr.loadStep),\(innerStr),\(fr.mu),\(fr.plotPoint.energy),\(gStr),\(csvEscape(fname))\n"
+                    if idx == 0 || idx == frames.count - 1 || idx % 10 == 0 {
+                        let cur = idx + 1
+                        let tot = frames.count
+                        await MainActor.run {
+                            vmBox.value?.statusText = "Exporting animation images (\(cur)/\(tot))..."
+                        }
+                    }
+                }
+                try manifest.write(to: outDir.appendingPathComponent("frames_manifest.csv"), atomically: true, encoding: .utf8)
+
+                await MainActor.run {
+                    vmBox.value?.isExporting = false
+                    vmBox.value?.statusText = "Exported \(frames.count) animation images to \(outDir.lastPathComponent)/"
+                    NSWorkspace.shared.activateFileViewerSelecting([outDir])
+                }
+            } catch {
+                await MainActor.run {
+                    vmBox.value?.isExporting = false
+                    vmBox.value?.statusText = "Image sequence export failed: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    public static func exportSimulationBundleFolder(vm: StudioViewModel) {
+        guard !vm.isSolving, !vm.isExporting, vm.hasExportableData else { return }
+        let snap = ExportSnapshot(vm: vm)
+        let paramsReceipt = vm.makeSimulationParametersReceipt()
+        let activeSpatial = vm.resolvedActiveSpatialSnapshot()
+        let model = vm.activeModel
+        let branch = vm.activeInspectedBranchInfo?.branch
+        let innerFrames = vm.innerFrames
+        let stabMap = vm.pfStabilityMap
+        let spinMap = vm.spinodalMap2D
+        let innerRecs = vm.innerRecords
+        let app2D = resolvedExportFieldAppearance(for: model, mode: vm.field2DDisplayMode, colormap: vm.field2DColormap)
+        let settings = ExportRenderSettings(
+            activeNe: vm.activeNe,
+            field2DMode: app2D.0,
+            field2DColormap: app2D.1,
+            showWireframe: vm.field2DShowWireframe,
+            showQuiver: vm.field2DShowQuiver,
+            deformScale: vm.field2DDeformScale,
+            showStretchF: vm.showStretchFInProfile,
+            fieldLabel: model?.fieldLabel ?? "ε",
+            spinodal1D: model?.spinodalInterval1D,
+            paramLabel: vm.activeParamLabel
+        )
+
+        guard let parentDir = chooseFolder(title: "Choose Destination for Full Simulation Results Folder") else { return }
+        vm.isExporting = true
+        vm.statusText = "Preparing full simulation results bundle..."
+        let vmBox = WeakVMBox(vm)
+
+        Task.detached(priority: .userInitiated) {
+            let scoped = parentDir.startAccessingSecurityScopedResource()
+            defer {
+                if scoped { parentDir.stopAccessingSecurityScopedResource() }
+            }
+            do {
+                let fm = FileManager.default
+                let rootDir = parentDir.appendingPathComponent("VarCont_Results_\(timestampTag())", isDirectory: true)
+                let figDir = rootDir.appendingPathComponent("figures", isDirectory: true)
+                let movDir = rootDir.appendingPathComponent("movies", isDirectory: true)
+                let framesDir = rootDir.appendingPathComponent("frames", isDirectory: true)
+                let stepsDir = rootDir.appendingPathComponent("steps", isDirectory: true)
+                try fm.createDirectory(at: figDir, withIntermediateDirectories: true)
+
+                // 1. Parameters receipt, summary JSON, all-branches CSV & standard curve figures
+                await MainActor.run { vmBox.value?.statusText = "Bundle [1/4]: writing CSVs, parameters & figures..." }
+                try autoreleasepool {
+                    let encoder = JSONEncoder()
+                    encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                    try encoder.encode(paramsReceipt).write(to: rootDir.appendingPathComponent("simulation_parameters.json"), options: .atomic)
+                    try BranchExporter.exportCSV(tree: snap.tree, ne: snap.ne, includeTrivial: true)
+                        .write(to: rootDir.appendingPathComponent("branches.csv"), atomically: true, encoding: .utf8)
+                    try BranchExporter.exportJSON(tree: snap.tree)
+                        .write(to: rootDir.appendingPathComponent("summary.json"), options: .atomic)
+                    if !innerRecs.isEmpty {
+                        try BranchExporter.exportInnerMinimizationCSV(records: innerRecs)
+                            .write(to: rootDir.appendingPathComponent("inner_minimization.csv"), atomically: true, encoding: .utf8)
+                    }
+
+                    let (pageSize, cols, rows) = diagramPageLayout(for: snap.layoutMode)
+                    if let dPDF = makePDFData(pageSize: pageSize, drawFlipped: { renderGridIntoContext(cg: $0, pageSize: pageSize, cols: cols, rows: rows, snap: snap) }) {
+                        try dPDF.write(to: figDir.appendingPathComponent("diagram_workspace.pdf"), options: .atomic)
+                    }
+                    if let dPNG = makePNGData(pageSize: pageSize, scale: 3.0, drawFlipped: { renderGridIntoContext(cg: $0, pageSize: pageSize, cols: cols, rows: rows, snap: snap) }) {
+                        try dPNG.write(to: figDir.appendingPathComponent("diagram_workspace.png"), options: .atomic)
+                    }
+
+                    let standardCurves: [(stem: String, x: BifurcationMeasure, y: BifurcationMeasure)] = {
+                        switch snap.formulation {
+                        case .phaseField2D:
+                            return [
+                                ("stress_vs_strain", .mu, .force),
+                                ("energy_vs_strain", .mu, .energy),
+                                ("excess_energy_vs_strain", .mu, .deltaEnergy),
+                                ("max_damage_vs_strain", .mu, .maxDamage),
+                                ("crack_length_vs_strain", .mu, .crackLength)
+                            ]
+                        case .lagrangian2D:
+                            return [
+                                ("energy_vs_param", .mu, .energy),
+                                ("excess_energy_vs_param", .mu, .deltaEnergy),
+                                ("force_vs_param", .mu, .force),
+                                ("transverse_norm_vs_param", .mu, .transverseNorm)
+                            ]
+                        case .lagrangian, .eulerian:
+                            return [
+                                ("energy_vs_param", .mu, .energy),
+                                ("excess_energy_vs_param", .mu, .deltaEnergy),
+                                ("force_vs_param", .mu, .force),
+                                ("amplitude_vs_param", .mu, .ampS),
+                                ("stability_kappa_vs_param", .mu, .kappaST21)
+                            ]
+                        }
+                    }()
+                    for item in standardCurves {
+                        try writeSingleCurveFigurePair(dir: figDir, stem: item.stem, xMeasure: item.x, yMeasure: item.y, snap: snap)
+                    }
+                }
+
+                if let resolved = activeSpatial {
+                    try autoreleasepool {
+                        switch resolved.snapshot {
+                        case .field2D(let f2d):
+                            try BranchExporter.exportFieldSnapshot2DCSV(snapshot: f2d, deformScale: settings.deformScale)
+                                .write(to: figDir.appendingPathComponent("active_spatial.csv"), atomically: true, encoding: .utf8)
+                            let fSize = CGSize(width: 720, height: 520)
+                            let title = "\(resolved.titleTag) · \(settings.field2DMode.rawValue)"
+                            if let fPDF = makePDFData(pageSize: fSize, drawFlipped: {
+                                renderField2DFigure(cg: $0, pageSize: fSize, snapshot: f2d, title: title, mode: settings.field2DMode, colormap: settings.field2DColormap, showWireframe: settings.showWireframe, showQuiver: settings.showQuiver, deformScale: Float(settings.deformScale))
+                            }) {
+                                try fPDF.write(to: figDir.appendingPathComponent("active_spatial.pdf"), options: .atomic)
+                            }
+                            if let fPNG = makePNGData(pageSize: fSize, scale: 3.0, drawFlipped: {
+                                renderField2DFigure(cg: $0, pageSize: fSize, snapshot: f2d, title: title, mode: settings.field2DMode, colormap: settings.field2DColormap, showWireframe: settings.showWireframe, showQuiver: settings.showQuiver, deformScale: Float(settings.deformScale), rasterScale: 3.0)
+                            }) {
+                                try fPNG.write(to: figDir.appendingPathComponent("active_spatial.png"), options: .atomic)
+                            }
+                        case .profile1D(let prof):
+                            try BranchExporter.exportProfile1DCSV(profile: prof)
+                                .write(to: figDir.appendingPathComponent("active_spatial.csv"), atomically: true, encoding: .utf8)
+                            let pSize = CGSize(width: 680, height: 420)
+                            if let pPDF = makePDFData(pageSize: pSize, drawFlipped: {
+                                renderProfile1DFigure(cg: $0, pageSize: pSize, profile: prof, spinodal: settings.spinodal1D, showStretchF: settings.showStretchF, fieldLabel: settings.fieldLabel, title: resolved.titleTag)
+                            }) {
+                                try pPDF.write(to: figDir.appendingPathComponent("active_spatial.pdf"), options: .atomic)
+                            }
+                            if let pPNG = makePNGData(pageSize: pSize, scale: 3.0, drawFlipped: {
+                                renderProfile1DFigure(cg: $0, pageSize: pSize, profile: prof, spinodal: settings.spinodal1D, showStretchF: settings.showStretchF, fieldLabel: settings.fieldLabel, title: resolved.titleTag)
+                            }) {
+                                try pPNG.write(to: figDir.appendingPathComponent("active_spatial.png"), options: .atomic)
+                            }
+                        }
+                    }
+                }
+
+                if let map = stabMap, map.isValid {
+                    try autoreleasepool {
+                        try BranchExporter.exportPhaseFieldStabilityMapCSV(map: map)
+                            .write(to: figDir.appendingPathComponent("stability_map.csv"), atomically: true, encoding: .utf8)
+                        let mSize = CGSize(width: 620, height: 540)
+                        if let mPDF = makePDFData(pageSize: mSize, drawFlipped: { renderStabilityMapFigure(cg: $0, pageSize: mSize, map: map) }) {
+                            try mPDF.write(to: figDir.appendingPathComponent("stability_map.pdf"), options: .atomic)
+                        }
+                        if let mPNG = makePNGData(pageSize: mSize, scale: 3.0, drawFlipped: { renderStabilityMapFigure(cg: $0, pageSize: mSize, map: map, rasterScale: 3.0) }) {
+                            try mPNG.write(to: figDir.appendingPathComponent("stability_map.png"), options: .atomic)
+                        }
+                    }
+                } else if let sp = spinMap {
+                    try BranchExporter.exportSpinodalMap2DCSV(gridN: sp.gridN, gMin: sp.gMin, gMax: sp.gMax, minEllipticity: sp.minEllipticity)
+                        .write(to: figDir.appendingPathComponent("spinodal_map.csv"), atomically: true, encoding: .utf8)
+                }
+
+                // 2. Chronological animation movies (.mp4) + numbered PNG frames (including inner steps when saved!)
+                if let model {
+                    let allFrames = buildAnimationFrames(
+                        branch: branch,
+                        innerFrames: innerFrames,
+                        model: model,
+                        paramLabel: settings.paramLabel,
+                        includeInner: true,
+                        innerOnly: false,
+                        evaluateInnerPlotMeasures: true
+                    )
+                    if !allFrames.isEmpty {
+                        try fm.createDirectory(at: movDir, withIntermediateDirectories: true)
+                        try fm.createDirectory(at: framesDir, withIntermediateDirectories: true)
+                        let preGeom = resolvePrecomputedGeometry(firstFrame: allFrames.first, model: model)
+                        let hasInner = !innerFrames.isEmpty
+                        let fps: Int32 = hasInner ? 18 : Int32(max(6, min(20, max(1, allFrames.count / 5))))
+                        let repeats: [Int]? = hasInner ? allFrames.map(\.repeatTicks) : nil
+
+                        let simProgLock = NSLock()
+                        nonisolated(unsafe) var lastSimPush = Date.distantPast
+                        await MainActor.run {
+                            vmBox.value?.statusText = "Bundle [2/4]: encoding simulation_animation.mp4 (\(allFrames.count) frames)..."
+                        }
+                        try MP4VideoEncoder.encode(
+                            to: movDir.appendingPathComponent("simulation_animation.mp4"),
+                            logicalSize: CGSize(width: 780, height: 820),
+                            scale: 2.0,
+                            fps: fps,
+                            frameCount: allFrames.count,
+                            frameRepeatCounts: repeats,
+                            holdFinalTicks: Int(fps),
+                            onProgress: { done, total in
+                                simProgLock.lock()
+                                let now = Date()
+                                let push = (done == 1 || done == total || now.timeIntervalSince(lastSimPush) >= 0.35)
+                                if push { lastSimPush = now }
+                                simProgLock.unlock()
+                                if push {
+                                    Task { @MainActor in
+                                        vmBox.value?.statusText = "Bundle [2/4]: simulation_animation.mp4 (\(done)/\(total))..."
+                                    }
+                                }
+                            },
+                            drawFrameFlipped: { idx, cg, effSize in
+                                renderCompositeAnimationFrame(
+                                    cg: cg, pageSize: effSize, frame: allFrames[idx], snap: snap, model: model,
+                                    settings: settings, precomputedGeometry: preGeom, rasterScale: 2.0
+                                )
+                            }
+                        )
+
+                        let is2D = (model.spatialDimension == 2)
+                        let fieldSize = is2D ? CGSize(width: 720, height: 520) : CGSize(width: 680, height: 420)
+                        nonisolated(unsafe) var lastFieldPush = Date.distantPast
+                        try MP4VideoEncoder.encode(
+                            to: movDir.appendingPathComponent("field_animation.mp4"),
+                            logicalSize: fieldSize,
+                            scale: 2.0,
+                            fps: fps,
+                            frameCount: allFrames.count,
+                            frameRepeatCounts: repeats,
+                            holdFinalTicks: Int(fps),
+                            onProgress: { done, total in
+                                simProgLock.lock()
+                                let now = Date()
+                                let push = (done == 1 || done == total || now.timeIntervalSince(lastFieldPush) >= 0.35)
+                                if push { lastFieldPush = now }
+                                simProgLock.unlock()
+                                if push {
+                                    Task { @MainActor in
+                                        vmBox.value?.statusText = "Bundle [3/4]: field_animation.mp4 (\(done)/\(total))..."
+                                    }
+                                }
+                            },
+                            drawFrameFlipped: { idx, cg, effSize in
+                                let fr = allFrames[idx]
+                                switch model.spatialSnapshot(wFree: fr.wFree, mu: fr.mu) {
+                                case .field2D(let f2d):
+                                    renderField2DFigure(
+                                        cg: cg, pageSize: effSize, snapshot: f2d, precomputedGeometry: preGeom,
+                                        title: "\(fr.titleHeader) · \(settings.field2DMode.rawValue)",
+                                        mode: settings.field2DMode, colormap: settings.field2DColormap,
+                                        showWireframe: settings.showWireframe, showQuiver: settings.showQuiver,
+                                        deformScale: Float(settings.deformScale), rasterScale: 2.0
+                                    )
+                                case .profile1D(let prof):
+                                    renderProfile1DFigure(
+                                        cg: cg, pageSize: effSize, profile: prof, spinodal: settings.spinodal1D,
+                                        showStretchF: settings.showStretchF, fieldLabel: settings.fieldLabel, title: fr.titleHeader
+                                    )
+                                }
+                            }
+                        )
+
+                        if hasInner, let branch, branch.points.count >= 2 {
+                            let stepFrames = buildAnimationFrames(
+                                branch: branch, innerFrames: [], model: model, paramLabel: settings.paramLabel,
+                                includeInner: false, innerOnly: false, evaluateInnerPlotMeasures: true
+                            )
+                            if !stepFrames.isEmpty {
+                                let stepFPS = Int32(max(6, min(20, max(1, stepFrames.count / 5))))
+                                try MP4VideoEncoder.encode(
+                                    to: movDir.appendingPathComponent("load_steps_only.mp4"),
+                                    logicalSize: CGSize(width: 780, height: 820),
+                                    scale: 2.0,
+                                    fps: stepFPS,
+                                    frameCount: stepFrames.count,
+                                    frameRepeatCounts: nil,
+                                    holdFinalTicks: Int(stepFPS),
+                                    drawFrameFlipped: { idx, cg, effSize in
+                                        renderCompositeAnimationFrame(
+                                            cg: cg, pageSize: effSize, frame: stepFrames[idx], snap: snap, model: model,
+                                            settings: settings, precomputedGeometry: preGeom, rasterScale: 2.0
+                                        )
+                                    }
+                                )
+                            }
+                        }
+
+                        var manifest = "frame_index,kind,load_step,inner_iter,mu,energy,grad_norm,filename\n"
+                        for (idx, fr) in allFrames.enumerated() {
+                            let fname = String(format: "frame_%05d.png", idx)
+                            try autoreleasepool {
+                                if let png = makePNGData(pageSize: fieldSize, scale: 2.0, drawFlipped: { cg in
+                                    switch model.spatialSnapshot(wFree: fr.wFree, mu: fr.mu) {
+                                    case .field2D(let f2d):
+                                        renderField2DFigure(
+                                            cg: cg, pageSize: fieldSize, snapshot: f2d, precomputedGeometry: preGeom,
+                                            title: "\(fr.titleHeader) · \(settings.field2DMode.rawValue)",
+                                            mode: settings.field2DMode, colormap: settings.field2DColormap,
+                                            showWireframe: settings.showWireframe, showQuiver: settings.showQuiver,
+                                            deformScale: Float(settings.deformScale), rasterScale: 2.0
+                                        )
+                                    case .profile1D(let prof):
+                                        renderProfile1DFigure(
+                                            cg: cg, pageSize: fieldSize, profile: prof, spinodal: settings.spinodal1D,
+                                            showStretchF: settings.showStretchF, fieldLabel: settings.fieldLabel, title: fr.titleHeader
+                                        )
+                                    }
+                                }) {
+                                    try png.write(to: framesDir.appendingPathComponent(fname), options: .atomic)
+                                }
+                            }
+                            let innerStr = fr.innerIter.map(String.init) ?? ""
+                            let gStr = fr.gradNorm.map { String(format: "%.6e", $0) } ?? ""
+                            manifest += "\(idx),\(fr.kindLabel),\(fr.loadStep),\(innerStr),\(fr.mu),\(fr.plotPoint.energy),\(gStr),\(csvEscape(fname))\n"
+                            if idx == 0 || idx == allFrames.count - 1 || idx % 10 == 0 {
+                                let cur = idx + 1
+                                let tot = allFrames.count
+                                await MainActor.run {
+                                    vmBox.value?.statusText = "Bundle [3/4]: PNG frames (\(cur)/\(tot))..."
+                                }
+                            }
+                        }
+                        try manifest.write(to: framesDir.appendingPathComponent("frames_manifest.csv"), atomically: true, encoding: .utf8)
+                    }
+
+                    // 3. Per-step CSV tables in steps/ (cap huge ultra-fine meshes automatically to avoid multi-GB text explosions)
+                    if let branch, !branch.points.isEmpty {
+                        try fm.createDirectory(at: stepsDir, withIntermediateDirectories: true)
+                        await MainActor.run {
+                            vmBox.value?.statusText = "Bundle [4/4]: exporting per-step CSV data..."
+                        }
+                        let subTree = BifurcationTree(branches: [branch])
+                        try BranchExporter.exportCSV(tree: subTree, ne: settings.activeNe, includeTrivial: false)
+                            .write(to: stepsDir.appendingPathComponent("steps_summary.csv"), atomically: true, encoding: .utf8)
+
+                        let estRowsPerStep: Int = {
+                            if let pf = model as? PhaseFieldFracture2DModel {
+                                return (pf.mesh.nx + 1) * (pf.mesh.ny + 1)
+                            }
+                            return max(100, settings.activeNe * 2)
+                        }()
+                        let writeAllStepCSVs = (estRowsPerStep * branch.points.count) <= 6_000_000
+                        for (idx, pt) in branch.points.enumerated() {
+                            if !writeAllStepCSVs && idx != 0 && idx != branch.points.count - 1 { continue }
+                            let wUse: [Double] = (pt.w.count == model.nFreeDOFs) ? pt.w : (pt.w.isEmpty ? model.homogeneousState(mu: pt.mu) : [])
+                            guard wUse.count == model.nFreeDOFs else { continue }
+                            try autoreleasepool {
+                                let stem = String(format: "step_%04d", idx)
+                                switch model.spatialSnapshot(wFree: wUse, mu: pt.mu) {
+                                case .field2D(let f2d):
+                                    try BranchExporter.exportFieldSnapshot2DCSV(snapshot: f2d, deformScale: settings.deformScale)
+                                        .write(to: stepsDir.appendingPathComponent("\(stem).csv"), atomically: true, encoding: .utf8)
+                                case .profile1D(let prof):
+                                    try BranchExporter.exportProfile1DCSV(profile: prof)
+                                        .write(to: stepsDir.appendingPathComponent("\(stem).csv"), atomically: true, encoding: .utf8)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                await MainActor.run {
+                    vmBox.value?.isExporting = false
+                    vmBox.value?.statusText = "Exported full simulation results to \(rootDir.lastPathComponent)/"
+                    NSWorkspace.shared.activateFileViewerSelecting([rootDir])
+                }
+            } catch {
+                await MainActor.run {
+                    vmBox.value?.isExporting = false
+                    vmBox.value?.statusText = "Bundle export failed: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    public static func exportBranchFieldSequenceFolder(vm: StudioViewModel) {
+        guard !vm.isSolving, !vm.isExporting, let model = vm.activeModel else { return }
+        guard let br = vm.activeInspectedBranchInfo?.branch, !br.points.isEmpty else { return }
+        // Snapshot all UI/model settings before modal NSOpenPanel wait
+        let activeNe = vm.activeNe
+        let app2D = resolvedExportFieldAppearance(for: model, mode: vm.field2DDisplayMode, colormap: vm.field2DColormap)
+        let mode = app2D.0
+        let cmap = app2D.1
+        let wire = vm.field2DShowWireframe
+        let quiv = vm.field2DShowQuiver
+        let defScale = vm.field2DDeformScale
+        let showStretch = vm.showStretchFInProfile
+        let fieldLbl = model.fieldLabel
+        let spin1D = model.spinodalInterval1D
+        let pLabel = vm.activeParamLabel
+
+        guard let parentDir = chooseFolder(title: "Export Load-Step Sequence (\(br.points.count) Steps)") else { return }
+        vm.isExporting = true
+        vm.statusText = "Exporting \(br.points.count) step snapshots..."
+        let vmBox = WeakVMBox(vm)
+
+        Task.detached(priority: .userInitiated) {
+            let scoped = parentDir.startAccessingSecurityScopedResource()
+            defer {
+                if scoped { parentDir.stopAccessingSecurityScopedResource() }
+            }
+            do {
+                let outDir = parentDir.appendingPathComponent("VarCont_LoadSteps_\(timestampTag())", isDirectory: true)
+                try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+
+                let subTree = BifurcationTree(branches: [br])
+                try BranchExporter.exportCSV(tree: subTree, ne: activeNe, includeTrivial: false)
+                    .write(to: outDir.appendingPathComponent("steps_summary.csv"), atomically: true, encoding: .utf8)
+
+                var preGeom: MeshGeometry? = nil
+                var savedCount = 0
+                for (idx, pt) in br.points.enumerated() {
+                    let wUse: [Double] = (pt.w.count == model.nFreeDOFs) ? pt.w : (pt.w.isEmpty ? model.homogeneousState(mu: pt.mu) : [])
+                    guard wUse.count == model.nFreeDOFs else { continue }
+                    try autoreleasepool {
+                        let stem = String(format: "step_%04d", idx)
+                        let title = String(format: "%@ · step %d · %@=%.4g", br.label, idx, pLabel, pt.mu)
+                        switch model.spatialSnapshot(wFree: wUse, mu: pt.mu) {
+                        case .field2D(let f2d):
+                            if preGeom == nil {
+                                preGeom = Field2DMeshBuilder.buildGeometry(for: f2d)
+                            }
+                            try BranchExporter.exportFieldSnapshot2DCSV(snapshot: f2d, deformScale: defScale)
+                                .write(to: outDir.appendingPathComponent("\(stem).csv"), atomically: true, encoding: .utf8)
+                            let fSize = CGSize(width: 680, height: 490)
+                            if let png = makePNGData(pageSize: fSize, scale: 2.0, drawFlipped: {
+                                renderField2DFigure(cg: $0, pageSize: fSize, snapshot: f2d, precomputedGeometry: preGeom, title: "\(title) · \(mode.rawValue)", mode: mode, colormap: cmap, showWireframe: wire, showQuiver: quiv, deformScale: Float(defScale), rasterScale: 2.0)
+                            }) {
+                                try png.write(to: outDir.appendingPathComponent("\(stem).png"), options: .atomic)
+                            }
+                        case .profile1D(let prof):
+                            try BranchExporter.exportProfile1DCSV(profile: prof)
+                                .write(to: outDir.appendingPathComponent("\(stem).csv"), atomically: true, encoding: .utf8)
+                            let pSize = CGSize(width: 640, height: 390)
+                            if let png = makePNGData(pageSize: pSize, scale: 2.0, drawFlipped: {
+                                renderProfile1DFigure(cg: $0, pageSize: pSize, profile: prof, spinodal: spin1D, showStretchF: showStretch, fieldLabel: fieldLbl, title: title)
+                            }) {
+                                try png.write(to: outDir.appendingPathComponent("\(stem).png"), options: .atomic)
+                            }
+                        }
+                    }
+                    savedCount += 1
+                    if idx == 0 || idx == br.points.count - 1 || idx % 8 == 0 {
+                        let cur = savedCount
+                        let tot = br.points.count
+                        await MainActor.run {
+                            vmBox.value?.statusText = "Exporting load-step snapshots (\(cur)/\(tot))..."
+                        }
+                    }
+                }
+                let totalSaved = savedCount
+                await MainActor.run {
+                    vmBox.value?.isExporting = false
+                    vmBox.value?.statusText = "Exported \(totalSaved) step snapshots (CSV + PNG) to \(outDir.lastPathComponent)/"
+                    NSWorkspace.shared.activateFileViewerSelecting([outDir])
+                }
+            } catch {
+                await MainActor.run {
+                    vmBox.value?.isExporting = false
+                    vmBox.value?.statusText = "Step sequence export failed: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    public static func exportInnerFramesFolder(vm: StudioViewModel) {
+        guard !vm.isSolving, !vm.isExporting, !vm.innerFrames.isEmpty, let pfModel = vm.activeModel as? PhaseFieldFracture2DModel else { return }
+        // Snapshot all UI/frame state before modal NSOpenPanel wait
+        let recs = vm.innerRecords
+        let frames = vm.innerFrames
+        let app2D = resolvedExportFieldAppearance(for: pfModel, mode: vm.field2DDisplayMode, colormap: vm.field2DColormap)
+        let mode = app2D.0
+        let cmap = app2D.1
+        let wire = vm.field2DShowWireframe
+        let quiv = vm.field2DShowQuiver
+        let defScale = vm.field2DDeformScale
+        let pLabel = vm.activeParamLabel
+
+        guard let parentDir = chooseFolder(title: "Export Inner Minimization Trajectory (\(frames.count) Frames)") else { return }
+        vm.isExporting = true
+        vm.statusText = "Exporting \(frames.count) inner frames..."
+        let vmBox = WeakVMBox(vm)
+
+        Task.detached(priority: .userInitiated) {
+            let scoped = parentDir.startAccessingSecurityScopedResource()
+            defer {
+                if scoped { parentDir.stopAccessingSecurityScopedResource() }
+            }
+            do {
+                let outDir = parentDir.appendingPathComponent("VarCont_InnerFrames_\(timestampTag())", isDirectory: true)
+                try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+
+                try BranchExporter.exportInnerMinimizationCSV(records: recs)
+                    .write(to: outDir.appendingPathComponent("inner_minimization.csv"), atomically: true, encoding: .utf8)
+
+                var preGeom: MeshGeometry? = nil
+                var exported = 0
+                for (idx, fr) in frames.enumerated() where fr.zFree.count == pfModel.nFreeDOFs {
+                    try autoreleasepool {
+                        guard case .field2D(let f2d) = pfModel.spatialSnapshot(wFree: fr.zFree, mu: fr.mu) else { return }
+                        if preGeom == nil {
+                            preGeom = Field2DMeshBuilder.buildGeometry(for: f2d)
+                        }
+                        let stem = String(format: "inner_%04d", idx)
+                        let title = String(format: "step %d · %@=%.4g · iter %d · E=%.5g · ‖g‖=%.2e",
+                                             fr.loadStep, pLabel, fr.mu, fr.innerIter, fr.energy, fr.gradNorm)
+                        try BranchExporter.exportFieldSnapshot2DCSV(snapshot: f2d, deformScale: defScale)
+                            .write(to: outDir.appendingPathComponent("\(stem).csv"), atomically: true, encoding: .utf8)
+                        let fSize = CGSize(width: 680, height: 490)
+                        if let png = makePNGData(pageSize: fSize, scale: 2.0, drawFlipped: {
+                            renderField2DFigure(cg: $0, pageSize: fSize, snapshot: f2d, precomputedGeometry: preGeom, title: "\(title) · \(mode.rawValue)", mode: mode, colormap: cmap, showWireframe: wire, showQuiver: quiv, deformScale: Float(defScale), rasterScale: 2.0)
+                        }) {
+                            try png.write(to: outDir.appendingPathComponent("\(stem).png"), options: .atomic)
+                        }
+                        exported += 1
+                    }
+                    if idx == 0 || idx == frames.count - 1 || idx % 10 == 0 {
+                        let cur = exported
+                        let tot = frames.count
+                        await MainActor.run {
+                            vmBox.value?.statusText = "Exporting inner frames (\(cur)/\(tot))..."
+                        }
+                    }
+                }
+                let totalExported = exported
+                await MainActor.run {
+                    vmBox.value?.isExporting = false
+                    vmBox.value?.statusText = "Exported \(totalExported) inner frames + CSV to \(outDir.lastPathComponent)/"
+                    NSWorkspace.shared.activateFileViewerSelecting([outDir])
+                }
+            } catch {
+                await MainActor.run {
+                    vmBox.value?.isExporting = false
+                    vmBox.value?.statusText = "Inner frames export failed: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+}
+
+/// Shared SwiftUI Export menu contents used across the top workspace toolbar and bottom spatial inspector.
+public struct VarContExportMenuContent: View {
+    @Bindable var vm: StudioViewModel
+
+    public init(vm: StudioViewModel) {
+        self.vm = vm
+    }
+
+    public var body: some View {
+        let hasSpatial = vm.resolvedActiveSpatialSnapshot() != nil
+        let stepCount = vm.activeInspectedBranchInfo?.branch.points.count ?? 0
+        let hasInnerFrames = !vm.innerFrames.isEmpty
+        let canAnimate = (stepCount >= 2 || hasInnerFrames) && !vm.isSolving && !vm.isExporting
+
+        Section("Complete Simulation Results") {
+            Button("Export Full Simulation Results Folder (Figures + CSV + MP4)…") {
+                VectorExporter.exportSimulationBundleFolder(vm: vm)
+            }
+            .disabled(!vm.hasExportableData || vm.isSolving || vm.isExporting)
+
+            Button("Export Converged Load-Steps Folder (CSV + PNG)…") {
+                VectorExporter.exportBranchFieldSequenceFolder(vm: vm)
+            }
+            .disabled(stepCount < 1 || vm.isSolving || vm.isExporting)
+
+            if hasInnerFrames {
+                Button("Export Inner Minimization Frames Folder (CSV + PNG)…") {
+                    VectorExporter.exportInnerFramesFolder(vm: vm)
+                }
+                .disabled(vm.isSolving || vm.isExporting)
+            }
+        }
+
+        Divider()
+
+        Section("Animations & Movies (.mp4)") {
+            Button(hasInnerFrames
+                ? "Simulation Movie — Diagram + Field + Inner (.mp4)…"
+                : "Simulation Movie — Diagram + Field (.mp4)…") {
+                VectorExporter.exportAnimationMovieMP4(vm: vm, includeInner: true, innerOnly: false, composite: true)
+            }
+            .disabled(!canAnimate)
+
+            Button(hasInnerFrames
+                ? "Field Evolution Movie — All + Inner (.mp4)…"
+                : "Field Evolution Movie — All Load Steps (.mp4)…") {
+                VectorExporter.exportAnimationMovieMP4(vm: vm, includeInner: true, innerOnly: false, composite: false)
+            }
+            .disabled(!canAnimate)
+
+            if hasInnerFrames {
+                if stepCount >= 2 {
+                    Button("Load-Steps Only Movie (.mp4)…") {
+                        VectorExporter.exportAnimationMovieMP4(vm: vm, includeInner: false, innerOnly: false, composite: true)
+                    }
+                    .disabled(vm.isSolving || vm.isExporting)
+                }
+
+                Button("Inner Minimization Only Movie (.mp4)…") {
+                    VectorExporter.exportAnimationMovieMP4(vm: vm, includeInner: true, innerOnly: true, composite: true)
+                }
+                .disabled(vm.isSolving || vm.isExporting)
+            }
+
+            Button(hasInnerFrames
+                ? "All Animation Images Sequence (+ Inner, PNG Folder)…"
+                : "All Animation Images Sequence (PNG Folder)…") {
+                VectorExporter.exportAllAnimationImagesFolder(vm: vm, includeInner: true, composite: false)
+            }
+            .disabled(!canAnimate)
+        }
+
+        Divider()
+
+        Section("Current Figures (PDF & 3× PNG)") {
+            Button("Active Field / Profile PDF…") { VectorExporter.exportActiveSpatialPDF(vm: vm) }
+                .disabled(!hasSpatial || vm.isSolving)
+            Button("Active Field / Profile PNG (3×)…") { VectorExporter.exportActiveSpatialPNG(vm: vm) }
+                .disabled(!hasSpatial || vm.isSolving)
+            Button("Bifurcation Diagram PDF…") { VectorExporter.exportPDF(vm: vm) }
+                .disabled(!vm.hasExportableData || vm.isSolving)
+            Button("Bifurcation Diagram PNG (3×)…") { VectorExporter.exportPNG(vm: vm) }
+                .disabled(!vm.hasExportableData || vm.isSolving)
+            if vm.isPhaseField2DMode && vm.pfStabilityMap?.isValid == true {
+                Button("Stability Map σ(q) PDF…") { VectorExporter.exportStabilityMapPDF(vm: vm) }
+                    .disabled(vm.isSolving)
+                Button("Stability Map σ(q) PNG (3×)…") { VectorExporter.exportStabilityMapPNG(vm: vm) }
+                    .disabled(vm.isSolving)
+            }
+        }
+
+        Divider()
+
+        Section("Autoplot CSV & Scientific Data") {
+            Button("Branches / Load-Steps CSV (Autoplot)…") { VectorExporter.exportCSV(vm: vm) }
+                .disabled(!vm.hasExportableData || vm.isSolving)
+            Button("Active Field / Profile CSV (Autoplot)…") { VectorExporter.exportActiveSpatialCSV(vm: vm) }
+                .disabled(!hasSpatial || vm.isSolving)
+            if (vm.isPhaseField2DMode && vm.pfStabilityMap?.isValid == true) || (vm.is2DMode && vm.spinodalMap2D != nil) {
+                Button("Stability / Spinodal Map CSV…") { VectorExporter.exportStabilityMapCSV(vm: vm) }
+                    .disabled(vm.isSolving)
+            }
+            if !vm.innerRecords.isEmpty {
+                Button("Inner Minimization Convergence CSV…") { VectorExporter.exportInnerMinimizationCSV(vm: vm) }
+                    .disabled(vm.isSolving)
+            }
+            Button("Simulation Parameters JSON…") { VectorExporter.exportParametersJSON(vm: vm) }
+                .disabled(vm.isSolving)
+            Button("Summary Receipt JSON…") { VectorExporter.exportJSON(vm: vm) }
+                .disabled(!vm.hasExportableData || vm.isSolving)
+            Button("Copy LaTeX Summary Table") { VectorExporter.copyLaTeXToClipboard(vm: vm) }
+                .disabled(vm.tree.branches.isEmpty || vm.isSolving)
+        }
     }
 }

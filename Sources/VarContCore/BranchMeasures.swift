@@ -129,7 +129,15 @@ public enum BifurcationMeasure: String, CaseIterable, Identifiable, Sendable, Co
 public enum BranchExporter {
 
     private static func fmtCSV(_ v: Double) -> String {
-        v.isFinite ? String(format: "%.10g", v) : ""
+        v.isFinite ? String(format: "%.12g", v) : ""
+    }
+
+    private static func csvEscape(_ s: String) -> String {
+        if s.contains(",") || s.contains("\"") || s.contains("\n") || s.contains("\r") {
+            let escaped = s.replacingOccurrences(of: "\"", with: "\"\"")
+            return "\"\(escaped)\""
+        }
+        return s
     }
 
     private static func escapeLaTeX(_ s: String) -> String {
@@ -162,45 +170,200 @@ public enum BranchExporter {
         return out
     }
 
-    public static func exportCSV(tree: BifurcationTree, ne: Int) -> String {
+    public static func exportCSV(tree: BifurcationTree, ne: Int, includeTrivial: Bool = false) -> String {
         var lines: [String] = [
             "branch_label,depth,mode_n,sign,mu,energy,dE,force,amp_S,phi_L1,norm_L2,kappa_raw,kappa_ST21,kappa_H1,n_neg,is_fold,max_field,min_field,field_left,field_right,field_mid,beta_S,nu_S,transverse_norm_L2,max_damage,crack_length,elastic_energy,fracture_energy"
         ]
-        for br in tree.branches {
-            let safeLabel = br.label.replacingOccurrences(of: ",", with: ";")
-            for pt in br.points {
-                let row = [
-                    safeLabel,
-                    "\(br.depth)",
-                    "\(br.modeN)",
-                    "\(br.sign)",
-                    fmtCSV(pt.mu),
-                    fmtCSV(pt.energy),
-                    fmtCSV(pt.extra.dE),
-                    fmtCSV(pt.extra.deviceForceP),
-                    fmtCSV(pt.ampS),
-                    fmtCSV(pt.extra.phiL1),
-                    fmtCSV(pt.extra.normL2),
-                    fmtCSV(pt.kappaRaw),
-                    fmtCSV(pt.kappaRaw * Double(ne) / 1000.0),
-                    fmtCSV(pt.kappaH1),
-                    pt.nNeg >= 0 ? "\(pt.nNeg)" : "",
-                    pt.isFold ? "1" : "0",
-                    fmtCSV(pt.extra.maxField),
-                    fmtCSV(pt.extra.minField),
-                    fmtCSV(pt.extra.fieldLeft),
-                    fmtCSV(pt.extra.fieldRight),
-                    fmtCSV(pt.extra.fieldMid),
-                    fmtCSV(pt.extra.betaS),
-                    fmtCSV(pt.extra.nuS),
-                    fmtCSV(pt.extra.transverseNormL2),
-                    fmtCSV(pt.extra.maxDamage),
-                    fmtCSV(pt.extra.crackLength),
-                    fmtCSV(pt.extra.elasticEnergy),
-                    fmtCSV(pt.extra.fractureEnergy)
-                ].joined(separator: ",")
-                lines.append(row)
+        lines.reserveCapacity(tree.branches.reduce(tree.trivialSamples.count + 1) { $0 + $1.points.count })
+
+        func appendPointRow(label: String, depth: Int, modeN: Int, sign: Int, pt: BranchPoint) {
+            let safeLabel = csvEscape(label.replacingOccurrences(of: ",", with: ";"))
+            let row = [
+                safeLabel,
+                "\(depth)",
+                "\(modeN)",
+                "\(sign)",
+                fmtCSV(pt.mu),
+                fmtCSV(pt.energy),
+                fmtCSV(pt.extra.dE),
+                fmtCSV(pt.extra.deviceForceP),
+                fmtCSV(pt.ampS),
+                fmtCSV(pt.extra.phiL1),
+                fmtCSV(pt.extra.normL2),
+                fmtCSV(pt.kappaRaw),
+                fmtCSV(pt.kappaRaw * Double(ne) / 1000.0),
+                fmtCSV(pt.kappaH1),
+                pt.nNeg >= 0 ? "\(pt.nNeg)" : "",
+                pt.isFold ? "1" : "0",
+                fmtCSV(pt.extra.maxField),
+                fmtCSV(pt.extra.minField),
+                fmtCSV(pt.extra.fieldLeft),
+                fmtCSV(pt.extra.fieldRight),
+                fmtCSV(pt.extra.fieldMid),
+                fmtCSV(pt.extra.betaS),
+                fmtCSV(pt.extra.nuS),
+                fmtCSV(pt.extra.transverseNormL2),
+                fmtCSV(pt.extra.maxDamage),
+                fmtCSV(pt.extra.crackLength),
+                fmtCSV(pt.extra.elasticEnergy),
+                fmtCSV(pt.extra.fractureEnergy)
+            ].joined(separator: ",")
+            lines.append(row)
+        }
+
+        if includeTrivial {
+            for pt in tree.trivialSamples {
+                appendPointRow(label: "Trivial (Homogeneous)", depth: 0, modeN: 0, sign: 0, pt: pt)
             }
+        }
+        for br in tree.branches {
+            for pt in br.points {
+                appendPointRow(label: br.label, depth: br.depth, modeN: br.modeN, sign: br.sign, pt: pt)
+            }
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    /// Export any 2D spatial snapshot (Phase-Field Fracture or 2D Scalar) as an Autoplot-ready RFC-4180 CSV grid.
+    public static func exportFieldSnapshot2DCSV(snapshot: FieldSnapshot2D, deformScale: Double = 0.0) -> String {
+        let gnx = snapshot.gridNx
+        let gny = snapshot.gridNy
+        var lines: [String] = []
+        lines.reserveCapacity(gnx * gny + 1)
+
+        if snapshot.isPhaseField {
+            lines.append("ix,iy,x,y,x_deformed,y_deformed,alpha,u1,u2,w1,w2,psi_plus,sigma_vm,conic_delta_alpha")
+            let alphas = snapshot.alpha ?? []
+            let u1s = snapshot.u1 ?? []
+            let u2s = snapshot.u2 ?? []
+            let w1s = snapshot.w1 ?? []
+            let w2s = snapshot.w2 ?? []
+            let psiP = snapshot.psiPlus ?? []
+            let vms = snapshot.vonMises ?? []
+            let conic = snapshot.conicMode ?? []
+            let vx = snapshot.vertexX
+            let vy = snapshot.vertexY
+            for iy in 0..<gny {
+                let row = iy * gnx
+                let yFallback = iy < snapshot.ys.count ? snapshot.ys[iy] : (snapshot.ly * Double(iy) / Double(max(1, gny - 1)))
+                for ix in 0..<gnx {
+                    let idx = row + ix
+                    let xFallback = ix < snapshot.xs.count ? snapshot.xs[ix] : (snapshot.lx * Double(ix) / Double(max(1, gnx - 1)))
+                    let x = (vx != nil && idx < vx!.count) ? vx![idx] : xFallback
+                    let y = (vy != nil && idx < vy!.count) ? vy![idx] : yFallback
+                    let u1v = idx < u1s.count ? u1s[idx] : 0.0
+                    let u2v = idx < u2s.count ? u2s[idx] : 0.0
+                    let xDef = x + deformScale * u1v
+                    let yDef = y + deformScale * u2v
+                    let av = idx < alphas.count ? fmtCSV(alphas[idx]) : ""
+                    let u1Str = idx < u1s.count ? fmtCSV(u1v) : ""
+                    let u2Str = idx < u2s.count ? fmtCSV(u2v) : ""
+                    let w1Str = idx < w1s.count ? fmtCSV(w1s[idx]) : ""
+                    let w2Str = idx < w2s.count ? fmtCSV(w2s[idx]) : ""
+                    let psiStr = idx < psiP.count ? fmtCSV(psiP[idx]) : ""
+                    let vmStr = idx < vms.count ? fmtCSV(vms[idx]) : ""
+                    let cStr = idx < conic.count ? fmtCSV(conic[idx]) : ""
+                    lines.append("\(ix),\(iy),\(fmtCSV(x)),\(fmtCSV(y)),\(fmtCSV(xDef)),\(fmtCSV(yDef)),\(av),\(u1Str),\(u2Str),\(w1Str),\(w2Str),\(psiStr),\(vmStr),\(cStr)")
+                }
+            }
+        } else {
+            lines.append("ix,iy,x,y,u,w,gx,gy,grad_norm,min_ellipticity")
+            for iy in 0..<gny {
+                let row = iy * gnx
+                let y = iy < snapshot.ys.count ? snapshot.ys[iy] : (snapshot.ly * Double(iy) / Double(max(1, gny - 1)))
+                for ix in 0..<gnx {
+                    let idx = row + ix
+                    let x = ix < snapshot.xs.count ? snapshot.xs[ix] : (snapshot.lx * Double(ix) / Double(max(1, gnx - 1)))
+                    let uStr = idx < snapshot.u.count ? fmtCSV(snapshot.u[idx]) : ""
+                    let wStr = idx < snapshot.w.count ? fmtCSV(snapshot.w[idx]) : ""
+                    let gxStr = idx < snapshot.gx.count ? fmtCSV(snapshot.gx[idx]) : ""
+                    let gyStr = idx < snapshot.gy.count ? fmtCSV(snapshot.gy[idx]) : ""
+                    let gnStr = idx < snapshot.gradNorm.count ? fmtCSV(snapshot.gradNorm[idx]) : ""
+                    let ellStr = idx < snapshot.minEllipticity.count ? fmtCSV(snapshot.minEllipticity[idx]) : ""
+                    lines.append("\(ix),\(iy),\(fmtCSV(x)),\(fmtCSV(y)),\(uStr),\(wStr),\(gxStr),\(gyStr),\(gnStr),\(ellStr)")
+                }
+            }
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    /// Export a 1D spatial nodal profile as an Autoplot-ready RFC-4180 CSV table.
+    public static func exportProfile1DCSV(profile: NodalProfile) -> String {
+        let count = profile.coordX.count
+        var lines: [String] = ["index,X_ref,y_eulerian,primary_field,displacement_w,stretch_F"]
+        lines.reserveCapacity(count + 1)
+        for i in 0..<count {
+            let x = fmtCSV(profile.coordX[i])
+            let y = i < profile.coordY.count ? fmtCSV(profile.coordY[i]) : ""
+            let f = i < profile.primaryField.count ? fmtCSV(profile.primaryField[i]) : ""
+            let w = i < profile.displacementW.count ? fmtCSV(profile.displacementW[i]) : ""
+            let s = i < profile.stretchF.count ? fmtCSV(profile.stretchF[i]) : ""
+            lines.append("\(i),\(x),\(y),\(f),\(w),\(s)")
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    /// Export 2D Phase-Field Fourier growth-rate map `sigma(qx, qy)` as an Autoplot-ready CSV table.
+    public static func exportPhaseFieldStabilityMapCSV(map: PhaseFieldGrowthRateMap2D) -> String {
+        let gN = max(2, map.gridN)
+        var lines: [String] = ["ix,iy,qx,qy,q_mag,theta_deg,growth_rate"]
+        lines.reserveCapacity(gN * gN + 1)
+        for iy in 0..<gN {
+            let qy = -map.qMax + (2.0 * map.qMax) * Double(iy) / Double(gN - 1)
+            let row = iy * gN
+            for ix in 0..<gN {
+                let qx = -map.qMax + (2.0 * map.qMax) * Double(ix) / Double(gN - 1)
+                let idx = row + ix
+                let qMag = hypot(qx, qy)
+                let thDeg = atan2(qy, qx) * 180.0 / Double.pi
+                let sig = idx < map.sigmaGrid.count ? map.sigmaGrid[idx] : .nan
+                lines.append("\(ix),\(iy),\(fmtCSV(qx)),\(fmtCSV(qy)),\(fmtCSV(qMag)),\(fmtCSV(thDeg)),\(fmtCSV(sig))")
+            }
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    /// Export 2D Scalar spinodal map `lambda_min(gx, gy)` as an Autoplot-ready CSV table.
+    public static func exportSpinodalMap2DCSV(gridN: Int, gMin: Double, gMax: Double, minEllipticity: [Double]) -> String {
+        let gN = max(2, gridN)
+        var lines: [String] = ["ix,iy,gx,gy,min_ellipticity"]
+        lines.reserveCapacity(gN * gN + 1)
+        for iy in 0..<gN {
+            let gy = gMin + (gMax - gMin) * Double(iy) / Double(gN - 1)
+            let row = iy * gN
+            for ix in 0..<gN {
+                let gx = gMin + (gMax - gMin) * Double(ix) / Double(gN - 1)
+                let idx = row + ix
+                let ell = idx < minEllipticity.count ? minEllipticity[idx] : .nan
+                lines.append("\(ix),\(iy),\(fmtCSV(gx)),\(fmtCSV(gy)),\(fmtCSV(ell))")
+            }
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    /// Export recorded inner minimization convergence history (iterations, energy, grad norm, violations, damage).
+    public static func exportInnerMinimizationCSV(records: [InnerIterationRecord]) -> String {
+        var lines: [String] = [
+            "step_id,load_step,mu,outer_pass,inner_iter,cumul_iter,func_evals,energy,al_energy,grad_norm,max_violation,gamma_al,max_alpha,mean_alpha"
+        ]
+        lines.reserveCapacity(records.count + 1)
+        for r in records {
+            lines.append([
+                "\(r.id)",
+                "\(r.loadStep)",
+                fmtCSV(r.mu),
+                "\(r.outerPass)",
+                "\(r.innerIter)",
+                "\(r.cumulIter)",
+                "\(r.funcEvals)",
+                fmtCSV(r.energy),
+                fmtCSV(r.alEnergy),
+                fmtCSV(r.gradNorm),
+                fmtCSV(r.maxViolation),
+                fmtCSV(r.gammaAL),
+                fmtCSV(r.maxAlpha),
+                fmtCSV(r.meanAlpha)
+            ].joined(separator: ","))
         }
         return lines.joined(separator: "\n") + "\n"
     }
