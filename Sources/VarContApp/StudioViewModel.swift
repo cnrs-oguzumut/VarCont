@@ -231,6 +231,13 @@ public final class StudioViewModel {
     public var pfSubstratePlasticity: SubstratePlasticityKind = .linearElastic
     public var pfSubstrateYieldStress: Double = 0.5
     public var pfSubstrateHardeningH: Double = 0.0
+    public var pfUseBilayerSubstrate: Bool = false
+    public var pfSubLaw: ContinuumSubstrateLaw = .elastoplasticJ2
+    public var pfSubYoungE: Double = 0.25
+    public var pfSubPoissonNu: Double = 0.35
+    public var pfSubThicknessRatio: Double = 2.0
+    public var pfSubYieldStress: Double = 0.15
+    public var pfSubHardeningH: Double = 0.02
     public var pfLoadingKind: PhaseFieldLoadingKind = .uniaxialStress
     public var pfCustomE11: Double = 1.0
     public var pfCustomE22: Double = 0.0
@@ -624,6 +631,17 @@ public final class StudioViewModel {
                 params["substrateYieldStressTauY"] = String(format: "%.6g", pfSubstrateYieldStress)
                 params["substrateHardeningH"] = String(format: "%.6g", pfSubstrateHardeningH)
             }
+            if useElasticFoundation && pfUseBilayerSubstrate {
+                params["bilayer5DOF"] = "true"
+                params["subLaw"] = pfSubLaw.rawValue
+                params["subYoungE"] = String(format: "%.6g", pfSubYoungE)
+                params["subPoissonNu"] = String(format: "%.6g", pfSubPoissonNu)
+                params["subThicknessRatio"] = String(format: "%.6g", pfSubThicknessRatio)
+                if pfSubLaw == .elastoplasticJ2 {
+                    params["subYieldStress"] = String(format: "%.6g", pfSubYieldStress)
+                    params["subHardeningH"] = String(format: "%.6g", pfSubHardeningH)
+                }
+            }
             if pfUseGcDisorder {
                 params["gcDisorderLogNormal"] = "true"
                 params["gcDisorderSigma"] = String(format: "%.4g", pfGcDisorderSigma)
@@ -769,13 +787,19 @@ public final class StudioViewModel {
         if inspectingInnerSteps,
            (isPlayingTimeline || inspection.hovered == nil),
            !innerFrames.isEmpty,
-           let pfModel = model as? PhaseFieldFracture2DModel {
+           let pfModel = model as? any PhaseField2DInspectable {
             let idx = min(max(0, selectedInnerFrameIndex), innerFrames.count - 1)
             let fr = innerFrames[idx]
             if fr.zFree.count == pfModel.nFreeDOFs {
                 let tag = String(format: "Inner %d/%d · step %d · %@=%.4g · iter %d",
                                  idx + 1, innerFrames.count, fr.loadStep, activeParamLabel, fr.mu, fr.innerIter)
-                return (.field2D(pfModel.fieldSnapshot2D(zFree: fr.zFree, mu: fr.mu, nodalSubstrateSlip: fr.substrateSlip)), tag)
+                return (.field2D(pfModel.fieldSnapshot2D(
+                    zFree: fr.zFree,
+                    mu: fr.mu,
+                    nodalSubstrateSlip: fr.substrateSlip,
+                    nodalSubstratePlasticStrain: fr.substratePlasticStrain,
+                    nodalSubstrateVonMises: fr.substrateVonMises
+                )), tag)
             }
         }
         guard let target = inspection.active else { return nil }
@@ -788,8 +812,14 @@ public final class StudioViewModel {
             return nil
         }
         var snap: SpatialSnapshot
-        if let pfModel = model as? PhaseFieldFracture2DModel {
-            snap = .field2D(pfModel.fieldSnapshot2D(zFree: resolvedW, mu: target.point.mu, nodalSubstrateSlip: target.point.substrateSlip))
+        if let pfModel = model as? any PhaseField2DInspectable {
+            snap = .field2D(pfModel.fieldSnapshot2D(
+                zFree: resolvedW,
+                mu: target.point.mu,
+                nodalSubstrateSlip: target.point.substrateSlip,
+                nodalSubstratePlasticStrain: target.point.substratePlasticStrain,
+                nodalSubstrateVonMises: target.point.substrateVonMises
+            ))
         } else {
             snap = model.spatialSnapshot(wFree: resolvedW, mu: target.point.mu)
         }
@@ -1023,6 +1053,8 @@ public final class StudioViewModel {
         computeH1 = false
         useElasticFoundation = false
         pfSubstratePlasticity = .linearElastic
+        pfUseBilayerSubstrate = false
+        pfSubLaw = .elastoplasticJ2
         pfUseGcDisorder = false
         cSym = 0.0
         twoWellA = 5.0
@@ -1667,7 +1699,10 @@ public final class StudioViewModel {
                 field2DColormap = Field2DDisplayMode.gradNorm.defaultColormap
             }
         } else if formulation == .phaseField2D {
-            let validPF: [Field2DDisplayMode] = [.damageAlpha, .vonMises, .psiPlus, .dispMag, .dispU1, .dispU2, .toughnessGc, .substrateSlip, .conicMode]
+            let validPF: [Field2DDisplayMode] = [
+                .damageAlpha, .vonMises, .psiPlus, .dispMag, .dispU1, .dispU2,
+                .toughnessGc, .substrateSlip, .substratePlasticStrain, .substrateVonMises, .conicMode
+            ]
             if !validPF.contains(field2DDisplayMode) {
                 field2DDisplayMode = .damageAlpha
                 field2DColormap = Field2DDisplayMode.damageAlpha.defaultColormap
@@ -1687,7 +1722,10 @@ public final class StudioViewModel {
                 field2DColormap = Field2DDisplayMode.gradNorm.defaultColormap
             }
         } else if formulation == .phaseField2D {
-            let validPF: [Field2DDisplayMode] = [.damageAlpha, .vonMises, .psiPlus, .dispMag, .dispU1, .dispU2, .toughnessGc, .substrateSlip, .conicMode]
+            let validPF: [Field2DDisplayMode] = [
+                .damageAlpha, .vonMises, .psiPlus, .dispMag, .dispU1, .dispU2,
+                .toughnessGc, .substrateSlip, .substratePlasticStrain, .substrateVonMises, .conicMode
+            ]
             if !validPF.contains(field2DDisplayMode) {
                 field2DDisplayMode = .damageAlpha
                 field2DColormap = Field2DDisplayMode.damageAlpha.defaultColormap
@@ -2108,6 +2146,9 @@ public final class StudioViewModel {
     public func buildModel() -> (any VariationalModel)? {
         refreshPotentialPreview()
         if formulation == .phaseField2D {
+            if useElasticFoundation && pfUseBilayerSubstrate && pfSolverMode != .quasiStaticLBFGS {
+                pfSolverMode = .quasiStaticLBFGS
+            }
             let minNx = (pfBCX == .periodic) ? 3 : 4
             let minNy = (pfBCY == .periodic) ? 3 : 4
             let maxMesh = (pfSolverMode == .quasiStaticLBFGS) ? 1024 : 64
@@ -2193,6 +2234,59 @@ public final class StudioViewModel {
             let safeSubHardH = max(0.0, pfSubstrateHardeningH.isFinite ? pfSubstrateHardeningH : 0.0)
             if useElasticFoundation && pfSubstratePlasticity != .linearElastic && safeSubHardH != pfSubstrateHardeningH {
                 pfSubstrateHardeningH = safeSubHardH
+            }
+
+            if useElasticFoundation && pfUseBilayerSubstrate {
+                let safeSubE = max(1e-6, pfSubYoungE.isFinite ? pfSubYoungE : 0.25)
+                if safeSubE != pfSubYoungE { pfSubYoungE = safeSubE }
+                let safeSubNu = min(0.495, max(-0.9, pfSubPoissonNu.isFinite ? pfSubPoissonNu : 0.35))
+                if safeSubNu != pfSubPoissonNu { pfSubPoissonNu = safeSubNu }
+                let safeSubEta = max(1e-4, pfSubThicknessRatio.isFinite ? pfSubThicknessRatio : 2.0)
+                if safeSubEta != pfSubThicknessRatio { pfSubThicknessRatio = safeSubEta }
+                let safeSubSigY = max(1e-6, pfSubYieldStress.isFinite ? pfSubYieldStress : 0.15)
+                if pfSubLaw == .elastoplasticJ2 && safeSubSigY != pfSubYieldStress { pfSubYieldStress = safeSubSigY }
+                let safeSubH = max(0.0, pfSubHardeningH.isFinite ? pfSubHardeningH : 0.0)
+                if pfSubLaw == .elastoplasticJ2 && safeSubH != pfSubHardeningH { pfSubHardeningH = safeSubH }
+
+                let subMat = J2SubstrateMaterial2D(
+                    law: pfSubLaw,
+                    youngE: safeSubE,
+                    poissonNu: safeSubNu,
+                    planeKind: pfPlaneKind,
+                    yieldStress: safeSubSigY,
+                    hardeningH: safeSubH,
+                    thicknessRatio: safeSubEta
+                )
+                return BilayerFracture2DModel(
+                    material: mat,
+                    pfKind: pfKind,
+                    gc: safeGc,
+                    ell: safeEll,
+                    kRes: safeKRes,
+                    lam2: effectiveLam2,
+                    interfacePlasticity: pfSubstratePlasticity,
+                    interfaceYieldStress: safeSubTauY,
+                    interfaceHardeningH: safeSubHardH,
+                    substrate: subMat,
+                    irreversible: effectiveIrrev,
+                    irreversibilityMode: pfIrreversibilityMode,
+                    loadingKind: pfLoadingKind,
+                    customE0: (pfCustomE11, pfCustomE22, pfCustomE12),
+                    notchKind: pfNotchKind,
+                    gcDisorderSigma: safeSigmaG,
+                    gcCorrelationLength: safeXiG,
+                    gcDisorderSeed: UInt64(bitPattern: Int64(pfGcDisorderSeed)),
+                    pinholeCount: safePinCount,
+                    pinholeRadius: safePinRad,
+                    pinholeSeed: UInt64(bitPattern: Int64(pfPinholeSeed)),
+                    nx: clampedNx,
+                    ny: clampedNy,
+                    lx: safeLx,
+                    ly: safeLy,
+                    bcX: pfBCX,
+                    bcY: pfBCY,
+                    meshJitter: safeJitter
+                )
             }
 
             return PhaseFieldFracture2DModel(
@@ -2404,7 +2498,7 @@ public final class StudioViewModel {
         liveInnerSnapshot = nil
         liveInnerRecord = nil
 
-        if let pfModel = model as? PhaseFieldFracture2DModel, pfLiveInnerPreview {
+        if let pfModel = model as? any PhaseField2DInspectable, pfLiveInnerPreview {
             // Prepare live streaming workspace right away so curves & 2D fields animate live as steps solve
             activeModel = pfModel
             activeContinuationOptions = expOpts.continuation
@@ -2416,7 +2510,9 @@ public final class StudioViewModel {
             if case .field2D(let s0) = pfModel.spatialSnapshot(wFree: z0, mu: expOpts.continuation.muMin) {
                 liveInnerSnapshot = s0
             }
-            let liveLabel = isLBFGSMode ? "Live Quasi-Static L-BFGS" : "Live Irreversible Evolution"
+            let liveLabel = (pfModel is BilayerFracture2DModel)
+                ? "Live 5-DOF Bilayer L-BFGS"
+                : (isLBFGSMode ? "Live Quasi-Static L-BFGS" : "Live Irreversible Evolution")
             tree = BifurcationTree(branches: [Branch(label: liveLabel, depth: 1, modeN: 1, sign: 1, muStart: expOpts.continuation.muMin)])
         }
 
@@ -2442,7 +2538,7 @@ public final class StudioViewModel {
         }
 
         var innerCallback: (@Sendable (InnerStepLiveEvent) -> Void)? = nil
-        if pfLiveInnerPreview, let pfModel = model as? PhaseFieldFracture2DModel {
+        if pfLiveInnerPreview, let pfModel = model as? any PhaseField2DInspectable {
             let nElems = pfModel.mesh.nx * pfModel.mesh.ny
             let liveInterval: TimeInterval = nElems > 65_536 ? 0.85 : (nElems > 16_384 ? 0.28 : 0.06)
             let liveLock = NSLock()
@@ -2458,9 +2554,21 @@ public final class StudioViewModel {
 
                 let computedSnap: FieldSnapshot2D?
                 if nElems <= 262_144, let z = ev.zFree, z.count == pfModel.nFreeDOFs {
-                    computedSnap = pfModel.fieldSnapshot2D(zFree: z, mu: ev.record.mu, nodalSubstrateSlip: ev.substrateSlip)
+                    computedSnap = pfModel.fieldSnapshot2D(
+                        zFree: z,
+                        mu: ev.record.mu,
+                        nodalSubstrateSlip: ev.substrateSlip,
+                        nodalSubstratePlasticStrain: ev.substratePlasticStrain,
+                        nodalSubstrateVonMises: ev.substrateVonMises
+                    )
                 } else if isMilestone, nElems <= 262_144, let bp = ev.completedBranchPoint, bp.w.count == pfModel.nFreeDOFs {
-                    computedSnap = pfModel.fieldSnapshot2D(zFree: bp.w, mu: bp.mu, nodalSubstrateSlip: bp.substrateSlip)
+                    computedSnap = pfModel.fieldSnapshot2D(
+                        zFree: bp.w,
+                        mu: bp.mu,
+                        nodalSubstrateSlip: bp.substrateSlip,
+                        nodalSubstratePlasticStrain: bp.substratePlasticStrain,
+                        nodalSubstrateVonMises: bp.substrateVonMises
+                    )
                 } else {
                     computedSnap = nil
                 }
@@ -2494,7 +2602,21 @@ public final class StudioViewModel {
             var lbfgsSummary: String? = nil
             var recordedRecs: [InnerIterationRecord] = []
             var recordedFrames: [InnerMinimizationFrame] = []
-            if let pfModel = model as? PhaseFieldFracture2DModel {
+            if let bilayerModel = model as? BilayerFracture2DModel {
+                let (t, st) = PhaseFieldLBFGSSolver.runBilayerQuasiStatic(
+                    model: bilayerModel, options: lbfgsOpts, onProgress: progressCallback, onInnerEvent: innerCallback
+                )
+                resultTree = t
+                recordedRecs = st.innerRecords
+                recordedFrames = st.innerFrames
+                let usedBackend: PhaseFieldLBFGSBackend = (lbfgsOpts.backend == .wolfeMTM && !PhaseFieldLBFGSBackend.isWolfeBackendAvailable)
+                    ? .nativeSwift
+                    : lbfgsOpts.backend
+                lbfgsSummary = String(
+                    format: "5-DOF %@ · %d steps · %d iters · %d P-refreshes · %.2fs",
+                    usedBackend.rawValue, st.totalLoadSteps, st.totalLBFGSIters, st.preconditionerRefreshes, st.elapsedSeconds
+                )
+            } else if let pfModel = model as? PhaseFieldFracture2DModel {
                 if isLBFGSMode {
                     let (t, st) = PhaseFieldLBFGSSolver.runQuasiStatic(
                         model: pfModel, options: lbfgsOpts, onProgress: progressCallback, onInnerEvent: innerCallback
@@ -2534,7 +2656,7 @@ public final class StudioViewModel {
                 self.activeFormulation = model.formulation
                 self.activeParamLabel = model.parameterLabel
                 self.activeNe = model.referenceElementCount
-                if let pfModel = model as? PhaseFieldFracture2DModel {
+                if let pfModel = model as? any PhaseField2DInspectable {
                     self.field2DShowWireframe = (pfModel.mesh.nx * pfModel.mesh.ny) <= 3600
                 }
                 self.hiddenBranchIDs.removeAll()

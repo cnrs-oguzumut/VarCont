@@ -94,7 +94,7 @@ public struct ProfileInspectorView: View {
                         .toggleStyle(.checkbox)
                         .fixedSize()
                         .help("Overlay deformation gradient F(X) = 1/η on the profile plot")
-                } else if is2DPF, !vm.isSolving, (vm.inspection.hovered != nil || !vm.inspectingInnerSteps), let target = vm.inspection.active {
+                } else if is2DPF, vm.activeModel is PhaseFieldFracture2DModel, !vm.isSolving, (vm.inspection.hovered != nil || !vm.inspectingInnerSteps), let target = vm.inspection.active {
                     if let ci = vm.conicInspection, ci.pointID == target.point.id {
                         let statusTag = ci.isStable
                             ? (ci.isPurelyBilateral ? "C Stable" : "δα≥0 Stable")
@@ -115,6 +115,12 @@ public struct ProfileInspectorView: View {
                     .disabled(vm.isCheckingConic || (vm.activeModel?.nFreeDOFs ?? 0) > 20_000)
                     .fixedSize()
                     .help((vm.activeModel?.nFreeDOFs ?? 0) > 20_000 ? "Discrete conic check is limited to ≤ 20,000 DOFs" : "Solve exact discrete Q1 conic Rayleigh problem min_{δα ≥ 0} F₂[δα] on this FEM mesh state and preview δα*(x)")
+                } else if vm.activeModel is BilayerFracture2DModel, !vm.isSolving {
+                    Text("5-DOF Bilayer")
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
+                        .help("Discrete 3-DOF conic Rayleigh check applies to single-layer brittle film models")
                 }
 
                 if resolvedSpatial != nil || vm.hasExportableData {

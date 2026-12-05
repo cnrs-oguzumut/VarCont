@@ -21,18 +21,20 @@ public struct StateExtra: Sendable, Equatable, Codable {
     public var crackLength: Double
     public var elasticEnergy: Double
     public var fractureEnergy: Double
+    public var filmStress: Double
 
     public static let zero = StateExtra(
         eHom: 0, dE: 0, maxField: 0, minField: 0, phiL1: 0, normL2: 0,
         fieldLeft: 0, fieldRight: 0, fieldMid: 0, lam: 1, p: 0,
         deviceForceP: 0, betaS: .nan, nuS: .nan, transverseNormL2: 0.0,
-        maxDamage: 0.0, crackLength: 0.0, elasticEnergy: 0.0, fractureEnergy: 0.0
+        maxDamage: 0.0, crackLength: 0.0, elasticEnergy: 0.0, fractureEnergy: 0.0,
+        filmStress: .nan
     )
 
     private enum CodingKeys: String, CodingKey {
         case eHom, dE, maxField, minField, phiL1, normL2
         case fieldLeft, fieldRight, fieldMid, lam, p, deviceForceP, betaS, nuS, transverseNormL2
-        case maxDamage, crackLength, elasticEnergy, fractureEnergy
+        case maxDamage, crackLength, elasticEnergy, fractureEnergy, filmStress
     }
 
     public init(
@@ -40,7 +42,8 @@ public struct StateExtra: Sendable, Equatable, Codable {
         fieldLeft: Double, fieldRight: Double, fieldMid: Double, lam: Double, p: Double,
         deviceForceP: Double, betaS: Double, nuS: Double, transverseNormL2: Double = 0.0,
         maxDamage: Double = 0.0, crackLength: Double = 0.0,
-        elasticEnergy: Double = 0.0, fractureEnergy: Double = 0.0
+        elasticEnergy: Double = 0.0, fractureEnergy: Double = 0.0,
+        filmStress: Double = .nan
     ) {
         self.eHom = eHom
         self.dE = dE
@@ -61,6 +64,7 @@ public struct StateExtra: Sendable, Equatable, Codable {
         self.crackLength = crackLength
         self.elasticEnergy = elasticEnergy
         self.fractureEnergy = fractureEnergy
+        self.filmStress = filmStress
     }
 
     public init(from decoder: Decoder) throws {
@@ -84,6 +88,7 @@ public struct StateExtra: Sendable, Equatable, Codable {
         crackLength = try c.decodeIfPresent(Double.self, forKey: .crackLength) ?? .nan
         elasticEnergy = try c.decodeIfPresent(Double.self, forKey: .elasticEnergy) ?? .nan
         fractureEnergy = try c.decodeIfPresent(Double.self, forKey: .fractureEnergy) ?? .nan
+        filmStress = try c.decodeIfPresent(Double.self, forKey: .filmStress) ?? .nan
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -107,6 +112,7 @@ public struct StateExtra: Sendable, Equatable, Codable {
         try c.encode(crackLength.isFinite ? crackLength : nil, forKey: .crackLength)
         try c.encode(elasticEnergy.isFinite ? elasticEnergy : nil, forKey: .elasticEnergy)
         try c.encode(fractureEnergy.isFinite ? fractureEnergy : nil, forKey: .fractureEnergy)
+        try c.encode(filmStress.isFinite ? filmStress : nil, forKey: .filmStress)
     }
 }
 
@@ -170,6 +176,8 @@ public struct FieldSnapshot2D: Sendable, Equatable {
     public let psiPlus: [Double]?        // Tensile elastic energy density psi+
     public let gcField: [Double]?        // Optional spatially heterogeneous toughness field G_c(X) on display grid
     public let substrateSlip: [Double]?  // Optional substrate plastic/yielded slip field p_s(X) on display grid
+    public let substratePlasticStrain: [Double]? // Optional 2D bilayer substrate equivalent plastic strain p_sub(X) on display grid
+    public let substrateVonMises: [Double]?      // Optional 2D bilayer substrate von Mises stress sigma_sub(X) on display grid
     public let vertexX: [Double]?        // Optional explicit per-vertex X coords (length gridNx * gridNy) for non-uniform/jittered quads
     public let vertexY: [Double]?        // Optional explicit per-vertex Y coords (length gridNx * gridNy) for non-uniform/jittered quads
     public var conicMode: [Double]?      // Optional discrete Q1 unilateral instability mode δα*(x) >= 0 on display grid
@@ -200,6 +208,8 @@ public struct FieldSnapshot2D: Sendable, Equatable {
         psiPlus: [Double]? = nil,
         gcField: [Double]? = nil,
         substrateSlip: [Double]? = nil,
+        substratePlasticStrain: [Double]? = nil,
+        substrateVonMises: [Double]? = nil,
         vertexX: [Double]? = nil,
         vertexY: [Double]? = nil,
         conicMode: [Double]? = nil,
@@ -232,6 +242,8 @@ public struct FieldSnapshot2D: Sendable, Equatable {
         self.psiPlus = psiPlus
         self.gcField = gcField
         self.substrateSlip = substrateSlip
+        self.substratePlasticStrain = substratePlasticStrain
+        self.substrateVonMises = substrateVonMises
         self.vertexX = vertexX
         self.vertexY = vertexY
         self.conicMode = conicMode
@@ -312,6 +324,24 @@ extension VariationalModel {
     public func normS(_ a: [Double]) -> Double {
         sqrt(max(0.0, dotS(a, a)))
     }
+}
+
+/// Shared UI/export inspection interface for both 3-DOF single-layer (`PhaseFieldFracture2DModel`)
+/// and 5-DOF coupled bilayer (`BilayerFracture2DModel`) 2D phase-field fracture models.
+public protocol PhaseField2DInspectable: VariationalModel {
+    var mesh: QuadMesh2D { get }
+    var hasHeterogeneousGc: Bool { get }
+    var hasNonlinearSubstrate: Bool { get }
+    var usesPlasticSubstrateHistory: Bool { get }
+    var hasCoupledSubstrate: Bool { get }
+    var hasPlasticContinuumSubstrate: Bool { get }
+    func fieldSnapshot2D(
+        zFree: [Double],
+        mu: Double,
+        nodalSubstrateSlip: [Float]?,
+        nodalSubstratePlasticStrain: [Float]?,
+        nodalSubstrateVonMises: [Float]?
+    ) -> FieldSnapshot2D
 }
 
 /// Specialized protocol for 1D C^1 cubic Hermite variational models (preserves exact 1D APIs).

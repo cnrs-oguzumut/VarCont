@@ -51,6 +51,10 @@ public struct BranchPoint: Sendable, Identifiable {
     public let extra: StateExtra
     /// Optional compact nodal accumulated substrate plastic slip `p_s` (`count == mesh.nNodes`), populated only for `.elastoplastic` substrate.
     public let substrateSlip: [Float]?
+    /// Optional compact nodal 2D bilayer substrate equivalent plastic strain `p_sub` (`count == mesh.nNodes`).
+    public let substratePlasticStrain: [Float]?
+    /// Optional compact nodal 2D bilayer substrate von Mises stress `sigma_sub` (`count == mesh.nNodes`).
+    public let substrateVonMises: [Float]?
 
     public init(
         id: UUID = UUID(),
@@ -66,7 +70,9 @@ public struct BranchPoint: Sendable, Identifiable {
         isFold: Bool = false,
         lowestEigs: [Double] = [],
         extra: StateExtra,
-        substrateSlip: [Float]? = nil
+        substrateSlip: [Float]? = nil,
+        substratePlasticStrain: [Float]? = nil,
+        substrateVonMises: [Float]? = nil
     ) {
         self.id = id
         self.mu = mu
@@ -82,6 +88,8 @@ public struct BranchPoint: Sendable, Identifiable {
         self.lowestEigs = lowestEigs
         self.extra = extra
         self.substrateSlip = substrateSlip
+        self.substratePlasticStrain = substratePlasticStrain
+        self.substrateVonMises = substrateVonMises
     }
 }
 

@@ -387,6 +387,14 @@ public struct SparseSymmetricPattern: Sendable, Equatable {
         self.symbolicCache = SparseSymbolicCache(n: n, colStarts: cs, rowIndices: ri)
     }
 
+    init(n: Int, colStarts: [Int], rowIndices: [Int32], diagOffsets: [Int]) {
+        self.n = n
+        self.colStarts = colStarts
+        self.rowIndices = rowIndices
+        self.diagOffsets = diagOffsets
+        self.symbolicCache = SparseSymbolicCache(n: n, colStarts: colStarts, rowIndices: rowIndices)
+    }
+
     /// Binary search for entry `(min(row, col), max(row, col))` in the upper-triangle CSC pattern.
     @inlinable
     public func entryIndex(row: Int, col: Int) -> Int? {

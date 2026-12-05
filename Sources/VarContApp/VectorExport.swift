@@ -36,9 +36,11 @@ public enum VectorExporter {
                 return (.gradNorm, Field2DDisplayMode.gradNorm.defaultColormap)
             case .phaseField2D:
                 var validPF: [Field2DDisplayMode] = [.damageAlpha, .vonMises, .psiPlus, .dispMag, .dispU1, .dispU2, .conicMode]
-                if let pf = model as? PhaseFieldFracture2DModel {
+                if let pf = model as? any PhaseField2DInspectable {
                     if pf.hasHeterogeneousGc { validPF.append(.toughnessGc) }
                     if pf.hasNonlinearSubstrate { validPF.append(.substrateSlip) }
+                    if pf.hasPlasticContinuumSubstrate { validPF.append(.substratePlasticStrain) }
+                    if pf.hasCoupledSubstrate { validPF.append(.substrateVonMises) }
                 }
                 if validPF.contains(mode) { return (mode, colormap) }
                 return (.damageAlpha, Field2DDisplayMode.damageAlpha.defaultColormap)
@@ -1142,6 +1144,7 @@ public enum VectorExporter {
         evaluateInnerPlotMeasures: Bool
     ) -> [ResolvedAnimationFrame] {
         let pfModel = model as? PhaseFieldFracture2DModel
+        let bilayerModel = model as? BilayerFracture2DModel
         let nDOFs = model.nFreeDOFs
 
         @inline(__always) func makeInnerPlotPoint(_ fr: InnerMinimizationFrame) -> BranchPoint {
@@ -1158,7 +1161,8 @@ public enum VectorExporter {
                             lam: exBase.lam, p: exBase.p, deviceForceP: exBase.deviceForceP,
                             betaS: exBase.betaS, nuS: exBase.nuS, transverseNormL2: exBase.transverseNormL2,
                             maxDamage: exBase.maxDamage, crackLength: exBase.crackLength,
-                            elasticEnergy: exBase.elasticEnergy, fractureEnergy: exBase.fractureEnergy
+                            elasticEnergy: exBase.elasticEnergy, fractureEnergy: exBase.fractureEnergy,
+                            filmStress: exBase.filmStress
                         )
                         : exBase
                     return BranchPoint(
@@ -1176,9 +1180,41 @@ public enum VectorExporter {
                         substrateSlip: fr.substrateSlip
                     )
                 }
+            } else if evaluateInnerPlotMeasures, let bilayerModel, fr.zFree.count == nDOFs {
+                let g = bilayerModel.evalEnergyAndGradient(zFree: fr.zFree, mu: fr.mu)
+                if g.valid {
+                    let exBase = bilayerModel.stateExtra(from: g, zFree: fr.zFree, mu: fr.mu)
+                    let effEnergy = fr.energy
+                    let ex = StateExtra(
+                        eHom: exBase.eHom, dE: effEnergy - exBase.eHom,
+                        maxField: exBase.maxField, minField: exBase.minField, phiL1: exBase.phiL1, normL2: exBase.normL2,
+                        fieldLeft: exBase.fieldLeft, fieldRight: exBase.fieldRight, fieldMid: exBase.fieldMid,
+                        lam: exBase.lam, p: exBase.p, deviceForceP: exBase.deviceForceP,
+                        betaS: exBase.betaS, nuS: exBase.nuS, transverseNormL2: exBase.transverseNormL2,
+                        maxDamage: exBase.maxDamage, crackLength: exBase.crackLength,
+                        elasticEnergy: exBase.elasticEnergy, fractureEnergy: exBase.fractureEnergy,
+                        filmStress: exBase.filmStress
+                    )
+                    return BranchPoint(
+                        mu: fr.mu,
+                        w: [],
+                        energy: effEnergy,
+                        force: g.force,
+                        ampS: ex.normL2,
+                        kappaRaw: .nan,
+                        kappaH1: .nan,
+                        nNeg: -1,
+                        tMu: 1.0,
+                        isFold: false,
+                        extra: ex,
+                        substrateSlip: fr.substrateSlip,
+                        substratePlasticStrain: fr.substratePlasticStrain,
+                        substrateVonMises: fr.substrateVonMises
+                    )
+                }
             }
             let exFallback = StateExtra(
-                eHom: pfModel?.homogeneousEnergy(mu: fr.mu) ?? 0.0,
+                eHom: pfModel?.homogeneousEnergy(mu: fr.mu) ?? bilayerModel?.homogeneousEnergy(mu: fr.mu) ?? 0.0,
                 dE: .nan,
                 maxField: fr.maxAlpha,
                 minField: 0.0,
@@ -1210,7 +1246,9 @@ public enum VectorExporter {
                 tMu: 1.0,
                 isFold: false,
                 extra: exFallback,
-                substrateSlip: fr.substrateSlip
+                substrateSlip: fr.substrateSlip,
+                substratePlasticStrain: fr.substratePlasticStrain,
+                substrateVonMises: fr.substrateVonMises
             )
         }
 
@@ -1356,10 +1394,18 @@ public enum VectorExporter {
         model: any VariationalModel,
         wFree: [Double],
         mu: Double,
-        substrateSlip: [Float]? = nil
+        substrateSlip: [Float]? = nil,
+        substratePlasticStrain: [Float]? = nil,
+        substrateVonMises: [Float]? = nil
     ) -> SpatialSnapshot {
-        if let pf = model as? PhaseFieldFracture2DModel {
-            return .field2D(pf.fieldSnapshot2D(zFree: wFree, mu: mu, nodalSubstrateSlip: substrateSlip))
+        if let pf = model as? any PhaseField2DInspectable {
+            return .field2D(pf.fieldSnapshot2D(
+                zFree: wFree,
+                mu: mu,
+                nodalSubstrateSlip: substrateSlip,
+                nodalSubstratePlasticStrain: substratePlasticStrain,
+                nodalSubstrateVonMises: substrateVonMises
+            ))
         }
         return model.spatialSnapshot(wFree: wFree, mu: mu)
     }
@@ -1369,7 +1415,14 @@ public enum VectorExporter {
         model: any VariationalModel
     ) -> MeshGeometry? {
         guard let firstFrame else { return nil }
-        if case .field2D(let f2d) = resolveSpatialSnapshot(model: model, wFree: firstFrame.wFree, mu: firstFrame.mu, substrateSlip: firstFrame.plotPoint.substrateSlip) {
+        if case .field2D(let f2d) = resolveSpatialSnapshot(
+            model: model,
+            wFree: firstFrame.wFree,
+            mu: firstFrame.mu,
+            substrateSlip: firstFrame.plotPoint.substrateSlip,
+            substratePlasticStrain: firstFrame.plotPoint.substratePlasticStrain,
+            substrateVonMises: firstFrame.plotPoint.substrateVonMises
+        ) {
             return Field2DMeshBuilder.buildGeometry(for: f2d)
         }
         return nil
@@ -1489,7 +1542,14 @@ public enum VectorExporter {
             width: pageSize.width,
             height: max(120, pageSize.height - topH - 6)
         )
-        switch resolveSpatialSnapshot(model: model, wFree: frame.wFree, mu: frame.mu, substrateSlip: frame.plotPoint.substrateSlip) {
+        switch resolveSpatialSnapshot(
+            model: model,
+            wFree: frame.wFree,
+            mu: frame.mu,
+            substrateSlip: frame.plotPoint.substrateSlip,
+            substratePlasticStrain: frame.plotPoint.substratePlasticStrain,
+            substrateVonMises: frame.plotPoint.substrateVonMises
+        ) {
         case .field2D(let f2d):
             renderField2DFigure(
                 cg: cg,
@@ -1670,7 +1730,7 @@ public enum VectorExporter {
                                 rasterScale: 2.0
                             )
                         } else {
-                            switch resolveSpatialSnapshot(model: model, wFree: fr.wFree, mu: fr.mu, substrateSlip: fr.plotPoint.substrateSlip) {
+                            switch resolveSpatialSnapshot(model: model, wFree: fr.wFree, mu: fr.mu, substrateSlip: fr.plotPoint.substrateSlip, substratePlasticStrain: fr.plotPoint.substratePlasticStrain, substrateVonMises: fr.plotPoint.substrateVonMises) {
                             case .field2D(let f2d):
                                 renderField2DFigure(
                                     cg: cg,
@@ -1798,7 +1858,7 @@ public enum VectorExporter {
                                     settings: settings, precomputedGeometry: preGeom, rasterScale: 2.0
                                 )
                             } else {
-                                switch resolveSpatialSnapshot(model: model, wFree: fr.wFree, mu: fr.mu, substrateSlip: fr.plotPoint.substrateSlip) {
+                                switch resolveSpatialSnapshot(model: model, wFree: fr.wFree, mu: fr.mu, substrateSlip: fr.plotPoint.substrateSlip, substratePlasticStrain: fr.plotPoint.substratePlasticStrain, substrateVonMises: fr.plotPoint.substrateVonMises) {
                                 case .field2D(let f2d):
                                     renderField2DFigure(
                                         cg: cg, pageSize: frameSize, snapshot: f2d, precomputedGeometry: preGeom,
@@ -1915,13 +1975,17 @@ public enum VectorExporter {
                     let standardCurves: [(stem: String, x: BifurcationMeasure, y: BifurcationMeasure)] = {
                         switch snap.formulation {
                         case .phaseField2D:
-                            return [
+                            var curves: [(stem: String, x: BifurcationMeasure, y: BifurcationMeasure)] = [
                                 ("stress_vs_strain", .mu, .force),
                                 ("energy_vs_strain", .mu, .energy),
                                 ("excess_energy_vs_strain", .mu, .deltaEnergy),
                                 ("max_damage_vs_strain", .mu, .maxDamage),
                                 ("crack_length_vs_strain", .mu, .crackLength)
                             ]
+                            if model is BilayerFracture2DModel {
+                                curves.append(("film_stress_vs_strain", .mu, .filmStress))
+                            }
+                            return curves
                         case .lagrangian2D:
                             return [
                                 ("energy_vs_param", .mu, .energy),
@@ -2074,7 +2138,7 @@ public enum VectorExporter {
                             },
                             drawFrameFlipped: { idx, cg, effSize in
                                 let fr = allFrames[idx]
-                                switch resolveSpatialSnapshot(model: model, wFree: fr.wFree, mu: fr.mu, substrateSlip: fr.plotPoint.substrateSlip) {
+                                switch resolveSpatialSnapshot(model: model, wFree: fr.wFree, mu: fr.mu, substrateSlip: fr.plotPoint.substrateSlip, substratePlasticStrain: fr.plotPoint.substratePlasticStrain, substrateVonMises: fr.plotPoint.substrateVonMises) {
                                 case .field2D(let f2d):
                                     renderField2DFigure(
                                         cg: cg, pageSize: effSize, snapshot: f2d, precomputedGeometry: preGeom,
@@ -2122,7 +2186,7 @@ public enum VectorExporter {
                             let fname = String(format: "frame_%05d.png", idx)
                             try autoreleasepool {
                                 if let png = makePNGData(pageSize: fieldSize, scale: 2.0, drawFlipped: { cg in
-                                    switch resolveSpatialSnapshot(model: model, wFree: fr.wFree, mu: fr.mu, substrateSlip: fr.plotPoint.substrateSlip) {
+                                    switch resolveSpatialSnapshot(model: model, wFree: fr.wFree, mu: fr.mu, substrateSlip: fr.plotPoint.substrateSlip, substratePlasticStrain: fr.plotPoint.substratePlasticStrain, substrateVonMises: fr.plotPoint.substrateVonMises) {
                                     case .field2D(let f2d):
                                         renderField2DFigure(
                                             cg: cg, pageSize: fieldSize, snapshot: f2d, precomputedGeometry: preGeom,
@@ -2166,7 +2230,7 @@ public enum VectorExporter {
                             .write(to: stepsDir.appendingPathComponent("steps_summary.csv"), atomically: true, encoding: .utf8)
 
                         let estRowsPerStep: Int = {
-                            if let pf = model as? PhaseFieldFracture2DModel {
+                            if let pf = model as? any PhaseField2DInspectable {
                                 return (pf.mesh.nx + 1) * (pf.mesh.ny + 1)
                             }
                             return max(100, settings.activeNe * 2)
@@ -2178,7 +2242,7 @@ public enum VectorExporter {
                             guard wUse.count == model.nFreeDOFs else { continue }
                             try autoreleasepool {
                                 let stem = String(format: "step_%04d", idx)
-                                switch resolveSpatialSnapshot(model: model, wFree: wUse, mu: pt.mu, substrateSlip: pt.substrateSlip) {
+                                switch resolveSpatialSnapshot(model: model, wFree: wUse, mu: pt.mu, substrateSlip: pt.substrateSlip, substratePlasticStrain: pt.substratePlasticStrain, substrateVonMises: pt.substrateVonMises) {
                                 case .field2D(let f2d):
                                     try BranchExporter.exportFieldSnapshot2DCSV(snapshot: f2d, deformScale: settings.deformScale)
                                         .write(to: stepsDir.appendingPathComponent("\(stem).csv"), atomically: true, encoding: .utf8)
@@ -2247,7 +2311,7 @@ public enum VectorExporter {
                     try autoreleasepool {
                         let stem = String(format: "step_%04d", idx)
                         let title = String(format: "%@ · step %d · %@=%.4g", br.label, idx, pLabel, pt.mu)
-                        switch resolveSpatialSnapshot(model: model, wFree: wUse, mu: pt.mu, substrateSlip: pt.substrateSlip) {
+                        switch resolveSpatialSnapshot(model: model, wFree: wUse, mu: pt.mu, substrateSlip: pt.substrateSlip, substratePlasticStrain: pt.substratePlasticStrain, substrateVonMises: pt.substrateVonMises) {
                         case .field2D(let f2d):
                             if preGeom == nil {
                                 preGeom = Field2DMeshBuilder.buildGeometry(for: f2d)
@@ -2296,7 +2360,7 @@ public enum VectorExporter {
     }
 
     public static func exportInnerFramesFolder(vm: StudioViewModel) {
-        guard !vm.isSolving, !vm.isExporting, !vm.innerFrames.isEmpty, let pfModel = vm.activeModel as? PhaseFieldFracture2DModel else { return }
+        guard !vm.isSolving, !vm.isExporting, !vm.innerFrames.isEmpty, let pfModel = vm.activeModel as? any PhaseField2DInspectable else { return }
         // Snapshot all UI/frame state before modal NSOpenPanel wait
         let recs = vm.innerRecords
         let frames = vm.innerFrames
@@ -2329,7 +2393,13 @@ public enum VectorExporter {
                 var exported = 0
                 for (idx, fr) in frames.enumerated() where fr.zFree.count == pfModel.nFreeDOFs {
                     try autoreleasepool {
-                        let f2d = pfModel.fieldSnapshot2D(zFree: fr.zFree, mu: fr.mu, nodalSubstrateSlip: fr.substrateSlip)
+                        let f2d = pfModel.fieldSnapshot2D(
+                            zFree: fr.zFree,
+                            mu: fr.mu,
+                            nodalSubstrateSlip: fr.substrateSlip,
+                            nodalSubstratePlasticStrain: fr.substratePlasticStrain,
+                            nodalSubstrateVonMises: fr.substrateVonMises
+                        )
                         if preGeom == nil {
                             preGeom = Field2DMeshBuilder.buildGeometry(for: f2d)
                         }

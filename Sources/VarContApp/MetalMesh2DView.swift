@@ -198,6 +198,8 @@ public enum Field2DDisplayMode: String, CaseIterable, Identifiable, Sendable {
     case dispU2 = "u₂ (X₂ Displacement)"
     case toughnessGc = "G_c (Toughness Field)"
     case substrateSlip = "p_s (Substrate Slip)"
+    case substratePlasticStrain = "p_sub (Sub. Plastic Strain)"
+    case substrateVonMises = "σ_sub (Sub. Von Mises)"
     case conicMode = "δα* (Critical Mode)"
 
     public var id: String { rawValue }
@@ -210,6 +212,12 @@ public enum Field2DDisplayMode: String, CaseIterable, Identifiable, Sendable {
             }
             if snap.substrateSlip != nil {
                 list.append(.substrateSlip)
+            }
+            if snap.substratePlasticStrain != nil {
+                list.append(.substratePlasticStrain)
+            }
+            if snap.substrateVonMises != nil {
+                list.append(.substrateVonMises)
             }
             if snap.conicMode != nil {
                 list.append(.conicMode)
@@ -235,14 +243,16 @@ public enum Field2DDisplayMode: String, CaseIterable, Identifiable, Sendable {
         case .dispU2: return "u₂"
         case .toughnessGc: return "G_c"
         case .substrateSlip: return "p_s"
+        case .substratePlasticStrain: return "p_sub"
+        case .substrateVonMises: return "σ_sub"
         case .conicMode: return "δα*"
         }
     }
 
     public var defaultColormap: MeshColormap {
         switch self {
-        case .gradNorm, .vonMises, .dispMag, .toughnessGc: return .viridis
-        case .substrateSlip: return .plasma
+        case .gradNorm, .vonMises, .dispMag, .toughnessGc, .substrateVonMises: return .viridis
+        case .substrateSlip, .substratePlasticStrain: return .plasma
         case .damageAlpha, .psiPlus, .conicMode: return .inferno
         case .gx, .gy, .perturbationW, .totalU, .ellipticity, .dispU1, .dispU2: return .coolwarm
         }
@@ -275,6 +285,8 @@ public enum Field2DDisplayMode: String, CaseIterable, Identifiable, Sendable {
         case .dispU2: return snap.u2 ?? snap.gy
         case .toughnessGc: return snap.gcField ?? snap.w
         case .substrateSlip: return snap.substrateSlip ?? snap.w
+        case .substratePlasticStrain: return snap.substratePlasticStrain ?? snap.w
+        case .substrateVonMises: return snap.substrateVonMises ?? snap.w
         case .conicMode: return snap.conicMode ?? snap.w
         }
     }

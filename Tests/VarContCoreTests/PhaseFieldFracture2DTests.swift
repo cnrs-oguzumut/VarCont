@@ -62,6 +62,31 @@ struct PhaseFieldFracture2DTests {
                     }
                 }
             }
+
+            // Linear elastic continuum substrate mode: zero plastic strain and exact elastic FD at arbitrary strain
+            let matEl = J2SubstrateMaterial2D(
+                law: .linearElastic, youngE: 1.8, poissonNu: 0.32, planeKind: planeKind,
+                yieldStress: 0.14, hardeningH: 0.0, thicknessRatio: 2.0
+            )
+            let (e11, e22, g12) = testStrains[0]
+            let evEl = matEl.evaluate(e11: e11, e22: e22, g12: g12, ep11Old: 0, ep22Old: 0, gp12Old: 0, pOld: 0)
+            #expect(evEl.pNew == 0.0 && evEl.ep11New == 0.0 && evEl.ep22New == 0.0 && evEl.gp12New == 0.0)
+            let sigEl = [evEl.sig11, evEl.sig22, evEl.sig12]
+            let cElRows: [[Double]] = [
+                [evEl.cAlg.c00, evEl.cAlg.c01, evEl.cAlg.c02],
+                [evEl.cAlg.c01, evEl.cAlg.c11, evEl.cAlg.c12],
+                [evEl.cAlg.c02, evEl.cAlg.c12, evEl.cAlg.c22]
+            ]
+            for (j, d) in [(1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)].enumerated() {
+                let evP = matEl.evaluate(e11: e11 + h * d.0, e22: e22 + h * d.1, g12: g12 + h * d.2, ep11Old: 0, ep22Old: 0, gp12Old: 0, pOld: 0)
+                let evM = matEl.evaluate(e11: e11 - h * d.0, e22: e22 - h * d.1, g12: g12 - h * d.2, ep11Old: 0, ep22Old: 0, gp12Old: 0, pOld: 0)
+                #expect(abs((evP.energy - evM.energy) / (2.0 * h) - sigEl[j]) < 1e-8)
+                let sP = [evP.sig11, evP.sig22, evP.sig12]
+                let sM = [evM.sig11, evM.sig22, evM.sig12]
+                for i in 0..<3 {
+                    #expect(abs((sP[i] - sM[i]) / (2.0 * h) - cElRows[i][j]) < 1e-8)
+                }
+            }
         }
     }
 
@@ -2115,6 +2140,344 @@ struct PhaseFieldFracture2DTests {
         if let lastAM = ptsAM.last {
             #expect(lastAM.energy.isFinite && lastAM.force.isFinite)
             #expect((lastAM.substrateSlip?.max() ?? 0.0) > 1e-4)
+        }
+    }
+
+    @Test("J₂ substrate material exact FD energy/stress/consistent-tangent, commit continuity & unloading hysteresis")
+    func testJ2SubstrateMaterialExactFDAndHysteresis() {
+        let h = 1e-6
+        let testStrains: [(Double, Double, Double)] = [
+            (0.28, -0.09, 0.14),   // Deep plastic flow
+            (0.18, 0.12, -0.08),   // Biaxial plastic flow
+        ]
+        let priorStates: [(Double, Double, Double, Double)] = [
+            (0.0, 0.0, 0.0, 0.0),
+            (0.012, -0.008, 0.006, 0.02)
+        ]
+
+        for planeKind in PlaneElasticityKind.allCases {
+            for hardH in [0.0, 0.12] {
+                let mat = J2SubstrateMaterial2D(
+                    youngE: 1.8, poissonNu: 0.32, planeKind: planeKind,
+                    yieldStress: 0.14, hardeningH: hardH, thicknessRatio: 2.0
+                )
+                for (ep11Old, ep22Old, gp12Old, pOld) in priorStates {
+                    for (e11, e22, g12) in testStrains {
+                        let ev = mat.evaluate(
+                            e11: e11, e22: e22, g12: g12,
+                            ep11Old: ep11Old, ep22Old: ep22Old, gp12Old: gp12Old, pOld: pOld
+                        )
+                        #expect(ev.energy.isFinite && ev.vonMises.isFinite && ev.pNew > pOld + 1e-5)
+
+                        let dirs: [(Double, Double, Double)] = [(1, 0, 0), (0, 1, 0), (0, 0, 1)]
+                        let sig = [ev.sig11, ev.sig22, ev.sig12]
+                        let cRows: [[Double]] = [
+                            [ev.cAlg.c00, ev.cAlg.c01, ev.cAlg.c02],
+                            [ev.cAlg.c01, ev.cAlg.c11, ev.cAlg.c12],
+                            [ev.cAlg.c02, ev.cAlg.c12, ev.cAlg.c22]
+                        ]
+                        for (j, d) in dirs.enumerated() {
+                            let evP = mat.evaluate(
+                                e11: e11 + h * d.0, e22: e22 + h * d.1, g12: g12 + h * d.2,
+                                ep11Old: ep11Old, ep22Old: ep22Old, gp12Old: gp12Old, pOld: pOld
+                            )
+                            let evM = mat.evaluate(
+                                e11: e11 - h * d.0, e22: e22 - h * d.1, g12: g12 - h * d.2,
+                                ep11Old: ep11Old, ep22Old: ep22Old, gp12Old: gp12Old, pOld: pOld
+                            )
+                            let fdSig = (evP.energy - evM.energy) / (2.0 * h)
+                            #expect(abs(fdSig - sig[j]) < 1e-8)
+
+                            let sigP = [evP.sig11, evP.sig22, evP.sig12]
+                            let sigM = [evM.sig11, evM.sig22, evM.sig12]
+                            for i in 0..<3 {
+                                let fdC = (sigP[i] - sigM[i]) / (2.0 * h)
+                                #expect(abs(fdC - cRows[i][j]) < 1e-7)
+                            }
+                        }
+
+                        // Commit continuity: psi(e; ep_new, p_new) == psi(e; ep_old, p_old)
+                        let evCont = mat.evaluate(
+                            e11: e11, e22: e22, g12: g12,
+                            ep11Old: ev.ep11New, ep22Old: ev.ep22New, gp12Old: ev.gp12New, pOld: ev.pNew
+                        )
+                        #expect(abs(evCont.energy - ev.energy) < 1e-12)
+                        #expect(abs(evCont.sig11 - ev.sig11) < 1e-12)
+                        #expect(abs(evCont.sig22 - ev.sig22) < 1e-12)
+                        #expect(abs(evCont.sig12 - ev.sig12) < 1e-12)
+                        #expect(abs(evCont.pNew - ev.pNew) < 1e-14)
+
+                        // Elastic unloading inside yield surface: p freezes when strain returns halfway toward ep_new
+                        let evUnload = mat.evaluate(
+                            e11: ev.ep11New + 0.5 * (e11 - ev.ep11New),
+                            e22: ev.ep22New + 0.5 * (e22 - ev.ep22New),
+                            g12: ev.gp12New + 0.5 * (g12 - ev.gp12New),
+                            ep11Old: ev.ep11New, ep22Old: ev.ep22New, gp12Old: ev.gp12New, pOld: ev.pNew
+                        )
+                        #expect(abs(evUnload.pNew - ev.pNew) < 1e-13)
+                        #expect(evUnload.vonMises < ev.vonMises * 0.6)
+
+                        // Zero-stress state: in plane stress sigma_33 = 0 so (e11,e22,g12) == ep_new gives exact zero stress;
+                        // in plane strain ep_33 = -(ep_11+ep_22) != 0 leaves out-of-plane Poisson self-stress.
+                        let evResidual = mat.evaluate(
+                            e11: ev.ep11New, e22: ev.ep22New, g12: ev.gp12New,
+                            ep11Old: ev.ep11New, ep22Old: ev.ep22New, gp12Old: ev.gp12New, pOld: ev.pNew
+                        )
+                        #expect(abs(evResidual.pNew - ev.pNew) < 1e-13)
+                        if planeKind == .planeStress {
+                            #expect(abs(evResidual.sig11) < 1e-12 && abs(evResidual.sig22) < 1e-12 && abs(evResidual.sig12) < 1e-12)
+                        }
+                        // Returning total strain all the way to 0 leaves non-zero residual stress (reverse hysteresis)
+                        let evZero = mat.evaluate(
+                            e11: 0.0, e22: 0.0, g12: 0.0,
+                            ep11Old: ev.ep11New, ep22Old: ev.ep22New, gp12Old: ev.gp12New, pOld: ev.pNew
+                        )
+                        #expect(abs(evZero.sig11) > 1e-3 || abs(evZero.sig22) > 1e-3 || abs(evZero.sig12) > 1e-3)
+                    }
+                }
+            }
+
+            // Linear elastic continuum substrate mode: zero plastic strain and exact elastic FD at arbitrary strain
+            let matEl = J2SubstrateMaterial2D(
+                law: .linearElastic, youngE: 1.8, poissonNu: 0.32, planeKind: planeKind,
+                yieldStress: 0.14, hardeningH: 0.0, thicknessRatio: 2.0
+            )
+            let (e11, e22, g12) = testStrains[0]
+            let evEl = matEl.evaluate(e11: e11, e22: e22, g12: g12, ep11Old: 0, ep22Old: 0, gp12Old: 0, pOld: 0)
+            #expect(evEl.pNew == 0.0 && evEl.ep11New == 0.0 && evEl.ep22New == 0.0 && evEl.gp12New == 0.0)
+            let sigEl = [evEl.sig11, evEl.sig22, evEl.sig12]
+            let cElRows: [[Double]] = [
+                [evEl.cAlg.c00, evEl.cAlg.c01, evEl.cAlg.c02],
+                [evEl.cAlg.c01, evEl.cAlg.c11, evEl.cAlg.c12],
+                [evEl.cAlg.c02, evEl.cAlg.c12, evEl.cAlg.c22]
+            ]
+            for (j, d) in [(1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)].enumerated() {
+                let evP = matEl.evaluate(e11: e11 + h * d.0, e22: e22 + h * d.1, g12: g12 + h * d.2, ep11Old: 0, ep22Old: 0, gp12Old: 0, pOld: 0)
+                let evM = matEl.evaluate(e11: e11 - h * d.0, e22: e22 - h * d.1, g12: g12 - h * d.2, ep11Old: 0, ep22Old: 0, gp12Old: 0, pOld: 0)
+                #expect(abs((evP.energy - evM.energy) / (2.0 * h) - sigEl[j]) < 1e-8)
+                let sP = [evP.sig11, evP.sig22, evP.sig12]
+                let sM = [evM.sig11, evM.sig22, evM.sig12]
+                for i in 0..<3 {
+                    #expect(abs((sP[i] - sM[i]) / (2.0 * h) - cElRows[i][j]) < 1e-8)
+                }
+            }
+        }
+    }
+
+    @Test("5-DOF Bilayer model exact FD gradient, conjugate force & SPD 3-block Cholesky")
+    func testBilayerModelExactFD5DOF() {
+        let model = BilayerFracture2DModel(
+            material: ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: .planeStress, split: .miehe),
+            pfKind: .at1,
+            gc: 0.45,
+            ell: 0.14,
+            kRes: 1e-5,
+            lam2: 0.45,
+            interfacePlasticity: .elastoplastic,
+            interfaceYieldStress: 0.12,
+            interfaceHardeningH: 0.04,
+            substrate: J2SubstrateMaterial2D(
+                youngE: 0.45, poissonNu: 0.33, planeKind: .planeStress,
+                yieldStress: 0.11, hardeningH: 0.0, thicknessRatio: 1.6
+            ),
+            loadingKind: .equibiaxial,
+            nx: 4, ny: 4, lx: 1.0, ly: 0.85,
+            bcX: .periodic, bcY: .periodic,
+            meshJitter: 0.15, meshJitterSeed: 77
+        )
+
+        let mu = 0.65
+        var z = [Double](repeating: 0.0, count: model.nFreeDOFs)
+        for i in 0..<model.nFreeDOFs {
+            z[i] = 0.045 * sin(Double(i + 1) * 0.73) + 0.025 * cos(Double(i + 2) * 1.19)
+        }
+        // Shift damage DOFs to moderate values in (0, 0.7) for clean smooth AT1 derivative & Miehe active strain
+        let fMesh = model.film.mesh
+        for nd in 0..<fMesh.nNodes {
+            let da = fMesh.alphaNodeToCoupled[nd]
+            z[da] = 0.25 + 0.12 * sin(Double(nd + 1) * 0.61)
+        }
+
+        var subHist = model.makeZeroSubstratePlasticHistory()
+        var intHist = model.makeZeroInterfaceSlipHistory()
+        for gp in 0..<subHist.count {
+            subHist.ep11[gp] = 0.004 * cos(Double(gp) * 0.4)
+            subHist.ep22[gp] = -0.002 * sin(Double(gp) * 0.5)
+            subHist.gp12[gp] = 0.0015 * sin(Double(gp) * 0.7)
+            subHist.p[gp] = 0.005
+            intHist.wp1[gp] = 0.002 * sin(Double(gp) * 0.3)
+            intHist.wp2[gp] = -0.0015 * cos(Double(gp) * 0.8)
+            intHist.p[gp] = 0.003
+        }
+
+        let eval0 = model.evalEnergyAndGradient(zFree: z, mu: mu, subPlasticHistory: subHist, intSlipHistory: intHist)
+        #expect(eval0.valid)
+        #expect(eval0.gradient.count == model.nFreeDOFs)
+        #expect(abs(eval0.force - (eval0.filmStress + model.substrate.thicknessRatio * eval0.substrateStress)) < 1e-12)
+
+        let h = 1e-6
+        var maxGradErr = 0.0
+        for dof in 0..<model.nFreeDOFs {
+            var zp = z
+            zp[dof] += h
+            var zm = z
+            zm[dof] -= h
+            let ep = model.evalEnergyAndGradient(zFree: zp, mu: mu, subPlasticHistory: subHist, intSlipHistory: intHist)
+            let em = model.evalEnergyAndGradient(zFree: zm, mu: mu, subPlasticHistory: subHist, intSlipHistory: intHist)
+            let fd = (ep.energy - em.energy) / (2.0 * h)
+            let err = abs(fd - eval0.gradient[dof])
+            if err > maxGradErr { maxGradErr = err }
+        }
+        #expect(maxGradErr < 1e-7, "Max 5-DOF gradient FD error = \(maxGradErr)")
+
+        // Exact dE/dmu == total conjugate force sigma_tot = sigma_film + eta_h * sigma_sub
+        let epMu = model.evalEnergyAndGradient(zFree: z, mu: mu + h, subPlasticHistory: subHist, intSlipHistory: intHist)
+        let emMu = model.evalEnergyAndGradient(zFree: z, mu: mu - h, subPlasticHistory: subHist, intSlipHistory: intHist)
+        let fdForce = (epMu.energy - emMu.energy) / (2.0 * h)
+        #expect(abs(fdForce - eval0.force) < 1e-7)
+
+        // Pre-yield homogeneous state must have zero excess energy ΔE = 0
+        let muHom = 0.05
+        let zHom = model.homogeneousState(mu: muHom)
+        let evalHom = model.evalEnergyAndGradient(zFree: zHom, mu: muHom)
+        let extraHom = model.stateExtra(from: evalHom, zFree: zHom, mu: muHom)
+        #expect(abs(extraHom.dE) < 1e-12, "Homogeneous bilayer excess energy ΔE should vanish, got \(extraHom.dE)")
+
+        // Strictly SPD 3-block preconditioner must factor cleanly even with H_s = 0 and yielding interface
+        let (kUf, kUs, hA) = model.assembleBlock3SPDPreconditioner(
+            zFree: z, mu: mu, undamaged: false,
+            subPlasticHistory: subHist, intSlipHistory: intHist
+        )
+        let cholUf = SparseCholeskyFactor(matrix: kUf)
+        let cholUs = SparseCholeskyFactor(matrix: kUs)
+        let cholA = SparseCholeskyFactor(matrix: hA)
+        let rhsU = [Double](repeating: 1.0, count: kUf.n)
+        let rhsS = [Double](repeating: 1.0, count: kUs.n)
+        let rhsA = [Double](repeating: 1.0, count: hA.n)
+        let solUf = cholUf.solve(rhsU)
+        let solUs = cholUs.solve(rhsS)
+        let solA = cholA.solve(rhsA)
+        #expect(solUf.allSatisfy { $0.isFinite })
+        #expect(solUs.allSatisfy { $0.isFinite })
+        #expect(solA.allSatisfy { $0.isFinite })
+    }
+
+    @Test("5-DOF Bilayer Quasi-Static L-BFGS convergence, substrate plastic localization & snapshot fields")
+    func testBilayerQuasiStaticLBFGSConvergenceAndLocalization() {
+        let configs: [(PlaneElasticityKind, Double)] = [
+            (.planeStress, 0.02),
+            (.planeStrain, 0.0)
+        ]
+
+        for (planeKind, hardH) in configs {
+            let model = BilayerFracture2DModel(
+                material: ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: planeKind, split: .isotropic),
+                pfKind: .at2,
+                gc: 0.35,
+                ell: 0.14,
+                kRes: 1e-5,
+                lam2: 0.55,
+                interfacePlasticity: .linearElastic,
+                substrate: J2SubstrateMaterial2D(
+                    youngE: 0.35, poissonNu: 0.34, planeKind: planeKind,
+                    yieldStress: 0.12, hardeningH: hardH, thicknessRatio: 1.8
+                ),
+                irreversible: true,
+                loadingKind: .uniaxialStrain,
+                notchKind: .centerNotch,
+                nx: 12, ny: 8, lx: 1.6, ly: 1.0,
+                bcX: .periodic, bcY: .periodic
+            )
+
+            let opts = PhaseFieldLBFGSOptions(
+                muMin: 0.0,
+                muMax: 1.25,
+                nLoadSteps: 10,
+                backend: .nativeSwift,
+                preconditioner: .adaptiveBlockSPD,
+                historyM: 12,
+                maxLBFGSIters: 180,
+                gradTol: 1e-5,
+                noiseAmplitude: 0.0,
+                recordInnerHistory: true,
+                innerFrameStride: 5
+            )
+
+            let (tree, stats) = PhaseFieldLBFGSSolver.runBilayerQuasiStatic(model: model, options: opts)
+            #expect(tree.branches.count == 1)
+            let pts = tree.branches[0].points
+            #expect(pts.count == 11)
+            #expect(stats.maxConstraintViolation < 1e-4)
+
+            if let last = pts.last {
+                #expect(last.energy.isFinite && last.force.isFinite)
+                #expect(last.extra.maxDamage > 0.35, "Film should localize crack around center notch")
+                #expect(last.extra.filmStress.isFinite)
+                #expect(abs(last.force - last.extra.filmStress) > 1e-3, "Thick J2 substrate should contribute to total stress")
+
+                let nNodes = model.mesh.nNodes
+                #expect(last.substratePlasticStrain?.count == nNodes)
+                #expect(last.substrateVonMises?.count == nNodes)
+                let pMax = last.substratePlasticStrain?.max() ?? 0.0
+                let pMin = last.substratePlasticStrain?.min() ?? 0.0
+                #expect(pMax > 1e-4, "Elastoplastic J2 substrate must yield beneath film crack")
+                #expect(pMax > pMin * 1.15, "Plastic strain should localize near the crack zone rather than staying uniform")
+
+                let snap = model.fieldSnapshot2D(
+                    zFree: last.w,
+                    mu: last.mu,
+                    nodalSubstrateSlip: last.substrateSlip,
+                    nodalSubstratePlasticStrain: last.substratePlasticStrain,
+                    nodalSubstrateVonMises: last.substrateVonMises
+                )
+                let expectedPts = (model.mesh.nx + 1) * (model.mesh.ny + 1)
+                #expect(snap.substratePlasticStrain?.count == expectedPts)
+                #expect(snap.substrateVonMises?.count == expectedPts)
+                #expect(snap.substratePlasticStrain?.allSatisfy { $0.isFinite && $0 >= 0.0 } == true)
+                #expect(snap.substrateVonMises?.allSatisfy { $0.isFinite && $0 >= 0.0 } == true)
+
+                let csv = BranchExporter.exportFieldSnapshot2DCSV(snapshot: snap)
+                let firstLine = csv.split(separator: "\n").first.map(String.init) ?? ""
+                #expect(firstLine.contains("p_sub") && firstLine.contains("sigma_sub"))
+            } else {
+                Issue.record("Expected non-empty bilayer trajectory")
+            }
+        }
+
+        // Elastic-only 5-DOF substrate run skips plastic strain history & omits p_sub while keeping sigma_sub
+        let elasticSubModel = BilayerFracture2DModel(
+            material: ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: .planeStress, split: .isotropic),
+            pfKind: .at2, gc: 0.35, ell: 0.14, kRes: 1e-5, lam2: 0.55,
+            interfacePlasticity: .linearElastic,
+            substrate: J2SubstrateMaterial2D(
+                law: .linearElastic, youngE: 0.35, poissonNu: 0.34, planeKind: .planeStress,
+                yieldStress: 0.12, hardeningH: 0.0, thicknessRatio: 1.8
+            ),
+            irreversible: true, loadingKind: .uniaxialStrain, notchKind: .centerNotch,
+            nx: 10, ny: 8, lx: 1.4, ly: 1.0, bcX: .periodic, bcY: .periodic
+        )
+        let elasticOpts = PhaseFieldLBFGSOptions(
+            muMin: 0.0, muMax: 1.15, nLoadSteps: 8, backend: .nativeSwift, preconditioner: .adaptiveBlockSPD,
+            historyM: 12, maxLBFGSIters: 160, gradTol: 1e-5, noiseAmplitude: 0.0
+        )
+        let (elTree, _) = PhaseFieldLBFGSSolver.runBilayerQuasiStatic(model: elasticSubModel, options: elasticOpts)
+        #expect(elTree.branches.count == 1)
+        if let lastEl = elTree.branches[0].points.last {
+            #expect(lastEl.substratePlasticStrain == nil)
+            #expect(lastEl.substrateVonMises?.count == elasticSubModel.mesh.nNodes)
+            let snapEl = elasticSubModel.fieldSnapshot2D(
+                zFree: lastEl.w, mu: lastEl.mu,
+                nodalSubstrateSlip: lastEl.substrateSlip,
+                nodalSubstratePlasticStrain: lastEl.substratePlasticStrain,
+                nodalSubstrateVonMises: lastEl.substrateVonMises
+            )
+            #expect(snapEl.substratePlasticStrain == nil)
+            #expect(snapEl.substrateVonMises?.count == (elasticSubModel.mesh.nx + 1) * (elasticSubModel.mesh.ny + 1))
+            let csvEl = BranchExporter.exportFieldSnapshot2DCSV(snapshot: snapEl)
+            let hdrEl = csvEl.split(separator: "\n").first.map(String.init) ?? ""
+            #expect(!hdrEl.contains("p_sub") && hdrEl.contains("sigma_sub"))
+        } else {
+            Issue.record("Expected non-empty elastic-substrate bilayer trajectory")
         }
     }
 }

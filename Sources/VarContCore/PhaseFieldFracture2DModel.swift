@@ -85,7 +85,7 @@ public struct SubstratePlasticHistory: Sendable, Equatable {
 ///
 /// with `g(alpha) = (1 - alpha)^2 + k_res`, `eps(u) = mu * E0 + eps(w)`,
 /// and `k_s = lam2^(-2)` when Winkler substrate is enabled (`lam2 < inf`).
-public struct PhaseFieldFracture2DModel: VariationalModel {
+public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
     public let material: ElasticMaterial2D
     public let pfKind: PhaseFieldModelKind
     public let gc: Double
@@ -101,6 +101,7 @@ public struct PhaseFieldFracture2DModel: VariationalModel {
     public let substrateHardeningH: Double
     public var hasNonlinearSubstrate: Bool { kFound > 0.0 && substratePlasticity != .linearElastic }
     public var usesPlasticSubstrateHistory: Bool { kFound > 0.0 && substratePlasticity == .elastoplastic }
+    public var hasPlasticContinuumSubstrate: Bool { false }
     public let irreversible: Bool
     public let irreversibilityMode: PhaseFieldIrreversibilityMode
     public let crackLockThreshold: Double
@@ -133,13 +134,14 @@ public struct PhaseFieldFracture2DModel: VariationalModel {
 
     public let mesh: QuadMesh2D
     private let metricS: SparseSymmetricCSC
-    private let kConstCoupled: SparseSymmetricCSC
+    let kConstCoupled: SparseSymmetricCSC
     /// Pre-assembled `G_c(X)`-weighted damage stiffness `L_gc` and mass `M_gc` on `mesh.patternAlpha`
     /// (`nil` when homogeneous, in which case `mesh.LAlpha` / `mesh.MAlpha` scaled by `gc` are reused with zero overhead).
-    private let lAlphaGcWeighted: SparseSymmetricCSC?
-    private let mAlphaGcWeighted: SparseSymmetricCSC?
+    let lAlphaGcWeighted: SparseSymmetricCSC?
+    let mAlphaGcWeighted: SparseSymmetricCSC?
     /// Exact nodal linear AT1 damage force `int_Omega (G_c(X) / (c_w * ell)) N_i dOmega / |Omega|` (`count == mesh.nNodes`).
-    private let at1LinearAlphaForce: [Double]
+    let at1LinearAlphaForce: [Double]
+    public var hasCoupledSubstrate: Bool { false }
 
     // MARK: - VariationalModel Conformance
 
@@ -1570,7 +1572,8 @@ public struct PhaseFieldFracture2DModel: VariationalModel {
             maxDamage: maxAlpha,
             crackLength: crackLen,
             elasticEnergy: energyElastic + energySub,
-            fractureEnergy: energyFrac
+            fractureEnergy: energyFrac,
+            filmStress: sigmaMac
         )
         return EvalState(
             valid: true,
@@ -2160,7 +2163,8 @@ public struct PhaseFieldFracture2DModel: VariationalModel {
             maxDamage: maxA.isFinite ? maxA : 0.0,
             crackLength: crackLen,
             elasticEnergy: eval.elasticEnergy + eval.substrateEnergy,
-            fractureEnergy: eval.fractureEnergy
+            fractureEnergy: eval.fractureEnergy,
+            filmStress: eval.force
         )
     }
 
@@ -2168,6 +2172,16 @@ public struct PhaseFieldFracture2DModel: VariationalModel {
 
     public func spatialSnapshot(wFree zFree: [Double], mu: Double) -> SpatialSnapshot {
         .field2D(fieldSnapshot2D(zFree: zFree, mu: mu))
+    }
+
+    public func fieldSnapshot2D(
+        zFree: [Double],
+        mu: Double,
+        nodalSubstrateSlip: [Float]?,
+        nodalSubstratePlasticStrain: [Float]?,
+        nodalSubstrateVonMises: [Float]?
+    ) -> FieldSnapshot2D {
+        fieldSnapshot2D(zFree: zFree, mu: mu, nodalSubstrateSlip: nodalSubstrateSlip)
     }
 
     public func fieldSnapshot2D(

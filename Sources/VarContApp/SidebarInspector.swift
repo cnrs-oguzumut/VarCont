@@ -105,6 +105,17 @@ public struct SidebarInspector: View {
         .onChange(of: vm.pfSubstratePlasticity) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfSubstrateYieldStress) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfSubstrateHardeningH) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pfUseBilayerSubstrate) { _, on in
+            if on { vm.pfSolverMode = .quasiStaticLBFGS }
+            vm.noteUserConfigEdit()
+            if vm.isPhaseField2DMode { vm.refreshPotentialPreview() }
+        }
+        .onChange(of: vm.pfSubLaw) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pfSubYoungE) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pfSubPoissonNu) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pfSubThicknessRatio) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pfSubYieldStress) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pfSubHardeningH) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfLoadingKind) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
         .onChange(of: vm.pfCustomE11) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
         .onChange(of: vm.pfCustomE22) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
@@ -142,7 +153,13 @@ public struct SidebarInspector: View {
         }
         .onChange(of: vm.lam1) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.lam2) { _, _ in vm.noteUserConfigEdit(); if vm.isPhaseField2DMode { vm.refreshPotentialPreview() } }
-        .onChange(of: vm.useElasticFoundation) { _, _ in vm.noteUserConfigEdit(); if vm.isPhaseField2DMode { vm.refreshPotentialPreview() } }
+        .onChange(of: vm.useElasticFoundation) { _, enabled in
+            if enabled && vm.pfUseBilayerSubstrate {
+                vm.pfSolverMode = .quasiStaticLBFGS
+            }
+            vm.noteUserConfigEdit()
+            if vm.isPhaseField2DMode { vm.refreshPotentialPreview() }
+        }
         .onChange(of: vm.alpha) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.cSym) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.ne) { _, _ in vm.noteUserConfigEdit() }
@@ -440,26 +457,53 @@ public struct SidebarInspector: View {
                     .font(.callout)
                 if vm.useElasticFoundation {
                     LabeledNumberRow(label: "Substrate scale λ₂", value: $vm.lam2)
-                    Picker("Substrate Law", selection: $vm.pfSubstratePlasticity) {
+                    Picker("Interface Law", selection: $vm.pfSubstratePlasticity) {
                         ForEach(SubstratePlasticityKind.allCases) { kind in
                             Text(kind.rawValue).tag(kind)
                         }
                     }
                     .pickerStyle(.menu)
-                    .help("Linear elastic shear-lag, reversible Huber capped shear traction, or rate-independent incremental J₂ elastoplastic substrate slip.")
+                    .help("Linear elastic shear-lag, reversible Huber capped shear traction, or rate-independent incremental J₂ interfacial slip.")
                     if vm.pfSubstratePlasticity != .linearElastic {
                         VStack(alignment: .leading, spacing: 4) {
                             LabeledNumberRow(label: "Yield shear τ_y", value: $vm.pfSubstrateYieldStress)
-                            LabeledNumberRow(label: "Hardening H_s", value: $vm.pfSubstrateHardeningH)
+                            LabeledNumberRow(label: "Hardening H_int", value: $vm.pfSubstrateHardeningH)
                             let ks = 1.0 / max(1e-8, vm.lam2 * vm.lam2)
                             let wy = vm.pfSubstrateYieldStress / ks
-                            Text(String(format: "k_s = %.2f · yield slip w_y = %.3g", ks, wy))
+                            Text(String(format: "k_int = %.2f · yield slip w_y = %.3g", ks, wy))
                                 .font(.system(size: 9.5, design: .monospaced))
                                 .foregroundStyle(.secondary)
-                            if vm.pfSubstratePlasticity == .elastoplastic && vm.pfSolverMode == .continuation && !vm.pfIrreversible && vm.pfKind == .at2 {
+                            if !vm.pfUseBilayerSubstrate && vm.pfSubstratePlasticity == .elastoplastic && vm.pfSolverMode == .continuation && !vm.pfIrreversible && vm.pfKind == .at2 {
                                 Text("Reversible continuation uses Huber; use L-BFGS or Irreversible for J₂ history.")
                                     .font(.system(size: 9))
                                     .foregroundStyle(.orange)
+                            }
+                        }
+                        .padding(.leading, 8)
+                    }
+
+                    Toggle("Coupled 2D Elastoplastic Substrate (5-DOF Bilayer)", isOn: $vm.pfUseBilayerSubstrate)
+                        .font(.callout)
+                        .help("Solve a deformable 2D J₂ elastoplastic substrate (w^s₁, w^s₂) coupled to the brittle film (w^f₁, w^f₂, α) across the shear-lag interface.")
+                    if vm.pfUseBilayerSubstrate {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Picker("Substrate Law", selection: $vm.pfSubLaw) {
+                                ForEach(ContinuumSubstrateLaw.allCases) { law in
+                                    Text(law.rawValue).tag(law)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .controlSize(.small)
+                            LabeledNumberRow(label: "Sub. Young's E_s", value: $vm.pfSubYoungE)
+                            LabeledNumberRow(label: "Sub. Poisson ν_s", value: $vm.pfSubPoissonNu)
+                            LabeledNumberRow(label: "Thickness h_s / h_f", value: $vm.pfSubThicknessRatio)
+                            if vm.pfSubLaw == .elastoplasticJ2 {
+                                LabeledNumberRow(label: "Sub. Yield σ_y,s", value: $vm.pfSubYieldStress)
+                                LabeledNumberRow(label: "Sub. Hardening H_s", value: $vm.pfSubHardeningH)
+                                let epsYs = vm.pfSubYieldStress / max(1e-8, vm.pfSubYoungE)
+                                Text(String(format: "ε_y,s = σ_y,s/E_s = %.3g", epsYs))
+                                    .font(.system(size: 9.5, design: .monospaced))
+                                    .foregroundStyle(.secondary)
                             }
                         }
                         .padding(.leading, 8)
@@ -734,7 +778,9 @@ public struct SidebarInspector: View {
                     }
                 }
 
-                Text(String(format: "Q1 FEM · ~%d DOFs · ℓ/h = %.2f", nNodesEst * 3, ellOverH))
+                let dofsPerNode = (vm.useElasticFoundation && vm.pfUseBilayerSubstrate) ? 5 : 3
+                let meshTag = (vm.useElasticFoundation && vm.pfUseBilayerSubstrate) ? "Q1 FEM (5-DOF)" : "Q1 FEM"
+                Text(String(format: "%@ · ~%d DOFs · ℓ/h = %.2f", meshTag, nNodesEst * dofsPerNode, ellOverH))
                     .font(.caption2)
                     .foregroundStyle(ellOverH < 1.5 ? Color.orange : Color.secondary)
 
@@ -1217,6 +1263,7 @@ public struct SidebarInspector: View {
         return SidebarCard(title: cardTitle, icon: cardIcon) {
             VStack(alignment: .leading, spacing: 8) {
                 if vm.isPhaseField2DMode {
+                    let bilayerActive = vm.useElasticFoundation && vm.pfUseBilayerSubstrate
                     Picker("Solver Mode", selection: $vm.pfSolverMode) {
                         Text("Continuation").tag(PhaseFieldSolverMode.continuation)
                         Text("Quasi-Static L-BFGS").tag(PhaseFieldSolverMode.quasiStaticLBFGS)
@@ -1224,6 +1271,12 @@ public struct SidebarInspector: View {
                     .labelsHidden()
                     .pickerStyle(.segmented)
                     .controlSize(.small)
+                    .disabled(bilayerActive)
+                    if bilayerActive {
+                        Text("5-DOF Bilayer uses 3-Block SPD Quasi-Static L-BFGS.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
                 if isLBFGS {
@@ -1290,8 +1343,10 @@ public struct SidebarInspector: View {
 
                     Toggle("Compute exact Morse n₋ (≤32²)", isOn: $vm.pfLBFGSComputeStability)
                         .font(.caption)
-                        .disabled(vm.pfNx * vm.pfNy * 3 > 3600)
-                        .help(vm.pfNx * vm.pfNy * 3 > 3600 ? "Disabled automatically above 3,600 DOFs (~32×32)" : "Evaluate exact sparse Sylvester inertia n₋ at each load step")
+                        .disabled((vm.useElasticFoundation && vm.pfUseBilayerSubstrate) || vm.pfNx * vm.pfNy * 3 > 3600)
+                        .help((vm.useElasticFoundation && vm.pfUseBilayerSubstrate)
+                            ? "Morse inertia check applies to 3-DOF single-layer models"
+                            : (vm.pfNx * vm.pfNy * 3 > 3600 ? "Disabled automatically above 3,600 DOFs (~32×32)" : "Evaluate exact sparse Sylvester inertia n₋ at each load step"))
 
                     Divider().padding(.vertical, 2)
 
