@@ -220,35 +220,51 @@ public enum PhaseFieldSolvers {
         return (uSub, alpha)
     }
 
-    /// Solve the displacement subproblem at fixed `alphaNodes` via damped Newton (1 step for Isotropic, 2-6 for Amor/Miehe).
+    /// Solve the displacement subproblem at fixed `alphaNodes` via damped Newton (1 step for Isotropic linear substrate, 2-20 for nonlinear splits or yielding substrate).
     public static func solveDisplacementFixedAlpha(
         model: PhaseFieldFracture2DModel,
         uInit: [Double],
         alphaNodes: [Double],
         mu: Double,
+        substrateHistory: SubstratePlasticHistory? = nil,
         maxNewton: Int = 12,
         tol: Double = 1e-10
     ) -> [Double] {
         var u = uInit
         guard model.mesh.nFreeU > 0 else { return u }
-        let maxIt = (model.material.split == .isotropic) ? 2 : maxNewton
+        let isLinearU = (model.material.split == .isotropic && !model.hasNonlinearSubstrate)
+        let maxIt = isLinearU ? 2 : max(maxNewton, model.hasNonlinearSubstrate ? 20 : maxNewton)
         for _ in 0..<maxIt {
-            let (rU, kUU, e0) = model.evalDisplacementSubproblem(uSub: u, alphaNodes: alphaNodes, mu: mu)
+            let (rU, kUU, e0) = model.evalDisplacementSubproblem(
+                uSub: u, alphaNodes: alphaNodes, mu: mu, substrateHistory: substrateHistory
+            )
             let maxR = rU.reduce(0.0) { max($0, abs($1)) }
             if maxR < tol { break }
             let negR = rU.map { -$0 }
-            guard let du = AccelerateLA.solveSymmetric(.sparse(kUU), rhs: negR) else { break }
-            // Backtracking line search for Amor/Miehe non-smoothness
+            var duOpt = AccelerateLA.solveSymmetric(.sparse(kUU), rhs: negR)
+            if duOpt == nil || !(duOpt!.allSatisfy(\.isFinite)) {
+                // Levenberg-Marquardt safeguard for perfectly plastic H_s == 0 rigid sliding modes
+                var kReg = kUU
+                let regU = max(1e-10, 1e-8 * max(model.kFound, kUU.maxAbsDiagonal()))
+                for iu in 0..<kReg.n {
+                    kReg.values[kReg.pattern.diagOffsets[iu]] += regU
+                }
+                duOpt = AccelerateLA.solveSymmetric(.sparse(kReg), rhs: negR)
+            }
+            guard let du = duOpt, du.allSatisfy(\.isFinite) else { break }
+            // Backtracking line search for Amor/Miehe/Cubic/Yielding-Substrate nonlinearity
             var step = 1.0
             var accepted = false
-            for _ in 0..<6 {
+            for _ in 0..<8 {
                 let uTry = zip(u, du).map { $0 + step * $1 }
-                if model.material.split == .isotropic {
+                if isLinearU {
                     u = uTry
                     accepted = true
                     break
                 }
-                let (_, _, eTry) = model.evalDisplacementSubproblem(uSub: uTry, alphaNodes: alphaNodes, mu: mu)
+                let (_, _, eTry) = model.evalDisplacementSubproblem(
+                    uSub: uTry, alphaNodes: alphaNodes, mu: mu, substrateHistory: substrateHistory
+                )
                 if eTry <= e0 + 1e-12 * max(1.0, abs(e0)) {
                     u = uTry
                     accepted = true
@@ -257,7 +273,7 @@ public enum PhaseFieldSolvers {
                 step *= 0.5
             }
             if !accepted { break }
-            if model.material.split == .isotropic { break }
+            if isLinearU { break }
         }
         return u
     }
@@ -304,6 +320,7 @@ public enum PhaseFieldSolvers {
         zInit: [Double],
         alphaLower: [Double],
         mu: Double,
+        substrateHistory: SubstratePlasticHistory? = nil,
         maxIter: Int = 8,
         tol: Double = 1e-9
     ) -> (z: [Double], state: EvalState, fixedMask: [Bool]) {
@@ -314,7 +331,7 @@ public enum PhaseFieldSolvers {
             z[da] = min(1.0, max(alphaLower[nd], z[da]))
         }
 
-        var st = model.evalState(wFree: z, mu: mu, needJac: true)
+        var st = model.evalState(wFree: z, mu: mu, needJac: true, substrateHistory: substrateHistory)
         guard st.valid, case .sparse = st.stiffness else {
             return (z, st, [Bool](repeating: false, count: mesh.nFree))
         }
@@ -338,7 +355,7 @@ public enum PhaseFieldSolvers {
                 }
             }
             if movedBound {
-                st = model.evalState(wFree: z, mu: mu, needJac: true)
+                st = model.evalState(wFree: z, mu: mu, needJac: true, substrateHistory: substrateHistory)
                 guard st.valid else { break }
             }
             if maxFreeR < tol && !movedBound {
@@ -346,7 +363,16 @@ public enum PhaseFieldSolvers {
             }
             guard case .sparse(let kSolve) = st.stiffness else { break }
             let negR = st.residual.map { -$0 }
-            guard let dz = AccelerateLA.solveSparseFixed(kSolve, rhs: negR, fixedMask: mask) else { break }
+            var dzOpt = AccelerateLA.solveSparseFixed(kSolve, rhs: negR, fixedMask: mask)
+            if dzOpt == nil || !(dzOpt!.allSatisfy(\.isFinite)) {
+                var kReg = kSolve
+                let regD = max(1e-10, 1e-8 * max(model.kFound, kSolve.maxAbsDiagonal()))
+                for i in 0..<kReg.n where !mask[i] {
+                    kReg.values[kReg.pattern.diagOffsets[i]] += regD
+                }
+                dzOpt = AccelerateLA.solveSparseFixed(kReg, rhs: negR, fixedMask: mask)
+            }
+            guard let dz = dzOpt, dz.allSatisfy(\.isFinite) else { break }
 
             // Energy-decreasing backtracking line search (prevents monolithic jump onto higher-energy saddle)
             var step = 1.0
@@ -357,7 +383,7 @@ public enum PhaseFieldSolvers {
                     let da = mesh.alphaNodeToCoupled[nd]
                     zTry[da] = min(1.0, max(alphaLower[nd], zTry[da]))
                 }
-                let stTry = model.evalState(wFree: zTry, mu: mu, needJac: true)
+                let stTry = model.evalState(wFree: zTry, mu: mu, needJac: true, substrateHistory: substrateHistory)
                 if stTry.valid && stTry.energy <= st.energy + 1e-12 * max(1.0, abs(st.energy)) {
                     z = zTry
                     st = stTry
@@ -396,6 +422,7 @@ public enum PhaseFieldSolvers {
         zInit: [Double],
         alphaLower: [Double],
         mu: Double,
+        substrateHistory: SubstratePlasticHistory? = nil,
         maxAMIter: Int = 120,
         tol: Double = 1e-6,
         loadStep: Int = 0,
@@ -410,7 +437,9 @@ public enum PhaseFieldSolvers {
 
         for iter in 0..<maxAMIter {
             if Task.isCancelled { break }
-            let uNext = solveDisplacementFixedAlpha(model: model, uInit: uSub, alphaNodes: alpha, mu: mu)
+            let uNext = solveDisplacementFixedAlpha(
+                model: model, uInit: uSub, alphaNodes: alpha, mu: mu, substrateHistory: substrateHistory
+            )
             let (H, rhs) = model.assembleDamageQuadraticSubproblem(uSub: uNext, mu: mu)
             let aNext = solveDamagePDAS(H: H, rhs: rhs, aInit: alpha, lower: alphaLower, upper: 1.0)
 
@@ -431,7 +460,7 @@ public enum PhaseFieldSolvers {
             if let trace, trace.isActive {
                 trace.totalFEvalsCount += 1
                 let zStep = packCoupled(mesh: mesh, uSub: uSub, alphaNodes: alpha)
-                let stStep = model.evalEnergyAndGradient(zFree: zStep, mu: mu)
+                let stStep = model.evalEnergyAndGradient(zFree: zStep, mu: mu, substrateHistory: substrateHistory)
                 trace.recordStep(
                     model: model,
                     loadStep: loadStep,
@@ -445,6 +474,7 @@ public enum PhaseFieldSolvers {
                     gammaAL: 0.0,
                     z: zStep,
                     alphaLower: alphaLower,
+                    substrateHistory: substrateHistory,
                     forceFrame: convergedAM
                 )
             }
@@ -455,7 +485,9 @@ public enum PhaseFieldSolvers {
         }
 
         let zAM = packCoupled(mesh: mesh, uSub: uSub, alphaNodes: alpha)
-        let pol = polishMonolithicPDAS(model: model, zInit: zAM, alphaLower: alphaLower, mu: mu)
+        let pol = polishMonolithicPDAS(
+            model: model, zInit: zAM, alphaLower: alphaLower, mu: mu, substrateHistory: substrateHistory
+        )
         if let trace, trace.isActive, pol.state.valid {
             trace.totalFEvalsCount += 1
             var maxProjRes = 0.0
@@ -476,6 +508,7 @@ public enum PhaseFieldSolvers {
                 gammaAL: 0.0,
                 z: pol.z,
                 alphaLower: alphaLower,
+                substrateHistory: substrateHistory,
                 forceFrame: true
             )
         }
@@ -491,6 +524,8 @@ public enum PhaseFieldSolvers {
         state: EvalState,
         fixedMask: [Bool],
         alphaLower: [Double]? = nil,
+        substrateHistory: SubstratePlasticHistory? = nil,
+        substrateSlip: [Float]? = nil,
         tMu: Double,
         computeH1: Bool,
         trackedEigsCount: Int
@@ -502,7 +537,7 @@ public enum PhaseFieldSolvers {
             return BranchPoint(
                 mu: mu, w: z, energy: state.energy, force: state.force, ampS: ampS,
                 kappaRaw: .nan, kappaH1: .nan, nNeg: -1, tMu: tMu, isFold: false,
-                lowestEigs: [], extra: state.extra
+                lowestEigs: [], extra: state.extra, substrateSlip: substrateSlip
             )
         }
         let kRedInertia = kFull.withFixedDOFs(fixedMask, diagonal: 1.0)
@@ -566,7 +601,8 @@ public enum PhaseFieldSolvers {
         var overrideConicH1: Double? = nil
         if model.irreversible && nNegExact > 0 && model.mesh.nFree <= 20_000 {
             let conic = model.evalDiscreteConicStability(
-                zFree: z, mu: mu, state: state, alphaLower: alphaLower, skipWhenUnconstrainedStable: false
+                zFree: z, mu: mu, state: state, alphaLower: alphaLower,
+                skipWhenUnconstrainedStable: false, substrateHistory: substrateHistory
             )
             var conicKappaRaw = Double.nan
             var conicKappaH1 = Double.nan
@@ -618,7 +654,7 @@ public enum PhaseFieldSolvers {
         return BranchPoint(
             mu: mu, w: z, energy: state.energy, force: state.force, ampS: ampS,
             kappaRaw: kappaRaw, kappaH1: kappaH1, nNeg: nNegExact, tMu: tMu, isFold: false,
-            lowestEigs: vals, extra: state.extra
+            lowestEigs: vals, extra: state.extra, substrateSlip: substrateSlip
         )
     }
 
@@ -689,6 +725,7 @@ public enum PhaseFieldSolvers {
             nSteps = max(4, min(max(4, options.continuation.maxSteps), min(5000, rawSteps)))
         }
         var muPrev = muLo
+        var subHistory: SubstratePlasticHistory? = model.usesPlasticSubstrateHistory ? model.makeZeroSubstrateHistory() : nil
         let trace = (options.recordInnerHistory || (options.emitLiveInnerStates && onInnerEvent != nil))
             ? InnerTraceCollector(
                 recordHistory: options.recordInnerHistory,
@@ -716,17 +753,20 @@ public enum PhaseFieldSolvers {
 
             var (zSol, stSol, maskSol) = solveFixedMuAMImpl(
                 model: model, zInit: zCur, alphaLower: alphaLower, mu: muCur,
+                substrateHistory: subHistory,
                 loadStep: stepIdx, outerPass: 0, trace: trace
             )
             if !stSol.valid && stepIdx > 0 {
                 let muMid = 0.5 * (muPrev + muCur)
                 let (zMid, stMid, _) = solveFixedMuAMImpl(
                     model: model, zInit: zCur, alphaLower: alphaLower, mu: muMid,
+                    substrateHistory: subHistory,
                     loadStep: stepIdx, outerPass: 1, trace: trace
                 )
                 if stMid.valid {
                     (zSol, stSol, maskSol) = solveFixedMuAMImpl(
                         model: model, zInit: zMid, alphaLower: alphaLower, mu: muCur,
+                        substrateHistory: subHistory,
                         loadStep: stepIdx, outerPass: 2, trace: trace
                     )
                 }
@@ -738,7 +778,8 @@ public enum PhaseFieldSolvers {
             if stSol.valid {
                 for _ in 0..<3 {
                     let conic = model.evalDiscreteConicStability(
-                        zFree: zSol, mu: muCur, state: stSol, alphaLower: alphaLower, skipWhenUnconstrainedStable: true
+                        zFree: zSol, mu: muCur, state: stSol, alphaLower: alphaLower,
+                        skipWhenUnconstrainedStable: true, substrateHistory: subHistory
                     )
                     if conic.isUnilaterallyStable { break }
 
@@ -761,12 +802,15 @@ public enum PhaseFieldSolvers {
                                 zPert[da] = min(1.0, max(alphaLower[nd], zPert[da]))
                             }
                             let (uP0, aP0) = unpackCoupled(mesh: mesh, zFree: zPert)
-                            let uP1 = solveDisplacementFixedAlpha(model: model, uInit: uP0, alphaNodes: aP0, mu: muCur)
+                            let uP1 = solveDisplacementFixedAlpha(
+                                model: model, uInit: uP0, alphaNodes: aP0, mu: muCur, substrateHistory: subHistory
+                            )
                             let zRelax = packCoupled(mesh: mesh, uSub: uP1, alphaNodes: aP0)
-                            let stRelax = model.evalState(wFree: zRelax, mu: muCur, needJac: false)
+                            let stRelax = model.evalState(wFree: zRelax, mu: muCur, needJac: false, substrateHistory: subHistory)
                             guard stRelax.valid && stRelax.energy < stSol.energy - 1e-11 else { continue }
                             let (zCand, stCand, maskCand) = solveFixedMuAMImpl(
                                 model: model, zInit: zRelax, alphaLower: alphaLower, mu: muCur,
+                                substrateHistory: subHistory,
                                 loadStep: stepIdx, outerPass: 3, trace: trace
                             )
                             if stCand.valid && stCand.energy < stSol.energy - 1e-9 {
@@ -791,7 +835,8 @@ public enum PhaseFieldSolvers {
                             zNarrow[da] = min(1.0, max(alphaLower[nd], aNew))
                         }
                         let (zCand, stCand, maskCand) = solveFixedMuAMImpl(
-                            model: model, zInit: zNarrow, alphaLower: alphaLower, mu: muCur, maxAMIter: 90,
+                            model: model, zInit: zNarrow, alphaLower: alphaLower, mu: muCur,
+                            substrateHistory: subHistory, maxAMIter: 90,
                             loadStep: stepIdx, outerPass: 4, trace: trace
                         )
                         if stCand.valid && stCand.energy < stSol.energy - 1e-9 {
@@ -810,8 +855,9 @@ public enum PhaseFieldSolvers {
                 break
             }
 
-            // Accept step & update irreversible lower bound
+            // Accept step & update irreversible lower bound and elastoplastic substrate slip history
             let preStepAlphaLower = alphaLower
+            let preStepSubHistory = subHistory
             muPrev = muCur
             zCur = zSol
             switch model.irreversibilityMode {
@@ -832,11 +878,19 @@ public enum PhaseFieldSolvers {
                     }
                 }
             }
+            let stepSlip: [Float]? = model.usesPlasticSubstrateHistory
+                ? model.nodalSubstrateSlip(zFree: zCur, previous: preStepSubHistory)
+                : nil
+            if model.usesPlasticSubstrateHistory {
+                subHistory = model.commitSubstrateHistory(zFree: zCur, previous: preStepSubHistory)
+            }
 
             if stSol.valid {
                 let bp = makeActiveSetBranchPoint(
                     model: model, z: zCur, mu: muCur, state: stSol, fixedMask: maskSol,
-                    alphaLower: preStepAlphaLower, tMu: 1.0, computeH1: options.continuation.computeH1,
+                    alphaLower: preStepAlphaLower, substrateHistory: preStepSubHistory,
+                    substrateSlip: stepSlip,
+                    tMu: 1.0, computeH1: options.continuation.computeH1,
                     trackedEigsCount: options.continuation.trackedEigsCount
                 )
                 branch.points.append(bp)

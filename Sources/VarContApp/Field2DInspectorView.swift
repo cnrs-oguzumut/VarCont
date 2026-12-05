@@ -348,6 +348,13 @@ public struct Field2DInspectorView: View {
                 colormap = fallback.defaultColormap
             }
         }
+        .onChange(of: snapshot.substrateSlip != nil) { _, hasSlip in
+            if !hasSlip && displayMode == .substrateSlip {
+                let fallback: Field2DDisplayMode = snapshot.isPhaseField ? .damageAlpha : .gradNorm
+                displayMode = fallback
+                colormap = fallback.defaultColormap
+            }
+        }
         .onChange(of: autoSelectConicToken) { _, _ in
             if let cm = snapshot.conicMode {
                 displayMode = .conicMode

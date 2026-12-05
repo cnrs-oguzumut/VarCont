@@ -1360,14 +1360,15 @@ extension PhaseFieldFracture2DModel {
         mu: Double,
         state: EvalState? = nil,
         alphaLower: [Double]? = nil,
-        skipWhenUnconstrainedStable: Bool = false
+        skipWhenUnconstrainedStable: Bool = false,
+        substrateHistory: SubstratePlasticHistory? = nil
     ) -> DiscreteConicStabilityResult {
         let nNodes = mesh.nNodes
         let nFree = mesh.nFree
         let zerosA = [Double](repeating: 0.0, count: nNodes)
         let zerosCoupled = [Double](repeating: 0.0, count: nFree)
 
-        let st = state ?? evalState(wFree: zFree, mu: mu, needJac: true)
+        let st = state ?? evalState(wFree: zFree, mu: mu, needJac: true, substrateHistory: substrateHistory)
         guard st.valid, case .sparse(let kFull) = st.stiffness, st.residual.count == nFree else {
             return DiscreteConicStabilityResult(
                 lambdaCone: .nan, nNegUnconstrained: -1, isUnilaterallyStable: true,
@@ -1539,9 +1540,13 @@ extension PhaseFieldFracture2DModel {
         for iu in 0..<mesh.nFreeU { uSub[iu] = zFree[mesh.uSubToCoupled[iu]] }
         var aNodes = [Double](repeating: 0.0, count: nNodes)
         for nd in 0..<nNodes { aNodes[nd] = min(1.0, max(0.0, zFree[mesh.alphaNodeToCoupled[nd]])) }
-        var (_, kU, _) = evalDisplacementSubproblem(uSub: uSub, alphaNodes: aNodes, mu: mu)
+        var (_, kU, _) = evalDisplacementSubproblem(
+            uSub: uSub, alphaNodes: aNodes, mu: mu,
+            substrateHistory: substrateHistory, preconditionerFloor: false
+        )
+        let rigidSlideRisk = (kFound == 0.0 || (hasNonlinearSubstrate && substrateHardeningH == 0.0))
         let needRigidFilter = (!mesh.pinRigidModes && kFound == 0.0 && mesh.bcX == .periodic && mesh.bcY == .periodic)
-        if !mesh.pinRigidModes && kFound == 0.0 && mesh.bcX != .dirichlet && mesh.bcY != .dirichlet && kU.n > 0 {
+        if !mesh.pinRigidModes && rigidSlideRisk && mesh.bcX != .dirichlet && mesh.bcY != .dirichlet && kU.n > 0 {
             let regU = max(1e-10, 1e-9 * kU.maxAbsDiagonal())
             for iu in 0..<kU.n {
                 kU.values[kU.pattern.diagOffsets[iu]] += regU

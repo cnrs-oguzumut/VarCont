@@ -102,6 +102,9 @@ public struct SidebarInspector: View {
         .onChange(of: vm.pfGcDisorderSeed) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfEll) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
         .onChange(of: vm.pfKRes) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
+        .onChange(of: vm.pfSubstratePlasticity) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pfSubstrateYieldStress) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pfSubstrateHardeningH) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfLoadingKind) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
         .onChange(of: vm.pfCustomE11) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
         .onChange(of: vm.pfCustomE22) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
@@ -437,6 +440,30 @@ public struct SidebarInspector: View {
                     .font(.callout)
                 if vm.useElasticFoundation {
                     LabeledNumberRow(label: "Substrate scale λ₂", value: $vm.lam2)
+                    Picker("Substrate Law", selection: $vm.pfSubstratePlasticity) {
+                        ForEach(SubstratePlasticityKind.allCases) { kind in
+                            Text(kind.rawValue).tag(kind)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .help("Linear elastic shear-lag, reversible Huber capped shear traction, or rate-independent incremental J₂ elastoplastic substrate slip.")
+                    if vm.pfSubstratePlasticity != .linearElastic {
+                        VStack(alignment: .leading, spacing: 4) {
+                            LabeledNumberRow(label: "Yield shear τ_y", value: $vm.pfSubstrateYieldStress)
+                            LabeledNumberRow(label: "Hardening H_s", value: $vm.pfSubstrateHardeningH)
+                            let ks = 1.0 / max(1e-8, vm.lam2 * vm.lam2)
+                            let wy = vm.pfSubstrateYieldStress / ks
+                            Text(String(format: "k_s = %.2f · yield slip w_y = %.3g", ks, wy))
+                                .font(.system(size: 9.5, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                            if vm.pfSubstratePlasticity == .elastoplastic && vm.pfSolverMode == .continuation && !vm.pfIrreversible && vm.pfKind == .at2 {
+                                Text("Reversible continuation uses Huber; use L-BFGS or Irreversible for J₂ history.")
+                                    .font(.system(size: 9))
+                                    .foregroundStyle(.orange)
+                            }
+                        }
+                        .padding(.leading, 8)
+                    }
                 }
 
                 if let stabMap = vm.pfStabilityMap, stabMap.isValid {

@@ -197,6 +197,7 @@ public enum Field2DDisplayMode: String, CaseIterable, Identifiable, Sendable {
     case dispU1 = "u₁ (X₁ Displacement)"
     case dispU2 = "u₂ (X₂ Displacement)"
     case toughnessGc = "G_c (Toughness Field)"
+    case substrateSlip = "p_s (Substrate Slip)"
     case conicMode = "δα* (Critical Mode)"
 
     public var id: String { rawValue }
@@ -206,6 +207,9 @@ public enum Field2DDisplayMode: String, CaseIterable, Identifiable, Sendable {
             var list: [Field2DDisplayMode] = [.damageAlpha, .vonMises, .psiPlus, .dispMag, .dispU1, .dispU2]
             if snap.gcField != nil {
                 list.append(.toughnessGc)
+            }
+            if snap.substrateSlip != nil {
+                list.append(.substrateSlip)
             }
             if snap.conicMode != nil {
                 list.append(.conicMode)
@@ -230,6 +234,7 @@ public enum Field2DDisplayMode: String, CaseIterable, Identifiable, Sendable {
         case .dispU1: return "u₁"
         case .dispU2: return "u₂"
         case .toughnessGc: return "G_c"
+        case .substrateSlip: return "p_s"
         case .conicMode: return "δα*"
         }
     }
@@ -237,6 +242,7 @@ public enum Field2DDisplayMode: String, CaseIterable, Identifiable, Sendable {
     public var defaultColormap: MeshColormap {
         switch self {
         case .gradNorm, .vonMises, .dispMag, .toughnessGc: return .viridis
+        case .substrateSlip: return .plasma
         case .damageAlpha, .psiPlus, .conicMode: return .inferno
         case .gx, .gy, .perturbationW, .totalU, .ellipticity, .dispU1, .dispU2: return .coolwarm
         }
@@ -268,6 +274,7 @@ public enum Field2DDisplayMode: String, CaseIterable, Identifiable, Sendable {
         case .dispU1: return snap.u1 ?? snap.gx
         case .dispU2: return snap.u2 ?? snap.gy
         case .toughnessGc: return snap.gcField ?? snap.w
+        case .substrateSlip: return snap.substrateSlip ?? snap.w
         case .conicMode: return snap.conicMode ?? snap.w
         }
     }

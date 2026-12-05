@@ -228,6 +228,9 @@ public final class StudioViewModel {
     public var pfGcDisorderSeed: Int = 42
     public var pfEll: Double = 0.08
     public var pfKRes: Double = 1e-6
+    public var pfSubstratePlasticity: SubstratePlasticityKind = .linearElastic
+    public var pfSubstrateYieldStress: Double = 0.5
+    public var pfSubstrateHardeningH: Double = 0.0
     public var pfLoadingKind: PhaseFieldLoadingKind = .uniaxialStress
     public var pfCustomE11: Double = 1.0
     public var pfCustomE22: Double = 0.0
@@ -610,12 +613,17 @@ public final class StudioViewModel {
                 "residualStiffnessK": String(format: "%.6g", pfKRes),
                 "winklerSubstrate": "\(useElasticFoundation)",
                 "winklerLambdaS": useElasticFoundation ? String(format: "%.6g", lam2) : "inf",
+                "substrateLaw": useElasticFoundation ? pfSubstratePlasticity.rawValue : SubstratePlasticityKind.linearElastic.rawValue,
                 "loading": pfLoadingKind.rawValue,
                 "notch": pfNotchKind.rawValue,
                 "solverMode": pfSolverMode.rawValue,
                 "muMin": String(format: "%.6g", muMin),
                 "muMax": String(format: "%.6g", muMax)
             ]
+            if useElasticFoundation && pfSubstratePlasticity != .linearElastic {
+                params["substrateYieldStressTauY"] = String(format: "%.6g", pfSubstrateYieldStress)
+                params["substrateHardeningH"] = String(format: "%.6g", pfSubstrateHardeningH)
+            }
             if pfUseGcDisorder {
                 params["gcDisorderLogNormal"] = "true"
                 params["gcDisorderSigma"] = String(format: "%.4g", pfGcDisorderSigma)
@@ -767,7 +775,7 @@ public final class StudioViewModel {
             if fr.zFree.count == pfModel.nFreeDOFs {
                 let tag = String(format: "Inner %d/%d · step %d · %@=%.4g · iter %d",
                                  idx + 1, innerFrames.count, fr.loadStep, activeParamLabel, fr.mu, fr.innerIter)
-                return (pfModel.spatialSnapshot(wFree: fr.zFree, mu: fr.mu), tag)
+                return (.field2D(pfModel.fieldSnapshot2D(zFree: fr.zFree, mu: fr.mu, nodalSubstrateSlip: fr.substrateSlip)), tag)
             }
         }
         guard let target = inspection.active else { return nil }
@@ -779,7 +787,12 @@ public final class StudioViewModel {
         } else {
             return nil
         }
-        var snap = model.spatialSnapshot(wFree: resolvedW, mu: target.point.mu)
+        var snap: SpatialSnapshot
+        if let pfModel = model as? PhaseFieldFracture2DModel {
+            snap = .field2D(pfModel.fieldSnapshot2D(zFree: resolvedW, mu: target.point.mu, nodalSubstrateSlip: target.point.substrateSlip))
+        } else {
+            snap = model.spatialSnapshot(wFree: resolvedW, mu: target.point.mu)
+        }
         if case .field2D(let base2D) = snap, conicInspection?.pointID == target.point.id {
             snap = .field2D(base2D.withConicMode(conicInspection?.gridMode))
         }
@@ -827,12 +840,22 @@ public final class StudioViewModel {
             return
         }
         var preStepLB: [Double]? = nil
-        if pfModel.irreversible {
-            var lb = pfModel.initialNotchAlphaLowerBound()
-            if let brID = target.branchID,
-               let br = tree.branches.first(where: { $0.id == brID }),
-               let pIdx = br.points.firstIndex(where: { $0.id == ptID }),
-               pIdx > 0 {
+        var priorStatesForSubHistory: [[Double]] = []
+        if let brID = target.branchID,
+           let br = tree.branches.first(where: { $0.id == brID }),
+           let pIdx = br.points.firstIndex(where: { $0.id == ptID }),
+           pIdx > 0 {
+            if pfModel.usesPlasticSubstrateHistory {
+                priorStatesForSubHistory.reserveCapacity(pIdx)
+                for j in 0..<pIdx {
+                    let wPrev = br.points[j].w
+                    if wPrev.count == nFree {
+                        priorStatesForSubHistory.append(wPrev)
+                    }
+                }
+            }
+            if pfModel.irreversible {
+                var lb = pfModel.initialNotchAlphaLowerBound()
                 let mesh = pfModel.mesh
                 for j in 0..<pIdx {
                     let wPrev = br.points[j].w
@@ -852,20 +875,32 @@ public final class StudioViewModel {
                         }
                     }
                 }
+                preStepLB = lb
             }
-            preStepLB = lb
+        } else if pfModel.irreversible {
+            preStepLB = pfModel.initialNotchAlphaLowerBound()
         }
         cancelConicCheck()
         let sGen = solveGeneration
         let cGen = conicCheckGeneration
         isCheckingConic = true
         let finalPreStepLB = preStepLB
+        let replayStates = priorStatesForSubHistory
         conicCheckTask = Task.detached(priority: .userInitiated) {
+            var preStepSubHistory: SubstratePlasticHistory? = nil
+            if pfModel.usesPlasticSubstrateHistory {
+                var subHist = pfModel.makeZeroSubstrateHistory()
+                for wPrev in replayStates {
+                    subHist = pfModel.commitSubstrateHistory(zFree: wPrev, previous: subHist)
+                }
+                preStepSubHistory = subHist
+            }
             let res = pfModel.evalDiscreteConicStability(
                 zFree: zUse,
                 mu: muVal,
                 alphaLower: finalPreStepLB,
-                skipWhenUnconstrainedStable: false
+                skipWhenUnconstrainedStable: false,
+                substrateHistory: preStepSubHistory
             )
             let gridMode = pfModel.extractAlphaDisplayGrid(res.modeDeltaAlpha)
             await MainActor.run {
@@ -987,6 +1022,7 @@ public final class StudioViewModel {
         deduplicateMirrorTwins = false
         computeH1 = false
         useElasticFoundation = false
+        pfSubstratePlasticity = .linearElastic
         pfUseGcDisorder = false
         cSym = 0.0
         twoWellA = 5.0
@@ -1631,7 +1667,7 @@ public final class StudioViewModel {
                 field2DColormap = Field2DDisplayMode.gradNorm.defaultColormap
             }
         } else if formulation == .phaseField2D {
-            let validPF: [Field2DDisplayMode] = [.damageAlpha, .vonMises, .psiPlus, .dispMag, .dispU1, .dispU2, .toughnessGc, .conicMode]
+            let validPF: [Field2DDisplayMode] = [.damageAlpha, .vonMises, .psiPlus, .dispMag, .dispU1, .dispU2, .toughnessGc, .substrateSlip, .conicMode]
             if !validPF.contains(field2DDisplayMode) {
                 field2DDisplayMode = .damageAlpha
                 field2DColormap = Field2DDisplayMode.damageAlpha.defaultColormap
@@ -1651,7 +1687,7 @@ public final class StudioViewModel {
                 field2DColormap = Field2DDisplayMode.gradNorm.defaultColormap
             }
         } else if formulation == .phaseField2D {
-            let validPF: [Field2DDisplayMode] = [.damageAlpha, .vonMises, .psiPlus, .dispMag, .dispU1, .dispU2, .toughnessGc, .conicMode]
+            let validPF: [Field2DDisplayMode] = [.damageAlpha, .vonMises, .psiPlus, .dispMag, .dispU1, .dispU2, .toughnessGc, .substrateSlip, .conicMode]
             if !validPF.contains(field2DDisplayMode) {
                 field2DDisplayMode = .damageAlpha
                 field2DColormap = Field2DDisplayMode.damageAlpha.defaultColormap
@@ -2150,6 +2186,15 @@ public final class StudioViewModel {
             let safePinRad = max(0.0, pfPinholeRadius.isFinite ? pfPinholeRadius : safeEll)
             if safePinRad != pfPinholeRadius { pfPinholeRadius = safePinRad }
 
+            let safeSubTauY = max(1e-5, pfSubstrateYieldStress.isFinite ? pfSubstrateYieldStress : 0.5)
+            if useElasticFoundation && pfSubstratePlasticity != .linearElastic && safeSubTauY != pfSubstrateYieldStress {
+                pfSubstrateYieldStress = safeSubTauY
+            }
+            let safeSubHardH = max(0.0, pfSubstrateHardeningH.isFinite ? pfSubstrateHardeningH : 0.0)
+            if useElasticFoundation && pfSubstratePlasticity != .linearElastic && safeSubHardH != pfSubstrateHardeningH {
+                pfSubstrateHardeningH = safeSubHardH
+            }
+
             return PhaseFieldFracture2DModel(
                 material: mat,
                 pfKind: pfKind,
@@ -2157,6 +2202,9 @@ public final class StudioViewModel {
                 ell: safeEll,
                 kRes: safeKRes,
                 lam2: effectiveLam2,
+                substratePlasticity: useElasticFoundation ? pfSubstratePlasticity : .linearElastic,
+                substrateYieldStress: safeSubTauY,
+                substrateHardeningH: safeSubHardH,
                 irreversible: effectiveIrrev,
                 irreversibilityMode: pfIrreversibilityMode,
                 loadingKind: pfLoadingKind,
@@ -2409,12 +2457,10 @@ public final class StudioViewModel {
                 guard shouldEmit else { return }
 
                 let computedSnap: FieldSnapshot2D?
-                if nElems <= 262_144, let z = ev.zFree, z.count == pfModel.nFreeDOFs,
-                   case .field2D(let f2d) = pfModel.spatialSnapshot(wFree: z, mu: ev.record.mu) {
-                    computedSnap = f2d
-                } else if isMilestone, nElems <= 262_144, let bp = ev.completedBranchPoint, bp.w.count == pfModel.nFreeDOFs,
-                          case .field2D(let f2d) = pfModel.spatialSnapshot(wFree: bp.w, mu: bp.mu) {
-                    computedSnap = f2d
+                if nElems <= 262_144, let z = ev.zFree, z.count == pfModel.nFreeDOFs {
+                    computedSnap = pfModel.fieldSnapshot2D(zFree: z, mu: ev.record.mu, nodalSubstrateSlip: ev.substrateSlip)
+                } else if isMilestone, nElems <= 262_144, let bp = ev.completedBranchPoint, bp.w.count == pfModel.nFreeDOFs {
+                    computedSnap = pfModel.fieldSnapshot2D(zFree: bp.w, mu: bp.mu, nodalSubstrateSlip: bp.substrateSlip)
                 } else {
                     computedSnap = nil
                 }

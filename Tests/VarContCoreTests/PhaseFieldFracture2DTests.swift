@@ -1949,4 +1949,172 @@ struct PhaseFieldFracture2DTests {
         #expect(abs(specAn.wavelengthDiffFraction) < 0.08)
         #expect(specAn.angleDiffDeg < 5.0)
     }
+
+    @Test("Elastoplastic & Huber yielding Winkler substrate: exact FD (H=0 & H>0), energy continuity across commit, and hysteresis")
+    func elastoplasticSubstrateExactFDAndHysteresis() throws {
+        let mat = ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: .planeStress, split: .miehe)
+        let mesh = QuadMesh2D(
+            nx: 5, ny: 4, lx: 1.2, ly: 1.0,
+            bcX: .periodic, bcY: .periodic,
+            pinRigidModes: false, meshJitter: 0.10, meshJitterSeed: 31
+        )
+        let configs: [(SubstratePlasticityKind, Double)] = [
+            (.huberNonlinear, 0.0),
+            (.huberNonlinear, 0.8),
+            (.elastoplastic, 0.0),
+            (.elastoplastic, 0.8)
+        ]
+
+        for (kind, hardH) in configs {
+            let model = PhaseFieldFracture2DModel(
+                material: mat, pfKind: .at1, gc: 0.35, ell: 0.10, lam2: 0.70,
+                substratePlasticity: kind, substrateYieldStress: 0.12, substrateHardeningH: hardH,
+                loadingKind: .equibiaxial,
+                gcDisorderSigma: 0.15, gcCorrelationLength: 0.35, gcDisorderSeed: 11,
+                mesh: mesh
+            )
+            let nFree = model.nFreeDOFs
+            var z = [Double](repeating: 0.0, count: nFree)
+            for i in 0..<nFree {
+                // Large w amplitude (~0.25 > w_y = 0.12 * 0.49 = 0.059) so most GPs yield with oblique (w1, w2)
+                z[i] = 0.22 * sin(Double(i + 1) * 0.91) + 0.14 * cos(Double(i + 3) * 0.63)
+            }
+            for nd in 0..<mesh.nNodes {
+                z[mesh.alphaNodeToCoupled[nd]] = 0.30 + 0.20 * sin(Double(nd + 1) * 0.77)
+            }
+
+            // Build non-trivial prior plastic history for .elastoplastic
+            var hist: SubstratePlasticHistory? = nil
+            if kind == .elastoplastic {
+                var zPrev = z
+                for i in 0..<nFree { zPrev[i] *= 0.65 }
+                hist = model.commitSubstrateHistory(zFree: zPrev, previous: nil)
+                #expect((hist?.p.max() ?? 0.0) > 1e-3, "Prior step should have yielded some Gauss points")
+            }
+
+            let mu = 0.90
+            let st = model.evalState(wFree: z, mu: mu, needJac: true, substrateHistory: hist)
+            #expect(st.valid)
+
+            // 1. evalEnergyAndGradient parity with evalState
+            let ge = model.evalEnergyAndGradient(zFree: z, mu: mu, substrateHistory: hist)
+            #expect(ge.valid)
+            #expect(abs(ge.energy - st.energy) < 1e-12)
+            #expect(abs(ge.force - st.force) < 1e-12)
+            var maxGradDiff = 0.0
+            for i in 0..<nFree { maxGradDiff = max(maxGradDiff, abs(ge.gradient[i] - st.residual[i])) }
+            #expect(maxGradDiff < 1e-12, "evalEnergyAndGradient must match evalState (\(kind), H=\(hardH))")
+
+            // 2. evalDisplacementSubproblem parity with evalState (R_u and K_uu including u1-u2 cross-coupling d12)
+            var uSub = [Double](repeating: 0.0, count: mesh.nFreeU)
+            for iu in 0..<mesh.nFreeU { uSub[iu] = z[mesh.uSubToCoupled[iu]] }
+            var aNodes = [Double](repeating: 0.0, count: mesh.nNodes)
+            for nd in 0..<mesh.nNodes { aNodes[nd] = z[mesh.alphaNodeToCoupled[nd]] }
+            let (rU, kUU, _) = model.evalDisplacementSubproblem(
+                uSub: uSub, alphaNodes: aNodes, mu: mu, substrateHistory: hist, preconditionerFloor: false
+            )
+            var maxRuDiff = 0.0
+            for iu in 0..<mesh.nFreeU {
+                maxRuDiff = max(maxRuDiff, abs(rU[iu] - st.residual[mesh.uSubToCoupled[iu]]))
+            }
+            #expect(maxRuDiff < 1e-12)
+
+            // 3. Exact central FD of E -> R and R -> K*v
+            let eps = 1e-6
+            var v = [Double](repeating: 0.0, count: nFree)
+            for i in 0..<nFree { v[i] = sin(Double(i + 2) * 0.47) }
+            let vNorm = sqrt(v.reduce(0.0) { $0 + $1 * $1 })
+            for i in 0..<nFree { v[i] /= vNorm }
+            var zP = z, zM = z
+            for i in 0..<nFree { zP[i] += eps * v[i]; zM[i] -= eps * v[i] }
+            let sP = model.evalState(wFree: zP, mu: mu, needJac: false, substrateHistory: hist)
+            let sM = model.evalState(wFree: zM, mu: mu, needJac: false, substrateHistory: hist)
+            let dirFD = (sP.energy - sM.energy) / (2.0 * eps)
+            let dirAnal = zip(st.residual, v).reduce(0.0) { $0 + $1.0 * $1.1 }
+            #expect(abs(dirAnal - dirFD) / max(1.0, abs(dirFD)) < 1e-7)
+
+            if case .sparse(let kCSC) = st.stiffness {
+                let kv = kCSC.matVec(v)
+                var maxKvErr = 0.0
+                for i in 0..<nFree {
+                    let fdKv = (sP.residual[i] - sM.residual[i]) / (2.0 * eps)
+                    maxKvErr = max(maxKvErr, abs(kv[i] - fdKv))
+                }
+                #expect(maxKvErr < 1e-6, "Tangent stiffness K*v must match FD (\(kind), H=\(hardH)), err=\(maxKvErr)")
+
+                // Also verify K_uu * vU matches FD
+                var vU = [Double](repeating: 0.0, count: mesh.nFreeU)
+                for iu in 0..<mesh.nFreeU { vU[iu] = v[mesh.uSubToCoupled[iu]] }
+                let kuVu = kUU.matVec(vU)
+                var uP = uSub, uM = uSub
+                for iu in 0..<mesh.nFreeU { uP[iu] += eps * vU[iu]; uM[iu] -= eps * vU[iu] }
+                let (rUP, _, _) = model.evalDisplacementSubproblem(uSub: uP, alphaNodes: aNodes, mu: mu, substrateHistory: hist)
+                let (rUM, _, _) = model.evalDisplacementSubproblem(uSub: uM, alphaNodes: aNodes, mu: mu, substrateHistory: hist)
+                var maxKuErr = 0.0
+                for iu in 0..<mesh.nFreeU {
+                    maxKuErr = max(maxKuErr, abs(kuVu[iu] - (rUP[iu] - rUM[iu]) / (2.0 * eps)))
+                }
+                #expect(maxKuErr < 1e-6, "K_uu * vU must match FD (\(kind), H=\(hardH)), err=\(maxKuErr)")
+            } else {
+                Issue.record("Expected sparse stiffness matrix")
+            }
+
+            // 4. Energy continuity across commitSubstrateHistory (P1-1: zero sawtooth jump!)
+            if kind == .elastoplastic {
+                let committed = model.commitSubstrateHistory(zFree: z, previous: hist)
+                let stAfter = model.evalState(wFree: z, mu: mu, needJac: false, substrateHistory: committed)
+                #expect(abs(stAfter.energy - st.energy) < 1e-12, "Total energy must be continuous across history commit")
+                // Unloading hysteresis: returning to w = 0 retains permanent slip p > 0 and nonzero restoring traction
+                let zZero = [Double](repeating: 0.0, count: nFree)
+                let slipUnloaded = model.nodalSubstrateSlip(zFree: zZero, previous: committed)
+                #expect((slipUnloaded.max() ?? 0.0) > 1e-3, "Elastoplastic substrate must retain permanent slip on unloading")
+            }
+        }
+    }
+
+    @Test("Yielding elastoplastic substrate: L-BFGS & AM+PDAS convergence (H=0 perfectly plastic) and slip snapshot")
+    func yieldingSubstrateQuasiStaticFractureConvergence() {
+        let mat = ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: .planeStress, split: .isotropic)
+        let mesh = QuadMesh2D(nx: 12, ny: 10, lx: 2.0, ly: 1.5, bcX: .periodic, bcY: .periodic, pinRigidModes: false)
+
+        let modelElastoplastic = PhaseFieldFracture2DModel(
+            material: mat, pfKind: .at1, gc: 0.25, ell: 0.14, lam2: 0.85,
+            substratePlasticity: .elastoplastic, substrateYieldStress: 0.05, substrateHardeningH: 0.0,
+            loadingKind: .equibiaxial, notchKind: .centerNotch,
+            mesh: mesh
+        )
+
+        // 1. Quasi-Static L-BFGS with perfectly plastic (H_s = 0) elastoplastic substrate
+        let optsLBFGS = PhaseFieldLBFGSOptions(
+            muMin: 0.0, muMax: 1.2, nLoadSteps: 6,
+            backend: .nativeSwift, preconditioner: .adaptiveBlockSPD,
+            historyM: 10, gradTol: 1e-4,
+            noiseAmplitude: 0.0, computeStability: false
+        )
+        let (treeL, _) = PhaseFieldLBFGSSolver.runQuasiStatic(model: modelElastoplastic, options: optsLBFGS)
+        #expect(treeL.branches.count == 1)
+        let ptsL = treeL.branches[0].points
+        #expect(ptsL.count == 7)
+        if let last = ptsL.last {
+            #expect(last.energy.isFinite && last.force.isFinite)
+            #expect(last.substrateSlip?.count == mesh.nNodes)
+            #expect((last.substrateSlip?.max() ?? 0.0) > 1e-4, "Yielding substrate around center crack should accumulate plastic slip")
+            let snap = modelElastoplastic.fieldSnapshot2D(zFree: last.w, mu: last.mu, nodalSubstrateSlip: last.substrateSlip)
+            #expect(snap.substrateSlip?.count == (mesh.nx + 1) * (mesh.ny + 1))
+        }
+
+        // 2. Irreversible AM+PDAS with isotropic film + perfectly plastic (H_s = 0) elastoplastic substrate (verifies P0-1 & P0-2!)
+        var amOpts = ExplorerOptions()
+        amOpts.continuation.muMin = 0.0
+        amOpts.continuation.muMax = 1.2
+        amOpts.irreversibleLoadSteps = 6
+        let treeAM = PhaseFieldSolvers.runIrreversibleEvolution(model: modelElastoplastic, options: amOpts)
+        #expect(treeAM.branches.count == 1)
+        let ptsAM = treeAM.branches[0].points
+        #expect(ptsAM.count == 7)
+        if let lastAM = ptsAM.last {
+            #expect(lastAM.energy.isFinite && lastAM.force.isFinite)
+            #expect((lastAM.substrateSlip?.max() ?? 0.0) > 1e-4)
+        }
+    }
 }
