@@ -1,0 +1,411 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=2.1cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{amsmath,amssymb,amsthm,mathtools}
+\usepackage{bm}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{enumitem}
+\usepackage{microtype}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!60!black,
+  citecolor=blue!60!black,
+  urlcolor=blue!60!black,
+  pdftitle={Variational Phase-Field Fracture of Thin Films on Elastic and Elastoplastic Substrates},
+  pdfauthor={VarCont Technical Reference}
+}
+
+\newcommand{\dd}{\,\mathrm{d}}
+\newcommand{\eps}{\varepsilon}
+\newcommand{\ebar}{\bar{\varepsilon}}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\Ttwo}{\mathbb{T}^2}
+\newcommand{\vect}[1]{\mathbf{#1}}
+\newcommand{\mat}[1]{\mathbf{#1}}
+\newcommand{\veps}{\bm{\varepsilon}}
+\newcommand{\vsig}{\bm{\sigma}}
+\newcommand{\half}{\tfrac{1}{2}}
+\newcommand{\macaulay}[1]{\langle #1 \rangle_+}
+\newcommand{\macaulaym}[1]{\langle #1 \rangle_-}
+\DeclareMathOperator{\tr}{tr}
+\DeclareMathOperator{\dev}{dev}
+\DeclareMathOperator{\clip}{clip}
+\DeclareMathOperator{\diag}{diag}
+
+\newtheorem{remark}{Remark}
+\newtheorem{proposition}{Proposition}
+
+\title{\textbf{Variational Phase-Field Fracture of Thin Films on Elastic and Elastoplastic Substrates:\\Mathematical Formulation, Stability Analysis, and Numerical Implementation}}
+\author{Technical \& Mathematical Reference for \texttt{VarCont} (\texttt{VarContCore} / \texttt{VarContApp})}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This document presents the complete continuum equations, interfacial and bulk $J_2$ plasticity formulations, 5-DOF coupled bilayer mechanics, linear and unilateral stability analyses, finite-element discretization, and nonlinear optimization and continuation algorithms implemented in \textbf{VarCont} (\texttt{VarContCore} / \texttt{VarContApp}). It is structured for direct adaptation into the \emph{Model} and \emph{Numerical Methods} sections of a scientific manuscript covering brittle thin-film fracture on both rigid (Winkler) and deformable elastoplastic $J_2$ substrates.
+\end{abstract}
+
+\tableofcontents
+\vspace{0.6em}
+
+%======================================================================
+\section{Continuum Variational Formulation}
+%======================================================================
+
+\subsection{Kinematics and Boundary Conditions}
+Consider a two-dimensional brittle thin film occupying the reference domain $\Omega = [0, L_x] \times [0, L_y]$ with area $|\Omega| = L_x L_y$ and center $\vect{X}_c = (\half L_x, \half L_y)$. Under small-strain kinematics, the total in-plane displacement field $\vect{u}(\vect{X}) = (u_1, u_2)$ is decomposed into a prescribed macroscopic affine deformation and a heterogeneous fluctuation field $\vect{w}(\vect{X}) = (w_1, w_2)$:
+\begin{equation}
+  \vect{u}(\vect{X}) = \ebar\,\mat{E}_0\,(\vect{X} - \vect{X}_c) + \vect{w}(\vect{X}),
+\end{equation}
+where $\ebar \in \R$ is the scalar loading control parameter and $\mat{E}_0$ is a symmetric unit loading tensor with Voigt components $(E_{0,11}, E_{0,22}, \Gamma_{0,12} = 2 E_{0,12})$. The total engineering strain vector $\veps = (\eps_{11}, \eps_{22}, \gamma_{12})^\top$ is
+\begin{equation}
+  \veps(\vect{u}) = \ebar\,\mat{E}_0 + \veps(\vect{w}), \qquad \eps_{11}(\vect{w}) = w_{1,1}, \quad \eps_{22}(\vect{w}) = w_{2,2}, \quad \gamma_{12}(\vect{w}) = w_{1,2} + w_{2,1}.
+\end{equation}
+
+Standard loading modes supported directly are:
+\begin{itemize}[leftmargin=1.5em]
+  \item \textbf{Equibiaxial tension:} $\mat{E}_0 = (1, 1, 0)$,
+  \item \textbf{Uniaxial strain:} $\mat{E}_0 = (1, 0, 0)$,
+  \item \textbf{Uniaxial stress (traction-free transverse):} $E_{0,11} = 1$ with $(E_{0,22}, \Gamma_{0,12})$ solved analytically from $\sigma_{22}(\mat{E}_0) = \sigma_{12}(\mat{E}_0) = 0$ (accounting for both isotropic Poisson contraction and rotated cubic normal--shear coupling),
+  \item \textbf{Pure shear:} $\mat{E}_0 = (0, 0, 2)$,
+  \item \textbf{General custom tensor:} arbitrary $(E_{11}, E_{22}, E_{12})$.
+\end{itemize}
+
+Each coordinate axis ($X_1$ and $X_2$) independently admits \textbf{Dirichlet} ($\vect{w} = \vect{0}$), \textbf{Natural} (traction-free fluctuation), or \textbf{Periodic} ($\vect{w}, \alpha$ periodic) boundary conditions. In particular, doubly-periodic boundaries yield the flat 2-torus $\Ttwo$ with seamless topological wrapping and zero Lagrange multipliers.
+
+\subsection{Area-Normalized Total Energy Functional (Rigid-Substrate Winkler Limit)}
+Let $\alpha : \Omega \to [0, 1]$ denote the scalar damage phase field ($\alpha = 0$ intact, $\alpha = 1$ fully cracked). When the substrate is modeled as a rigid body bonded through an elastic shear-lag interface (the 3-DOF Winkler limit; extended to yielding interfaces and a deformable elastoplastic continuum substrate in Section~\ref{sec:bilayer}), the total area-normalized free energy functional is
+\begin{equation}
+  \mathcal{E}[\vect{w}, \alpha; \ebar] = \frac{1}{|\Omega|} \int_{\Omega} \left[ g(\alpha)\,\psi^+(\veps) + \psi^-(\veps) + \frac{G_c(\vect{X})}{c_w}\!\left(\frac{w(\alpha)}{\ell} + \ell\,|\nabla \alpha|^2\right) + \frac{1}{2}\,k_s\,|\vect{w}|^2 \right] \dd\Omega,
+  \label{eq:winkler_energy}
+\end{equation}
+where:
+\begin{itemize}[leftmargin=1.5em]
+  \item $g(\alpha) = (1 - \alpha)^2 + k_{\text{res}}$ is the quadratic degradation function with small residual stiffness $k_{\text{res}} \ll 1$ (default $10^{-6}$) ensuring coercivity of the elastic problem at $\alpha = 1$;
+  \item $G_c(\vect{X}) > 0$ is the (optionally heterogeneous, see Section~\ref{sec:disorder}) critical energy release rate (fracture toughness);
+  \item $\ell > 0$ is the phase-field regularization length scale;
+  \item $k_s = \lambda_2^{-2} \ge 0$ is the Winkler elastic-substrate stiffness ($\lambda_2 \to \infty$ recovers the freestanding film $k_s = 0$; for a thin film of thickness $h_f$ bonded to a rigid substrate with interfacial stiffness $\kappa$, $k_s = \kappa / h_f$ in normalized units);
+  \item $(w(\alpha), c_w)$ select the regularized crack-surface density:
+  \begin{itemize}
+    \item \textbf{AT2 (Ambrosio--Tortorelli, smooth):} $w(\alpha) = \alpha^2$, $c_w = 2$ (no elastic nucleation threshold),
+    \item \textbf{AT1 (threshold model):} $w(\alpha) = \alpha$, $c_w = \tfrac{8}{3}$ with unilateral lower bound $\alpha \ge 0$ (always irreversible).
+  \end{itemize}
+\end{itemize}
+
+The macroscopic work-conjugate stress $\sigma$ and regularized total crack length $\Gamma$ are
+\begin{equation}
+  \sigma(\ebar) = \frac{\dd\mathcal{E}}{\dd\ebar} = \frac{1}{|\Omega|} \int_\Omega \vsig(\veps, \alpha) \cdot \mat{E}_0\,\dd\Omega, \qquad \Gamma = \int_\Omega \frac{1}{c_w}\!\left(\frac{w(\alpha)}{\ell} + \ell\,|\nabla\alpha|^2\right) \dd\Omega.
+\end{equation}
+Because $\mathcal{E}$ is normalized by $|\Omega| = L_x L_y$, intensive quantities ($\sigma(\ebar)$, homogeneous energy density, substrate yield strain) are strictly independent of $(L_x, L_y)$; the box dimensions enter physically only through dimensionless ratios $L_x/\lambda_2$, $L_y/\lambda_2$, $L_x/\ell$, $L_y/\ell$, and $L/\xi$.
+
+\subsection{Analytical Homogeneous Equilibrium Branch}
+In the absence of geometric defects or spatial disorder ($G_c(\vect{X}) \equiv G_c$, whenever boundary conditions permit uniform stress), the homogeneous state $\vect{w} \equiv \vect{0}$, $\alpha(\vect{X}) \equiv \alpha_0(\ebar)$ solves $g'(\alpha_0)\,\psi^+(\ebar\mat{E}_0) + \frac{G_c}{c_w \ell} w'(\alpha_0) = 0$:
+\begin{itemize}[leftmargin=1.5em]
+  \item \textbf{AT2:}
+  \begin{equation}
+    \alpha_0(\ebar) = \frac{\psi^+(\ebar\mat{E}_0)}{\psi^+(\ebar\mat{E}_0) + \dfrac{G_c}{2\ell}}.
+  \end{equation}
+  \item \textbf{AT1:} Damage remains strictly zero ($\alpha_0 = 0$) below the elastic threshold
+  \begin{equation}
+    \ebar_e = \sqrt{\frac{3 G_c}{16 \ell\,\psi^+(\mat{E}_0)}}, \qquad \alpha_0(\ebar) = \max\!\left(0,\; 1 - \frac{3 G_c}{16\ell\,\psi^+(\ebar\mat{E}_0)}\right).
+  \end{equation}
+\end{itemize}
+
+\subsection{Dimensional Analysis and Film-Thickness Scaling}
+Consider a physical brittle film of thickness $h_f$ $[\mathrm{m}]$, elastic modulus $E_f$ $[\mathrm{J\,m^{-3}}]$, fracture toughness $G_c^{\text{phys}}$ $[\mathrm{J\,m^{-2}}]$, and phase-field length $\ell^{\text{phys}}$ $[\mathrm{m}]$, bonded through an interface of stiffness per unit area $\kappa$ $[\mathrm{J\,m^{-4}}]$. Normalizing by reference length $L_0$ ($\tilde{\vect{X}} = \vect{X}/L_0$, $\tilde{\vect{w}} = \vect{w}/L_0$, $\tilde{\nabla} = L_0\nabla$) and energy density $h_f E_f$ yields
+\begin{equation}
+  \frac{\Psi_{\text{phys}}}{h_f E_f |\Omega|} = \frac{1}{|\tilde{\Omega}|} \int_{\tilde{\Omega}} \left[ g(\alpha)\,\tilde{\psi}^+(\veps) + \tilde{\psi}^-(\veps) + \frac{\tilde{G}_c}{c_w}\!\left(\frac{w(\alpha)}{\tilde{\ell}} + \tilde{\ell}\,|\tilde{\nabla}\alpha|^2\right) + \frac{1}{2\,\tilde{\lambda}_2^2}\,|\tilde{\vect{w}}|^2 \right] \dd\tilde{\Omega},
+\end{equation}
+with dimensionless groups
+\begin{equation}
+  \tilde{E}_f = 1, \qquad \tilde{G}_c = \frac{G_c^{\text{phys}}}{E_f L_0}, \qquad \tilde{\ell} = \frac{\ell^{\text{phys}}}{L_0}, \qquad \tilde{\lambda}_2 = \frac{\lambda_2^{\text{phys}}}{L_0} = \frac{1}{L_0}\sqrt{\frac{E_f\,h_f}{\kappa}}.
+\end{equation}
+
+\begin{remark}[Thickness scaling and AT2 length convention]
+Varying only $h_f$ at fixed material properties keeps $\tilde{G}_c$ and $\tilde{\ell}$ invariant while shifting the shear-lag length as $\tilde{\lambda}_2 \propto \sqrt{h_f}$. Furthermore, comparing Miehe/Degeiter's AT2 convention $\frac{G_c}{4\ell_{\mathrm{M}}}(\alpha^2 + 4\ell_{\mathrm{M}}^2|\nabla\alpha|^2)$ with Bourdin/Marigo/VarCont's $\frac{G_c}{2}(\frac{\alpha^2}{\ell_{\mathrm{VC}}} + \ell_{\mathrm{VC}}|\nabla\alpha|^2)$ shows both share the exact $\Gamma$-limit $G_c$ and exponential profile $\alpha(s) = \mathrm{e}^{-|s|/\ell_{\mathrm{VC}}}$ under $\ell_{\mathrm{VC}} = 2\,\ell_{\mathrm{M}}$.
+\end{remark}
+
+\subsection{Quenched Spatial Toughness Disorder and Random Pinholes}
+\label{sec:disorder}
+Real sputtered or vapor-deposited thin films exhibit spatial heterogeneity in fracture toughness that breaks simultaneous domain-wide avalanches into progressive sequential cracking. VarCont provides two deterministic, periodic-safe defect generators:
+\begin{enumerate}[leftmargin=1.5em]
+  \item \textbf{Spatially Correlated Log-Normal Toughness $G_c(\vect{X})$:}
+  On the reciprocal lattice $\vect{k} = (2\pi n_x / L_x, 2\pi n_y / L_y)$ of $[0, L_x] \times [0, L_y]$, a periodic Gaussian random field $\eta(\vect{X})$ with covariance $\mathbb{E}[\eta(\vect{X})\eta(\vect{X}+\vect{r})] = \exp(-|\vect{r}|^2 / (2\xi^2))$ is constructed by spectral superposition (exact lattice sum when $|\vect{k}| \le 4/\xi$ contains $\le 128$ half-plane modes, and 128 importance-sampled wavevectors $\vect{k} \sim \mathcal{N}(\vect{0}, \xi^{-2}\mat{I}_2)$ snapped to the reciprocal lattice otherwise). Standardizing $\eta$ over element areas $\omega_e$ to exact zero mean and unit variance ($z_e = (\eta_e - \bar{\eta})/\sigma_\eta$), the per-element toughness is
+  \begin{equation}
+    G_c^{(e)} = \clip\!\Big(\bar{G}_c \exp\!\big(\sigma_G z_e - \half\sigma_G^2\big),\; 0.05\,\bar{G}_c,\; 20\,\bar{G}_c\Big),
+  \end{equation}
+  where $\bar{G}_c > 0$ is the nominal mean toughness, $\sigma_G \in [0, 1.5]$ is the log-normal disorder amplitude, and $\xi > 0$ is the physical correlation length.
+
+  \item \textbf{Discrete Random Pinholes:}
+  Under \texttt{randomPinholes}, $N \in [1, 500]$ circular pinhole centers $\{\vect{c}_k\}_{k=1}^N$ of radius $r_p$ (floored at $0.55\min(h_x, h_y)$) are placed deterministically via SplitMix64 using minimum-image periodic distance on $\Ttwo$ (and edge margins on non-periodic axes), preferring center spacing $\ge 2.5 r_p$. Every node satisfying $|\vect{X}_I - \vect{c}_k|_{\text{per}} \le r_p$ is initialized with lower bound $\alpha_{\text{lo},I} = 1.0$.
+\end{enumerate}
+
+%======================================================================
+\section{Elastic Constitutive Models and Energy Splits}
+%======================================================================
+
+Both \textbf{plane stress} and \textbf{plane strain} 2D linear elasticity are implemented with exact analytical energy densities $(\psi^+, \psi^-)$, stresses $(\vsig^+, \vsig^-)$, and symmetric consistent tangent moduli $(\mat{C}^+, \mat{C}^-)$.
+
+\subsection{Isotropic Elasticity and Tension--Compression Splits}
+With Young's modulus $E$, Poisson's ratio $\nu$, shear modulus $G = \frac{E}{2(1+\nu)}$, and 2D Lam\'e parameter $\lambda_{\text{2D}} = \frac{E\nu}{1-\nu^2}$ (plane stress) or $\lambda_{\text{2D}} = \frac{E\nu}{(1+\nu)(1-2\nu)}$ (plane strain), with $K_{\text{2D}} = \lambda_{\text{2D}} + G$:
+\begin{enumerate}[leftmargin=1.5em]
+  \item \textbf{Isotropic (No Split):} $\psi^+ = \half\veps^\top \mat{C}\,\veps$, $\psi^- = 0$.
+  \item \textbf{Amor Volumetric--Deviatoric Split:}
+  \begin{equation}
+    \psi^+ = \frac{1}{2} K_{\text{2D}}\,\macaulay{\tr\veps}^2 + G\,|\veps_{\text{dev}}|^2, \qquad \psi^- = \frac{1}{2} K_{\text{2D}}\,\macaulaym{\tr\veps}^2,
+  \end{equation}
+  where $\macaulay{x} = \half(x + |x|)$, $\macaulaym{x} = \half(x - |x|)$, and $\veps_{\text{dev}} = \veps - \half(\tr\veps)\mat{I}_2$.
+  \item \textbf{Miehe 2D Spectral Split:} Diagonalizing the symmetric $2\times 2$ strain tensor into principal values $\eps_1, \eps_2$ and eigenvectors $\vect{n}_1, \vect{n}_2$:
+  \begin{equation}
+    \psi^\pm(\veps) = \frac{1}{2}\lambda_{\text{2D}}\,\langle \eps_1 + \eps_2 \rangle_{\pm}^2 + G\!\left(\langle \eps_1 \rangle_{\pm}^2 + \langle \eps_2 \rangle_{\pm}^2\right),
+  \end{equation}
+  with analytical spectral fourth-order tangents $\mat{C}^\pm = \partial^2 \psi^\pm / \partial \veps^2$, including the exact L'H\^opital limit as $|\eps_1 - \eps_2| \to 0$.
+\end{enumerate}
+
+\subsection{Cubic Crystal Elasticity and $[001]$-Fiber Texture Model}
+For textured polycrystalline cubic films and arbitrary cubic single crystals $\vect{c}_{\text{xtal}} = (C_{11}, C_{12}, C_{44})$, the Voigt stiffness is expressed as a convex combination between the orientation-averaged isotropic aggregate $\vect{c}_{\text{iso}}$ ($f = 0$, Zener ratio $A = 1$) and the single crystal $\vect{c}_{\text{xtal}}$ ($f = 1$, $A = A_{\text{xtal}}$):
+\begin{equation}
+  \vect{c}(f) = s\,\Big[(1 - f)\,\vect{c}_{\text{iso}} + f\,\vect{c}_{\text{xtal}}\Big], \qquad f \equiv \langle \cos 4\varphi \rangle \in [0, 1],
+\end{equation}
+where $\Delta c = \tfrac{1}{4}[2 C_{44} - (C_{11} - C_{12})]$, $\vect{c}_{\text{iso}} = \bigl(C_{11} + \Delta c,\; C_{12} - \Delta c,\; C_{44} - \Delta c\bigr)$ with aggregate Young's modulus
+\begin{equation}
+  E_{\text{iso}} = \frac{(c_{11}^{\text{iso}} - c_{12}^{\text{iso}})(c_{11}^{\text{iso}} + 2\,c_{12}^{\text{iso}})}{c_{11}^{\text{iso}} + c_{12}^{\text{iso}}},
+\end{equation}
+and $s = E / E_{\text{iso}}$ normalizes dimensionless stiffness (or $s = 1$ in physical $\mathrm{GPa}$ units). Voigt-averaging the single-crystal stiffness over any four-fold symmetric orientation distribution ($\langle \sin 4\varphi \rangle = 0$) reproduces $\langle \mat{C}(\varphi) \rangle = (1 - f)\,\vect{c}_{\text{iso}} + f\,\vect{c}_{\text{xtal}}$ identically, conserving $c_{11}(f) + c_{12}(f) = C_{11} + C_{12}$ and $c_{11}(f) + c_{44}(f) = C_{11} + C_{44}$.
+
+In the $\langle 100 \rangle$ frame ($\varphi = 0^\circ$), the plane-stress reduced stiffness ($\sigma_{33} = 0$) is $c_{11}^* = c_{11} - c_{12}^2 / c_{11}$, $c_{12}^* = c_{12} - c_{12}^2 / c_{11}$, $c_{44}^* = c_{44}$. Rotating by arbitrary in-plane angle $\varphi$ gives
+\begin{align}
+  C_{1111}(\varphi) = C_{2222}(\varphi) &= c_{11}^* - \half\Delta \sin^2(2\varphi), \nonumber\\
+  C_{1122}(\varphi) &= c_{12}^* + \half\Delta \sin^2(2\varphi), \\
+  C_{1212}(\varphi) &= c_{44}^* + \half\Delta \sin^2(2\varphi), \nonumber\\
+  C_{1112}(\varphi) = -C_{2212}(\varphi) &= -\tfrac{1}{4}\Delta \sin(4\varphi), \qquad \Delta = c_{11}^* - c_{12}^* - 2 c_{44}^*. \nonumber
+\end{align}
+For single-crystal Ni, $\vect{c}_{\text{Ni}} = (247,\; 153,\; 122)\,\mathrm{GPa}$ ($A_{\text{Ni}} = 2.60$, $\Delta c = 37.5\,\mathrm{GPa}$, $E_{\text{iso}} = 217.80\,\mathrm{GPa}$, $\nu_{\text{iso}} = 0.28875$).
+
+\subsection{Energy-Orthogonal No-Tension Split for Cubic Anisotropy}
+\label{sec:cubic_split}
+For mixed tension--compression loading of general cubic crystals (\texttt{cubicNoTension}), VarCont implements the exact variational $\mat{C}$-orthogonal split decomposing $\veps = \veps^+ + \veps^-$ ($\mat{S} = \mat{C}^{-1}$) such that
+\begin{equation}
+  \veps^+ \succeq \mat{0}, \qquad \vsig^- = \mat{C}\,\veps^- \preceq \mat{0}, \qquad \vsig^- \cdot \veps^+ = 0, \qquad \psi^+ + \psi^- = \psi,
+\end{equation}
+across three regimes: (i) all-tension $\lambda_{\min}(\veps) \ge 0$, (ii) all-compression $\lambda_{\max}(\mat{C}\veps) \le 0$, and (iii) mixed rank-1 opening $\veps^+ = \gamma\,(\vect{n} \otimes \vect{n})$, $\vsig^- = -p\,(\vect{t} \otimes \vect{t})$ solved to $10^{-14}$ by maximizing $f(\theta) = (-\vect{m}(\theta)\cdot\veps)^2 / (2\vect{m}(\theta)^\top \mat{S}\,\vect{m}(\theta))$ over $\theta \in [0, \pi)$ with exact implicit-function-theorem symmetric tangents $\mat{C}^\pm = \partial \vsig^\pm / \partial \veps$ ($0 \preceq \mat{C}^- \preceq \mat{C}$).
+
+%======================================================================
+\section{Interfacial Yielding and 5-DOF Coupled Elastoplastic (\texorpdfstring{$J_2$}{J2}) Bilayer}
+\label{sec:bilayer}
+%======================================================================
+
+In thin-film systems, brittle ceramic/semiconductor films fracture elastically without film plasticity, whereas metallic or polymeric substrates sustain bulk $J_2$ plasticity and/or interfacial shear-lag slip. VarCont supports both nonlinear interfaces on a rigid substrate (3-DOF) and a full \textbf{5-DOF Coupled Bilayer} coupling a brittle film to an elastic or $J_2$ elastoplastic continuum substrate.
+
+\subsection{Nonlinear and Incremental $J_2$ Interfacial Shear-Lag (Winkler) Laws}
+Let $\vect{d} \in \R^2$ denote the relative interfacial slip ($\vect{d} = \vect{w}$ in the 3-DOF rigid-substrate limit, and $\vect{d} = \vect{w}^f - \vect{w}^s$ in the 5-DOF bilayer), with elastic shear stiffness $k_{\text{int}} = \lambda_2^{-2} > 0$, critical yield shear traction $\tau_y > 0$ (yield slip $w_y = \tau_y / k_{\text{int}}$), and linear isotropic hardening modulus $H_{\text{int}} \ge 0$:
+\begin{enumerate}[leftmargin=1.5em]
+  \item \textbf{Linear Elastic:} $\Phi_{\text{int}}(\vect{d}) = \half k_{\text{int}}|\vect{d}|^2$, $\vect{t}_{\text{int}} = k_{\text{int}}\vect{d}$, $\mat{D}_{\text{int}} = k_{\text{int}}\mat{I}_2$.
+  \item \textbf{Reversible $C^1$ Huber / Kelly--Tyson Yielding:} Path-independent potential saturating traction above $w_y$ while preserving $C^1$ continuity at $|\vect{d}| = w_y$ (compatible with both continuation and L-BFGS):
+  \begin{equation}
+    \Phi_{\text{int}}(\vect{d}) = \begin{cases}
+      \dfrac{1}{2}k_{\text{int}}|\vect{d}|^2, & |\vect{d}| \le w_y, \\[8pt]
+      \dfrac{1}{2}k_{\text{int}} w_y^2 + \tau_y(|\vect{d}| - w_y) + \dfrac{1}{2}\dfrac{k_{\text{int}} H_{\text{int}}}{k_{\text{int}} + H_{\text{int}}}(|\vect{d}| - w_y)^2, & |\vect{d}| > w_y.
+    \end{cases}
+  \end{equation}
+  \item \textbf{Incremental Variational $J_2$ Interfacial Slip Plasticity:} With converged previous slip history $(\vect{w}^p_k, p_k)$ per Gauss point, trial elastic slip $\vect{w}^e_{\text{tr}} = \vect{d} - \vect{w}^p_k$, $q_{\text{tr}} = k_{\text{int}}|\vect{w}^e_{\text{tr}}|$, and $\tau_c = \tau_y + H_{\text{int}} p_k$, exact radial return gives
+  \begin{equation}
+    \Delta p = \frac{\macaulay{q_{\text{tr}} - \tau_c}}{k_{\text{int}} + H_{\text{int}}}, \qquad p_{\text{new}} = p_k + \Delta p, \qquad \vect{w}^p_{\text{new}} = \vect{w}^p_k + \Delta p\,\vect{n}, \quad \vect{n} = \frac{\vect{w}^e_{\text{tr}}}{|\vect{w}^e_{\text{tr}}|},
+  \end{equation}
+  and the incremental condensed variational potential
+  \begin{equation}
+    \tilde{\Phi}_{\text{int}}(\vect{d}; \vect{w}^p_k, p_k) = \frac{1}{2}\,k_{\text{int}}\,|\vect{d} - \vect{w}^p_{\text{new}}|^2 + \frac{1}{2}\,H_{\text{int}}\,p_{\text{new}}^2 + \tau_y\,p_{\text{new}},
+  \end{equation}
+  satisfying $\partial\tilde{\Phi}_{\text{int}}/\partial\vect{d} = \vect{t}_{\text{int}} = (\tau_y + H_{\text{int}} p_{\text{new}})\vect{n}$, step-commit energy continuity, and consistent tangent
+  \begin{equation}
+    \mat{D}_{\text{int}} = k_{\text{sec}}\mat{I}_2 + (k_{\text{tan}} - k_{\text{sec}})\,\vect{n}\otimes\vect{n}, \qquad k_{\text{sec}} = \frac{\tau_y + H_{\text{int}} p_{\text{new}}}{|\vect{w}^e_{\text{tr}}|}, \quad k_{\text{tan}} = \frac{k_{\text{int}} H_{\text{int}}}{k_{\text{int}} + H_{\text{int}}}.
+  \end{equation}
+  For SPD Cholesky preconditioners, $k_{\text{tan}}$ is floored at $10^{-4} k_{\text{int}}$ so $\mat{D}_{\text{int}} \succ \mat{0}$ even at $H_{\text{int}} = 0$.
+\end{enumerate}
+
+\subsection{5-DOF Coupled Bilayer Kinematics and Incremental Functional}
+When deformable substrate kinematics are enabled (\texttt{BilayerFracture2DModel}), every unique node $I$ carries \textbf{5 degrees of freedom}:
+\begin{equation}
+  \bigl(w^f_{1,I},\; w^f_{2,I},\; \alpha_I,\; w^s_{1,I},\; w^s_{2,I}\bigr),
+\end{equation}
+comprising film displacement fluctuation $\vect{w}^f(\vect{X})$, film damage $\alpha(\vect{X}) \in [0, 1]$, and substrate displacement fluctuation $\vect{w}^s(\vect{X})$. Both layers experience affine loading $\ebar\mat{E}_0$ via $\veps^f = \ebar\mat{E}_0 + \veps(\vect{w}^f)$ and $\veps^s = \ebar\mat{E}_0 + \veps(\vect{w}^s)$, coupled by $\vect{d} = \vect{w}^f - \vect{w}^s$. With substrate-to-film thickness ratio $\eta_h = h_s / h_f > 0$ and frozen step histories $(\veps^p_k, p_k)$ in the substrate and $(\vect{w}^p_k, p^{\text{int}}_k)$ on the interface, the area-normalized 5-DOF potential is
+\begin{equation}
+  \mathcal{E}[\vect{w}^f, \alpha, \vect{w}^s; \ebar] = \frac{1}{|\Omega|} \int_{\Omega} \left[ g(\alpha)\,\psi^+_f(\veps^f) + \psi^-_f(\veps^f) + \frac{G_c(\vect{X})}{c_w}\!\left(\frac{w(\alpha)}{\ell} + \ell\,|\nabla\alpha|^2\right) + \eta_h\,\tilde{\psi}_s\!\left(\veps^s;\,\veps^p_k, p_k\right) + \tilde{\Phi}_{\text{int}}\!\left(\vect{w}^f - \vect{w}^s;\,\vect{w}^p_k, p^{\text{int}}_k\right) \right]\dd\Omega.
+\end{equation}
+
+\begin{remark}[Gauge pinning and macroscopic stress decomposition]
+Because $\tilde{\Phi}_{\text{int}}$ depends solely on $\vect{w}^f - \vect{w}^s$, uniform shifts $(\vect{w}^f + \vect{c}, \vect{w}^s + \vect{c})$ constitute a common-mode zero mode under periodic or natural BCs. VarCont leaves the \emph{film mesh unpinned} (with $k_s^{\text{film}} = 0$ so interfacial stiffness is never double-counted) and applies minimal rigid-mode gauge pins to the \emph{substrate mesh}; $k_{\text{int}} > 0$ then anchors $\vect{w}^f$ to $\vect{w}^s$ with zero artificial constraints. Moreover, total work-conjugate stress splits additively into film and thickness-weighted substrate shares:
+\begin{equation}
+  \sigma_{\text{total}}(\ebar) = \frac{\dd\mathcal{E}}{\dd\ebar} = \sigma_{\text{film}}(\ebar) + \eta_h\,\sigma_{\text{sub}}(\ebar), \qquad \sigma_{\text{film}} = \frac{1}{|\Omega|}\int_\Omega \vsig_f\cdot\mat{E}_0\,\dd\Omega, \quad \sigma_{\text{sub}} = \frac{1}{|\Omega|}\int_\Omega \vsig_s\cdot\mat{E}_0\,\dd\Omega.
+\end{equation}
+When a film crack opens, $\sigma_{\text{film}}$ unloads while $\vect{t}_{\text{int}}$ dumps load into the substrate, nucleating localized $J_2$ plastic shear/necking bands ($p_{\text{sub}}$) beneath the crack.
+\end{remark}
+
+\subsection{Continuum 2D Substrate Constitutive Laws (\texttt{J2SubstrateMaterial2D})}
+Parameterized by Young's modulus $E_s > 0$, Poisson's ratio $\nu_s \in [-0.9, 0.495]$, yield stress $\sigma_{y,s} > 0$, hardening modulus $H_s \ge 0$, thickness ratio $\eta_h$, and \texttt{ContinuumSubstrateLaw}:
+\begin{enumerate}[leftmargin=1.5em]
+  \item \textbf{Linear Elastic Fast Path (\texttt{linearElastic}):} Evaluates Hookean stress $\vsig_s = \mat{C}_s \veps_s$, energy $\tilde{\psi}_s = \half\vsig_s \cdot \veps_s$, tangent $\mat{C}_s$, and 3D von Mises stress $q = \sigma_{\text{eq}}$ ($\sigma_{33} = \nu_s(\sigma_{11}+\sigma_{22})$ in plane strain, $\sigma_{33} = 0$ in plane stress), bypassing all plastic history buffers and commits.
+
+  \item \textbf{Variational Incremental $J_2$ Plasticity (\texttt{elastoplasticJ2}):} At each Gauss point with prior history $(\veps^p_k, p_k) = (\eps^p_{11,k}, \eps^p_{22,k}, \gamma^p_{12,k}, p_k)$, define the Ortiz--Stainier / Miehe condensed energy
+  \begin{equation}
+    \tilde{\psi}_s(\veps_s; \veps^p_k, p_k) = \psi_{\text{el},s}\!\left(\veps_s - \veps^p_{\text{new}}\right) + \frac{1}{2}\,H_s\,p_{\text{new}}^2 + \sigma_{y,s}\,p_{\text{new}},
+  \end{equation}
+  so $\vsig_s = \partial \tilde{\psi}_s / \partial \veps_s$ and $\mat{C}^{\text{alg}}_s = \partial \vsig_s / \partial \veps_s$ hold identically across elastic ($q_{\text{tr}} \le \sigma_{y,s} + H_s p_k$) and plastic branches with continuous step-commit energy:
+  \begin{itemize}
+    \item \textbf{Plane Strain Exact Radial Return:} Using plastic incompressibility $\eps^p_{33,k} = -(\eps^p_{11,k} + \eps^p_{22,k})$, trial elastic strain $\veps^e_{\text{tr}}$ gives trial deviator $\vect{s}_{\text{tr}} = 2 G_s \dev(\veps^e_{\text{tr}})$, $q_{\text{tr}} = \sqrt{\tfrac{3}{2}\,\vect{s}_{\text{tr}}:\vect{s}_{\text{tr}}}$, pressure $p_h = K_{3\mathrm{D},s}(\eps_{11} + \eps_{22})$, and
+    \begin{equation}
+      \Delta p = \frac{\macaulay{q_{\text{tr}} - (\sigma_{y,s} + H_s p_k)}}{3 G_s + H_s}, \qquad p_{\text{new}} = p_k + \Delta p, \qquad \beta = \frac{\sigma_{y,s} + H_s p_{\text{new}}}{q_{\text{tr}}},
+    \end{equation}
+    with $\vect{m} = \vect{s}_{\text{tr}} / q_{\text{tr}}$ and exact consistent algorithmic tangent (floored via $H_{\text{eff}} = \max(H_s, 10^{-4}E_s)$ for SPD preconditioning):
+    \begin{equation}
+      \mat{C}^{\text{alg}}_s = K_{3\mathrm{D},s}\,\mat{1}\otimes\mat{1} + 2 G_s\beta\,\mathbb{I}_{\text{dev}} - 3 G_s\!\left(\beta - \frac{H_{\text{eff}}}{3 G_s + H_{\text{eff}}}\right)\vect{m}\otimes\vect{m}.
+    \end{equation}
+
+    \item \textbf{Plane Stress Exact Simo--Taylor (1986) 1D Projected Return:} Enforcing $\sigma_{33} \equiv 0$ implicitly, transforming trial stress $\vsig_{\text{tr}} = \mat{C}_{\text{ps}}(\veps_s - \veps^p_k)$ into the orthogonal basis $(\sigma_{+,\text{tr}}, \sigma_{-,\text{tr}}, \sigma_{12,\text{tr}})$ with $\sigma_{\pm,\text{tr}} = \half(\sigma_{11,\text{tr}} \pm \sigma_{22,\text{tr}})$ gives
+    \begin{equation}
+      q(\Delta\gamma) = \sqrt{\frac{\sigma_{+,\text{tr}}^2}{(1 + a_1\Delta\gamma)^2} + \frac{3(\sigma_{-,\text{tr}}^2 + \sigma_{12,\text{tr}}^2)}{(1 + a_2\Delta\gamma)^2}}, \qquad a_1 = \frac{E_s}{3(1 - \nu_s)}, \quad a_2 = 2 G_s.
+    \end{equation}
+    Because the exact 3D equivalent plastic strain increment is $\Delta p = \tfrac{2}{3}\Delta\gamma\,q(\Delta\gamma)$, yield consistency $q(\Delta\gamma) = \sigma_{y,s} + H_s(p_k + \Delta p)$ reduces to the monotone scalar equation
+    \begin{equation}
+      g(\Delta\gamma) = q(\Delta\gamma)\!\left(1 - \frac{2}{3}H_s\Delta\gamma\right) - \bigl(\sigma_{y,s} + H_s p_k\bigr) = 0,
+    \end{equation}
+    solved to $10^{-14}$ by safeguarded bracketed Newton--Raphson. With $\mat{P}\vsig = \bigl(\frac{2\sigma_{11}-\sigma_{22}}{3},\; \frac{2\sigma_{22}-\sigma_{11}}{3},\; 2\sigma_{12}\bigr)^\top$ and $\mat{H} = (\mat{C}_{\text{ps}}^{-1} + \Delta\gamma\,\mat{P})^{-1}$, Sherman--Morrison yields the exact symmetric algorithmic tangent:
+    \begin{equation}
+      \mat{C}^{\text{alg}}_s = \mat{H} - \frac{\vect{v} \otimes \vect{v}}{(\mat{P}\vsig)^\top \vect{v} + \dfrac{\frac{4}{9} H_{\text{eff}}\,q^2}{1 - \frac{2}{3}H_{\text{eff}}\,\Delta\gamma}}, \qquad \vect{v} = \mat{H}\,(\mat{P}\vsig),
+    \end{equation}
+    again using $H_{\text{eff}} = H_s$ for exact tangents and $H_{\text{eff}} = \max(H_s, 10^{-4}E_s)$ for strictly SPD preconditioner assembly.
+  \end{itemize}
+\end{enumerate}
+
+%======================================================================
+\section{Linear and Unilateral Stability Analysis}
+%======================================================================
+
+\subsection{Fourier Schur-Complement Operator}
+Expanding small perturbations $(\delta\alpha, \delta w_1, \delta w_2)$ around $(\vect{w} = \vect{0}, \alpha = \alpha_0(\ebar))$ in plane waves $\mathrm{e}^{\mathrm{i}\vect{q}\cdot\vect{X}}$ decouples $\delta^2\mathcal{E}$ into $3\times 3$ Hermitian blocks per wavevector $\vect{q} = (q_x, q_y)$:
+\begin{equation}
+  \mat{H}(\vect{q}; \ebar) = \begin{pmatrix} H_{\alpha\alpha}(\vect{q}) & \vect{b}(\vect{q})^\top \\ \vect{b}(\vect{q}) & \mat{A}(\vect{q}) \end{pmatrix},
+\end{equation}
+with $H_{\alpha\alpha}(\vect{q}) = 2\psi^+(\ebar\mat{E}_0) + \frac{2 G_c}{c_w \ell}\delta_{\text{AT2}} + \frac{2 G_c \ell}{c_w}|\vect{q}|^2$, $\vect{b}(\vect{q}) = \mathrm{i}\,g'(\alpha_0)(\sigma^+_{11}q_x + \sigma^+_{12}q_y,\; \sigma^+_{12}q_x + \sigma^+_{22}q_y)^\top$, and $\mat{A}(\vect{q}) = k_s\mat{I}_2 + \mat{Q}(\vect{q})$ from $\mat{C}_{\text{eff}} = g(\alpha_0)\mat{C}^+ + \mat{C}^-$. Eliminating $\delta\vect{w}$ yields the exact scalar Schur complement and kinetic growth rate:
+\begin{equation}
+  S(\vect{q}; \ebar) = H_{\alpha\alpha}(\vect{q}) - \vect{b}(\vect{q})^\top \mat{A}(\vect{q})^{-1}\vect{b}(\vect{q}), \qquad \sigma(\vect{q}; \ebar) = -S(\vect{q}; \ebar).
+\end{equation}
+
+\subsection{Rate-Bifurcation Limit $\ebar_b$ vs.\ Unilateral Stability Limit $\ebar_s$}
+\begin{enumerate}[leftmargin=1.5em]
+  \item \textbf{Forward-Loading Rate Bifurcation ($\ebar_b = \ebar_c$):} Unconstrained loss of stability satisfies $\min_{\vect{q}\in\R^2} S(\vect{q}; \ebar_c) = 0$, selecting finite critical $|\vect{q}_c| > 0$ ($\lambda_c = 2\pi/|\vect{q}_c|$) when $k_s > 0$. Under equibiaxial tension, isotropic films produce a continuous unstable ring $|\vect{q}| = q_c$ (hexagonal/Voronoi networks), whereas cubic Ni ($f > 0$) breaks the ring into 4 peaks along $\langle 100 \rangle$ ($90^\circ$ rectangular/diamond lattices), and uniaxial loading yields 2 peaks (channel cracks).
+  \item \textbf{Unilateral Fixed-Load Stability Limit ($\ebar_s \ge \ebar_b$):} At fixed $\ebar$ ($\dot{\ebar} = 0$) under $\delta\alpha(\vect{X}) \ge 0$, every nonzero $\delta\alpha \ge 0$ carries positive mean $\widehat{\delta\alpha}(\vect{0}) > 0$, stabilizing $\ebar \in [\ebar_b, \ebar_s)$ until
+  \begin{equation}
+    \lambda_{\min}^+(\ebar) = \min_{\substack{\delta\alpha \ge 0 \\ \|\delta\alpha\|_2 = 1}} \sum_{\vect{q}} S(\vect{q}; \ebar)\,|\widehat{\delta\alpha}(\vect{q})|^2 = 0 \quad \text{at } \ebar = \ebar_s.
+  \end{equation}
+  \texttt{PhaseFieldStabilityAnalyzer} solves this via Radix-2 FFT Barzilai--Borwein Spectral Projected Gradient and bisection in $\ebar$, while \texttt{evalDiscreteConicStability} solves the exact discrete Q1 conic Rayleigh problem $\min_{\delta\alpha \ge 0} F_2[\delta\alpha]$ on any single-layer Q1 state.
+\end{enumerate}
+
+\subsection{Live 2D Spatial Power Spectrum \texttt{FFT(\texorpdfstring{$\alpha$}{alpha})}}
+To compare emergent simulated crack spacings against linear stability predictions, \texttt{AlphaFourierAnalyzer} computes the exact 2D Discrete Fourier Transform of zero-mean $\tilde{\alpha}(\vect{X}) = \alpha(\vect{X}) - \bar{\alpha}$ on arbitrary $N_x \times N_y$ meshes, reporting $P(q_x, q_y) = |\widehat{\tilde{\alpha}}(q_x, q_y)|^2$, dominant observed wavenumber $q_{\text{obs}}$ (crack spacing $\lambda_{\text{obs}} = 2\pi / q_{\text{obs}}$), and overlaid analytical $q_c$ markers.
+
+%======================================================================
+\section{Finite-Element Discretization: Isoparametric Bilinear \texorpdfstring{$C^0$}{C0} Q1 Quads}
+%======================================================================
+
+The domain $\Omega = [0, L_x] \times [0, L_y]$ is discretized into $N_x \times N_y$ 4-node $C^0$ bilinear (\texttt{Q1}) quadrilaterals with 3 nodal DOFs $(w_1, w_2, \alpha)$ in single-layer mode, or 5 nodal DOFs $(w^f_1, w^f_2, \alpha, w^s_1, w^s_2)$ in bilayer mode. To eliminate Cartesian $0^\circ / 90^\circ$ grid bias while preserving exact $\Ttwo$ periodicity, unique nodes may be perturbed by deterministic SplitMix64 jitter $j \in [0, 0.25]$:
+\begin{equation}
+  X_1 = i_x h_x + j\,h_x\,u_1, \qquad X_2 = i_y h_y + j\,h_y\,u_2, \qquad u_1, u_2 \sim \mathcal{U}(-1, 1),
+\end{equation}
+wrapped across periodic seams by $(+L_x, +L_y)$, guaranteeing convex elements ($\det\mat{J} > 0$) and $\sum_I w_I = 1$. Precomputed $2\times 2$ Gauss--Legendre quadrature data, area-normalized weights $\omega_g = \det\mat{J}\,w_g / |\Omega|$, and upper-triangular Compressed Sparse Column (CSC) scatter tables enable zero-allocation matrix assembly. Standard resolution requires $\ell / h \ge 2$ with $h = \max(L_x/N_x, L_y/N_y)$.
+
+%======================================================================
+\section{Nonlinear Solvers}
+%======================================================================
+
+\subsection{Mode A: Exact Bifurcation Tracking and Keller Continuation (3-DOF Single Layer)}
+For small-to-moderate 3-DOF meshes (up to $64\times 64$): Keller pseudo-arclength continuation tracks curved branches and snap-back folds via bordered Newton--Raphson with sparse direct $LDL^\top$ (\texttt{SparseFactorizationLDLTTPP}); Sylvester's law of inertia gives the exact Morse index $n_-$; shift-and-invert Lanczos extracts $\kappa_{\min}$; equivariant $D_4$ kernel decomposition isolates canonical \texttt{stripe} and \texttt{square} branches; and Primal--Dual Active Set (PDAS) enforces AT1/irreversibility constraints.
+
+\subsection{Mode B: Quasi-Static MTM Hessian-Preconditioned L-BFGS + AL (3-DOF \& 5-DOF)}
+For large multi-cell fracture and elastoplastic bilayer simulations (up to $1024 \times 1024$):
+\begin{enumerate}[leftmargin=1.5em]
+  \item \textbf{Smooth Variational Augmented Lagrangian:} Unilateral damage bounds $\alpha_{\text{lo},I} \le \alpha_I \le 1$ (pointwise irreversibility, crack-set lock $\alpha \ge 0.95$, or AT1 $\alpha \ge 0$) are enforced smoothly via
+  \begin{multline}
+    \mathcal{L}_\gamma(\vect{z}, \bm{\lambda}^-, \bm{\lambda}^+; \ebar) = \mathcal{E}(\vect{z}; \ebar) \\
+    + \frac{1}{2\gamma} \sum_{I=1}^{N_{\text{nodes}}} w_I \Bigl[ \bigl(\macaulay{\lambda_I^- + \gamma(\alpha_{\text{lo},I} - \alpha_I)}^2 - (\lambda_I^-)^2\bigr) + \bigl(\macaulay{\lambda_I^+ + \gamma(\alpha_I - 1)}^2 - (\lambda_I^+)^2\bigr) \Bigr],
+  \end{multline}
+  with dual multiplier updates and adaptive penalty escalation $\gamma$ until $\max_I \text{viol}_I \le \text{tol}_{\text{AL}}$.
+
+  \item \textbf{MTM Cholesky Block-SPD Preconditioning (2-Block and 3-Block):}
+  In 3-DOF mode, we factor $\mat{P}_2 = \diag(\mat{K}_{uu},\; \mat{H}_{\alpha\alpha} + \mat{D}_{\text{AL}})$. In 5-DOF bilayer mode, \texttt{runBilayerQuasiStatic} factors the \textbf{strictly SPD 3-block preconditioner}
+  \begin{equation}
+    \mat{P}_3 = \diag\!\Bigl(\mat{K}_{ff} + \mat{M}_{\text{int}}(\mat{D}_{\text{int}}^{\text{floor}}),\;\; \eta_h\,\mat{K}_{ss}(\mat{C}^{\text{floor}}_s) + \mat{M}_{\text{int}}(\mat{D}_{\text{int}}^{\text{floor}}),\;\; \mat{H}_{\alpha\alpha} + \mat{D}_{\text{AL}}\Bigr),
+  \end{equation}
+  via Apple Accelerate Cholesky ($\mat{P} = \mat{M}\mat{M}^\top$), powering both strong-Wolfe MTM-coordinate L-BFGS ($\tilde{\vect{g}} = \mat{M}^{-1}\vect{g}$, $\Delta\vect{z} = \mat{M}^{-\top}\Delta\tilde{\vect{z}}$) and Barzilai--Borwein-scaled Native Preconditioned L-BFGS with Adaptive Block-SPD refreshes.
+
+  \item \textbf{Multi-Core Parallel Evaluation \& History Commit:} Chunked \texttt{DispatchQueue.\allowbreak concurrentPerform} parallelizes matrix-free energy/gradient evaluation for $N_x N_y \ge 512$, and converged step histories $(\veps^p, p)$ and $(\vect{w}^p, p^{\text{int}})$ are committed once per accepted load step when plastic laws are active.
+\end{enumerate}
+
+\subsection{Monolithic vs.\ Alternate Minimization Strategies}
+Table~\ref{tab:solvers} summarizes the three coupling strategies implemented across solver modes.
+
+\begin{table}[h!]
+\centering
+\caption{Comparison of nonlinear coupling strategies in \texttt{VarCont}.}
+\label{tab:solvers}
+\small
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{3.4cm} >{\raggedright\arraybackslash}p{2.4cm} >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}p{3.8cm}}
+\toprule
+\textbf{Solver Path} & \textbf{Coupling} & \textbf{State Update Mechanism} & \textbf{Role \& Strengths} \\
+\midrule
+Mode A: Keller Continuation & Strictly Monolithic & Coupled Newton--Raphson on indefinite $(\vect{w}, \alpha)$ tangent & Tracks unstable branches, snap-back folds, Maxwell points, and $n_-$ \\
+Mode B: MTM L-BFGS + AL (3-DOF \& 5-DOF) & Monolithic (block-SPD precond.) & Simultaneous update of $(\vect{w}^f, \alpha)$ or $(\vect{w}^f, \alpha, \vect{w}^s)$ using exact coupled gradient; L-BFGS secants learn cross-blocks & Guaranteed energy descent across non-convex saddles, $J_2$ yield corners, and sharp crack growth \\
+Mode A: Fixed-$\ebar$ AM (\texttt{solveFixedMuAM}) & Alternate Minimization & Alternates displacement Newton and convex $\alpha$ PDAS & Robust fallback for irreversible 3-DOF continuation meshes \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+%======================================================================
+\section{Automated Numerical Verification Suite}
+%======================================================================
+
+All components are continuously verified by an automated release test suite (\textbf{39/39 tests across 3 suites passing with zero compiler warnings}, and clean MAS and Direct release builds):
+
+\begin{table}[h!]
+\centering
+\caption{Automated verification coverage in \texttt{VarContCoreTests}.}
+\label{tab:tests}
+\small
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{4.3cm} >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}p{3.1cm}}
+\toprule
+\textbf{Verification Suite Item} & \textbf{Quantities Checked} & \textbf{Verified Tolerance} \\
+\midrule
+Elastic splits (Isotropic, Amor, Miehe, Cubic No-Tension) & $\psi^+ + \psi^- = \psi$; $\vsig^-\cdot\veps^+ = 0$; central FD of $\vsig^\pm, \mat{C}^\pm$ (including $\eps_1 = \eps_2$) & $< 10^{-8}$ (FD), $< 10^{-13}$ (energy) \\
+Winkler Huber \& $J_2$ slip ($H_{\text{int}} \ge 0$) & Central FD energy/traction/tangent, step-commit continuity, hysteresis, L-BFGS \& AM convergence & $< 10^{-8}$ (FD), $< 10^{-12}$ (commit) \\
+$J_2$ continuum substrate (Plane Strain/Stress, $H_s \ge 0$, \texttt{linearElastic}) & Central FD $\vsig_s = \partial\tilde{\psi}_s/\partial\veps_s$ and $\mat{C}^{\text{alg}}_s = \partial\vsig_s/\partial\veps_s$, commit continuity, unloading hysteresis & $< 10^{-8}$ ($\vsig_s$), $< 10^{-7}$ ($\mat{C}^{\text{alg}}_s$), $< 10^{-12}$ (commit) \\
+5-DOF Bilayer model \& L-BFGS solver (jittered $\Ttwo$, $H_s=0$, elastic/plastic) & Central FD of 5-DOF $\nabla_z\mathcal{E}$ \& $\dd\mathcal{E}/\dd\ebar = \sigma_{\text{film}} + \eta_h \sigma_{\text{sub}}$, $\Delta\mathcal{E}_{\text{hom}}=0$, 3-block Cholesky, crack-induced $p_{\text{sub}}$ localization, CSV headers & $< 10^{-7}$ (FD), $< 10^{-12}$ ($\Delta\mathcal{E}_{\text{hom}}$) \\
+Coupled 3-DOF Q1 & Area conservation $\sum w_I = 1$, patch test, central FD of $\mathcal{E}, \mat{R}, \mat{K}, \mat{R}_{\ebar}, \sigma$, parallel vs.\ serial & $< 10^{-11}$ (half-factor), $< 10^{-7}$ (FD) \\
+$G_c(\vect{X})$ disorder, random pinholes & Log-normal periodicity/mesh-independence, FD with $G_c(\vect{X})$, deterministic pinholes & $< 10^{-7}$ (FD) \\
+Fourier, unilateral, conic & Cubic Ni $A(f)$, ring $\to$ 4-spot, $\ebar_s > \ebar_b$, discrete $\min_{\delta\alpha\ge 0} F_2$, $45^\circ$ crack, 2D DFT \texttt{FFT($\alpha$)} & $< 6\%$ ($16^2$ Q1 vs.\ continuum) \\
+Trajectories \& MP4 export & Uniform step fidelity, $\alpha_I^{(k+1)} \ge \alpha_I^{(k)}$, CSV \& H.264 \texttt{.mp4} encoding & $< 10^{-11}$ \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+%======================================================================
+\section{Current Scope Limitations and Future Extensions}
+%======================================================================
+
+With coupled deformable continuum $J_2$ substrate kinematics, interfacial $J_2$/Huber slip plasticity, and quenched log-normal toughness disorder now implemented, remaining extensions for future studies include:
+\begin{enumerate}[leftmargin=1.5em]
+  \item \textbf{Interfacial Cohesive Debonding and Softening Delamination:} Extending $\tilde{\Phi}_{\text{int}}$ to a cohesive-zone softening law coupling tangential slip and normal mode-I opening once interfacial fracture toughness $G_{c,\text{int}}$ is exceeded.
+  \item \textbf{Anisotropic Surface-Energy Toughness $G_c(\nabla\alpha)$:} Complementing the $\mat{C}$-orthogonal cubic split (Section~\ref{sec:cubic_split}) with weak cleavage-plane anisotropy $G_c(\nabla\alpha)$.
+  \item \textbf{Polycrystalline Grain-Orientation Maps (EBSD) and Elastic Disorder:} Extending $(f, \varphi)$ to spatially varying grain maps $\varphi(\vect{X})$ and correlated modulus disorder $\mat{C}(\vect{X})$.
+  \item \textbf{Finite-Strain Kinematics and Out-of-Plane Buckling:} Adding F\"oppl--von K\'arm\'an membrane--bending coupling to model compressive blister buckling and buckle-driven delamination.
+  \item \textbf{Adaptive Mesh Refinement (AMR) and GPU Matrix-Free Kernels:} Local h-refinement near $\alpha > 0.2$ or Metal compute shaders to accelerate multi-million-DOF 5-DOF simulations.
+\end{enumerate}
+
+\end{document}
