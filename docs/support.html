@@ -6,6 +6,84 @@
   <title>Support — VarCont — PDE Bifurcation Lab</title>
   <link rel="icon" type="image/png" href="assets/varcont-icon.png" />
   <link rel="apple-touch-icon" href="assets/varcont-icon.png" />
+  <meta name="description" content="Support, FAQ, custom potential syntax, Winkler substrate help, and direct macOS licensing documentation for VarCont — 1D PDE Bifurcation Lab." />
+  <meta name="robots" content="index, follow" />
+  <link rel="canonical" href="https://siliconsuite.app/VarCont/support.html" />
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="VarCont — PDE Bifurcation Lab" />
+  <meta property="og:title" content="Support — VarCont — PDE Bifurcation Lab" />
+  <meta property="og:description" content="Frequently asked questions, custom Jet2 formula guidance, Eulerian Winkler substrate details, and licensing support for VarCont on macOS." />
+  <meta property="og:url" content="https://siliconsuite.app/VarCont/support.html" />
+  <meta property="og:image" content="https://siliconsuite.app/VarCont/assets/varcont-studio.png" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Support — VarCont — PDE Bifurcation Lab" />
+  <meta name="twitter:description" content="FAQ, formula syntax help, and licensing support for VarCont — 1D PDE Bifurcation Lab on macOS." />
+  <meta name="twitter:image" content="https://siliconsuite.app/VarCont/assets/varcont-studio.png" />
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "FAQPage",
+    "mainEntity": [
+      {
+        "@type": "Question",
+        "name": "What variable should I use in Custom Formula?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "Always write your local energy in terms of x. In Lagrangian Strain-Gradient mode, x = u' (local strain epsilon); in Eulerian Density-Gradient mode, x = X' > 0 (relative density eta). You can also use eps (Lagrangian) or eta (Eulerian) as aliases, and click Examples beside the formula box to load textbook potentials like (x^2 - 1)^2."
+        }
+      },
+      {
+        "@type": "Question",
+        "name": "No trivial bifurcations were found for my custom potential—what should I check?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "Look at the live W / W' / W'' preview plot directly under the formula field. The shaded amber band marks the spinodal region (W'' < 0) where homogeneous equilibria lose stability. Make sure your BP scan and mu bounds intervals bracket that shaded region, and ensure your gradient parameter (lambda1 or alpha) is small enough for at least mode n = 1 to fit inside the domain."
+        }
+      },
+      {
+        "@type": "Question",
+        "name": "How do I resolve sharp localization fronts or fine interfaces?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "Increase Elements Ne (up to 400) or drag the Mesh grading beta slider above 0.0 and choose Boundaries or Center clustering. On macOS 15.5+, meshes with Ne >= 160 automatically switch to Apple's O(n) sparse LU solver for fast bordered continuation steps."
+        }
+      },
+      {
+        "@type": "Question",
+        "name": "How does the Winkler elastic substrate work in Eulerian mode?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "Enabling Winkler foundation (lambda2 < infinity) in Eulerian mode applies the exact material substrate energy (1 / 2 lambda2^2) int_0^1 (y(X) - lambda X)^2 dX, which simplifies identically to the quadratic mass term (lambda^2 / 2 lambda2^2) int_0^1 w(s)^2 ds under fixed endpoints w(0) = w(1) = 0. It breaks translation invariance and selects finite multi-band modes (n > 1)."
+        }
+      },
+      {
+        "@type": "Question",
+        "name": "Where can I find the in-app User Guide and keyboard shortcuts?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "Press Cmd-/ (or click the ? button in the toolbar / Help -> VarCont User Guide) to open the built-in 5-tab reference covering Functionals & Substrate, Reading Diagrams, Formula Syntax, and Shortcuts & Exports. Use Opt-Cmd-S and Opt-Cmd-I to collapse either sidebar."
+        }
+      },
+      {
+        "@type": "Question",
+        "name": "How does direct (.dmg) licensing, trial runs, and re-downloading work?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "The direct macOS .dmg download includes 5 free continuation runs so you can test VarCont on your own potentials before buying. A one-time $9.99 license key (VCNT-...) unlocks unlimited runs on up to 2 Macs, stores an Ed25519-signed certificate in your macOS Keychain for 100% offline use, and can be deactivated anytime in Continuation -> License & Activation... to move seats. You can generate a fresh installer download link anytime from the Re-download Portal."
+        }
+      },
+      {
+        "@type": "Question",
+        "name": "What should I include when reporting an issue?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "When emailing ou.salman@icloud.com, please include your macOS version, Mac chip (e.g. M1/M2/M3/M4), the preset or custom formula you used, parameter values (lambda1, lambda2, alpha, Ne), and a brief description or screenshot of what happened."
+        }
+      }
+    ]
+  }
+  </script>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600;700&family=Newsreader:opsz,wght@6..72,600&display=swap" rel="stylesheet" />

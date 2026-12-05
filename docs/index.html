@@ -3,10 +3,62 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>VarCont — PDE Bifurcation Lab for macOS</title>
+  <title>VarCont — 1D PDE Bifurcation &amp; Continuation Lab for macOS</title>
   <link rel="icon" type="image/png" href="assets/varcont-icon.png" />
   <link rel="apple-touch-icon" href="assets/varcont-icon.png" />
-  <meta name="description" content="Native macOS workstation for 1D C¹ cubic Hermite FEM variational continuation, exact Morse-index stability, custom nonlinear potentials via forward AutoDiff, and recursive bifurcation-tree exploration." />
+  <meta name="description" content="Native macOS workstation for 1D C¹ cubic Hermite FEM variational continuation, exact Morse-index stability, Jet2 AutoDiff potentials, and bifurcation trees." />
+  <meta name="robots" content="index, follow" />
+  <meta name="theme-color" content="#0d73c7" />
+  <link rel="canonical" href="https://siliconsuite.app/VarCont/" />
+
+  <!-- Open Graph & Twitter Card metadata -->
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="VarCont — PDE Bifurcation Lab" />
+  <meta property="og:title" content="VarCont — 1D PDE Bifurcation &amp; Continuation Lab for macOS" />
+  <meta property="og:description" content="Native macOS workstation for 1D C¹ cubic Hermite FEM variational continuation, exact Morse-index stability, custom potentials via Jet2 AutoDiff, and recursive bifurcation-tree exploration." />
+  <meta property="og:url" content="https://siliconsuite.app/VarCont/" />
+  <meta property="og:image" content="https://siliconsuite.app/VarCont/assets/varcont-studio.png" />
+  <meta property="og:image:width" content="1024" />
+  <meta property="og:image:height" content="674" />
+  <meta property="og:image:alt" content="VarCont macOS interface showing 1D continuation curve, stability index, spatial strain profile, and bifurcation tree." />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="VarCont — 1D PDE Bifurcation &amp; Continuation Lab for macOS" />
+  <meta name="twitter:description" content="Native macOS workstation for 1D C¹ cubic Hermite FEM variational continuation, exact Morse-index stability, and recursive bifurcation trees." />
+  <meta name="twitter:image" content="https://siliconsuite.app/VarCont/assets/varcont-studio.png" />
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "VarCont — PDE Bifurcation Lab",
+    "alternateName": "VarCont",
+    "applicationCategory": "EducationalApplication",
+    "applicationSubCategory": "Scientific Computing & PDE Bifurcation Analysis",
+    "operatingSystem": "macOS 14.0+ (Apple Silicon)",
+    "softwareVersion": "1.0.0",
+    "url": "https://siliconsuite.app/VarCont/",
+    "downloadUrl": "https://varcont-license.siliconsuite.app/trial",
+    "screenshot": "https://siliconsuite.app/VarCont/assets/varcont-studio.png",
+    "image": "https://siliconsuite.app/VarCont/assets/varcont-icon.png",
+    "description": "Native macOS workstation for 1D C1 cubic Hermite finite-element variational continuation, Lagrangian and Eulerian continuum mechanics, exact Morse-index stability, custom potentials via Jet2 AutoDiff, and recursive bifurcation-tree exploration.",
+    "offers": {
+      "@type": "Offer",
+      "price": "9.99",
+      "priceCurrency": "USD",
+      "url": "https://varcont-license.siliconsuite.app/buy",
+      "description": "One-time license for up to 2 Macs (includes 5 free continuation runs in the direct trial installer)."
+    },
+    "featureList": [
+      "1D C1 cubic Hermite finite-element variational discretization",
+      "Lagrangian strain-gradient and Eulerian density-gradient formulations with Winkler elastic substrate",
+      "Custom energy potentials compiled with exact Jet2 forward automatic differentiation",
+      "Exact banded LAPACK Morse-index stability and shift-and-invert Lanczos eigenvalues",
+      "S-weighted Keller pseudo-arclength continuation with Brent-refined fold and Maxwell detection",
+      "Recursive primary, secondary, and tertiary bifurcation-tree exploration",
+      "Publication exports in LaTeX/TikZ, PDF, PNG, CSV, JSON, and standalone .varcont project files"
+    ]
+  }
+  </script>
 
   <!-- Typography: Scientific editorial sans + monospace -->
   <link rel="preconnect" href="https://fonts.googleapis.com" />
