@@ -3,10 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>VarCont — 1D PDE Bifurcation &amp; Continuation Lab for macOS</title>
+  <title>VarCont — 1D Variational Continuation &amp; Bifurcation App for macOS</title>
   <link rel="icon" type="image/png" href="assets/varcont-icon.png" />
   <link rel="apple-touch-icon" href="assets/varcont-icon.png" />
-  <meta name="description" content="Native macOS workstation for 1D C¹ cubic Hermite FEM variational continuation, exact Morse-index stability, Jet2 AutoDiff potentials, and bifurcation trees." />
+  <meta name="description" content="Native macOS 1D variational continuation app. Type scalar energy W(x)—no Fortran, MATLAB, or coded Jacobians. Exact Morse index, folds, and Maxwell points." />
   <meta name="robots" content="index, follow" />
   <meta name="theme-color" content="#0d73c7" />
   <link rel="canonical" href="https://siliconsuite.app/VarCont/" />
@@ -14,16 +14,16 @@
   <!-- Open Graph & Twitter Card metadata -->
   <meta property="og:type" content="website" />
   <meta property="og:site_name" content="VarCont — PDE Bifurcation Lab" />
-  <meta property="og:title" content="VarCont — 1D PDE Bifurcation &amp; Continuation Lab for macOS" />
-  <meta property="og:description" content="Native macOS workstation for 1D C¹ cubic Hermite FEM variational continuation, exact Morse-index stability, custom potentials via Jet2 AutoDiff, and recursive bifurcation-tree exploration." />
+  <meta property="og:title" content="VarCont — 1D Variational Continuation &amp; Bifurcation App for macOS" />
+  <meta property="og:description" content="Skip Fortran ODE rewrites, MATLAB licenses, and stalled load-stepping scripts: type scalar 1D energy W(x) directly for exact Morse-index stability, folds, Maxwell points, and secondary bifurcation trees." />
   <meta property="og:url" content="https://siliconsuite.app/VarCont/" />
   <meta property="og:image" content="https://siliconsuite.app/VarCont/assets/varcont-studio.png" />
   <meta property="og:image:width" content="1024" />
   <meta property="og:image:height" content="674" />
   <meta property="og:image:alt" content="VarCont macOS interface showing 1D continuation curve, stability index, spatial strain profile, and bifurcation tree." />
   <meta name="twitter:card" content="summary_large_image" />
-  <meta name="twitter:title" content="VarCont — 1D PDE Bifurcation &amp; Continuation Lab for macOS" />
-  <meta name="twitter:description" content="Native macOS workstation for 1D C¹ cubic Hermite FEM variational continuation, exact Morse-index stability, and recursive bifurcation trees." />
+  <meta name="twitter:title" content="VarCont — 1D Variational Continuation &amp; Bifurcation App for macOS" />
+  <meta name="twitter:description" content="Native macOS 1D continuation lab: type scalar energy W(x) directly—no Fortran, MATLAB, or coded Jacobians. Exact Morse index, folds &amp; Maxwell points." />
   <meta name="twitter:image" content="https://siliconsuite.app/VarCont/assets/varcont-studio.png" />
 
   <script type="application/ld+json">
@@ -40,7 +40,19 @@
     "downloadUrl": "https://varcont-license.siliconsuite.app/trial",
     "screenshot": "https://siliconsuite.app/VarCont/assets/varcont-studio.png",
     "image": "https://siliconsuite.app/VarCont/assets/varcont-icon.png",
-    "description": "Native macOS workstation for 1D C1 cubic Hermite finite-element variational continuation, Lagrangian and Eulerian continuum mechanics, exact Morse-index stability, custom potentials via Jet2 AutoDiff, and recursive bifurcation-tree exploration.",
+    "keywords": [
+      "1D PDE bifurcation",
+      "variational continuation",
+      "AUTO-07p alternative macOS",
+      "pde2path alternative",
+      "BifurcationKit alternative",
+      "Keller pseudo-arclength continuation",
+      "Morse index stability",
+      "Maxwell equal-energy point",
+      "strain-gradient continuum mechanics",
+      "cubic Hermite FEM"
+    ],
+    "description": "Unlike Fortran ODE continuation tools such as AUTO-07p or MATLAB/Julia scripting stacks such as pde2path and BifurcationKit.jl that require manual BVP reductions and coded Jacobians, VarCont is a standalone native macOS workstation where you enter a scalar 1D energy density W(x) directly for C1 cubic Hermite FEM continuation, exact banded LAPACK Morse-index stability, Brent-refined folds and Maxwell points, and automated bifurcation trees.",
     "offers": {
       "@type": "Offer",
       "price": "9.99",
@@ -1276,7 +1288,7 @@
     <section id="comparison">
       <div class="container">
         <div class="eyebrow">Where VarCont Fits</div>
-        <h2>What can VarCont replace—including AUTO-07p?</h2>
+        <h2>How VarCont differs from AUTO-07p, pde2path, BifurcationKit.jl &amp; scripts</h2>
         <p class="section-intro">
           General-purpose continuation packages were built for arbitrary ODEs and PDEs. VarCont is intentionally narrower and deeper: for 1D variational fourth-order problems in solid mechanics, phase-field theory, and pattern formation, it replaces the entire compile-and-postprocess loop while remaining honest about what general dynamical-systems codes still do better.
         </p>
@@ -1359,7 +1371,7 @@
               </tr>
               <tr>
                 <td><strong>Hopf, Periodic Orbits &amp; 2D/3D PDEs</strong></td>
-                <td class="col-varcont">1D variational equilibria (2D on v2.0 roadmap)</td>
+                <td class="col-varcont">Focused strictly on 1D variational equilibria</td>
                 <td><span class="badge-yes">Gold standard</span><br />ODEs, limit cycles, homoclinics</td>
                 <td><span class="badge-yes">Full support</span><br />2D/3D PDEs, Hopf, time-periodic</td>
                 <td>Problem-specific</td>
@@ -1374,6 +1386,9 @@
             </tbody>
           </table>
         </div>
+        <p style="margin-top: 1.15rem; font-size: 0.92rem; color: var(--ink-muted);">
+          <a href="compare.html"><strong>Read the full comparison with AUTO-07p, pde2path, BifurcationKit.jl, MATCONT, and load-stepping scripts →</strong></a>
+        </p>
       </div>
     </section>
 
@@ -1450,7 +1465,7 @@
         <div class="eyebrow">Future Releases</div>
         <h2>Development roadmap</h2>
         <p class="section-intro">
-          VarCont's numerical core and macOS studio are already working and verified against published benchmarks. Below is the planned progression from the upcoming signed public v1.0 release toward adaptive remeshing, multi-field mechanics, and cross-platform 2D continuation.
+          VarCont's numerical core and macOS studio are already working and verified against published benchmarks. Below is the planned progression from the upcoming signed public v1.0 release toward adaptive remeshing, multi-field mechanics, and cross-platform batch continuation.
         </p>
 
         <div class="roadmap-list">
@@ -1501,7 +1516,7 @@
 
           <div class="milestone">
             <div class="milestone-head">
-              <h3>Multi-Field 1D Systems, Batch CLI &amp; 2D Core</h3>
+              <h3>Multi-Field 1D Systems, Batch CLI &amp; Cross-Platform Core</h3>
               <span class="ver-pill">v1.5 – v2.0 · Horizon</span>
             </div>
             <p style="font-size: 0.9rem; color: var(--ink-muted); margin: 0;">
@@ -1509,7 +1524,7 @@
             </p>
             <ul>
               <li><strong>v1.5:</strong> Coupled two-field 1D functionals (e.g., displacement + damage/phase field $\mathcal{E}[u, \phi]$), periodic BCs for homoclinic snaking, and a scriptable <code>varcont-cli</code> batch runner for cluster parameter sweeps.</li>
-              <li><strong>v2.0:</strong> Cross-platform <code>VarContCore</code> (macOS + Linux via LAPACK/SuiteSparse) and experimental 2D variational finite-element continuation.</li>
+              <li><strong>v2.0:</strong> Cross-platform <code>VarContCore</code> (macOS + Linux via LAPACK/SuiteSparse) for headless cluster parameter sweeps and reproducible 1D bifurcation studies.</li>
             </ul>
           </div>
         </div>
@@ -1583,6 +1598,7 @@
       </div>
       <div>
         <a href="https://varcont-license.siliconsuite.app/redownload">Re-download .dmg</a> ·
+        <a href="compare.html">Compare</a> ·
         <a href="dot-product-playground.html" target="_blank">Keller Playground</a> ·
         <a href="support.html">Support</a> ·
         <a href="privacy.html">Privacy Policy</a>

@@ -1,0 +1,560 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VarCont vs. AUTO-07p, pde2path, BifurcationKit.jl &amp; MATCONT</title>
+  <link rel="icon" type="image/png" href="assets/varcont-icon.png" />
+  <link rel="apple-touch-icon" href="assets/varcont-icon.png" />
+  <meta name="description" content="Compare VarCont with AUTO-07p, pde2path, BifurcationKit.jl, MATCONT, and FEM scripts for 1D variational continuation, exact Morse index, and Maxwell points." />
+  <meta name="robots" content="index, follow" />
+  <meta name="theme-color" content="#0d73c7" />
+  <link rel="canonical" href="https://siliconsuite.app/VarCont/compare.html" />
+
+  <!-- Open Graph & Twitter Card metadata -->
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="VarCont — PDE Bifurcation Lab" />
+  <meta property="og:title" content="VarCont vs. AUTO-07p, pde2path, BifurcationKit.jl &amp; MATCONT" />
+  <meta property="og:description" content="How VarCont differs from general-purpose continuation packages and custom FEM scripts for 1D variational mechanics: scalar energy input, exact banded Morse index, Maxwell points, and automated bifurcation trees." />
+  <meta property="og:url" content="https://siliconsuite.app/VarCont/compare.html" />
+  <meta property="og:image" content="https://siliconsuite.app/VarCont/assets/varcont-studio.png" />
+  <meta property="og:image:width" content="1024" />
+  <meta property="og:image:height" content="674" />
+  <meta property="og:image:alt" content="VarCont macOS interface showing 1D continuation diagram, exact stability, spatial strain profile, and bifurcation tree." />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="VarCont vs. AUTO-07p, pde2path, BifurcationKit.jl &amp; MATCONT" />
+  <meta name="twitter:description" content="Compare VarCont with AUTO-07p, pde2path, BifurcationKit.jl, MATCONT, and FEM scripts for 1D variational continuation and exact Morse-index stability." />
+  <meta name="twitter:image" content="https://siliconsuite.app/VarCont/assets/varcont-studio.png" />
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "BreadcrumbList",
+        "itemListElement": [
+          {
+            "@type": "ListItem",
+            "position": 1,
+            "name": "VarCont",
+            "item": "https://siliconsuite.app/VarCont/"
+          },
+          {
+            "@type": "ListItem",
+            "position": 2,
+            "name": "Compare",
+            "item": "https://siliconsuite.app/VarCont/compare.html"
+          }
+        ]
+      },
+      {
+        "@type": "FAQPage",
+        "mainEntity": [
+          {
+            "@type": "Question",
+            "name": "How is VarCont different from AUTO-07p?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "AUTO-07p requires rewriting a fourth-order 1D Euler-Lagrange boundary value problem as a first-order ODE system in Fortran or C, compiling drivers, and computing the second-variation Morse index externally. VarCont takes the scalar 1D energy density f(x) or W(x) directly, preserves symmetric banded Hessians via C1 cubic Hermite elements, and reports exact Morse index, Brent-refined folds, Maxwell points, and secondary bifurcation trees natively on macOS."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "When should I use pde2path or BifurcationKit.jl instead of VarCont?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Use pde2path (MATLAB) or BifurcationKit.jl (Julia) when you need multi-dimensional 2D or 3D PDEs, non-variational operators, or Hopf and time-periodic orbit continuation. Use VarCont when studying 1D variational fourth-order continua on macOS without writing residuals, installing toolchains, or coding separate stability and spatial inspection scripts."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "How does VarCont compare to MATCONT?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "MATCONT focuses on finite-dimensional ODE dynamical systems and codimension-1/2 ODE bifurcations inside MATLAB. VarCont is built specifically for spatially distributed 1D variational PDEs discretized with C1 cubic Hermite finite elements, computing continuum Morse indices, excess energies, and deformed spatial profiles."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Why not just write a custom Python or MATLAB load-stepping FEM script?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Fixed-parameter Newton-Raphson load-stepping scripts stall at the first turning point where the tangent stiffness K is singular (det K = 0), so unstable transition barriers, snap-back branches, and Maxwell equal-energy points remain unreachable. VarCont uses H1_0-weighted Keller pseudo-arclength continuation with exact Jet2 AutoDiff Hessians, banded LAPACK eigensolvers, and Fredholm-verified branch switching."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Does VarCont compute 2D or 3D PDEs?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "No. VarCont focuses strictly on 1D variational equilibria in Lagrangian strain-gradient and Eulerian density-gradient continuum mechanics, with optional Winkler elastic substrate coupling."
+            }
+          }
+        ]
+      }
+    ]
+  }
+  </script>
+
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;0,700;1,400&family=Newsreader:ital,opsz,wght@0,6..72,500;0,6..72,600;1,6..72,400&display=swap" rel="stylesheet" />
+
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous" />
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js" crossorigin="anonymous"
+          onload="if (window.renderMathInElement) { renderMathInElement(document.body, { delimiters: [{left: '$$', right: '$$', display: true}, {left: '$', right: '$', display: false}], throwOnError: false }); }"></script>
+
+  <style>
+    :root {
+      --bg: #f7f8fb;
+      --surface: #ffffff;
+      --surface-alt: #f1f4f9;
+      --ink: #0f172a;
+      --muted: #475569;
+      --faint: #64748b;
+      --border: #dfe5ef;
+      --accent: #0d73c7;
+      --accent-soft: rgba(13, 115, 199, 0.10);
+      --emerald: #0f9470;
+      --emerald-soft: rgba(15, 148, 112, 0.12);
+      --amber: #b45309;
+      --amber-soft: rgba(230, 149, 0, 0.14);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+      line-height: 1.65;
+      -webkit-font-smoothing: antialiased;
+    }
+    code {
+      font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.86em;
+      background: var(--surface-alt);
+      padding: 0.12rem 0.35rem;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+    }
+    header {
+      background: rgba(247, 248, 251, 0.9);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
+      position: sticky;
+      top: 0;
+      z-index: 20;
+    }
+    .nav {
+      max-width: 1060px;
+      margin: 0 auto;
+      padding: 0.75rem 1.5rem;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.6rem;
+      font-weight: 700;
+      color: var(--ink);
+      text-decoration: none;
+    }
+    .brand img { width: 28px; height: 28px; }
+    .nav-links { display: flex; flex-wrap: wrap; gap: 1.15rem; font-size: 0.88rem; }
+    .nav-links a { color: var(--muted); text-decoration: none; font-weight: 500; }
+    .nav-links a:hover, .nav-links a.active { color: var(--accent); }
+    main {
+      max-width: 1060px;
+      margin: 2.5rem auto 4rem;
+      padding: 0 1.5rem;
+    }
+    .eyebrow {
+      font-family: "IBM Plex Mono", monospace;
+      font-size: 0.74rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--accent);
+      margin-bottom: 0.55rem;
+    }
+    .hero-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 2rem 2.25rem;
+      margin-bottom: 2.25rem;
+    }
+    h1 {
+      font-family: "Newsreader", Georgia, serif;
+      font-size: clamp(1.9rem, 3.4vw, 2.55rem);
+      line-height: 1.15;
+      margin: 0 0 0.75rem;
+      letter-spacing: -0.02em;
+    }
+    h2 {
+      font-family: "Newsreader", Georgia, serif;
+      font-size: 1.55rem;
+      margin: 2.5rem 0 0.85rem;
+      letter-spacing: -0.015em;
+    }
+    h3 {
+      font-size: 1.04rem;
+      margin: 0 0 0.45rem;
+      letter-spacing: -0.01em;
+    }
+    p, li { color: var(--muted); }
+    .lead {
+      font-size: 1.04rem;
+      max-width: 820px;
+      margin: 0;
+    }
+    .cta-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+      margin-top: 1.35rem;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.45rem;
+      padding: 0.62rem 1.12rem;
+      border-radius: 9px;
+      font-size: 0.9rem;
+      font-weight: 600;
+      text-decoration: none;
+      border: 1px solid transparent;
+    }
+    .btn-primary { background: var(--accent); color: #ffffff; }
+    .btn-secondary { background: var(--surface-alt); color: var(--ink); border-color: var(--border); }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 1.15rem;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1.35rem 1.45rem;
+    }
+    .card p {
+      margin: 0.4rem 0 0;
+      font-size: 0.93rem;
+    }
+    .table-wrap {
+      overflow-x: auto;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      margin-top: 0.85rem;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.87rem;
+    }
+    th, td {
+      text-align: left;
+      padding: 0.85rem 0.95rem;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+      color: var(--muted);
+    }
+    th {
+      font-size: 0.76rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+      background: var(--surface-alt);
+    }
+    td strong { color: var(--ink); }
+    tr:last-child td { border-bottom: none; }
+    td.col-varcont, th.col-varcont {
+      background: var(--accent-soft);
+    }
+    th.col-varcont { color: var(--accent); }
+    .badge-yes {
+      display: inline-block;
+      font-family: "IBM Plex Mono", monospace;
+      font-size: 0.74rem;
+      font-weight: 600;
+      color: var(--emerald);
+      background: var(--emerald-soft);
+      padding: 0.12rem 0.45rem;
+      border-radius: 5px;
+      margin-bottom: 0.2rem;
+    }
+    .badge-part {
+      display: inline-block;
+      font-family: "IBM Plex Mono", monospace;
+      font-size: 0.74rem;
+      font-weight: 600;
+      color: var(--amber);
+      background: var(--amber-soft);
+      padding: 0.12rem 0.45rem;
+      border-radius: 5px;
+      margin-bottom: 0.2rem;
+    }
+    .faq-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 0.9rem;
+    }
+    .faq-item {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1.2rem 1.4rem;
+    }
+    .faq-item p { margin: 0.35rem 0 0; font-size: 0.93rem; }
+    footer {
+      max-width: 1060px;
+      margin: 0 auto 3rem;
+      padding: 1.5rem 1.5rem 0;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 0.75rem;
+      font-size: 0.85rem;
+      color: var(--faint);
+    }
+    footer a { color: var(--accent); text-decoration: none; }
+    footer a:hover { text-decoration: underline; }
+    @media (max-width: 820px) {
+      .grid-2 { grid-template-columns: 1fr; }
+      .hero-card { padding: 1.5rem; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="nav">
+      <a class="brand" href="index.html">
+        <img src="assets/varcont-icon.png" alt="VarCont icon" />
+        <span>VarCont</span>
+      </a>
+      <nav class="nav-links" aria-label="Comparison navigation">
+        <a href="index.html">Overview</a>
+        <a href="compare.html" class="active">Compare</a>
+        <a href="support.html">Support</a>
+        <a href="privacy.html">Privacy</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <div class="hero-card">
+      <div class="eyebrow">Tool Comparison · 1D Variational Continuation</div>
+      <h1>VarCont vs. AUTO-07p, pde2path, BifurcationKit.jl, and FEM scripts</h1>
+      <p class="lead">
+        General continuation packages treat variational boundary value problems as generic ODE or PDE residual systems, forcing you to rewrite fourth-order Euler–Lagrange equations into Fortran ODEs or code MATLAB/Julia Jacobians by hand. VarCont takes a scalar 1D energy density $f(x)$ or $W(x)$ directly in a native macOS app, preserves symmetric banded Hessians ($\mathbf{K} = \mathbf{K}^\top$) via $C^1$ cubic Hermite elements, and reports exact Morse index $n_-$, Brent-refined folds, Maxwell equal-energy points ($\Delta E = 0$), and secondary bifurcation trees automatically.
+      </p>
+      <div class="cta-row">
+        <a class="btn btn-primary" href="https://varcont-license.siliconsuite.app/trial">Download Free Trial (.dmg)</a>
+        <a class="btn btn-secondary" href="https://varcont-license.siliconsuite.app/buy">Buy Direct — $9.99 (2 Macs)</a>
+        <a class="btn btn-secondary" href="index.html">Full Overview</a>
+      </div>
+    </div>
+
+    <h2>Four core differences at a glance</h2>
+    <div class="grid-2">
+      <div class="card">
+        <h3>Scalar energy input vs. hand-coded ODEs and Jacobians</h3>
+        <p>
+          In VarCont, you enter a scalar potential in a single variable <code>x</code> (strain $u'$ in Lagrangian mode or density $X' > 0$ in Eulerian mode). Built-in <code>Jet2</code> forward automatic differentiation computes exact $(W, W', W'')$ and plots the spinodal band ($W'' < 0$) live before a single continuation step runs.
+        </p>
+      </div>
+
+      <div class="card">
+        <h3>Exact symmetric Hessian &amp; Morse index ($n_-$) built in</h3>
+        <p>
+          Discretizing the scalar energy with $C^1$ cubic Hermite finite elements guarantees $\mathbf{K} = \mathbf{K}^\top$ with half-bandwidth 3. Apple Accelerate LAPACK (<code>dsbevx_</code>, <code>dsbgvx_</code>) computes the exact Morse index $n_-$ and smallest generalized eigenvalue $\kappa_{H^1} = \lambda_{\min}(\mathbf{K}, \mathbf{S})$ at every equilibrium state.
+        </p>
+      </div>
+
+      <div class="card">
+        <h3>Maxwell points ($\Delta E = 0$) &amp; Goldstone-safe trees out of the box</h3>
+        <p>
+          VarCont refines folds ($\blacktriangle$) and equal-energy Maxwell crossings ($\blacklozenge$) using Brent's method, filters Goldstone translation shifts against the exact Dirichlet translation generator, verifies secondary/tertiary BPs ($\blacksquare$) with a Fredholm test across Depth 1→3 trees, and logs every critical point in an interactive Exact Receipts table.
+        </p>
+      </div>
+
+      <div class="card">
+        <h3>Zero-setup native macOS studio vs. compilers and paid stacks</h3>
+        <p>
+          Written in Swift 6 with Apple Accelerate, VarCont runs 100% offline after activation without Fortran compilers, MATLAB licenses, or Python/Julia package conflicts. Switch instantaneously across 19 linked measures at 120 fps, scrub spatial profiles with deformed material beads, and export vector PDF, 3× PNG, CSV, JSON, or LaTeX tables.
+        </p>
+      </div>
+    </div>
+
+    <h2>Side-by-side comparison matrix</h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Criterion</th>
+            <th class="col-varcont">VarCont (macOS)</th>
+            <th>AUTO-07p</th>
+            <th>pde2path / BifurcationKit.jl</th>
+            <th>MATCONT</th>
+            <th>Custom Load-Stepping / FEM Script</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Problem formulation &amp; input</strong></td>
+            <td class="col-varcont"><span class="badge-yes">Scalar f(x) / W(x)</span><br />Formula in <code>x</code> compiled via <code>Jet2</code> AutoDiff + live $W''$ preview</td>
+            <td>4-component 1st-order ODE system in Fortran 90 / C</td>
+            <td>PDE residual &amp; Jacobian functions in MATLAB / Julia</td>
+            <td>1st-order ODE system in MATLAB GUI or scripts</td>
+            <td>Manual weak form, residual, and finite-difference or symbolic Hessian</td>
+          </tr>
+          <tr>
+            <td><strong>Toolchain &amp; dependencies</strong></td>
+            <td class="col-varcont"><span class="badge-yes">Zero deps</span><br />Standalone Apple-notarized macOS app (Swift 6 + Accelerate)</td>
+            <td>Fortran compiler + CLI / Python scripting harness</td>
+            <td>MATLAB license (pde2path) or Julia package environment</td>
+            <td>MATLAB license required</td>
+            <td>Python / SciPy / MATLAB / FEM stack maintenance</td>
+          </tr>
+          <tr>
+            <td><strong>Exact second-variation Morse index ($n_-$)</strong></td>
+            <td class="col-varcont"><span class="badge-yes">Built-in</span><br />Banded LAPACK <code>dsbevx_</code> / <code>dsbgvx_</code> + generalized $\kappa_{H^1}$</td>
+            <td><span class="badge-part">External</span><br />Reports ODE Floquet / BVP multipliers; Hessian Morse index done externally</td>
+            <td><span class="badge-yes">Available</span><br />Shift-invert / Krylov eigensolvers configured in script</td>
+            <td><span class="badge-part">ODE only</span><br />Eigenvalues of finite-dim ODE Jacobian</td>
+            <td>Often omitted or computed via dense $O(n^3)$ eigensolvers</td>
+          </tr>
+          <tr>
+            <td><strong>Folds &amp; Maxwell points ($\Delta E = 0$)</strong></td>
+            <td class="col-varcont"><span class="badge-yes">Automatic</span><br />$H^1_0$-weighted Keller arclength + Brent-refined folds &amp; Maxwells</td>
+            <td><span class="badge-part">Folds built-in</span><br />Maxwell points via manual integral monitor + user function</td>
+            <td><span class="badge-part">Folds built-in</span><br />Maxwell equal-energy points via custom post-processing</td>
+            <td>Folds built-in for ODEs; no variational energy functional</td>
+            <td>Fixed-$\mu$ Newton stalls at first fold ($\det \mathbf{K} = 0$)</td>
+          </tr>
+          <tr>
+            <td><strong>Secondary / tertiary branch switching</strong></td>
+            <td class="col-varcont"><span class="badge-yes">Automatic BFS</span><br />Fredholm test + Dirichlet Goldstone guard + 1-click Trace + / −</td>
+            <td>Manual restart from saved <code>BP</code> labels</td>
+            <td>Scripted branch switching (<code>swibra</code> / deflated Newton)</td>
+            <td>ODE branch switching in MATLAB GUI</td>
+            <td>Manual eigenmode perturbation guesses</td>
+          </tr>
+          <tr>
+            <td><strong>Interactive 1D spatial profiles &amp; exports</strong></td>
+            <td class="col-varcont"><span class="badge-yes">120 fps linked</span><br />19 measures, deformed beads, Vector PDF / PNG / CSV / JSON / LaTeX</td>
+            <td>Separate <code>matplotlib</code> or PLAUT plotting scripts</td>
+            <td>Static MATLAB or <code>Plots.jl</code> figures per run</td>
+            <td>2D/3D ODE phase-portrait plots</td>
+            <td>Ad-hoc plotting code written per experiment</td>
+          </tr>
+          <tr>
+            <td><strong>Best fit / scope</strong></td>
+            <td class="col-varcont">1D variational equilibria (Lagrangian strain-gradient &amp; Eulerian density-gradient + Winkler substrate)</td>
+            <td>Non-variational ODEs, Hopf bifurcations, periodic &amp; homoclinic orbits</td>
+            <td>2D/3D PDEs, non-gradient systems, Hopf &amp; time-periodic continuation</td>
+            <td>Low-dimensional ODEs and codimension-2 dynamical bifurcations</td>
+            <td>One-off custom constitutive models outside standard formulations</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h2>Head-to-head breakdowns</h2>
+    <div class="grid-2">
+      <div class="card">
+        <h3>VarCont vs. AUTO-07p</h3>
+        <p>
+          For fourth-order 1D continuum problems such as softening bars or density-gradient phase transitions, AUTO-07p requires reducing the Euler–Lagrange equation into a first-order system, encoding boundary conditions in Fortran, tuning constants files, and writing external scripts to extract excess energy $\Delta E$ and the Hessian Morse index $n_-$. VarCont replaces that loop with direct scalar energy entry, exact banded LAPACK stability, and automatic tree exploration.
+        </p>
+        <p>
+          <strong>Keep AUTO-07p when:</strong> your system is a non-variational ODE, or you need Hopf bifurcations, limit cycles, and homoclinic/heteroclinic trajectories.
+        </p>
+      </div>
+
+      <div class="card">
+        <h3>VarCont vs. pde2path (MATLAB) &amp; BifurcationKit.jl (Julia)</h3>
+        <p>
+          Both pde2path and BifurcationKit.jl are mature libraries for research groups comfortable maintaining FEM residual assembly, sparse solver hooks, and plotting scripts—or holding a MATLAB license. VarCont avoids setup friction completely on macOS: type $f(x)$, choose uniform or $\tanh/\sinh$-graded $C^1$ Hermite elements up to $N_e = 400$, and inspect 19 measures simultaneously while branches solve.
+        </p>
+        <p>
+          <strong>Keep pde2path or BifurcationKit.jl when:</strong> your problem requires multi-dimensional 2D/3D PDEs, non-gradient operators, or time-periodic Hopf continuation.
+        </p>
+      </div>
+
+      <div class="card">
+        <h3>VarCont vs. MATCONT</h3>
+        <p>
+          MATCONT excels at continuation and normal-form analysis of low-dimensional ODE dynamical systems inside MATLAB. It does not target spatially discretized fourth-order variational PDEs, $C^1$ finite-element energy functionals, strain-gradient/Winkler continuum mechanics, or continuum Morse-index stability spectra.
+        </p>
+      </div>
+
+      <div class="card">
+        <h3>VarCont vs. custom Python/MATLAB load-stepping &amp; FEM scripts</h3>
+        <p>
+          Custom Newton–Raphson load-stepping scripts step in fixed $\mu$ and diverge or jump uncontrollably once $\det \mathbf{K} = 0$ at the first fold, hiding unstable energy barriers and snap-back segments. VarCont uses $H^1_0$-weighted Keller pseudo-arclength continuation (<code>SparseFactorizationLUTPP</code> on macOS 15.5+ for $N_e \ge 160$) with exact <code>Jet2</code> AutoDiff Hessians and Goldstone translation checks.
+        </p>
+      </div>
+    </div>
+
+    <h2>Comparison FAQ</h2>
+    <div class="faq-grid">
+      <div class="faq-item">
+        <h3>How is VarCont different from AUTO-07p?</h3>
+        <p>
+          AUTO-07p requires rewriting a fourth-order 1D Euler–Lagrange boundary value problem as a first-order ODE system in Fortran or C, compiling drivers, and computing the second-variation Morse index externally. VarCont takes the scalar 1D energy density $f(x)$ or $W(x)$ directly, preserves symmetric banded Hessians via $C^1$ cubic Hermite elements, and reports exact Morse index, Brent-refined folds, Maxwell points, and secondary bifurcation trees natively on macOS.
+        </p>
+      </div>
+
+      <div class="faq-item">
+        <h3>When should I use pde2path or BifurcationKit.jl instead of VarCont?</h3>
+        <p>
+          Use pde2path (MATLAB) or BifurcationKit.jl (Julia) when you need multi-dimensional 2D or 3D PDEs, non-variational operators, or Hopf and time-periodic orbit continuation. Use VarCont when studying 1D variational fourth-order continua on macOS without writing residuals, installing toolchains, or coding separate stability and spatial inspection scripts.
+        </p>
+      </div>
+
+      <div class="faq-item">
+        <h3>How does VarCont compare to MATCONT?</h3>
+        <p>
+          MATCONT focuses on finite-dimensional ODE dynamical systems and codimension-1/2 ODE bifurcations inside MATLAB. VarCont is built specifically for spatially distributed 1D variational PDEs discretized with $C^1$ cubic Hermite finite elements, computing continuum Morse indices, excess energies, and deformed spatial profiles.
+        </p>
+      </div>
+
+      <div class="faq-item">
+        <h3>Why not just write a custom Python or MATLAB load-stepping FEM script?</h3>
+        <p>
+          Fixed-parameter Newton–Raphson load-stepping scripts stall at the first turning point where the tangent stiffness $\mathbf{K}$ is singular ($\det \mathbf{K} = 0$), so unstable transition barriers, snap-back branches, and Maxwell equal-energy points remain unreachable. VarCont uses $H^1_0$-weighted Keller pseudo-arclength continuation with exact <code>Jet2</code> AutoDiff Hessians, banded LAPACK eigensolvers, and Fredholm-verified branch switching.
+        </p>
+      </div>
+
+      <div class="faq-item">
+        <h3>Does VarCont compute 2D or 3D PDEs?</h3>
+        <p>
+          No. VarCont focuses strictly on 1D variational equilibria in Lagrangian strain-gradient and Eulerian density-gradient continuum mechanics, with optional Winkler elastic substrate coupling.
+        </p>
+      </div>
+    </div>
+  </main>
+
+  <footer>
+    <div><strong>VarCont — PDE Bifurcation Lab</strong> · macOS 14.0+ (Apple Silicon)</div>
+    <div>
+      <a href="index.html">Home</a> ·
+      <a href="compare.html">Compare</a> ·
+      <a href="dot-product-playground.html" target="_blank">Keller Playground</a> ·
+      <a href="support.html">Support</a> ·
+      <a href="privacy.html">Privacy Policy</a> ·
+      <a href="mailto:ou.salman@icloud.com?subject=VarCont%20Support%20Request">ou.salman@icloud.com</a>
+    </div>
+  </footer>
+</body>
+</html>

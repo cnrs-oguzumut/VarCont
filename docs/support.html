@@ -80,6 +80,14 @@
           "@type": "Answer",
           "text": "When emailing ou.salman@icloud.com, please include your macOS version, Mac chip (e.g. M1/M2/M3/M4), the preset or custom formula you used, parameter values (lambda1, lambda2, alpha, Ne), and a brief description or screenshot of what happened."
         }
+      },
+      {
+        "@type": "Question",
+        "name": "How does VarCont differ from AUTO-07p, pde2path, BifurcationKit.jl, or load-stepping scripts?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "AUTO-07p requires rewriting fourth-order 1D Euler-Lagrange equations into a first-order Fortran ODE system and extracting Hessian stability externally, while pde2path (MATLAB), BifurcationKit.jl (Julia), and custom scripts require coding residuals and Jacobians and maintaining language toolchains. VarCont runs natively on macOS with zero dependencies: you enter a scalar 1D energy W(x), and VarCont computes symmetric C1 cubic Hermite FEM Hessians, exact banded LAPACK Morse index, Brent-refined folds and Maxwell points, and secondary bifurcation trees automatically. See compare.html for a side-by-side matrix."
+        }
       }
     ]
   }
@@ -228,6 +236,7 @@
       </a>
       <nav class="nav-links" aria-label="Support navigation">
         <a href="index.html">Overview</a>
+        <a href="compare.html">Compare</a>
         <a href="support.html" class="active">Support</a>
         <a href="privacy.html">Privacy</a>
       </nav>
@@ -297,6 +306,13 @@
           When emailing <a href="mailto:ou.salman@icloud.com?subject=VarCont%20Bug%20Report">ou.salman@icloud.com</a>, please include your macOS version, Mac chip (e.g. M1/M2/M3/M4), the preset or custom formula you used, parameter values (<code>λ₁</code>, <code>λ₂</code>, <code>α</code>, <code>Nₑ</code>), and a brief description or screenshot of what happened.
         </p>
       </div>
+
+      <div class="faq-item">
+        <h3>How does VarCont differ from AUTO-07p, pde2path, BifurcationKit.jl, or load-stepping scripts?</h3>
+        <p>
+          AUTO-07p requires rewriting fourth-order 1D Euler–Lagrange equations into a first-order Fortran ODE system and extracting Hessian stability externally, while pde2path (MATLAB), BifurcationKit.jl (Julia), and custom scripts require coding residuals and Jacobians and maintaining language toolchains. VarCont runs natively on macOS with zero dependencies: you enter a scalar 1D energy <code>W(x)</code>, and VarCont computes symmetric C¹ cubic Hermite FEM Hessians, exact banded LAPACK Morse index, Brent-refined folds and Maxwell points, and secondary bifurcation trees automatically. See the <a href="compare.html">full comparison page</a> for a side-by-side matrix.
+        </p>
+      </div>
     </div>
   </main>
 
@@ -304,6 +320,7 @@
     <div><strong>VarCont — PDE Bifurcation Lab</strong> · macOS 14.0+ (Apple Silicon)</div>
     <div>
       <a href="index.html">Home</a> ·
+      <a href="compare.html">Compare</a> ·
       <a href="privacy.html">Privacy Policy</a> ·
       <a href="mailto:ou.salman@icloud.com?subject=VarCont%20Support%20Request">ou.salman@icloud.com</a>
     </div>
