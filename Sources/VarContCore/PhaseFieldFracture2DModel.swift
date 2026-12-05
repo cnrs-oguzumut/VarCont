@@ -17,6 +17,7 @@ public enum PhaseFieldNotchKind: String, CaseIterable, Identifiable, Sendable, C
     case none = "None (Homogeneous)"
     case edgeNotch = "Left Edge Notch"
     case centerNotch = "Center Crack"
+    case randomPinholes = "Random Pinholes"
 
     public var id: String { rawValue }
 }
@@ -57,6 +58,26 @@ public struct PhaseFieldFracture2DModel: VariationalModel {
     public let irreversibilityMode: PhaseFieldIrreversibilityMode
     public let crackLockThreshold: Double
     public let notchKind: PhaseFieldNotchKind
+    /// Spatially correlated log-normal quenched toughness disorder amplitude `sigma_G` (`0` = homogeneous `G_c`).
+    public let gcDisorderSigma: Double
+    /// Physical Gaussian correlation length `xi` for the quenched `G_c(X)` field.
+    public let gcCorrelationLength: Double
+    /// Deterministic RNG seed for the quenched `G_c(X)` field.
+    public let gcDisorderSeed: UInt64
+    /// Number of discrete circular pinholes seeded when `notchKind == .randomPinholes`.
+    public let pinholeCount: Int
+    /// Physical radius `r_p` of each circular pinhole defect when `notchKind == .randomPinholes`.
+    public let pinholeRadius: Double
+    /// Deterministic RNG seed for discrete pinhole center placement.
+    public let pinholeSeed: UInt64
+
+    /// Per-element fracture toughness `G_c^(e) > 0` (`count == mesh.elements.count`).
+    public let gcElem: [Double]
+    public let gcMin: Double
+    public let gcMax: Double
+    public var hasHeterogeneousGc: Bool { gcDisorderSigma > 0.0 }
+    /// Nodal area-averaged `G_c(X)` on the `(mesh.nx + 1) * (mesh.ny + 1)` display grid (populated when heterogeneous).
+    public let gcDisplayGrid: [Double]?
 
     /// Macroscopic unit strain tensor `E0` in engineering Voigt `(E11, E22, Gamma12 = 2*E12)`.
     public let e0_11: Double
@@ -66,6 +87,12 @@ public struct PhaseFieldFracture2DModel: VariationalModel {
     public let mesh: QuadMesh2D
     private let metricS: SparseSymmetricCSC
     private let kConstCoupled: SparseSymmetricCSC
+    /// Pre-assembled `G_c(X)`-weighted damage stiffness `L_gc` and mass `M_gc` on `mesh.patternAlpha`
+    /// (`nil` when homogeneous, in which case `mesh.LAlpha` / `mesh.MAlpha` scaled by `gc` are reused with zero overhead).
+    private let lAlphaGcWeighted: SparseSymmetricCSC?
+    private let mAlphaGcWeighted: SparseSymmetricCSC?
+    /// Exact nodal linear AT1 damage force `int_Omega (G_c(X) / (c_w * ell)) N_i dOmega / |Omega|` (`count == mesh.nNodes`).
+    private let at1LinearAlphaForce: [Double]
 
     // MARK: - VariationalModel Conformance
 
@@ -78,8 +105,12 @@ public struct PhaseFieldFracture2DModel: VariationalModel {
     public let fieldLabel: String = "α"
     public let forceLabel: String = "σ"
     public let hasTrivialBranch: Bool
-    public var supportsGoldstoneTranslation: Bool { mesh.hasPeriodicBC && mesh.meshJitter == 0.0 }
-    public var hasPeriodicTransverseSymmetry: Bool { mesh.bcY == .periodic && mesh.meshJitter == 0.0 }
+    public var supportsGoldstoneTranslation: Bool {
+        mesh.hasPeriodicBC && mesh.meshJitter == 0.0 && !hasHeterogeneousGc && notchKind == .none
+    }
+    public var hasPeriodicTransverseSymmetry: Bool {
+        mesh.bcY == .periodic && mesh.meshJitter == 0.0 && !hasHeterogeneousGc && notchKind == .none
+    }
     public var periodicMultiplicityCap: Int { mesh.periodicMultiplicityCap }
     public var defaultGoldstonePinDOFs: [Int] { [] }
 
@@ -96,6 +127,12 @@ public struct PhaseFieldFracture2DModel: VariationalModel {
         loadingKind: PhaseFieldLoadingKind = .uniaxialStress,
         customE0: (Double, Double, Double) = (1.0, 0.0, 0.0),
         notchKind: PhaseFieldNotchKind = .none,
+        gcDisorderSigma: Double = 0.0,
+        gcCorrelationLength: Double = 0.25,
+        gcDisorderSeed: UInt64 = 42,
+        pinholeCount: Int = 15,
+        pinholeRadius: Double = 0.08,
+        pinholeSeed: UInt64 = 42,
         mesh: QuadMesh2D
     ) {
         self.material = material
@@ -113,6 +150,15 @@ public struct PhaseFieldFracture2DModel: VariationalModel {
         self.irreversibilityMode = irreversibilityMode
         self.crackLockThreshold = min(0.999, max(0.5, crackLockThreshold.isFinite ? crackLockThreshold : 0.95))
         self.notchKind = notchKind
+
+        let safeSigmaG = max(0.0, min(1.5, gcDisorderSigma.isFinite ? gcDisorderSigma : 0.0))
+        let safeXi = max(1e-4, gcCorrelationLength.isFinite ? gcCorrelationLength : max(2.0 * safeEll, 0.2))
+        self.gcDisorderSigma = safeSigmaG
+        self.gcCorrelationLength = safeXi
+        self.gcDisorderSeed = gcDisorderSeed
+        self.pinholeCount = max(1, min(500, pinholeCount))
+        self.pinholeRadius = max(0.0, pinholeRadius.isFinite ? pinholeRadius : safeEll)
+        self.pinholeSeed = pinholeSeed
 
         switch loadingKind {
         case .uniaxialStress:
@@ -152,20 +198,155 @@ public struct PhaseFieldFracture2DModel: VariationalModel {
         self.mesh = mesh
         self.metricS = mesh.buildCoupledMetric(ell: safeEll)
 
-        // Constant coupled stiffness: (2 * Gc * ell / c_w) * L_alpha + (AT2: 2 * Gc / (c_w * ell) * M_alpha) + kFound * M_u
-        var kc = SparseSymmetricCSC(pattern: mesh.patternCoupled)
-        kc.addScaled(mesh.LAlphaCoupled, scale: (2.0 * safeGc * safeEll) / pfKind.cw)
-        if pfKind == .at2 {
-            kc.addScaled(mesh.MAlphaCoupled, scale: (2.0 * safeGc) / (pfKind.cw * safeEll))
+        // Generate per-element toughness field G_c^(e) and pre-assemble exact constant operators
+        if safeSigmaG > 0.0 {
+            let (elemGc, gMin, gMax, dispGrid) = Self.generateLogNormalGcField(
+                mesh: mesh,
+                gcMean: safeGc,
+                sigmaG: safeSigmaG,
+                corrLength: safeXi,
+                seed: gcDisorderSeed
+            )
+            self.gcElem = elemGc
+            self.gcMin = gMin
+            self.gcMax = gMax
+            self.gcDisplayGrid = dispGrid
+
+            var lAlphaVals = [Double](repeating: 0.0, count: mesh.patternAlpha.nnz)
+            var mAlphaVals = [Double](repeating: 0.0, count: mesh.patternAlpha.nnz)
+            var kcVals = [Double](repeating: 0.0, count: mesh.patternCoupled.nnz)
+            var at1Force = [Double](repeating: 0.0, count: mesh.nNodes)
+
+            let gradScale = (2.0 * safeEll) / pfKind.cw
+            let locScale = 1.0 / (pfKind.cw * safeEll)
+            let isAT2 = (pfKind == .at2)
+
+            for ei in 0..<mesh.elements.count {
+                let elem = mesh.elements[ei]
+                let gcE = elemGc[ei]
+                let gradC = gradScale * gcE
+                let locC = locScale * gcE
+                let loc2C = 2.0 * locC
+                let m = elem.activeCoupledDOFs.count
+                let nds = elem.nodes
+
+                for gp in elem.gaussPoints {
+                    let wt = gp.weight
+                    let nArr = (gp.n.0, gp.n.1, gp.n.2, gp.n.3)
+                    let gxArr = (gp.dNdx.0, gp.dNdx.1, gp.dNdx.2, gp.dNdx.3)
+                    let gyArr = (gp.dNdy.0, gp.dNdy.1, gp.dNdy.2, gp.dNdy.3)
+
+                    // Exact AT1 nodal linear force int (G_c(X) / (c_w ell)) N_i dOmega / |Omega|
+                    let wLocC = wt * locC
+                    at1Force[nds.0] += wLocC * nArr.0
+                    at1Force[nds.1] += wLocC * nArr.1
+                    at1Force[nds.2] += wLocC * nArr.2
+                    at1Force[nds.3] += wLocC * nArr.3
+
+                    // Weighted L_alpha and M_alpha on patternAlpha
+                    var sIdxA = 0
+                    for a in 0..<4 {
+                        let ca = elem.activeAlphaCorners[a]
+                        let na: Double, gxa: Double, gya: Double
+                        switch ca {
+                        case 0: na = nArr.0; gxa = gxArr.0; gya = gyArr.0
+                        case 1: na = nArr.1; gxa = gxArr.1; gya = gyArr.1
+                        case 2: na = nArr.2; gxa = gxArr.2; gya = gyArr.2
+                        default: na = nArr.3; gxa = gxArr.3; gya = gyArr.3
+                        }
+                        for b in a..<4 {
+                            let cb = elem.activeAlphaCorners[b]
+                            let nb: Double, gxb: Double, gyb: Double
+                            switch cb {
+                            case 0: nb = nArr.0; gxb = gxArr.0; gyb = gyArr.0
+                            case 1: nb = nArr.1; gxb = gxArr.1; gyb = gyArr.1
+                            case 2: nb = nArr.2; gxb = gxArr.2; gyb = gyArr.2
+                            default: nb = nArr.3; gxb = gxArr.3; gyb = gyArr.3
+                            }
+                            let pos = elem.scatterAlpha[sIdxA]
+                            sIdxA += 1
+                            lAlphaVals[pos] += wt * gcE * (gxa * gxb + gya * gyb)
+                            mAlphaVals[pos] += wt * gcE * (na * nb)
+                        }
+                    }
+
+                    // Coupled constant stiffness alpha-alpha block
+                    var sIdxC = 0
+                    for a in 0..<m {
+                        let slotA = elem.activeCoupledSlots[a]
+                        if slotA < 8 {
+                            sIdxC += (m - a)
+                            continue
+                        }
+                        let ca = slotA - 8
+                        let na: Double, gxa: Double, gya: Double
+                        switch ca {
+                        case 0: na = nArr.0; gxa = gxArr.0; gya = gyArr.0
+                        case 1: na = nArr.1; gxa = gxArr.1; gya = gyArr.1
+                        case 2: na = nArr.2; gxa = gxArr.2; gya = gyArr.2
+                        default: na = nArr.3; gxa = gxArr.3; gya = gyArr.3
+                        }
+                        for b in a..<m {
+                            let pos = elem.scatterCoupled[sIdxC]
+                            sIdxC += 1
+                            let slotB = elem.activeCoupledSlots[b]
+                            if slotB < 8 { continue }
+                            let cb = slotB - 8
+                            let nb: Double, gxb: Double, gyb: Double
+                            switch cb {
+                            case 0: nb = nArr.0; gxb = gxArr.0; gyb = gyArr.0
+                            case 1: nb = nArr.1; gxb = gxArr.1; gyb = gyArr.1
+                            case 2: nb = nArr.2; gxb = gxArr.2; gyb = gyArr.2
+                            default: nb = nArr.3; gxb = gxArr.3; gyb = gyArr.3
+                            }
+                            var val = wt * gradC * (gxa * gxb + gya * gyb)
+                            if isAT2 {
+                                val += wt * loc2C * (na * nb)
+                            }
+                            kcVals[pos] += val
+                        }
+                    }
+                }
+            }
+
+            var kc = SparseSymmetricCSC(pattern: mesh.patternCoupled, values: kcVals)
+            if self.kFound > 0.0 {
+                kc.addScaled(mesh.MuCoupled, scale: self.kFound)
+            }
+            self.kConstCoupled = kc
+            self.lAlphaGcWeighted = SparseSymmetricCSC(pattern: mesh.patternAlpha, values: lAlphaVals)
+            self.mAlphaGcWeighted = SparseSymmetricCSC(pattern: mesh.patternAlpha, values: mAlphaVals)
+            self.at1LinearAlphaForce = at1Force
+        } else {
+            self.gcElem = [Double](repeating: safeGc, count: mesh.elements.count)
+            self.gcMin = safeGc
+            self.gcMax = safeGc
+            self.gcDisplayGrid = nil
+            self.lAlphaGcWeighted = nil
+            self.mAlphaGcWeighted = nil
+
+            let fracLocCoeff = safeGc / (pfKind.cw * safeEll)
+            var at1Force = [Double](repeating: 0.0, count: mesh.nNodes)
+            for nd in 0..<mesh.nNodes {
+                at1Force[nd] = fracLocCoeff * mesh.nodalAreaWeights[nd]
+            }
+            self.at1LinearAlphaForce = at1Force
+
+            // Constant coupled stiffness: (2 * Gc * ell / c_w) * L_alpha + (AT2: 2 * Gc / (c_w * ell) * M_alpha) + kFound * M_u
+            var kc = SparseSymmetricCSC(pattern: mesh.patternCoupled)
+            kc.addScaled(mesh.LAlphaCoupled, scale: (2.0 * safeGc * safeEll) / pfKind.cw)
+            if pfKind == .at2 {
+                kc.addScaled(mesh.MAlphaCoupled, scale: (2.0 * safeGc) / (pfKind.cw * safeEll))
+            }
+            if self.kFound > 0.0 {
+                kc.addScaled(mesh.MuCoupled, scale: self.kFound)
+            }
+            self.kConstCoupled = kc
         }
-        if self.kFound > 0.0 {
-            kc.addScaled(mesh.MuCoupled, scale: self.kFound)
-        }
-        self.kConstCoupled = kc
 
         // Determine whether the damaged homogeneous state z_hom(mu) = (0, alpha_hom(mu)) is an exact equilibrium
         // (catches nonzero boundary traction on `.natural` edges under Poisson effect or Miehe split!).
-        if notchKind != .none {
+        if notchKind != .none || safeSigmaG > 0.0 {
             self.hasTrivialBranch = false
         } else if mesh.bcX != .natural && mesh.bcY != .natural {
             self.hasTrivialBranch = true
@@ -273,7 +454,249 @@ public struct PhaseFieldFracture2DModel: VariationalModel {
         return z
     }
 
-    /// Build initial nodal damage lower bound (all zeros if `.none`, or `1.0` along the notch slit).
+    /// Generate a deterministic, mesh-independent, periodic-safe spatially correlated log-normal
+    /// fracture toughness field `G_c^(e) = G_{c,0} * exp(sigma_G * eta(X_e) - 0.5 * sigma_G^2)`
+    /// with physical Gaussian correlation length `corrLength` (`xi`) on `[0, Lx] x [0, Ly]`.
+    private static func generateLogNormalGcField(
+        mesh: QuadMesh2D,
+        gcMean: Double,
+        sigmaG: Double,
+        corrLength: Double,
+        seed: UInt64
+    ) -> (elemGc: [Double], gcMin: Double, gcMax: Double, displayGrid: [Double]) {
+        let nElems = mesh.elements.count
+        guard nElems > 0 else { return ([], gcMean, gcMean, []) }
+
+        var rngState: UInt64 = seed ^ 0x9E37_79B9_7F4A_7C15
+        func nextU64() -> UInt64 {
+            rngState &+= 0x9E37_79B9_7F4A_7C15
+            var z = rngState
+            z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+            z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+            return z ^ (z >> 31)
+        }
+        func nextUniform01() -> Double {
+            let u = Double(nextU64() >> 11) * (1.0 / 9007199254740992.0) // [0, 1)
+            return max(1e-15, min(1.0 - 1e-15, u))
+        }
+        func nextGaussian() -> Double {
+            let u1 = nextUniform01()
+            let u2 = nextUniform01()
+            return sqrt(-2.0 * log(u1)) * cos(2.0 * .pi * u2)
+        }
+
+        let lx = mesh.lx
+        let ly = mesh.ly
+        let xi = max(1e-4, corrLength)
+        let twoPiOverLx = (2.0 * .pi) / max(1e-12, lx)
+        let twoPiOverLy = (2.0 * .pi) / max(1e-12, ly)
+
+        // Exact spectral representation on the reciprocal lattice of [0, Lx] x [0, Ly]:
+        //   E[eta(X) eta(X + r)] = exp(-|r|^2 / (2 xi^2))
+        // When the full cutoff disk |k| <= 4/xi has <= 128 half-plane modes, enumerate deterministically;
+        // otherwise draw 128 exact importance-sampled wavevectors from N(0, xi^(-2) I_2) snapped to the
+        // reciprocal lattice so the correlation length xi stays exact for any domain ratio L / xi.
+        let kMax = 4.0 / xi
+        let rawNx = ceil(kMax / twoPiOverLx)
+        let rawNy = ceil(kMax / twoPiOverLy)
+        let useFullLattice: Bool
+        let nxMax: Int
+        let nyMax: Int
+        if rawNx <= 16.0 && rawNy <= 16.0 {
+            nxMax = Int(rawNx)
+            nyMax = Int(rawNy)
+            let estModes = (nxMax + 1) * (2 * nyMax + 1) / 2
+            useFullLattice = (estModes <= 128)
+        } else {
+            nxMax = 0
+            nyMax = 0
+            useFullLattice = false
+        }
+
+        var modeKx: [Double] = []
+        var modeKy: [Double] = []
+        var modeAmp: [Double] = []
+        var modePhase: [Double] = []
+
+        if useFullLattice {
+            struct LatticeMode {
+                let kx: Double
+                let ky: Double
+                let k2: Double
+                let weight: Double
+            }
+            var modes: [LatticeMode] = []
+            for ix in 0...nxMax {
+                let iyStart = (ix == 0) ? 1 : -nyMax
+                for iy in iyStart...nyMax {
+                    let kx = Double(ix) * twoPiOverLx
+                    let ky = Double(iy) * twoPiOverLy
+                    let k2 = kx * kx + ky * ky
+                    if k2 <= kMax * kMax {
+                        let w = exp(-0.25 * xi * xi * k2)
+                        modes.append(LatticeMode(kx: kx, ky: ky, k2: k2, weight: w))
+                    }
+                }
+            }
+            if modes.isEmpty {
+                modes.append(LatticeMode(kx: twoPiOverLx, ky: 0.0, k2: twoPiOverLx * twoPiOverLx, weight: 1.0))
+                modes.append(LatticeMode(kx: 0.0, ky: twoPiOverLy, k2: twoPiOverLy * twoPiOverLy, weight: 1.0))
+            }
+            modeKx.reserveCapacity(modes.count)
+            modeKy.reserveCapacity(modes.count)
+            modeAmp.reserveCapacity(modes.count)
+            modePhase.reserveCapacity(modes.count)
+            for m in modes {
+                let a = nextGaussian()
+                let b = nextGaussian()
+                let amp = m.weight * hypot(a, b)
+                let phi = atan2(-b, a)
+                modeKx.append(m.kx)
+                modeKy.append(m.ky)
+                modeAmp.append(amp)
+                modePhase.append(phi)
+            }
+        } else {
+            let nModes = 128
+            let invXi = 1.0 / xi
+            let amp = sqrt(2.0 / Double(nModes))
+            modeKx.reserveCapacity(nModes)
+            modeKy.reserveCapacity(nModes)
+            modeAmp.reserveCapacity(nModes)
+            modePhase.reserveCapacity(nModes)
+            for _ in 0..<nModes {
+                var ix = Int((nextGaussian() * invXi / twoPiOverLx).rounded())
+                var iy = Int((nextGaussian() * invXi / twoPiOverLy).rounded())
+                if ix == 0 && iy == 0 {
+                    ix = (nextU64() & 1 == 0) ? 1 : 0
+                    iy = (ix == 0) ? 1 : 0
+                }
+                modeKx.append(Double(ix) * twoPiOverLx)
+                modeKy.append(Double(iy) * twoPiOverLy)
+                modeAmp.append(amp)
+                modePhase.append(2.0 * .pi * nextUniform01())
+            }
+        }
+
+        let mKx = modeKx
+        let mKy = modeKy
+        let mAmp = modeAmp
+        let mPhase = modePhase
+        let mCount = mKx.count
+        let elems = mesh.elements
+        let nodeX = mesh.nodeX
+        let nodeY = mesh.nodeY
+        let perX = (mesh.bcX == .periodic)
+        let perY = (mesh.bcY == .periodic)
+        let hx = mesh.hx
+        let hy = mesh.hy
+
+        // Evaluate eta(X_e) at periodic-unwrapped physical centroids X_e (parallelized on large meshes)
+        var eta = [Double](repeating: 0.0, count: nElems)
+        var elemArea = [Double](repeating: 0.0, count: nElems)
+
+        let evalRange: @Sendable (Int, Int, UnsafeMutablePointer<Double>, UnsafeMutablePointer<Double>) -> Void = { s, e, etaPtr, areaPtr in
+            for ei in s..<e {
+                let elem = elems[ei]
+                let refX = Double(elem.ex) * hx
+                let refY = Double(elem.ey) * hy
+                let nds = elem.nodes
+                func unwrapX(_ x: Double) -> Double {
+                    perX ? (refX + (x - refX) - lx * ((x - refX) / lx).rounded()) : x
+                }
+                func unwrapY(_ y: Double) -> Double {
+                    perY ? (refY + (y - refY) - ly * ((y - refY) / ly).rounded()) : y
+                }
+                let cx = 0.25 * (unwrapX(nodeX[nds.0]) + unwrapX(nodeX[nds.1]) + unwrapX(nodeX[nds.2]) + unwrapX(nodeX[nds.3]))
+                let cy = 0.25 * (unwrapY(nodeY[nds.0]) + unwrapY(nodeY[nds.1]) + unwrapY(nodeY[nds.2]) + unwrapY(nodeY[nds.3]))
+
+                var val = 0.0
+                for k in 0..<mCount {
+                    val += mAmp[k] * cos(mKx[k] * cx + mKy[k] * cy + mPhase[k])
+                }
+                etaPtr[ei] = val
+                var wtSum = 0.0
+                for gp in elem.gaussPoints { wtSum += gp.weight }
+                areaPtr[ei] = wtSum
+            }
+        }
+
+        eta.withUnsafeMutableBufferPointer { etaBuf in
+            elemArea.withUnsafeMutableBufferPointer { areaBuf in
+                nonisolated(unsafe) let ep = etaBuf.baseAddress!
+                nonisolated(unsafe) let ap = areaBuf.baseAddress!
+                if nElems >= 2048 {
+                    let nChunks = min(max(2, ProcessInfo.processInfo.activeProcessorCount), max(2, nElems / 512))
+                    let chunk = (nElems + nChunks - 1) / nChunks
+                    DispatchQueue.concurrentPerform(iterations: nChunks) { c in
+                        let s = c * chunk
+                        let e = min(nElems, s + chunk)
+                        if s < e { evalRange(s, e, ep, ap) }
+                    }
+                } else {
+                    evalRange(0, nElems, ep, ap)
+                }
+            }
+        }
+
+        // Normalize eta to exact area-weighted zero mean and unit variance
+        var wTot = 0.0
+        var meanEta = 0.0
+        for ei in 0..<nElems {
+            let w = elemArea[ei]
+            wTot += w
+            meanEta += w * eta[ei]
+        }
+        meanEta /= max(1e-15, wTot)
+        var varEta = 0.0
+        for ei in 0..<nElems {
+            let d = eta[ei] - meanEta
+            varEta += elemArea[ei] * d * d
+        }
+        let stdEta = sqrt(max(1e-18, varEta / max(1e-15, wTot)))
+
+        let gcLo = 0.05 * gcMean
+        let gcHi = 20.0 * gcMean
+        let shift = -0.5 * sigmaG * sigmaG
+        var elemGc = [Double](repeating: gcMean, count: nElems)
+        var gMin = Double.infinity
+        var gMax = -Double.infinity
+        for ei in 0..<nElems {
+            let z = (eta[ei] - meanEta) / stdEta
+            let gVal = min(gcHi, max(gcLo, gcMean * exp(sigmaG * z + shift)))
+            elemGc[ei] = gVal
+            if gVal < gMin { gMin = gVal }
+            if gVal > gMax { gMax = gVal }
+        }
+
+        // Build nodal area-averaged display grid (gnx * gny) with exact periodic seam wraparound
+        var nodeSum = [Double](repeating: 0.0, count: mesh.nNodes)
+        var nodeCnt = [Double](repeating: 0.0, count: mesh.nNodes)
+        for ei in 0..<nElems {
+            let nds = elems[ei].nodes
+            let gVal = elemGc[ei]
+            nodeSum[nds.0] += gVal; nodeCnt[nds.0] += 1.0
+            nodeSum[nds.1] += gVal; nodeCnt[nds.1] += 1.0
+            nodeSum[nds.2] += gVal; nodeCnt[nds.2] += 1.0
+            nodeSum[nds.3] += gVal; nodeCnt[nds.3] += 1.0
+        }
+        let gnx = mesh.nx + 1
+        let gny = mesh.ny + 1
+        var displayGrid = [Double](repeating: gcMean, count: gnx * gny)
+        for iy in 0..<gny {
+            let uy = perY ? (iy % mesh.nNodeY) : iy
+            let row = iy * gnx
+            for ix in 0..<gnx {
+                let ux = perX ? (ix % mesh.nNodeX) : ix
+                let nd = ux * mesh.nNodeY + uy
+                displayGrid[row + ix] = nodeSum[nd] / max(1.0, nodeCnt[nd])
+            }
+        }
+
+        return (elemGc, gMin, gMax, displayGrid)
+    }
+
+    /// Build initial nodal damage lower bound (all zeros if `.none`, `1.0` along notch slits or inside random pinholes).
     public func initialNotchAlphaLowerBound() -> [Double] {
         var aMin = [Double](repeating: 0.0, count: mesh.nNodes)
         switch notchKind {
@@ -296,6 +719,82 @@ public struct PhaseFieldFracture2DModel: VariationalModel {
             for nd in 0..<mesh.nNodes {
                 if mesh.nodeX[nd] >= xLo - 1e-12 && mesh.nodeX[nd] <= xHi + 1e-12 && abs(mesh.nodeY[nd] - yMid) <= halfBand {
                     aMin[nd] = 1.0
+                }
+            }
+        case .randomPinholes:
+            var rngState: UInt64 = pinholeSeed ^ 0x51A7_1234_9E37_79B9
+            func nextUniform01() -> Double {
+                rngState &+= 0x9E37_79B9_7F4A_7C15
+                var z = rngState
+                z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+                z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+                z ^= (z >> 31)
+                return Double(z >> 11) * (1.0 / 9007199254740992.0)
+            }
+            let perX = (mesh.bcX == .periodic)
+            let perY = (mesh.bcY == .periodic)
+            let lx = mesh.lx
+            let ly = mesh.ly
+            let effRadius = max(pinholeRadius, 0.55 * min(mesh.hx, mesh.hy))
+            let r2 = effRadius * effRadius
+            let marginX = perX ? 0.0 : min(0.25 * lx, 1.5 * effRadius)
+            let marginY = perY ? 0.0 : min(0.25 * ly, 1.5 * effRadius)
+            let spanX = max(1e-12, lx - 2.0 * marginX)
+            let spanY = max(1e-12, ly - 2.0 * marginY)
+            let minSep2 = (2.5 * effRadius) * (2.5 * effRadius)
+
+            func distSq(_ x1: Double, _ y1: Double, _ x2: Double, _ y2: Double) -> Double {
+                var dx = x1 - x2
+                var dy = y1 - y2
+                if perX { dx -= lx * (dx / lx).rounded() }
+                if perY { dy -= ly * (dy / ly).rounded() }
+                return dx * dx + dy * dy
+            }
+
+            var centers: [(Double, Double)] = []
+            centers.reserveCapacity(pinholeCount)
+            for _ in 0..<pinholeCount {
+                var bestCand = (marginX + spanX * nextUniform01(), marginY + spanY * nextUniform01())
+                var bestMinD2 = -1.0
+                for attempt in 0..<24 {
+                    let cand = (attempt == 0)
+                        ? bestCand
+                        : (marginX + spanX * nextUniform01(), marginY + spanY * nextUniform01())
+                    var minD2 = Double.infinity
+                    for c in centers {
+                        let d2 = distSq(cand.0, cand.1, c.0, c.1)
+                        if d2 < minD2 { minD2 = d2 }
+                    }
+                    if minD2 >= minSep2 {
+                        bestCand = cand
+                        break
+                    }
+                    if minD2 > bestMinD2 {
+                        bestMinD2 = minD2
+                        bestCand = cand
+                    }
+                }
+                centers.append(bestCand)
+            }
+
+            let nNodes = mesh.nNodes
+            for (cx, cy) in centers {
+                var nearestNd = 0
+                var nearestD2 = Double.infinity
+                var markedAny = false
+                for nd in 0..<nNodes {
+                    let d2 = distSq(mesh.nodeX[nd], mesh.nodeY[nd], cx, cy)
+                    if d2 < nearestD2 {
+                        nearestD2 = d2
+                        nearestNd = nd
+                    }
+                    if d2 <= r2 {
+                        aMin[nd] = 1.0
+                        markedAny = true
+                    }
+                }
+                if !markedAny {
+                    aMin[nearestNd] = 1.0
                 }
             }
         }
@@ -325,7 +824,7 @@ public struct PhaseFieldFracture2DModel: VariationalModel {
     }
 
     public func reflect(_ wFree: [Double]) -> [Double]? {
-        guard notchKind != .edgeNotch else { return nil }
+        guard notchKind != .edgeNotch && notchKind != .randomPinholes && !hasHeterogeneousGc else { return nil }
         return mesh.reflect(wFree)
     }
 
@@ -336,7 +835,7 @@ public struct PhaseFieldFracture2DModel: VariationalModel {
     /// - For a 45°-rotated 4-spot degeneracy (`{(k,k), (k,-k)}`), extracts `stripe +45°` and `square 0°/90°`.
     /// - For a 2-spot axial degeneracy (e.g. uniaxial loading on T²), centers the cosine phase cleanly.
     public func decomposeDegenerateKernel(_ kernelVectors: [[Double]]) -> [(tag: String, vector: [Double], pinDOFs: [Int])]? {
-        guard mesh.bcX == .periodic && mesh.bcY == .periodic && mesh.meshJitter == 0.0, kernelVectors.count >= 2 else {
+        guard mesh.bcX == .periodic && mesh.bcY == .periodic && mesh.meshJitter == 0.0 && !hasHeterogeneousGc && notchKind == .none, kernelVectors.count >= 2 else {
             return nil
         }
         let nNodes = mesh.nNodes
@@ -588,21 +1087,22 @@ public struct PhaseFieldFracture2DModel: VariationalModel {
         var rMuFree = needJac ? [Double](repeating: 0.0, count: nFree) : []
         var kVals = needJac ? kConstCoupled.values : []
 
-        let fracGradCoeff = (gc * ell) / pfKind.cw
-        let fracLocCoeff = gc / (pfKind.cw * ell)
+        let invCwEll = 1.0 / (pfKind.cw * ell)
+        let ellOverCw = ell / pfKind.cw
 
         // Linear constant contributions:
-        //   R_const = kConstCoupled * zFree (+ AT1 constant term fracLocCoeff * nodalAreaWeights on alpha DOFs)
+        //   R_const = kConstCoupled * zFree (+ AT1 constant term at1LinearAlphaForce on alpha DOFs)
         let rConst = kConstCoupled.matVec(zFree)
         for i in 0..<nFree { rFree[i] = rConst[i] }
         if pfKind == .at1 {
             for nd in 0..<mesh.nNodes {
-                rFree[mesh.alphaNodeToCoupled[nd]] += fracLocCoeff * mesh.nodalAreaWeights[nd]
+                rFree[mesh.alphaNodeToCoupled[nd]] += at1LinearAlphaForce[nd]
             }
         }
 
         var energyElastic = 0.0
         var energyFrac = 0.0
+        var geomCrackDensity = 0.0
         var energySub = 0.0
         var sigmaMac = 0.0
         var normW2 = 0.0
@@ -616,7 +1116,9 @@ public struct PhaseFieldFracture2DModel: VariationalModel {
         var bg12 = [Double](repeating: 0.0, count: 12)
         var naArr = [Double](repeating: 0.0, count: 12)
 
-        for elem in mesh.elements {
+        for ei in 0..<mesh.elements.count {
+            let elem = mesh.elements[ei]
+            let gcE = gcElem[ei]
             let n0 = elem.nodes.0, n1 = elem.nodes.1, n2 = elem.nodes.2, n3 = elem.nodes.3
             localU1 = (
                 mesh.u1DOF[n0] >= 0 ? zFree[mesh.u1DOF[n0]] : 0.0,
@@ -668,7 +1170,9 @@ public struct PhaseFieldFracture2DModel: VariationalModel {
 
                 energyElastic += wt * (gDeg * ev.psiPlus + ev.psiMinus)
                 let wLoc = (pfKind == .at2) ? (aVal * aVal) : aVal
-                energyFrac += wt * (fracLocCoeff * wLoc + fracGradCoeff * (ax * ax + ay * ay))
+                let geomDens = invCwEll * wLoc + ellOverCw * (ax * ax + ay * ay)
+                geomCrackDensity += wt * geomDens
+                energyFrac += wt * (gcE * geomDens)
                 let wSq = w1Val * w1Val + w2Val * w2Val
                 normW2 += wt * wSq
                 if kFound > 0.0 {
@@ -760,7 +1264,7 @@ public struct PhaseFieldFracture2DModel: VariationalModel {
 
         let totalEnergy = energyElastic + energyFrac + energySub
         let eHom = homogeneousEnergy(mu: mu)
-        let crackLen = (mesh.area / gc) * energyFrac
+        let crackLen = mesh.area * geomCrackDensity
 
         var maxAlpha = -Double.infinity
         var minAlpha = Double.infinity
@@ -913,27 +1417,42 @@ public struct PhaseFieldFracture2DModel: VariationalModel {
         mu: Double
     ) -> (H: SparseSymmetricCSC, rhs: [Double]) {
         let nA = mesh.nNodes
-        let fracGradCoeff = (2.0 * gc * ell) / pfKind.cw
-        let fracLocCoeff = gc / (pfKind.cw * ell)
-
         var hVals = [Double](repeating: 0.0, count: mesh.patternAlpha.nnz)
-        let lVals = mesh.LAlpha.values
-        let mVals = mesh.MAlpha.values
-        if pfKind == .at2 {
-            let loc2 = 2.0 * fracLocCoeff
-            for i in 0..<hVals.count {
-                hVals[i] = fracGradCoeff * lVals[i] + loc2 * mVals[i]
+        if let lW = lAlphaGcWeighted, let mW = mAlphaGcWeighted {
+            let gradScale = (2.0 * ell) / pfKind.cw
+            let loc2Scale = 2.0 / (pfKind.cw * ell)
+            let lVals = lW.values
+            let mVals = mW.values
+            if pfKind == .at2 {
+                for i in 0..<hVals.count {
+                    hVals[i] = gradScale * lVals[i] + loc2Scale * mVals[i]
+                }
+            } else {
+                for i in 0..<hVals.count {
+                    hVals[i] = gradScale * lVals[i]
+                }
             }
         } else {
-            for i in 0..<hVals.count {
-                hVals[i] = fracGradCoeff * lVals[i]
+            let fracGradCoeff = (2.0 * gc * ell) / pfKind.cw
+            let fracLocCoeff = gc / (pfKind.cw * ell)
+            let lVals = mesh.LAlpha.values
+            let mVals = mesh.MAlpha.values
+            if pfKind == .at2 {
+                let loc2 = 2.0 * fracLocCoeff
+                for i in 0..<hVals.count {
+                    hVals[i] = fracGradCoeff * lVals[i] + loc2 * mVals[i]
+                }
+            } else {
+                for i in 0..<hVals.count {
+                    hVals[i] = fracGradCoeff * lVals[i]
+                }
             }
         }
 
         var rhs = [Double](repeating: 0.0, count: nA)
         if pfKind == .at1 {
             for nd in 0..<nA {
-                rhs[nd] = -fracLocCoeff * mesh.nodalAreaWeights[nd]
+                rhs[nd] = -at1LinearAlphaForce[nd]
             }
         }
 
@@ -995,6 +1514,7 @@ public struct PhaseFieldFracture2DModel: VariationalModel {
         public let fractureEnergy: Double
         public let substrateEnergy: Double
         public let normW2: Double
+        public let geomCrackDensity: Double
     }
 
     /// Evaluate exact energy `E(z; mu)` and gradient `grad E(z; mu)` with zero Jacobian assembly.
@@ -1004,20 +1524,20 @@ public struct PhaseFieldFracture2DModel: VariationalModel {
         let nFree = mesh.nFree
         guard mu.isFinite, zFree.count == nFree, zFree.allSatisfy(\.isFinite) else {
             return GradientEval(valid: false, energy: .nan, force: .nan, gradient: [],
-                                elasticEnergy: .nan, fractureEnergy: .nan, substrateEnergy: .nan, normW2: .nan)
+                                elasticEnergy: .nan, fractureEnergy: .nan, substrateEnergy: .nan, normW2: .nan, geomCrackDensity: .nan)
         }
 
         let eBar11 = mu * e0_11
         let eBar22 = mu * e0_22
         let eBarG12 = mu * e0_g12
-        let fracGradCoeff = (gc * ell) / pfKind.cw
-        let fracLocCoeff = gc / (pfKind.cw * ell)
+        let invCwEll = 1.0 / (pfKind.cw * ell)
+        let ellOverCw = ell / pfKind.cw
 
         // Constant linear stiffness contribution: kConstCoupled * zFree (+ AT1 constant alpha force)
         var grad = kConstCoupled.matVec(zFree)
         if pfKind == .at1 {
             for nd in 0..<mesh.nNodes {
-                grad[mesh.alphaNodeToCoupled[nd]] += fracLocCoeff * mesh.nodalAreaWeights[nd]
+                grad[mesh.alphaNodeToCoupled[nd]] += at1LinearAlphaForce[nd]
             }
         }
 
@@ -1029,6 +1549,7 @@ public struct PhaseFieldFracture2DModel: VariationalModel {
             var grad: [Double]
             var energyElastic: Double = 0.0
             var energyFrac: Double = 0.0
+            var geomCrackDensity: Double = 0.0
             var energySub: Double = 0.0
             var sigmaMac: Double = 0.0
             var normW2: Double = 0.0
@@ -1036,8 +1557,9 @@ public struct PhaseFieldFracture2DModel: VariationalModel {
 
         let evalChunk: @Sendable (Int, Int) -> ChunkResult = { startIdx, endIdx in
             var gLoc = [Double](repeating: 0.0, count: nFree)
-            var eEl = 0.0, eFr = 0.0, eSub = 0.0, sMac = 0.0, nW2 = 0.0
+            var eEl = 0.0, eFr = 0.0, gCrk = 0.0, eSub = 0.0, sMac = 0.0, nW2 = 0.0
             let elems = self.mesh.elements
+            let gcArr = self.gcElem
             let u1DOF = self.mesh.u1DOF
             let u2DOF = self.mesh.u2DOF
             let aDOF = self.mesh.alphaDOF
@@ -1049,6 +1571,7 @@ public struct PhaseFieldFracture2DModel: VariationalModel {
 
             for ei in startIdx..<endIdx {
                 let elem = elems[ei]
+                let gcE = gcArr[ei]
                 let n0 = elem.nodes.0, n1 = elem.nodes.1, n2 = elem.nodes.2, n3 = elem.nodes.3
                 let u10 = u1DOF[n0] >= 0 ? zFree[u1DOF[n0]] : 0.0
                 let u11 = u1DOF[n1] >= 0 ? zFree[u1DOF[n1]] : 0.0
@@ -1085,7 +1608,9 @@ public struct PhaseFieldFracture2DModel: VariationalModel {
 
                     eEl += wt * (gDeg * ev.psiPlus + ev.psiMinus)
                     let wLoc = (pfK == .at2) ? (aVal * aVal) : aVal
-                    eFr += wt * (fracLocCoeff * wLoc + fracGradCoeff * (ax * ax + ay * ay))
+                    let geomDens = invCwEll * wLoc + ellOverCw * (ax * ax + ay * ay)
+                    gCrk += wt * geomDens
+                    eFr += wt * (gcE * geomDens)
                     let wSq = w1Val * w1Val + w2Val * w2Val
                     nW2 += wt * wSq
                     if kF > 0.0 { eSub += wt * (0.5 * kF * wSq) }
@@ -1116,11 +1641,12 @@ public struct PhaseFieldFracture2DModel: VariationalModel {
                     }
                 }
             }
-            return ChunkResult(grad: gLoc, energyElastic: eEl, energyFrac: eFr, energySub: eSub, sigmaMac: sMac, normW2: nW2)
+            return ChunkResult(grad: gLoc, energyElastic: eEl, energyFrac: eFr, geomCrackDensity: gCrk, energySub: eSub, sigmaMac: sMac, normW2: nW2)
         }
 
         var energyElastic = 0.0
         var energyFrac = 0.0
+        var geomCrackDensity = 0.0
         var energySub = 0.0
         var sigmaMac = 0.0
         var normW2 = 0.0
@@ -1130,6 +1656,7 @@ public struct PhaseFieldFracture2DModel: VariationalModel {
             for i in 0..<nFree { grad[i] += r.grad[i] }
             energyElastic = r.energyElastic
             energyFrac = r.energyFrac
+            geomCrackDensity = r.geomCrackDensity
             energySub = r.energySub
             sigmaMac = r.sigmaMac
             normW2 = r.normW2
@@ -1156,6 +1683,7 @@ public struct PhaseFieldFracture2DModel: VariationalModel {
                 }
                 energyElastic += r.energyElastic
                 energyFrac += r.energyFrac
+                geomCrackDensity += r.geomCrackDensity
                 energySub += r.energySub
                 sigmaMac += r.sigmaMac
                 normW2 += r.normW2
@@ -1165,7 +1693,7 @@ public struct PhaseFieldFracture2DModel: VariationalModel {
         let totalEnergy = energyElastic + energyFrac + energySub
         guard totalEnergy.isFinite && sigmaMac.isFinite && grad.allSatisfy(\.isFinite) else {
             return GradientEval(valid: false, energy: .nan, force: .nan, gradient: [],
-                                elasticEnergy: .nan, fractureEnergy: .nan, substrateEnergy: .nan, normW2: .nan)
+                                elasticEnergy: .nan, fractureEnergy: .nan, substrateEnergy: .nan, normW2: .nan, geomCrackDensity: .nan)
         }
         return GradientEval(
             valid: true,
@@ -1175,7 +1703,8 @@ public struct PhaseFieldFracture2DModel: VariationalModel {
             elasticEnergy: energyElastic,
             fractureEnergy: energyFrac,
             substrateEnergy: energySub,
-            normW2: normW2
+            normW2: normW2,
+            geomCrackDensity: geomCrackDensity
         )
     }
 
@@ -1197,13 +1726,23 @@ public struct PhaseFieldFracture2DModel: VariationalModel {
             let zeroA = [Double](repeating: 0.0, count: nA)
             let (_, kU, _) = evalDisplacementSubproblem(uSub: zeroU, alphaNodes: zeroA, mu: max(1e-3, abs(mu)))
             // Reference Helmholtz operator: strictly SPD for both AT2 and AT1!
-            let fracGradCoeff = (2.0 * gc * ell) / pfKind.cw
-            let fracLocCoeff = (2.0 * gc) / (pfKind.cw * ell)
             var hVals = [Double](repeating: 0.0, count: mesh.patternAlpha.nnz)
-            let lVals = mesh.LAlpha.values
-            let mVals = mesh.MAlpha.values
-            for i in 0..<hVals.count {
-                hVals[i] = fracGradCoeff * lVals[i] + fracLocCoeff * mVals[i]
+            if let lW = lAlphaGcWeighted, let mW = mAlphaGcWeighted {
+                let gradScale = (2.0 * ell) / pfKind.cw
+                let locScale = 2.0 / (pfKind.cw * ell)
+                let lVals = lW.values
+                let mVals = mW.values
+                for i in 0..<hVals.count {
+                    hVals[i] = gradScale * lVals[i] + locScale * mVals[i]
+                }
+            } else {
+                let fracGradCoeff = (2.0 * gc * ell) / pfKind.cw
+                let fracLocCoeff = (2.0 * gc) / (pfKind.cw * ell)
+                let lVals = mesh.LAlpha.values
+                let mVals = mesh.MAlpha.values
+                for i in 0..<hVals.count {
+                    hVals[i] = fracGradCoeff * lVals[i] + fracLocCoeff * mVals[i]
+                }
             }
             if let extra = alphaDiagExtra, extra.count == nA {
                 for nd in 0..<nA where extra[nd] > 0.0 {
@@ -1223,9 +1762,8 @@ public struct PhaseFieldFracture2DModel: VariationalModel {
             var (hAlpha, _) = assembleDamageQuadraticSubproblem(uSub: uSub, mu: mu)
             // Ensure AT1 Helmholtz block is strictly SPD even when psi+ == 0 at mu == 0 on Natural/Periodic meshes
             if pfKind == .at1 {
-                let floorCoeff = (1e-2 * gc) / (pfKind.cw * ell)
                 for nd in 0..<nA {
-                    hAlpha.values[mesh.patternAlpha.diagOffsets[nd]] += floorCoeff * mesh.nodalAreaWeights[nd]
+                    hAlpha.values[mesh.patternAlpha.diagOffsets[nd]] += 1e-2 * at1LinearAlphaForce[nd]
                 }
             }
             if let extra = alphaDiagExtra, extra.count == nA {
@@ -1252,7 +1790,7 @@ public struct PhaseFieldFracture2DModel: VariationalModel {
         let midNode = (mesh.nNodeX / 2) * mesh.nNodeY + (mesh.nNodeY / 2)
         let leftNode = (mesh.nNodeY / 2)
         let rightNode = (mesh.nNodeX - 1) * mesh.nNodeY + (mesh.nNodeY / 2)
-        let crackLen = (eval.fractureEnergy * mesh.area) / max(1e-12, gc)
+        let crackLen = eval.geomCrackDensity * mesh.area
         return StateExtra(
             eHom: eHom,
             dE: eval.energy - eHom,
@@ -1429,6 +1967,7 @@ public struct PhaseFieldFracture2DModel: VariationalModel {
             alpha: aG,
             vonMises: vmG,
             psiPlus: psiG,
+            gcField: gcDisplayGrid,
             vertexX: explicitVerts?.vertexX,
             vertexY: explicitVerts?.vertexY,
             maxAbsU1: maxAbsU1,

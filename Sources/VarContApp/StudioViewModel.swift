@@ -222,6 +222,10 @@ public final class StudioViewModel {
     public var pfCubicTextureF: Double = 0.5
     public var pfCubicAngleDeg: Double = 0.0
     public var pfGc: Double = 0.5
+    public var pfUseGcDisorder: Bool = false
+    public var pfGcDisorderSigma: Double = 0.25
+    public var pfGcCorrelationLength: Double = 0.20
+    public var pfGcDisorderSeed: Int = 42
     public var pfEll: Double = 0.08
     public var pfKRes: Double = 1e-6
     public var pfLoadingKind: PhaseFieldLoadingKind = .uniaxialStress
@@ -229,6 +233,9 @@ public final class StudioViewModel {
     public var pfCustomE22: Double = 0.0
     public var pfCustomE12: Double = 0.0
     public var pfNotchKind: PhaseFieldNotchKind = .none
+    public var pfPinholeCount: Int = 15
+    public var pfPinholeRadius: Double = 0.08
+    public var pfPinholeSeed: Int = 42
     public var pfBCX: EdgeBC2D = .dirichlet
     public var pfBCY: EdgeBC2D = .natural
     public var pfLx: Double = 1.0
@@ -607,6 +614,17 @@ public final class StudioViewModel {
                 "muMin": String(format: "%.6g", muMin),
                 "muMax": String(format: "%.6g", muMax)
             ]
+            if pfUseGcDisorder {
+                params["gcDisorderLogNormal"] = "true"
+                params["gcDisorderSigma"] = String(format: "%.4g", pfGcDisorderSigma)
+                params["gcCorrelationLength"] = String(format: "%.6g", pfGcCorrelationLength)
+                params["gcDisorderSeed"] = "\(pfGcDisorderSeed)"
+            }
+            if pfNotchKind == .randomPinholes {
+                params["pinholeCount"] = "\(pfPinholeCount)"
+                params["pinholeRadius"] = String(format: "%.6g", pfPinholeRadius)
+                params["pinholeSeed"] = "\(pfPinholeSeed)"
+            }
             if pfSplit.isCubicAnisotropic {
                 params["crystalPreset"] = pfCubicPreset.rawValue
                 params["singleCrystalCij_GPa"] = String(format: "[%.4g, %.4g, %.4g]", cubMat.singleCrystalC11, cubMat.singleCrystalC12, cubMat.singleCrystalC44)
@@ -967,6 +985,7 @@ public final class StudioViewModel {
         deduplicateMirrorTwins = false
         computeH1 = false
         useElasticFoundation = false
+        pfUseGcDisorder = false
         cSym = 0.0
         twoWellA = 5.0
         traceBothSignsEven = true
@@ -1610,7 +1629,7 @@ public final class StudioViewModel {
                 field2DColormap = Field2DDisplayMode.gradNorm.defaultColormap
             }
         } else if formulation == .phaseField2D {
-            let validPF: [Field2DDisplayMode] = [.damageAlpha, .vonMises, .psiPlus, .dispMag, .dispU1, .dispU2, .conicMode]
+            let validPF: [Field2DDisplayMode] = [.damageAlpha, .vonMises, .psiPlus, .dispMag, .dispU1, .dispU2, .toughnessGc, .conicMode]
             if !validPF.contains(field2DDisplayMode) {
                 field2DDisplayMode = .damageAlpha
                 field2DColormap = Field2DDisplayMode.damageAlpha.defaultColormap
@@ -1630,7 +1649,7 @@ public final class StudioViewModel {
                 field2DColormap = Field2DDisplayMode.gradNorm.defaultColormap
             }
         } else if formulation == .phaseField2D {
-            let validPF: [Field2DDisplayMode] = [.damageAlpha, .vonMises, .psiPlus, .dispMag, .dispU1, .dispU2, .conicMode]
+            let validPF: [Field2DDisplayMode] = [.damageAlpha, .vonMises, .psiPlus, .dispMag, .dispU1, .dispU2, .toughnessGc, .conicMode]
             if !validPF.contains(field2DDisplayMode) {
                 field2DDisplayMode = .damageAlpha
                 field2DColormap = Field2DDisplayMode.damageAlpha.defaultColormap
@@ -2120,6 +2139,15 @@ public final class StudioViewModel {
                 pinRigidModes: !useElasticFoundation,
                 meshJitter: safeJitter
             )
+            let safeSigmaG = pfUseGcDisorder ? min(1.0, max(0.0, pfGcDisorderSigma.isFinite ? pfGcDisorderSigma : 0.25)) : 0.0
+            if pfUseGcDisorder && safeSigmaG != pfGcDisorderSigma { pfGcDisorderSigma = safeSigmaG }
+            let safeXiG = max(1e-3, pfGcCorrelationLength.isFinite ? pfGcCorrelationLength : max(2.0 * safeEll, 0.20))
+            if pfUseGcDisorder && safeXiG != pfGcCorrelationLength { pfGcCorrelationLength = safeXiG }
+            let safePinCount = max(1, min(500, pfPinholeCount))
+            if safePinCount != pfPinholeCount { pfPinholeCount = safePinCount }
+            let safePinRad = max(0.0, pfPinholeRadius.isFinite ? pfPinholeRadius : safeEll)
+            if safePinRad != pfPinholeRadius { pfPinholeRadius = safePinRad }
+
             return PhaseFieldFracture2DModel(
                 material: mat,
                 pfKind: pfKind,
@@ -2132,6 +2160,12 @@ public final class StudioViewModel {
                 loadingKind: pfLoadingKind,
                 customE0: (pfCustomE11, pfCustomE22, pfCustomE12),
                 notchKind: pfNotchKind,
+                gcDisorderSigma: safeSigmaG,
+                gcCorrelationLength: safeXiG,
+                gcDisorderSeed: UInt64(bitPattern: Int64(pfGcDisorderSeed)),
+                pinholeCount: safePinCount,
+                pinholeRadius: safePinRad,
+                pinholeSeed: UInt64(bitPattern: Int64(pfPinholeSeed)),
                 mesh: meshQ1
             )
         }

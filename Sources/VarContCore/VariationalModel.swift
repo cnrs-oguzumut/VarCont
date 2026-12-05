@@ -168,6 +168,7 @@ public struct FieldSnapshot2D: Sendable, Equatable {
     public let alpha: [Double]?          // Damage phase field in [0, 1]
     public let vonMises: [Double]?       // Equivalent von Mises stress
     public let psiPlus: [Double]?        // Tensile elastic energy density psi+
+    public let gcField: [Double]?        // Optional spatially heterogeneous toughness field G_c(X) on display grid
     public let vertexX: [Double]?        // Optional explicit per-vertex X coords (length gridNx * gridNy) for non-uniform/jittered quads
     public let vertexY: [Double]?        // Optional explicit per-vertex Y coords (length gridNx * gridNy) for non-uniform/jittered quads
     public var conicMode: [Double]?      // Optional discrete Q1 unilateral instability mode δα*(x) >= 0 on display grid
@@ -196,6 +197,7 @@ public struct FieldSnapshot2D: Sendable, Equatable {
         alpha: [Double]? = nil,
         vonMises: [Double]? = nil,
         psiPlus: [Double]? = nil,
+        gcField: [Double]? = nil,
         vertexX: [Double]? = nil,
         vertexY: [Double]? = nil,
         conicMode: [Double]? = nil,
@@ -226,6 +228,7 @@ public struct FieldSnapshot2D: Sendable, Equatable {
         self.alpha = alpha
         self.vonMises = vonMises
         self.psiPlus = psiPlus
+        self.gcField = gcField
         self.vertexX = vertexX
         self.vertexY = vertexY
         self.conicMode = conicMode

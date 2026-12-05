@@ -35,7 +35,10 @@ public enum VectorExporter {
                 if validScalar.contains(mode) { return (mode, colormap) }
                 return (.gradNorm, Field2DDisplayMode.gradNorm.defaultColormap)
             case .phaseField2D:
-                let validPF: [Field2DDisplayMode] = [.damageAlpha, .vonMises, .psiPlus, .dispMag, .dispU1, .dispU2, .conicMode]
+                var validPF: [Field2DDisplayMode] = [.damageAlpha, .vonMises, .psiPlus, .dispMag, .dispU1, .dispU2, .conicMode]
+                if (model as? PhaseFieldFracture2DModel)?.hasHeterogeneousGc == true {
+                    validPF.append(.toughnessGc)
+                }
                 if validPF.contains(mode) { return (mode, colormap) }
                 return (.damageAlpha, Field2DDisplayMode.damageAlpha.defaultColormap)
             default:

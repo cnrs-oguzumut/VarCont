@@ -96,6 +96,10 @@ public struct SidebarInspector: View {
         .onChange(of: vm.pfCubicTextureF) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
         .onChange(of: vm.pfCubicAngleDeg) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
         .onChange(of: vm.pfGc) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
+        .onChange(of: vm.pfUseGcDisorder) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pfGcDisorderSigma) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pfGcCorrelationLength) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pfGcDisorderSeed) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfEll) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
         .onChange(of: vm.pfKRes) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
         .onChange(of: vm.pfLoadingKind) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
@@ -103,6 +107,9 @@ public struct SidebarInspector: View {
         .onChange(of: vm.pfCustomE22) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
         .onChange(of: vm.pfCustomE12) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
         .onChange(of: vm.pfNotchKind) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pfPinholeCount) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pfPinholeRadius) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pfPinholeSeed) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfBCX) { _, _ in vm.noteUserConfigEdit(); if vm.isPhaseField2DMode && !vm.useElasticFoundation { vm.refreshPotentialPreview() } }
         .onChange(of: vm.pfBCY) { _, _ in vm.noteUserConfigEdit(); if vm.isPhaseField2DMode && !vm.useElasticFoundation { vm.refreshPotentialPreview() } }
         .onChange(of: vm.pfLx) { _, _ in vm.noteUserConfigEdit(); if vm.isPhaseField2DMode && !vm.useElasticFoundation { vm.refreshPotentialPreview() } }
@@ -385,6 +392,44 @@ public struct SidebarInspector: View {
                     ))
                 }
                 LabeledNumberRow(label: "Toughness G_c", value: $vm.pfGc)
+                Toggle("Spatial G_c(X) disorder (log-normal)", isOn: $vm.pfUseGcDisorder)
+                    .font(.caption)
+                    .help("Quenched spatially correlated log-normal toughness field G_c(X) = G_{c,0} exp(σ_G η(X) - σ_G²/2) evaluated per element centroid with physical correlation length ξ (periodic on T² and mesh-independent).")
+                if vm.pfUseGcDisorder {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Amplitude σ_G")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text(String(format: "%.2f", vm.pfGcDisorderSigma))
+                                .font(.system(.caption, design: .monospaced))
+                                .foregroundStyle(Color.accentColor)
+                        }
+                        Slider(value: $vm.pfGcDisorderSigma, in: 0.05...0.60, step: 0.01)
+                            .controlSize(.small)
+                        LabeledNumberRow(label: "Corr. length ξ", value: $vm.pfGcCorrelationLength)
+                        HStack(spacing: 6) {
+                            Text("G_c seed")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            TextField("seed", value: $vm.pfGcDisorderSeed, formatter: POSIXFormatters.integer)
+                                .font(.system(.caption, design: .monospaced))
+                                .multilineTextAlignment(.trailing)
+                                .frame(width: 72)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                        let s = max(0.0, vm.pfGcDisorderSigma)
+                        let lo = vm.pfGc * exp(-2.0 * s - 0.5 * s * s)
+                        let hi = vm.pfGc * exp(2.0 * s - 0.5 * s * s)
+                        let xiRatio = vm.pfGcCorrelationLength / max(1e-6, vm.pfEll)
+                        Text(String(format: "95%% range [%.3g, %.3g] · ξ/ℓ = %.2f", lo, hi, xiRatio))
+                            .font(.system(size: 9.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.leading, 8)
+                }
                 LabeledNumberRow(label: "Length scale ℓ", value: $vm.pfEll)
                 LabeledNumberRow(label: "Residual stiffness k", value: $vm.pfKRes)
 
@@ -536,6 +581,37 @@ public struct SidebarInspector: View {
                     }
                 }
                 .pickerStyle(.menu)
+
+                if vm.pfNotchKind == .randomPinholes {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Text("Pinholes N")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            TextField("N", value: $vm.pfPinholeCount, formatter: POSIXFormatters.integer)
+                                .font(.system(.caption, design: .monospaced))
+                                .multilineTextAlignment(.trailing)
+                                .frame(width: 54)
+                                .textFieldStyle(.roundedBorder)
+                            Stepper("", value: $vm.pfPinholeCount, in: 1...500, step: 5)
+                                .labelsHidden()
+                        }
+                        LabeledNumberRow(label: "Pinhole radius r_p", value: $vm.pfPinholeRadius)
+                        HStack(spacing: 6) {
+                            Text("Pinhole seed")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            TextField("seed", value: $vm.pfPinholeSeed, formatter: POSIXFormatters.integer)
+                                .font(.system(.caption, design: .monospaced))
+                                .multilineTextAlignment(.trailing)
+                                .frame(width: 72)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                    }
+                    .padding(.leading, 8)
+                }
 
                 Divider().padding(.vertical, 2)
 

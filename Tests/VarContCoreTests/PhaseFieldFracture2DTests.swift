@@ -1642,4 +1642,227 @@ struct PhaseFieldFracture2DTests {
         let singleDur = CMTimeGetSeconds(try await singleAsset.load(.duration))
         #expect(singleDur.isFinite && singleDur >= 0.9)
     }
+
+    @Test("Spatially correlated log-normal G_c(X) field: periodicity, mesh-independence, and exact FD (AT1 & AT2)")
+    func heterogeneousGcLogNormalFieldAndExactFD() throws {
+        let mat = ElasticMaterial2D(
+            youngE: 1.0,
+            poissonNu: 0.25,
+            planeKind: .planeStress,
+            split: .cubicNoTension,
+            cubicTextureF: 0.5,
+            cubicAngleDeg: 15.0
+        )
+
+        // 1. Field statistics, periodicity, and mesh-independence (16x16 vs 32x32)
+        let meshCoarse = QuadMesh2D(nx: 16, ny: 16, lx: 2.0, ly: 2.0, bcX: .periodic, bcY: .periodic, pinRigidModes: false)
+        let meshFine = QuadMesh2D(nx: 32, ny: 32, lx: 2.0, ly: 2.0, bcX: .periodic, bcY: .periodic, pinRigidModes: false)
+        let mCoarse = PhaseFieldFracture2DModel(
+            material: mat, pfKind: .at1, gc: 0.5, ell: 0.08, lam2: 0.9,
+            loadingKind: .equibiaxial,
+            gcDisorderSigma: 0.30, gcCorrelationLength: 0.35, gcDisorderSeed: 123,
+            mesh: meshCoarse
+        )
+        let mFine = PhaseFieldFracture2DModel(
+            material: mat, pfKind: .at1, gc: 0.5, ell: 0.08, lam2: 0.9,
+            loadingKind: .equibiaxial,
+            gcDisorderSigma: 0.30, gcCorrelationLength: 0.35, gcDisorderSeed: 123,
+            mesh: meshFine
+        )
+
+        #expect(mCoarse.hasHeterogeneousGc)
+        #expect(!mCoarse.hasTrivialBranch)
+        #expect(!mCoarse.supportsGoldstoneTranslation)
+        #expect(mCoarse.gcElem.count == meshCoarse.elements.count)
+        #expect(mCoarse.gcMin > 0.0)
+        #expect(mCoarse.gcMax > mCoarse.gcMin * 1.4)
+        let meanGc = mCoarse.gcElem.reduce(0.0, +) / Double(mCoarse.gcElem.count)
+        #expect(abs(meanGc - 0.5) / 0.5 < 0.08, "Log-normal mean should stay close to G_c0=0.5, got \(meanGc)")
+
+        // Periodic wraparound on display grid
+        let gGrid = mCoarse.gcDisplayGrid
+        #expect(gGrid != nil)
+        if let g = gGrid {
+            let gnx = meshCoarse.nx + 1
+            let gny = meshCoarse.ny + 1
+            #expect(g.count == gnx * gny)
+            for iy in 0..<gny {
+                #expect(abs(g[iy * gnx] - g[iy * gnx + (gnx - 1)]) < 1e-14)
+            }
+            for ix in 0..<gnx {
+                #expect(abs(g[ix] - g[(gny - 1) * gnx + ix]) < 1e-14)
+            }
+        }
+
+        // Mesh-independence: 2x2 fine block average should closely match coarse element value
+        var maxRelDiff = 0.0
+        for ex in 0..<16 {
+            for ey in 0..<16 {
+                let gC = mCoarse.gcElem[ey * 16 + ex]
+                let gF = 0.25 * (
+                    mFine.gcElem[(2 * ey) * 32 + (2 * ex)] +
+                    mFine.gcElem[(2 * ey) * 32 + (2 * ex + 1)] +
+                    mFine.gcElem[(2 * ey + 1) * 32 + (2 * ex)] +
+                    mFine.gcElem[(2 * ey + 1) * 32 + (2 * ex + 1)]
+                )
+                maxRelDiff = max(maxRelDiff, abs(gC - gF) / max(1e-6, gC))
+            }
+        }
+        #expect(maxRelDiff < 0.12, "Coarse and fine meshes should sample the same physical G_c(X) field (maxRelDiff=\(maxRelDiff))")
+
+        // 2. Exact central FD verification for BOTH AT1 and AT2 on a jittered periodic mesh
+        let meshFD = QuadMesh2D(
+            nx: 6, ny: 5, lx: 1.4, ly: 1.1,
+            bcX: .periodic, bcY: .periodic,
+            pinRigidModes: false, meshJitter: 0.12, meshJitterSeed: 99
+        )
+        for kind in [PhaseFieldModelKind.at1, PhaseFieldModelKind.at2] {
+            let model = PhaseFieldFracture2DModel(
+                material: mat, pfKind: kind, gc: 0.4, ell: 0.10, kRes: 1e-5, lam2: 0.85,
+                loadingKind: .equibiaxial,
+                gcDisorderSigma: 0.35, gcCorrelationLength: 0.30, gcDisorderSeed: 77,
+                mesh: meshFD
+            )
+            let nFree = model.nFreeDOFs
+            var z = [Double](repeating: 0.0, count: nFree)
+            for i in 0..<nFree {
+                z[i] = 0.12 * sin(Double(i + 1) * 1.13) + 0.05 * cos(Double(i + 2) * 0.71)
+            }
+            for nd in 0..<meshFD.nNodes {
+                let da = meshFD.alphaNodeToCoupled[nd]
+                z[da] = 0.35 + 0.25 * sin(Double(nd + 1) * 0.83)
+            }
+            let mu = 0.95
+            let st = model.evalState(wFree: z, mu: mu, needJac: true)
+            #expect(st.valid)
+
+            // Compare evalEnergyAndGradient vs evalState (energy, force, gradient, crackLength)
+            let ge = model.evalEnergyAndGradient(zFree: z, mu: mu)
+            #expect(ge.valid)
+            #expect(abs(ge.energy - st.energy) < 1e-12)
+            #expect(abs(ge.force - st.force) < 1e-12)
+            var maxGradDiff = 0.0
+            for i in 0..<nFree { maxGradDiff = max(maxGradDiff, abs(ge.gradient[i] - st.residual[i])) }
+            #expect(maxGradDiff < 1e-12, "evalEnergyAndGradient must match evalState residual (\(kind))")
+            let exGrad = model.stateExtra(from: ge, zFree: z, mu: mu)
+            #expect(abs(exGrad.crackLength - st.extra.crackLength) < 1e-12)
+
+            // Exact FD check on R, K, R_mu, and sigma = dE/dmu
+            let eps = 1e-6
+            let stP = model.evalState(wFree: z, mu: mu + eps, needJac: false)
+            let stM = model.evalState(wFree: z, mu: mu - eps, needJac: false)
+            let fdForce = (stP.energy - stM.energy) / (2.0 * eps)
+            #expect(abs(st.force - fdForce) / max(1.0, abs(fdForce)) < 1e-7)
+            let rMu = try #require(st.residualMu)
+            var maxRmuErr = 0.0
+            for i in 0..<nFree {
+                let fdRmu = (stP.residual[i] - stM.residual[i]) / (2.0 * eps)
+                maxRmuErr = max(maxRmuErr, abs(rMu[i] - fdRmu))
+            }
+            #expect(maxRmuErr < 1e-6)
+
+            // Directional FD for gradient and Hessian-vector product
+            var v = [Double](repeating: 0.0, count: nFree)
+            for i in 0..<nFree { v[i] = cos(Double(i + 3) * 0.57) }
+            let vNorm = sqrt(v.reduce(0.0) { $0 + $1 * $1 })
+            for i in 0..<nFree { v[i] /= vNorm }
+            var zP = z, zM = z
+            for i in 0..<nFree { zP[i] += eps * v[i]; zM[i] -= eps * v[i] }
+            let sZP = model.evalState(wFree: zP, mu: mu, needJac: false)
+            let sZM = model.evalState(wFree: zM, mu: mu, needJac: false)
+            let dirFD = (sZP.energy - sZM.energy) / (2.0 * eps)
+            let dirAnal = zip(st.residual, v).reduce(0.0) { $0 + $1.0 * $1.1 }
+            #expect(abs(dirAnal - dirFD) / max(1.0, abs(dirFD)) < 1e-7)
+
+            if case .sparse(let kCSC) = st.stiffness {
+                let kv = kCSC.matVec(v)
+                var maxKvErr = 0.0
+                for i in 0..<nFree {
+                    let fdKv = (sZP.residual[i] - sZM.residual[i]) / (2.0 * eps)
+                    maxKvErr = max(maxKvErr, abs(kv[i] - fdKv))
+                }
+                #expect(maxKvErr < 1e-6, "Tangent stiffness K*v must match FD for heterogeneous G_c (\(kind)), err=\(maxKvErr)")
+            } else {
+                Issue.record("Expected sparse stiffness matrix")
+            }
+
+            // Damage quadratic subproblem exact identity: H_a * a - rhs == R_alpha
+            var uSub = [Double](repeating: 0.0, count: meshFD.nFreeU)
+            for iu in 0..<meshFD.nFreeU { uSub[iu] = z[meshFD.uSubToCoupled[iu]] }
+            var aNodes = [Double](repeating: 0.0, count: meshFD.nNodes)
+            for nd in 0..<meshFD.nNodes { aNodes[nd] = z[meshFD.alphaNodeToCoupled[nd]] }
+            let (hA, rhsA) = model.assembleDamageQuadraticSubproblem(uSub: uSub, mu: mu)
+            let haA = hA.matVec(aNodes)
+            var maxSubErr = 0.0
+            for nd in 0..<meshFD.nNodes {
+                let rSub = haA[nd] - rhsA[nd]
+                let rFull = st.residual[meshFD.alphaNodeToCoupled[nd]]
+                maxSubErr = max(maxSubErr, abs(rSub - rFull))
+            }
+            #expect(maxSubErr < 1e-12, "Damage quadratic subproblem must match R_alpha exactly (\(kind)), err=\(maxSubErr)")
+        }
+    }
+
+    @Test("Discrete random pinholes: periodic seeding, determinism, and quasi-static L-BFGS convergence")
+    func randomPinholesPlacementAndQuasiStaticNucleation() {
+        let mat = ElasticMaterial2D(youngE: 1.0, poissonNu: 0.28, planeKind: .planeStress, split: .miehe)
+        let mesh = QuadMesh2D(nx: 16, ny: 16, lx: 2.0, ly: 2.0, bcX: .periodic, bcY: .periodic, pinRigidModes: false)
+        let modelA = PhaseFieldFracture2DModel(
+            material: mat, pfKind: .at1, gc: 0.25, ell: 0.12, lam2: 1.0,
+            loadingKind: .equibiaxial,
+            notchKind: .randomPinholes,
+            gcDisorderSigma: 0.20, gcCorrelationLength: 0.35, gcDisorderSeed: 19,
+            pinholeCount: 6, pinholeRadius: 0.10, pinholeSeed: 42,
+            mesh: mesh
+        )
+        let modelB = PhaseFieldFracture2DModel(
+            material: mat, pfKind: .at1, gc: 0.25, ell: 0.12, lam2: 1.0,
+            loadingKind: .equibiaxial,
+            notchKind: .randomPinholes,
+            gcDisorderSigma: 0.20, gcCorrelationLength: 0.35, gcDisorderSeed: 19,
+            pinholeCount: 6, pinholeRadius: 0.10, pinholeSeed: 99,
+            mesh: mesh
+        )
+
+        #expect(!modelA.hasTrivialBranch)
+        #expect(modelA.reflect([Double](repeating: 0.0, count: modelA.nFreeDOFs)) == nil)
+
+        let lbA1 = modelA.initialNotchAlphaLowerBound()
+        let lbA2 = modelA.initialNotchAlphaLowerBound()
+        let lbB = modelB.initialNotchAlphaLowerBound()
+        #expect(lbA1 == lbA2, "Pinhole seeding must be deterministic for the same seed")
+        #expect(lbA1 != lbB, "Different pinhole seeds must produce distinct defect maps")
+        let seededCount = lbA1.filter { $0 >= 0.999 }.count
+        #expect(seededCount >= 6 && seededCount < mesh.nNodes / 2, "Expected 6 pinholes to mark a bounded subset of nodes, got \(seededCount)")
+
+        // Run a short quasi-static L-BFGS solve combining both randomPinholes + heterogeneous G_c(X)
+        let opts = PhaseFieldLBFGSOptions(
+            muMin: 0.0, muMax: 1.2, nLoadSteps: 6,
+            backend: .nativeSwift, preconditioner: .adaptiveBlockSPD,
+            historyM: 10, gradTol: 1e-4,
+            noiseAmplitude: 0.0, computeStability: false
+        )
+        let (tree, _) = PhaseFieldLBFGSSolver.runQuasiStatic(model: modelA, options: opts)
+        #expect(tree.branches.count == 1)
+        let pts = tree.branches[0].points
+        #expect(pts.count == 7)
+        if let lastPt = pts.last {
+            #expect(lastPt.energy.isFinite)
+            #expect(lastPt.force.isFinite)
+            // Every seeded pinhole node must remain >= 1.0 - tol
+            var worstPinViol = 0.0
+            for nd in 0..<mesh.nNodes where lbA1[nd] >= 0.999 {
+                let a = lastPt.w[mesh.alphaNodeToCoupled[nd]]
+                worstPinViol = max(worstPinViol, max(0.0, 1.0 - a))
+            }
+            #expect(worstPinViol < 1e-2, "Seeded pinhole lower bound must be respected, worstViol=\(worstPinViol)")
+        }
+
+        // Snapshot exposes gcField for the 2D viewer
+        if let lastPt = pts.last {
+            let snap = modelA.fieldSnapshot2D(zFree: lastPt.w, mu: lastPt.mu)
+            #expect(snap.gcField != nil)
+            #expect(snap.gcField?.count == (mesh.nx + 1) * (mesh.ny + 1))
+        }
+    }
 }
