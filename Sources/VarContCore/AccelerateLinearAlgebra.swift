@@ -677,3 +677,141 @@ public enum AccelerateLA {
         return xb
     }
 }
+
+/// Fast pure-Swift O(n * bw^2) Cholesky factor P = U^T U for symmetric upper-banded SPD matrices
+/// (e.g. bw = 1 tridiagonal P1 blocks, bw = 3 cubic Hermite or interleaved 2-DOF P1 blocks).
+public struct BandedCholeskyFactor: Sendable {
+    public let n: Int
+    public let bw: Int
+    public let upper: UpperBandedMatrix
+
+    public init(matrix: UpperBandedMatrix, minDiagonalFloor: Double = 1e-12) {
+        let n = matrix.n
+        let bw = matrix.bw
+        self.n = n
+        self.bw = bw
+        guard n > 0 else {
+            self.upper = matrix
+            return
+        }
+
+        let rawMax = matrix.maxAbsDiagonal()
+        let maxDiag = (rawMax.isFinite && rawMax > 1e-12) ? rawMax : 1e-12
+        let diagFloor = max(minDiagonalFloor, 1e-14 * maxDiag)
+        var u = UpperBandedMatrix(n: n, bw: bw)
+
+        for i in 0..<n {
+            var diagSum = matrix[i, i]
+            let kStartDiag = max(0, i - bw)
+            if kStartDiag < i {
+                for k in kStartDiag..<i {
+                    let uki = u[k, i]
+                    diagSum -= uki * uki
+                }
+            }
+            let uii = sqrt((diagSum.isFinite && diagSum > diagFloor) ? diagSum : diagFloor)
+            u[i, i] = uii
+            let invUii = 1.0 / uii
+
+            let jEnd = min(n - 1, i + bw)
+            if i + 1 <= jEnd {
+                for j in (i + 1)...jEnd {
+                    var sum = matrix[i, j]
+                    let kStart = max(0, j - bw)
+                    if kStart < i {
+                        for k in kStart..<i {
+                            sum -= u[k, i] * u[k, j]
+                        }
+                    }
+                    u[i, j] = (sum.isFinite ? sum : 0.0) * invUii
+                }
+            }
+        }
+        self.upper = u
+    }
+
+    /// Compute `z = U * x` in O(n * bw).
+    public func applyUpper(_ x: [Double]) -> [Double] {
+        precondition(x.count == n)
+        guard n > 0 else { return [] }
+        var z = [Double](repeating: 0.0, count: n)
+        for i in 0..<n {
+            let jEnd = min(n - 1, i + bw)
+            var sum = 0.0
+            for j in i...jEnd {
+                sum += upper[i, j] * x[j]
+            }
+            z[i] = sum
+        }
+        return z
+    }
+
+    /// Forward solve `U^T * y = g` (`y = U^(-T) * g`, exact MTM half-inverse gradient transform).
+    public func applyHalfInverse(_ g: [Double]) -> [Double] {
+        precondition(g.count == n)
+        guard n > 0 else { return [] }
+        var y = [Double](repeating: 0.0, count: n)
+        for j in 0..<n {
+            var sum = g[j]
+            let kStart = max(0, j - bw)
+            if kStart < j {
+                for k in kStart..<j {
+                    sum -= upper[k, j] * y[k]
+                }
+            }
+            y[j] = sum / upper[j, j]
+        }
+        return y
+    }
+
+    /// Back solve `U * x = z` (`x = U^(-1) * z`, exact adjoint of `applyHalfInverse`).
+    public func applyHalfInverseTranspose(_ z: [Double]) -> [Double] {
+        precondition(z.count == n)
+        guard n > 0 else { return [] }
+        var x = [Double](repeating: 0.0, count: n)
+        for i in stride(from: n - 1, through: 0, by: -1) {
+            var sum = z[i]
+            let jEnd = min(n - 1, i + bw)
+            if i + 1 <= jEnd {
+                for j in (i + 1)...jEnd {
+                    sum -= upper[i, j] * x[j]
+                }
+            }
+            x[i] = sum / upper[i, i]
+        }
+        return x
+    }
+
+    /// Exact SPD solve `P * x = b` via `U^T y = b`, `U x = y`.
+    public func solve(_ b: [Double]) -> [Double] {
+        applyHalfInverseTranspose(applyHalfInverse(b))
+    }
+}
+
+/// Unified SPD preconditioner block supporting either upper-banded Cholesky (Dirichlet 1D)
+/// or Accelerate sparse Cholesky (Periodic 1D).
+internal enum SPDBlockFactor: @unchecked Sendable {
+    case banded(BandedCholeskyFactor)
+    case sparse(SparseCholeskyFactor)
+
+    func solve(_ b: [Double]) -> [Double] {
+        switch self {
+        case .banded(let f): return f.solve(b)
+        case .sparse(let f): return f.solve(b)
+        }
+    }
+
+    func applyHalfInverse(_ g: [Double]) -> [Double] {
+        switch self {
+        case .banded(let f): return f.applyHalfInverse(g)
+        case .sparse(let f): return f.applyHalfInverse(g)
+        }
+    }
+
+    func applyHalfInverseTranspose(_ z: [Double]) -> [Double] {
+        switch self {
+        case .banded(let f): return f.applyHalfInverseTranspose(z)
+        case .sparse(let f): return f.applyHalfInverseTranspose(z)
+        }
+    }
+}

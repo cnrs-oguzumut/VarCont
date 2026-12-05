@@ -42,8 +42,16 @@ struct VarContApp: App {
                 Divider()
 
                 Menu("Load Preset") {
-                    Section("1D Benchmarks") {
-                        ForEach(BuiltinPreset.allCases.filter { !$0.is2D && !$0.isPhaseField2D }) { preset in
+                    Section("1D Elastic Benchmarks") {
+                        ForEach(BuiltinPreset.allCases.filter { !$0.is2D && !$0.isPhaseField2D && !$0.isPhaseField1D }) { preset in
+                            Button(preset.rawValue) {
+                                vm.applyPreset(preset, autoRun: true)
+                            }
+                        }
+                    }
+                    Divider()
+                    Section("1D Phase-Field Fracture") {
+                        ForEach(BuiltinPreset.allCases.filter(\.isPhaseField1D)) { preset in
                             Button(preset.rawValue) {
                                 vm.applyPreset(preset, autoRun: true)
                             }

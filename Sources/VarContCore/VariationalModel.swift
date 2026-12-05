@@ -139,12 +139,50 @@ public struct EvalState: Sendable {
 
 /// Spatial nodal profile reconstructed on demand for 1D inspection and plotting.
 public struct NodalProfile: Sendable, Equatable {
-    public let coordX: [Double]      // Reference coordinate X in [0, 1]
-    public let coordY: [Double]      // Deformed coordinate y in [0, L]
-    public let primaryField: [Double] // eps(X) in Lagrangian or eta(y) in Eulerian
+    public let coordX: [Double]      // Reference coordinate X in [0, L]
+    public let coordY: [Double]      // Deformed coordinate y in [0, L_def]
+    public let primaryField: [Double] // eps(X) in Lagrangian, eta(y) in Eulerian, or eps_f(X) in 1D Phase-Field
     public let stretchF: [Double]    // F = 1 + eps (Lagrangian) or F = 1 / eta (Eulerian)
     public let displacementW: [Double]
     public let isEulerian: Bool
+
+    // Optional 1D Phase-Field & coupled substrate inspection fields (nil for 1D elastic models)
+    public let alpha: [Double]?
+    public let substrateW: [Double]?
+    public let substrateStrain: [Double]?
+    public let substratePlasticStrain: [Double]?
+    public let interfaceSlip: [Double]?
+    public let gcField: [Double]?
+
+    public var isPhaseField1D: Bool { alpha != nil }
+
+    public init(
+        coordX: [Double],
+        coordY: [Double],
+        primaryField: [Double],
+        stretchF: [Double],
+        displacementW: [Double],
+        isEulerian: Bool,
+        alpha: [Double]? = nil,
+        substrateW: [Double]? = nil,
+        substrateStrain: [Double]? = nil,
+        substratePlasticStrain: [Double]? = nil,
+        interfaceSlip: [Double]? = nil,
+        gcField: [Double]? = nil
+    ) {
+        self.coordX = coordX
+        self.coordY = coordY
+        self.primaryField = primaryField
+        self.stretchF = stretchF
+        self.displacementW = displacementW
+        self.isEulerian = isEulerian
+        self.alpha = alpha
+        self.substrateW = substrateW
+        self.substrateStrain = substrateStrain
+        self.substratePlasticStrain = substratePlasticStrain
+        self.interfaceSlip = interfaceSlip
+        self.gcField = gcField
+    }
 }
 
 /// Sampled 2D scalar field on a regular sub-element grid for GPU Metal FEM rendering & inspection.
@@ -263,6 +301,7 @@ public enum SpatialSnapshot: Sendable, Equatable {
 public enum FormulationKind: String, Sendable, CaseIterable, Codable {
     case lagrangian = "Lagrangian (ST21)"
     case eulerian = "Eulerian (Anti-Crack)"
+    case phaseField1D = "1D Phase-Field Fracture"
     case lagrangian2D = "2D Scalar Elasticity"
     case phaseField2D = "2D Phase-Field Fracture"
 }
@@ -983,7 +1022,23 @@ public enum BuiltinPreset: String, CaseIterable, Identifiable, Sendable {
     case pf2DAT1IrreversibleAmor = "2D AT1 Irreversible Fracture (Amor Split)"
     case pf2DPureShearMiehe = "2D Pure Shear Notched Fracture (Miehe Split)"
 
+    case pf1DReversibleAT2Continuation = "1D AT2 Reversible Bar (Keller + BPs)"
+    case pf1DFreestandingAT1 = "1D AT1 Freestanding Bar (Single Crack)"
+    case pf1DStiffWinklerCascade = "1D Film on Stiff Winkler Substrate (Cascade)"
+    case pf1DStiffPlasticSlip = "1D Film on Stiff Substrate (Plastic Slip)"
+    case pf1DDeformablePlasticBilayer = "1D Film on Deformable Elastoplastic Substrate"
+
     public var id: String { rawValue }
+
+    public var isPhaseField1D: Bool {
+        switch self {
+        case .pf1DReversibleAT2Continuation, .pf1DFreestandingAT1,
+             .pf1DStiffWinklerCascade, .pf1DStiffPlasticSlip, .pf1DDeformablePlasticBilayer:
+            return true
+        default:
+            return false
+        }
+    }
 
     public var is2D: Bool {
         switch self {
@@ -1021,6 +1076,11 @@ public enum BuiltinPreset: String, CaseIterable, Identifiable, Sendable {
         case .pf2DAT1UniaxialStrip: return "2D Vectorial AT1 · Exact elastic threshold ε̄ₑ & unilateral localization (α̇ ≥ 0)"
         case .pf2DAT1IrreversibleAmor: return "2D AT1 Irreversible (α̇ ≥ 0) · Amor split, Plane Strain, 32×18 Q1"
         case .pf2DPureShearMiehe: return "2D Pure Shear Irreversible (SENS) · Miehe spectral split, Edge Notch, 24×24 Q1"
+        case .pf1DReversibleAT2Continuation: return "1D AT2 + Winkler (λ₂ = 0.22) · Reversible Keller continuation & secondary BPs"
+        case .pf1DFreestandingAT1: return "1D AT1 Irreversible · ℓ = 0.025, center defect, analytic σ_c & G_c snap-down"
+        case .pf1DStiffWinklerCascade: return "1D AT1 + Stiff Winkler (λ₂ = 0.08) · Quenched G_c disorder, multi-crack cascade"
+        case .pf1DStiffPlasticSlip: return "1D AT1 + Shear-Lag Plastic Slip · Huber/EP interface, stress transfer saturation"
+        case .pf1DDeformablePlasticBilayer: return "3-DOF 1D Bilayer · Elastoplastic substrate (h_s/h_f = 3, E_s = 0.25), localized p_sub"
         }
     }
 }

@@ -33,7 +33,7 @@ public enum BifurcationMeasure: String, CaseIterable, Identifiable, Sendable, Co
     public func shortLabel(for formulation: FormulationKind, paramLabel: String) -> String {
         let isEul = (formulation == .eulerian)
         let is2D = (formulation == .lagrangian2D)
-        let isPF = (formulation == .phaseField2D)
+        let isPF = (formulation == .phaseField2D || formulation == .phaseField1D)
         switch self {
         case .mu: return paramLabel
         case .energy: return isEul ? "J_α" : "E"
@@ -315,7 +315,19 @@ public enum BranchExporter {
     /// Export a 1D spatial nodal profile as an Autoplot-ready RFC-4180 CSV table.
     public static func exportProfile1DCSV(profile: NodalProfile) -> String {
         let count = profile.coordX.count
-        var lines: [String] = ["index,X_ref,y_eulerian,primary_field,displacement_w,stretch_F"]
+        let isPF = profile.isPhaseField1D
+        let hasSubW = (profile.substrateW != nil)
+        let hasSubP = (profile.substratePlasticStrain != nil)
+        let hasIntSlip = (profile.interfaceSlip != nil)
+        let hasGc = (profile.gcField != nil)
+
+        var header = "index,X_ref,y_eulerian,primary_field,displacement_w,stretch_F"
+        if isPF { header += ",alpha" }
+        if hasSubW { header += ",w_sub,eps_sub" }
+        if hasSubP { header += ",p_sub" }
+        if hasIntSlip { header += ",p_int" }
+        if hasGc { header += ",gc" }
+        var lines: [String] = [header]
         lines.reserveCapacity(count + 1)
         for i in 0..<count {
             let x = fmtCSV(profile.coordX[i])
@@ -323,7 +335,29 @@ public enum BranchExporter {
             let f = i < profile.primaryField.count ? fmtCSV(profile.primaryField[i]) : ""
             let w = i < profile.displacementW.count ? fmtCSV(profile.displacementW[i]) : ""
             let s = i < profile.stretchF.count ? fmtCSV(profile.stretchF[i]) : ""
-            lines.append("\(i),\(x),\(y),\(f),\(w),\(s)")
+            var row = "\(i),\(x),\(y),\(f),\(w),\(s)"
+            if isPF {
+                let av = (profile.alpha != nil && i < profile.alpha!.count) ? fmtCSV(profile.alpha![i]) : ""
+                row += ",\(av)"
+            }
+            if hasSubW {
+                let ws = (profile.substrateW != nil && i < profile.substrateW!.count) ? fmtCSV(profile.substrateW![i]) : ""
+                let es = (profile.substrateStrain != nil && i < profile.substrateStrain!.count) ? fmtCSV(profile.substrateStrain![i]) : ""
+                row += ",\(ws),\(es)"
+            }
+            if hasSubP {
+                let ps = (profile.substratePlasticStrain != nil && i < profile.substratePlasticStrain!.count) ? fmtCSV(profile.substratePlasticStrain![i]) : ""
+                row += ",\(ps)"
+            }
+            if hasIntSlip {
+                let pi = (profile.interfaceSlip != nil && i < profile.interfaceSlip!.count) ? fmtCSV(profile.interfaceSlip![i]) : ""
+                row += ",\(pi)"
+            }
+            if hasGc {
+                let gcv = (profile.gcField != nil && i < profile.gcField!.count) ? fmtCSV(profile.gcField![i]) : ""
+                row += ",\(gcv)"
+            }
+            lines.append(row)
         }
         return lines.joined(separator: "\n") + "\n"
     }

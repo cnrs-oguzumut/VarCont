@@ -44,6 +44,8 @@ public enum VectorExporter {
                 }
                 if validPF.contains(mode) { return (mode, colormap) }
                 return (.damageAlpha, Field2DDisplayMode.damageAlpha.defaultColormap)
+            case .phaseField1D:
+                return (mode, colormap)
             default:
                 break
             }
@@ -681,7 +683,8 @@ public enum VectorExporter {
         spinodal: (Double, Double)?,
         showStretchF: Bool,
         fieldLabel: String,
-        title: String
+        title: String,
+        pf1DDisplayMode: Profile1DDisplayMode = .damageAndStrain
     ) {
         let localSize = targetRect?.size ?? pageSize
         cg.saveGState()
@@ -707,12 +710,101 @@ public enum VectorExporter {
             .font: NSFont.systemFont(ofSize: 10.5, weight: .medium),
             .foregroundColor: NSColor.darkGray
         ]
+        let secAxisAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 10.0, weight: .semibold),
+            .foregroundColor: NSColor(red: 0.78, green: 0.12, blue: 0.12, alpha: 1.0)
+        ]
 
         (title as NSString).draw(at: CGPoint(x: 58, y: 10), withAttributes: titleAttrs)
 
         let xs = profile.isEulerian ? profile.coordY : profile.coordX
-        let ys = profile.primaryField
-        let padL: CGFloat = 62, padR: CGFloat = 24, padT: CGFloat = 36, padB: CGFloat = 68
+        let ys: [Double]
+        let secYs: [Double]?
+        let primaryRGB: (CGFloat, CGFloat, CGFloat)
+        let secondaryRGB: (CGFloat, CGFloat, CGFloat)
+        let primaryLabel: String
+        let secondaryLabel: String?
+        let secondaryFixedZeroOne: Bool
+
+        if profile.isPhaseField1D {
+            let effMode: Profile1DDisplayMode = {
+                switch pf1DDisplayMode {
+                case .subPlasticStrain where profile.substratePlasticStrain == nil: return .damageAndStrain
+                case .interfaceSlip where profile.interfaceSlip == nil: return .damageAndStrain
+                case .toughnessGc where profile.gcField == nil: return .damageAndStrain
+                default: return pf1DDisplayMode
+                }
+            }()
+            switch effMode {
+            case .damageAndStrain:
+                ys = profile.primaryField
+                secYs = profile.alpha
+                primaryRGB = (0.08, 0.36, 0.82)
+                secondaryRGB = (0.82, 0.14, 0.14)
+                primaryLabel = "ε_f(X)"
+                secondaryLabel = "α(X) ∈ [0,1]"
+                secondaryFixedZeroOne = true
+            case .damageAlpha:
+                ys = profile.alpha ?? profile.primaryField
+                secYs = nil
+                primaryRGB = (0.82, 0.14, 0.14)
+                secondaryRGB = (0.0, 0.55, 0.55)
+                primaryLabel = "α(X)"
+                secondaryLabel = nil
+                secondaryFixedZeroOne = false
+            case .filmStrain:
+                ys = profile.primaryField
+                secYs = nil
+                primaryRGB = (0.08, 0.36, 0.82)
+                secondaryRGB = (0.0, 0.55, 0.55)
+                primaryLabel = "ε_f(X)"
+                secondaryLabel = nil
+                secondaryFixedZeroOne = false
+            case .displacements:
+                ys = profile.displacementW
+                secYs = profile.substrateW
+                primaryRGB = (0.08, 0.36, 0.82)
+                secondaryRGB = (0.0, 0.55, 0.55)
+                primaryLabel = "w_f(X)"
+                secondaryLabel = profile.substrateW != nil ? "w_s(X)" : nil
+                secondaryFixedZeroOne = false
+            case .subPlasticStrain:
+                ys = profile.substratePlasticStrain ?? profile.primaryField
+                secYs = nil
+                primaryRGB = (0.85, 0.42, 0.08)
+                secondaryRGB = (0.0, 0.55, 0.55)
+                primaryLabel = "p_sub(X)"
+                secondaryLabel = nil
+                secondaryFixedZeroOne = false
+            case .interfaceSlip:
+                ys = profile.interfaceSlip ?? profile.displacementW
+                secYs = nil
+                primaryRGB = (0.50, 0.18, 0.72)
+                secondaryRGB = (0.0, 0.55, 0.55)
+                primaryLabel = "p_int(X)"
+                secondaryLabel = nil
+                secondaryFixedZeroOne = false
+            case .toughnessGc:
+                ys = profile.gcField ?? profile.primaryField
+                secYs = nil
+                primaryRGB = (0.12, 0.58, 0.24)
+                secondaryRGB = (0.0, 0.55, 0.55)
+                primaryLabel = "G_c(X)"
+                secondaryLabel = nil
+                secondaryFixedZeroOne = false
+            }
+        } else {
+            ys = profile.primaryField
+            secYs = showStretchF ? profile.stretchF : nil
+            primaryRGB = (0.08, 0.36, 0.82)
+            secondaryRGB = (0.0, 0.55, 0.55)
+            primaryLabel = fieldLabel
+            secondaryLabel = showStretchF ? "F(X)" : nil
+            secondaryFixedZeroOne = false
+        }
+
+        let isBilayerStrip = profile.isPhaseField1D && profile.substrateW != nil
+        let padL: CGFloat = 62, padR: CGFloat = secondaryFixedZeroOne ? 46 : 24, padT: CGFloat = 36, padB: CGFloat = isBilayerStrip ? 80 : 68
         let rect = CGRect(x: padL, y: padT, width: max(80, localSize.width - padL - padR), height: max(80, localSize.height - padT - padB))
 
         if xs.count >= 2, ys.count == xs.count,
@@ -720,10 +812,14 @@ public enum VectorExporter {
            let xMaxRaw = xs.filter(\.isFinite).max() {
             let xMax = max(xMin + 1e-6, xMaxRaw)
             var finiteYs = ys.filter(\.isFinite)
-            if showStretchF { finiteYs.append(contentsOf: profile.stretchF.filter(\.isFinite)) }
+            if let secYs, !secondaryFixedZeroOne { finiteYs.append(contentsOf: secYs.filter(\.isFinite)) }
             if var yLo = finiteYs.min(), var yHi = finiteYs.max() {
-                let dy = max(0.2, max(yHi - yLo, max(abs(yLo), abs(yHi)) * 1e-6))
+                let minSpan = profile.isPhaseField1D ? 0.02 : 0.2
+                let dy = max(minSpan, max(yHi - yLo, max(abs(yLo), abs(yHi)) * 1e-6))
                 yLo -= 0.1 * dy; yHi += 0.1 * dy
+                if profile.isPhaseField1D && pf1DDisplayMode == .damageAlpha {
+                    yLo = min(yLo, -0.05); yHi = max(yHi, 1.05)
+                }
 
                 func pt(_ x: Double, _ y: Double) -> CGPoint {
                     CGPoint(
@@ -732,7 +828,15 @@ public enum VectorExporter {
                     )
                 }
 
-                if let (sM, sP) = spinodal, sM.isFinite {
+                func ptSec(_ x: Double, _ y: Double) -> CGPoint {
+                    guard secondaryFixedZeroOne else { return pt(x, y) }
+                    return CGPoint(
+                        x: rect.minX + CGFloat((x - xMin) / (xMax - xMin)) * rect.width,
+                        y: rect.maxY - CGFloat((y + 0.05) / 1.10) * rect.height
+                    )
+                }
+
+                if !profile.isPhaseField1D, let (sM, sP) = spinodal, sM.isFinite {
                     let bLo = max(yLo, sM)
                     let bHi = min(yHi, sP.isFinite ? sP : yHi)
                     if bHi > bLo {
@@ -748,7 +852,7 @@ public enum VectorExporter {
                 cg.stroke(rect)
 
                 // Primary curve
-                cg.setStrokeColor(CGColor(red: 0.08, green: 0.36, blue: 0.82, alpha: 1.0))
+                cg.setStrokeColor(CGColor(red: primaryRGB.0, green: primaryRGB.1, blue: primaryRGB.2, alpha: 1.0))
                 cg.setLineWidth(2.2)
                 cg.beginPath()
                 var started = false
@@ -758,15 +862,17 @@ public enum VectorExporter {
                 }
                 cg.strokePath()
 
-                if showStretchF {
-                    cg.setStrokeColor(CGColor(red: 0.0, green: 0.55, blue: 0.55, alpha: 0.95))
-                    cg.setLineWidth(1.6)
-                    cg.setLineDash(phase: 0, lengths: [5, 3])
+                if let secYs {
+                    cg.setStrokeColor(CGColor(red: secondaryRGB.0, green: secondaryRGB.1, blue: secondaryRGB.2, alpha: 0.95))
+                    cg.setLineWidth(secondaryFixedZeroOne ? 1.9 : 1.6)
+                    if !secondaryFixedZeroOne {
+                        cg.setLineDash(phase: 0, lengths: [5, 3])
+                    }
                     cg.beginPath()
-                    var fStart = false
-                    for i in 0..<min(xs.count, profile.stretchF.count) where xs[i].isFinite && profile.stretchF[i].isFinite {
-                        let p = pt(xs[i], profile.stretchF[i])
-                        if !fStart { cg.move(to: p); fStart = true } else { cg.addLine(to: p) }
+                    var sStart = false
+                    for i in 0..<min(xs.count, secYs.count) where xs[i].isFinite && secYs[i].isFinite {
+                        let p = ptSec(xs[i], secYs[i])
+                        if !sStart { cg.move(to: p); sStart = true } else { cg.addLine(to: p) }
                     }
                     cg.strokePath()
                     cg.setLineDash(phase: 0, lengths: [])
@@ -786,27 +892,112 @@ public enum VectorExporter {
                     let ysSz = ysLbl.size(withAttributes: tickAttrs)
                     ysLbl.draw(at: CGPoint(x: rect.minX - ysSz.width - 7, y: py - 0.5 * ysSz.height), withAttributes: tickAttrs)
                 }
-
-                let xLbl = (profile.isEulerian ? "y ∈ [0, λ]" : "X ∈ [0, 1]") as NSString
-                xLbl.draw(at: CGPoint(x: rect.midX - 0.5 * xLbl.size(withAttributes: axisAttrs).width, y: rect.maxY + 19), withAttributes: axisAttrs)
-                (fieldLabel as NSString).draw(at: CGPoint(x: 12, y: rect.midY - 6), withAttributes: axisAttrs)
-
-                // Deformed bar strip underneath
-                let coordY = profile.coordY
-                if let yLoB = coordY.filter(\.isFinite).min(), let yHiB = coordY.filter(\.isFinite).max(),
-                   let fLoB = finiteYs.min(), let fHiB = finiteYs.max() {
-                    let ySpanB = max(1e-6, yHiB - yLoB)
-                    let fSpanB = fHiB - fLoB
-                    let barY = rect.maxY + 44
-                    for i in 0..<(coordY.count - 1) where coordY[i].isFinite && coordY[i + 1].isFinite && ys[i].isFinite && ys[i + 1].isFinite {
-                        let x0 = rect.minX + CGFloat((coordY[i] - yLoB) / ySpanB) * rect.width
-                        let x1 = rect.minX + CGFloat((coordY[i + 1] - yLoB) / ySpanB) * rect.width
-                        let t = fSpanB > 1e-12 ? min(1.0, max(0.0, (0.5 * (ys[i] + ys[i + 1]) - fLoB) / fSpanB)) : 0.5
-                        cg.setFillColor(CGColor(red: 0.12 + 0.80 * t, green: 0.45 - 0.18 * t, blue: 0.82 - 0.68 * t, alpha: 1.0))
-                        cg.fill(CGRect(x: min(x0, x1), y: barY, width: max(1.0, abs(x1 - x0)), height: 11))
+                if secondaryFixedZeroOne {
+                    let topLbl = "1.0" as NSString
+                    let botLbl = "0.0" as NSString
+                    topLbl.draw(at: CGPoint(x: rect.maxX + 6, y: rect.minY + 2), withAttributes: secAxisAttrs)
+                    botLbl.draw(at: CGPoint(x: rect.maxX + 6, y: rect.maxY - 14), withAttributes: secAxisAttrs)
+                    if let secondaryLabel {
+                        let sLbl = secondaryLabel as NSString
+                        sLbl.draw(at: CGPoint(x: rect.maxX - sLbl.size(withAttributes: secAxisAttrs).width - 6, y: rect.minY + 6), withAttributes: secAxisAttrs)
                     }
-                    cg.setStrokeColor(CGColor(gray: 0.25, alpha: 0.7))
-                    cg.stroke(CGRect(x: rect.minX, y: barY, width: rect.width, height: 11))
+                } else if let secondaryLabel {
+                    let sLbl = secondaryLabel as NSString
+                    let sAttrs: [NSAttributedString.Key: Any] = [
+                        .font: NSFont.systemFont(ofSize: 10.0, weight: .semibold),
+                        .foregroundColor: NSColor(red: secondaryRGB.0, green: secondaryRGB.1, blue: secondaryRGB.2, alpha: 1.0)
+                    ]
+                    sLbl.draw(at: CGPoint(x: rect.maxX - sLbl.size(withAttributes: sAttrs).width - 6, y: rect.minY + 6), withAttributes: sAttrs)
+                }
+
+                let xLblStr = profile.isEulerian
+                    ? "y ∈ [0, λ]"
+                    : (abs(xMax - 1.0) < 1e-6 ? "X ∈ [0, 1]" : String(format: "X ∈ [0, %.2g]", xMax))
+                let xLbl = xLblStr as NSString
+                xLbl.draw(at: CGPoint(x: rect.midX - 0.5 * xLbl.size(withAttributes: axisAttrs).width, y: rect.maxY + 19), withAttributes: axisAttrs)
+                (primaryLabel as NSString).draw(at: CGPoint(x: 12, y: rect.midY - 6), withAttributes: axisAttrs)
+
+                // Deformed bar strip(s) underneath
+                let coordY = profile.coordY
+                if let fYLo = coordY.filter(\.isFinite).min(), let fYHi = coordY.filter(\.isFinite).max() {
+                    var yLoB = fYLo, yHiB = fYHi
+                    let wFilm = profile.displacementW
+                    var ySubArr: [Double]? = nil
+                    if let wSub = profile.substrateW, wSub.count == xs.count {
+                        let arr: [Double] = (0..<xs.count).map { i in
+                            (wFilm.count == xs.count ? (coordY[i] - wFilm[i]) : xs[i]) + wSub[i]
+                        }
+                        if let sLo = arr.filter(\.isFinite).min(), let sHi = arr.filter(\.isFinite).max() {
+                            yLoB = min(yLoB, sLo); yHiB = max(yHiB, sHi)
+                        }
+                        ySubArr = arr
+                    }
+                    let ySpanB = max(1e-6, yHiB - yLoB)
+
+                    func fillDamageRGB(_ aRaw: Double) -> CGColor {
+                        let a = min(1.0, max(0.0, aRaw))
+                        if a < 0.5 {
+                            let s = a / 0.5
+                            return CGColor(red: 0.18 + 0.72 * s, green: 0.45 - 0.15 * s, blue: 0.78 - 0.58 * s, alpha: 1.0)
+                        } else {
+                            let s = (a - 0.5) / 0.5
+                            return CGColor(red: 0.90 - 0.65 * s, green: 0.30 - 0.25 * s, blue: 0.20 - 0.15 * s, alpha: 1.0)
+                        }
+                    }
+
+                    if let ySub = ySubArr {
+                        let alphaArr = profile.alpha ?? Array(repeating: 0.0, count: xs.count)
+                        let subScalar = profile.substratePlasticStrain ?? profile.substrateStrain ?? Array(repeating: 0.0, count: xs.count)
+                        let isPlastic = profile.substratePlasticStrain != nil
+                        let finSc = subScalar.filter(\.isFinite)
+                        let scLo = isPlastic ? 0.0 : (finSc.min() ?? 0.0)
+                        let scSpan = (finSc.max() ?? 0.0) - scLo
+                        let barTopY = rect.maxY + 40
+                        let barSubY = rect.maxY + 54
+                        for i in 0..<(coordY.count - 1) where coordY[i].isFinite && coordY[i + 1].isFinite {
+                            let x0 = rect.minX + CGFloat((coordY[i] - yLoB) / ySpanB) * rect.width
+                            let x1 = rect.minX + CGFloat((coordY[i + 1] - yLoB) / ySpanB) * rect.width
+                            cg.setFillColor(fillDamageRGB(0.5 * (alphaArr[i] + alphaArr[i + 1])))
+                            cg.fill(CGRect(x: min(x0, x1), y: barTopY, width: max(1.0, abs(x1 - x0)), height: 10))
+                        }
+                        cg.setStrokeColor(CGColor(gray: 0.25, alpha: 0.7))
+                        cg.stroke(CGRect(x: rect.minX, y: barTopY, width: rect.width, height: 10))
+                        for i in 0..<(ySub.count - 1) where ySub[i].isFinite && ySub[i + 1].isFinite {
+                            let x0 = rect.minX + CGFloat((ySub[i] - yLoB) / ySpanB) * rect.width
+                            let x1 = rect.minX + CGFloat((ySub[i + 1] - yLoB) / ySpanB) * rect.width
+                            let v = 0.5 * (subScalar[i] + subScalar[i + 1])
+                            let t = scSpan > 1e-12 ? min(1.0, max(0.0, (v - scLo) / scSpan)) : (isPlastic ? 0.0 : 0.5)
+                            let col = isPlastic
+                                ? CGColor(red: 0.22 + 0.73 * t, green: 0.30 + 0.28 * t * (1.0 - t), blue: 0.38 - 0.32 * t, alpha: 1.0)
+                                : CGColor(red: 0.12 + 0.80 * t, green: 0.45 - 0.18 * t, blue: 0.82 - 0.68 * t, alpha: 1.0)
+                            cg.setFillColor(col)
+                            cg.fill(CGRect(x: min(x0, x1), y: barSubY, width: max(1.0, abs(x1 - x0)), height: 10))
+                        }
+                        cg.setStrokeColor(CGColor(gray: 0.25, alpha: 0.7))
+                        cg.stroke(CGRect(x: rect.minX, y: barSubY, width: rect.width, height: 10))
+                    } else if let alphaArr = profile.alpha, alphaArr.count == xs.count {
+                        let barY = rect.maxY + 44
+                        for i in 0..<(coordY.count - 1) where coordY[i].isFinite && coordY[i + 1].isFinite {
+                            let x0 = rect.minX + CGFloat((coordY[i] - yLoB) / ySpanB) * rect.width
+                            let x1 = rect.minX + CGFloat((coordY[i + 1] - yLoB) / ySpanB) * rect.width
+                            cg.setFillColor(fillDamageRGB(0.5 * (alphaArr[i] + alphaArr[i + 1])))
+                            cg.fill(CGRect(x: min(x0, x1), y: barY, width: max(1.0, abs(x1 - x0)), height: 11))
+                        }
+                        cg.setStrokeColor(CGColor(gray: 0.25, alpha: 0.7))
+                        cg.stroke(CGRect(x: rect.minX, y: barY, width: rect.width, height: 11))
+                    } else if let fLoB = ys.filter(\.isFinite).min(), let fHiB = ys.filter(\.isFinite).max() {
+                        let fSpanB = fHiB - fLoB
+                        let barY = rect.maxY + 44
+                        for i in 0..<(coordY.count - 1) where coordY[i].isFinite && coordY[i + 1].isFinite && ys[i].isFinite && ys[i + 1].isFinite {
+                            let x0 = rect.minX + CGFloat((coordY[i] - yLoB) / ySpanB) * rect.width
+                            let x1 = rect.minX + CGFloat((coordY[i + 1] - yLoB) / ySpanB) * rect.width
+                            let t = fSpanB > 1e-12 ? min(1.0, max(0.0, (0.5 * (ys[i] + ys[i + 1]) - fLoB) / fSpanB)) : 0.5
+                            cg.setFillColor(CGColor(red: 0.12 + 0.80 * t, green: 0.45 - 0.18 * t, blue: 0.82 - 0.68 * t, alpha: 1.0))
+                            cg.fill(CGRect(x: min(x0, x1), y: barY, width: max(1.0, abs(x1 - x0)), height: 11))
+                        }
+                        cg.setStrokeColor(CGColor(gray: 0.25, alpha: 0.7))
+                        cg.stroke(CGRect(x: rect.minX, y: barY, width: rect.width, height: 11))
+                    }
                 }
             }
         }
@@ -961,7 +1152,7 @@ public enum VectorExporter {
             let lbl = vm.activeModel?.fieldLabel ?? "ε"
             let spin = vm.activeModel?.spinodalInterval1D
             let data = makePDFData(pageSize: pageSize) { cg in
-                renderProfile1DFigure(cg: cg, pageSize: pageSize, profile: profile, spinodal: spin, showStretchF: vm.showStretchFInProfile, fieldLabel: lbl, title: resolved.titleTag)
+                renderProfile1DFigure(cg: cg, pageSize: pageSize, profile: profile, spinodal: spin, showStretchF: vm.showStretchFInProfile, fieldLabel: lbl, title: resolved.titleTag, pf1DDisplayMode: vm.pf1DProfileDisplayMode)
             }
             saveDataWithPanel(data: data, defaultName: "VarCont_Profile1D.pdf", contentType: .pdf, vm: vm, successLabel: "1D profile PDF")
         }
@@ -988,7 +1179,7 @@ public enum VectorExporter {
             let lbl = vm.activeModel?.fieldLabel ?? "ε"
             let spin = vm.activeModel?.spinodalInterval1D
             let data = makePNGData(pageSize: pageSize, scale: scale) { cg in
-                renderProfile1DFigure(cg: cg, pageSize: pageSize, profile: profile, spinodal: spin, showStretchF: vm.showStretchFInProfile, fieldLabel: lbl, title: resolved.titleTag)
+                renderProfile1DFigure(cg: cg, pageSize: pageSize, profile: profile, spinodal: spin, showStretchF: vm.showStretchFInProfile, fieldLabel: lbl, title: resolved.titleTag, pf1DDisplayMode: vm.pf1DProfileDisplayMode)
             }
             saveDataWithPanel(data: data, defaultName: "VarCont_Profile1D.png", contentType: .png, vm: vm, successLabel: "3× 1D profile PNG")
         }
@@ -1086,7 +1277,7 @@ public enum VectorExporter {
         guard !vm.isSolving, !vm.tree.branches.isEmpty else { return }
         let sym: String
         switch vm.activeFormulation {
-        case .lagrangian, .phaseField2D:
+        case .lagrangian, .phaseField2D, .phaseField1D:
             sym = "\\bar{\\varepsilon}"
         case .lagrangian2D:
             sym = "\\bar{\\gamma}"
@@ -1125,6 +1316,7 @@ public enum VectorExporter {
         let fieldLabel: String
         let spinodal1D: (Double, Double)?
         let paramLabel: String
+        let pf1DDisplayMode: Profile1DDisplayMode
     }
 
     nonisolated private static func csvEscape(_ raw: String) -> String {
@@ -1145,6 +1337,8 @@ public enum VectorExporter {
     ) -> [ResolvedAnimationFrame] {
         let pfModel = model as? PhaseFieldFracture2DModel
         let bilayerModel = model as? BilayerFracture2DModel
+        let pf1DModel = model as? PhaseField1DModel
+        let m1DModel = model as? any VariationalModel1D
         let nDOFs = model.nFreeDOFs
 
         @inline(__always) func makeInnerPlotPoint(_ fr: InnerMinimizationFrame) -> BranchPoint {
@@ -1212,9 +1406,63 @@ public enum VectorExporter {
                         substrateVonMises: fr.substrateVonMises
                     )
                 }
+            } else if evaluateInnerPlotMeasures, let pf1DModel, fr.zFree.count == nDOFs {
+                let g = pf1DModel.evalEnergyAndGradient(zFree: fr.zFree, mu: fr.mu)
+                if g.valid {
+                    let exBase = pf1DModel.stateExtra(from: g, zFree: fr.zFree, mu: fr.mu)
+                    let effEnergy = pf1DModel.usesPlasticHistory ? fr.energy : g.energy
+                    let ex = pf1DModel.usesPlasticHistory
+                        ? StateExtra(
+                            eHom: exBase.eHom, dE: effEnergy - exBase.eHom,
+                            maxField: exBase.maxField, minField: exBase.minField, phiL1: exBase.phiL1, normL2: exBase.normL2,
+                            fieldLeft: exBase.fieldLeft, fieldRight: exBase.fieldRight, fieldMid: exBase.fieldMid,
+                            lam: exBase.lam, p: exBase.p, deviceForceP: exBase.deviceForceP,
+                            betaS: exBase.betaS, nuS: exBase.nuS, transverseNormL2: exBase.transverseNormL2,
+                            maxDamage: exBase.maxDamage, crackLength: exBase.crackLength,
+                            elasticEnergy: exBase.elasticEnergy, fractureEnergy: exBase.fractureEnergy,
+                            filmStress: exBase.filmStress
+                        )
+                        : exBase
+                    return BranchPoint(
+                        mu: fr.mu,
+                        w: [],
+                        energy: effEnergy,
+                        force: g.force,
+                        ampS: ex.normL2,
+                        kappaRaw: .nan,
+                        kappaH1: .nan,
+                        nNeg: -1,
+                        tMu: 1.0,
+                        isFold: false,
+                        extra: ex,
+                        substrateSlip: fr.substrateSlip,
+                        substratePlasticStrain: fr.substratePlasticStrain
+                    )
+                }
+            } else if evaluateInnerPlotMeasures, let m1DModel, fr.zFree.count == nDOFs {
+                let st = m1DModel.evalState(wFree: fr.zFree, mu: fr.mu, needJac: false)
+                if st.valid {
+                    return BranchPoint(
+                        mu: fr.mu,
+                        w: [],
+                        energy: st.energy,
+                        force: st.force,
+                        ampS: m1DModel.normS(fr.zFree),
+                        kappaRaw: .nan,
+                        kappaH1: .nan,
+                        nNeg: -1,
+                        tMu: 1.0,
+                        isFold: false,
+                        extra: st.extra
+                    )
+                }
             }
             let exFallback = StateExtra(
-                eHom: pfModel?.homogeneousEnergy(mu: fr.mu) ?? bilayerModel?.homogeneousEnergy(mu: fr.mu) ?? 0.0,
+                eHom: pfModel?.homogeneousEnergy(mu: fr.mu)
+                    ?? bilayerModel?.homogeneousEnergy(mu: fr.mu)
+                    ?? pf1DModel?.homogeneousEnergy(mu: fr.mu)
+                    ?? m1DModel.map { $0.evalState(wFree: $0.homogeneousState(mu: fr.mu), mu: fr.mu, needJac: false).energy }
+                    ?? 0.0,
                 dE: .nan,
                 maxField: fr.maxAlpha,
                 minField: 0.0,
@@ -1406,6 +1654,13 @@ public enum VectorExporter {
                 nodalSubstratePlasticStrain: substratePlasticStrain,
                 nodalSubstrateVonMises: substrateVonMises
             ))
+        } else if let pf1D = model as? PhaseField1DModel {
+            return .profile1D(pf1D.nodalProfile(
+                wFree: wFree,
+                mu: mu,
+                nodalSlip: substrateSlip,
+                nodalSubPlastic: substratePlasticStrain
+            ))
         }
         return model.spatialSnapshot(wFree: wFree, mu: mu)
     }
@@ -1435,7 +1690,7 @@ public enum VectorExporter {
             return (p0, snap.panels[1])
         }
         let altY: BifurcationMeasure
-        if snap.formulation == .phaseField2D {
+        if snap.formulation == .phaseField2D || snap.formulation == .phaseField1D {
             altY = (p0.yMeasure == .maxDamage) ? .force : .maxDamage
         } else {
             altY = (p0.yMeasure == .force) ? .deltaEnergy : .force
@@ -1574,7 +1829,8 @@ public enum VectorExporter {
                 spinodal: settings.spinodal1D,
                 showStretchF: settings.showStretchF,
                 fieldLabel: settings.fieldLabel,
-                title: frame.titleHeader
+                title: frame.titleHeader,
+                pf1DDisplayMode: settings.pf1DDisplayMode
             )
         }
     }
@@ -1645,7 +1901,8 @@ public enum VectorExporter {
             showStretchF: vm.showStretchFInProfile,
             fieldLabel: model.fieldLabel,
             spinodal1D: model.spinodalInterval1D,
-            paramLabel: vm.activeParamLabel
+            paramLabel: vm.activeParamLabel,
+            pf1DDisplayMode: vm.pf1DProfileDisplayMode
         )
         let hasInner = includeInner && !innerFrames.isEmpty
         let defaultName: String = {
@@ -1753,7 +2010,8 @@ public enum VectorExporter {
                                     spinodal: settings.spinodal1D,
                                     showStretchF: settings.showStretchF,
                                     fieldLabel: settings.fieldLabel,
-                                    title: fr.titleHeader
+                                    title: fr.titleHeader,
+                                    pf1DDisplayMode: settings.pf1DDisplayMode
                                 )
                             }
                         }
@@ -1816,7 +2074,8 @@ public enum VectorExporter {
             showStretchF: vm.showStretchFInProfile,
             fieldLabel: model.fieldLabel,
             spinodal1D: model.spinodalInterval1D,
-            paramLabel: vm.activeParamLabel
+            paramLabel: vm.activeParamLabel,
+            pf1DDisplayMode: vm.pf1DProfileDisplayMode
         )
         guard let parentDir = chooseFolder(title: "Choose Destination for All Animation Images (PNG Sequence)") else { return }
         vm.isExporting = true
@@ -1870,7 +2129,7 @@ public enum VectorExporter {
                                 case .profile1D(let prof):
                                     renderProfile1DFigure(
                                         cg: cg, pageSize: frameSize, profile: prof, spinodal: settings.spinodal1D,
-                                        showStretchF: settings.showStretchF, fieldLabel: settings.fieldLabel, title: fr.titleHeader
+                                        showStretchF: settings.showStretchF, fieldLabel: settings.fieldLabel, title: fr.titleHeader, pf1DDisplayMode: settings.pf1DDisplayMode
                                     )
                                 }
                             }
@@ -1927,7 +2186,8 @@ public enum VectorExporter {
             showStretchF: vm.showStretchFInProfile,
             fieldLabel: model?.fieldLabel ?? "ε",
             spinodal1D: model?.spinodalInterval1D,
-            paramLabel: vm.activeParamLabel
+            paramLabel: vm.activeParamLabel,
+            pf1DDisplayMode: vm.pf1DProfileDisplayMode
         )
 
         guard let parentDir = chooseFolder(title: "Choose Destination for Full Simulation Results Folder") else { return }
@@ -1993,6 +2253,18 @@ public enum VectorExporter {
                                 ("force_vs_param", .mu, .force),
                                 ("transverse_norm_vs_param", .mu, .transverseNorm)
                             ]
+                        case .phaseField1D:
+                            var curves: [(stem: String, x: BifurcationMeasure, y: BifurcationMeasure)] = [
+                                ("stress_vs_strain", .mu, .force),
+                                ("energy_vs_strain", .mu, .energy),
+                                ("excess_energy_vs_strain", .mu, .deltaEnergy),
+                                ("max_damage_vs_strain", .mu, .maxDamage),
+                                ("crack_length_vs_strain", .mu, .crackLength)
+                            ]
+                            if let pf1d = model as? PhaseField1DModel, pf1d.isDeformableSubstrate {
+                                curves.append(("film_stress_vs_strain", .mu, .filmStress))
+                            }
+                            return curves
                         case .lagrangian, .eulerian:
                             return [
                                 ("energy_vs_param", .mu, .energy),
@@ -2031,12 +2303,12 @@ public enum VectorExporter {
                                 .write(to: figDir.appendingPathComponent("active_spatial.csv"), atomically: true, encoding: .utf8)
                             let pSize = CGSize(width: 680, height: 420)
                             if let pPDF = makePDFData(pageSize: pSize, drawFlipped: {
-                                renderProfile1DFigure(cg: $0, pageSize: pSize, profile: prof, spinodal: settings.spinodal1D, showStretchF: settings.showStretchF, fieldLabel: settings.fieldLabel, title: resolved.titleTag)
+                                renderProfile1DFigure(cg: $0, pageSize: pSize, profile: prof, spinodal: settings.spinodal1D, showStretchF: settings.showStretchF, fieldLabel: settings.fieldLabel, title: resolved.titleTag, pf1DDisplayMode: settings.pf1DDisplayMode)
                             }) {
                                 try pPDF.write(to: figDir.appendingPathComponent("active_spatial.pdf"), options: .atomic)
                             }
                             if let pPNG = makePNGData(pageSize: pSize, scale: 3.0, drawFlipped: {
-                                renderProfile1DFigure(cg: $0, pageSize: pSize, profile: prof, spinodal: settings.spinodal1D, showStretchF: settings.showStretchF, fieldLabel: settings.fieldLabel, title: resolved.titleTag)
+                                renderProfile1DFigure(cg: $0, pageSize: pSize, profile: prof, spinodal: settings.spinodal1D, showStretchF: settings.showStretchF, fieldLabel: settings.fieldLabel, title: resolved.titleTag, pf1DDisplayMode: settings.pf1DDisplayMode)
                             }) {
                                 try pPNG.write(to: figDir.appendingPathComponent("active_spatial.png"), options: .atomic)
                             }
@@ -2150,7 +2422,7 @@ public enum VectorExporter {
                                 case .profile1D(let prof):
                                     renderProfile1DFigure(
                                         cg: cg, pageSize: effSize, profile: prof, spinodal: settings.spinodal1D,
-                                        showStretchF: settings.showStretchF, fieldLabel: settings.fieldLabel, title: fr.titleHeader
+                                        showStretchF: settings.showStretchF, fieldLabel: settings.fieldLabel, title: fr.titleHeader, pf1DDisplayMode: settings.pf1DDisplayMode
                                     )
                                 }
                             }
@@ -2198,7 +2470,7 @@ public enum VectorExporter {
                                     case .profile1D(let prof):
                                         renderProfile1DFigure(
                                             cg: cg, pageSize: fieldSize, profile: prof, spinodal: settings.spinodal1D,
-                                            showStretchF: settings.showStretchF, fieldLabel: settings.fieldLabel, title: fr.titleHeader
+                                            showStretchF: settings.showStretchF, fieldLabel: settings.fieldLabel, title: fr.titleHeader, pf1DDisplayMode: settings.pf1DDisplayMode
                                         )
                                     }
                                 }) {
@@ -2283,6 +2555,7 @@ public enum VectorExporter {
         let showStretch = vm.showStretchFInProfile
         let fieldLbl = model.fieldLabel
         let spin1D = model.spinodalInterval1D
+        let pf1DMode = vm.pf1DProfileDisplayMode
         let pLabel = vm.activeParamLabel
 
         guard let parentDir = chooseFolder(title: "Export Load-Step Sequence (\(br.points.count) Steps)") else { return }
@@ -2329,7 +2602,7 @@ public enum VectorExporter {
                                 .write(to: outDir.appendingPathComponent("\(stem).csv"), atomically: true, encoding: .utf8)
                             let pSize = CGSize(width: 640, height: 390)
                             if let png = makePNGData(pageSize: pSize, scale: 2.0, drawFlipped: {
-                                renderProfile1DFigure(cg: $0, pageSize: pSize, profile: prof, spinodal: spin1D, showStretchF: showStretch, fieldLabel: fieldLbl, title: title)
+                                renderProfile1DFigure(cg: $0, pageSize: pSize, profile: prof, spinodal: spin1D, showStretchF: showStretch, fieldLabel: fieldLbl, title: title, pf1DDisplayMode: pf1DMode)
                             }) {
                                 try png.write(to: outDir.appendingPathComponent("\(stem).png"), options: .atomic)
                             }
@@ -2360,16 +2633,20 @@ public enum VectorExporter {
     }
 
     public static func exportInnerFramesFolder(vm: StudioViewModel) {
-        guard !vm.isSolving, !vm.isExporting, !vm.innerFrames.isEmpty, let pfModel = vm.activeModel as? any PhaseField2DInspectable else { return }
+        guard !vm.isSolving, !vm.isExporting, !vm.innerFrames.isEmpty, let model = vm.activeModel else { return }
         // Snapshot all UI/frame state before modal NSOpenPanel wait
         let recs = vm.innerRecords
         let frames = vm.innerFrames
-        let app2D = resolvedExportFieldAppearance(for: pfModel, mode: vm.field2DDisplayMode, colormap: vm.field2DColormap)
+        let app2D = resolvedExportFieldAppearance(for: model, mode: vm.field2DDisplayMode, colormap: vm.field2DColormap)
         let mode = app2D.0
         let cmap = app2D.1
         let wire = vm.field2DShowWireframe
         let quiv = vm.field2DShowQuiver
         let defScale = vm.field2DDeformScale
+        let showStretch = vm.showStretchFInProfile
+        let fieldLbl = model.fieldLabel
+        let spin1D = model.spinodalInterval1D
+        let pf1DMode = vm.pf1DProfileDisplayMode
         let pLabel = vm.activeParamLabel
 
         guard let parentDir = chooseFolder(title: "Export Inner Minimization Trajectory (\(frames.count) Frames)") else { return }
@@ -2391,28 +2668,40 @@ public enum VectorExporter {
 
                 var preGeom: MeshGeometry? = nil
                 var exported = 0
-                for (idx, fr) in frames.enumerated() where fr.zFree.count == pfModel.nFreeDOFs {
+                for (idx, fr) in frames.enumerated() where fr.zFree.count == model.nFreeDOFs {
                     try autoreleasepool {
-                        let f2d = pfModel.fieldSnapshot2D(
-                            zFree: fr.zFree,
-                            mu: fr.mu,
-                            nodalSubstrateSlip: fr.substrateSlip,
-                            nodalSubstratePlasticStrain: fr.substratePlasticStrain,
-                            nodalSubstrateVonMises: fr.substrateVonMises
-                        )
-                        if preGeom == nil {
-                            preGeom = Field2DMeshBuilder.buildGeometry(for: f2d)
-                        }
                         let stem = String(format: "inner_%04d", idx)
                         let title = String(format: "step %d · %@=%.4g · iter %d · E=%.5g · ‖g‖=%.2e",
                                              fr.loadStep, pLabel, fr.mu, fr.innerIter, fr.energy, fr.gradNorm)
-                        try BranchExporter.exportFieldSnapshot2DCSV(snapshot: f2d, deformScale: defScale)
-                            .write(to: outDir.appendingPathComponent("\(stem).csv"), atomically: true, encoding: .utf8)
-                        let fSize = CGSize(width: 680, height: 490)
-                        if let png = makePNGData(pageSize: fSize, scale: 2.0, drawFlipped: {
-                            renderField2DFigure(cg: $0, pageSize: fSize, snapshot: f2d, precomputedGeometry: preGeom, title: "\(title) · \(mode.rawValue)", mode: mode, colormap: cmap, showWireframe: wire, showQuiver: quiv, deformScale: Float(defScale), rasterScale: 2.0)
-                        }) {
-                            try png.write(to: outDir.appendingPathComponent("\(stem).png"), options: .atomic)
+                        switch resolveSpatialSnapshot(
+                            model: model,
+                            wFree: fr.zFree,
+                            mu: fr.mu,
+                            substrateSlip: fr.substrateSlip,
+                            substratePlasticStrain: fr.substratePlasticStrain,
+                            substrateVonMises: fr.substrateVonMises
+                        ) {
+                        case .field2D(let f2d):
+                            if preGeom == nil {
+                                preGeom = Field2DMeshBuilder.buildGeometry(for: f2d)
+                            }
+                            try BranchExporter.exportFieldSnapshot2DCSV(snapshot: f2d, deformScale: defScale)
+                                .write(to: outDir.appendingPathComponent("\(stem).csv"), atomically: true, encoding: .utf8)
+                            let fSize = CGSize(width: 680, height: 490)
+                            if let png = makePNGData(pageSize: fSize, scale: 2.0, drawFlipped: {
+                                renderField2DFigure(cg: $0, pageSize: fSize, snapshot: f2d, precomputedGeometry: preGeom, title: "\(title) · \(mode.rawValue)", mode: mode, colormap: cmap, showWireframe: wire, showQuiver: quiv, deformScale: Float(defScale), rasterScale: 2.0)
+                            }) {
+                                try png.write(to: outDir.appendingPathComponent("\(stem).png"), options: .atomic)
+                            }
+                        case .profile1D(let prof):
+                            try BranchExporter.exportProfile1DCSV(profile: prof)
+                                .write(to: outDir.appendingPathComponent("\(stem).csv"), atomically: true, encoding: .utf8)
+                            let pSize = CGSize(width: 640, height: 390)
+                            if let png = makePNGData(pageSize: pSize, scale: 2.0, drawFlipped: {
+                                renderProfile1DFigure(cg: $0, pageSize: pSize, profile: prof, spinodal: spin1D, showStretchF: showStretch, fieldLabel: fieldLbl, title: title, pf1DDisplayMode: pf1DMode)
+                            }) {
+                                try png.write(to: outDir.appendingPathComponent("\(stem).png"), options: .atomic)
+                            }
                         }
                         exported += 1
                     }

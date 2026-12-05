@@ -13,11 +13,25 @@ public struct ProfileInspectorView: View {
         VStack(spacing: 0) {
             let is2DScalar = vm.activeFormulation == .lagrangian2D
             let is2DPF = vm.activeFormulation == .phaseField2D
+            let is1DPF = vm.activeFormulation == .phaseField1D
             let is2DActive = is2DScalar || is2DPF
             let resolvedSpatial = vm.resolvedActiveSpatialSnapshot()
+            let availablePF1DModes: [Profile1DDisplayMode] = {
+                var list: [Profile1DDisplayMode] = [.damageAndStrain, .damageAlpha, .filmStrain, .displacements]
+                if case .profile1D(let prof) = resolvedSpatial?.snapshot {
+                    if prof.substratePlasticStrain != nil { list.append(.subPlasticStrain) }
+                    if prof.interfaceSlip != nil { list.append(.interfaceSlip) }
+                    if prof.gcField != nil { list.append(.toughnessGc) }
+                }
+                return list
+            }()
+            let effectivePF1DMode: Profile1DDisplayMode = availablePF1DModes.contains(vm.pf1DProfileDisplayMode)
+                ? vm.pf1DProfileDisplayMode : .damageAndStrain
+            let is1DPhaseFieldMetric = is2DPF || is1DPF
+            let innerMetricName = is1DPhaseFieldMetric ? "max α" : "‖w‖_S"
             HStack(spacing: 10) {
                 Label(
-                    is2DPF ? "2D Fracture Field" : (is2DScalar ? "2D Field" : "Profile & Bar"),
+                    is2DPF ? "2D Fracture Field" : (is2DScalar ? "2D Field" : (is1DPF ? "1D Fracture & Substrates" : "Profile & Bar")),
                     systemImage: is2DActive ? "square.grid.3x3.fill" : "waveform.path"
                 )
                     .font(.caption.weight(.semibold))
@@ -30,9 +44,9 @@ public struct ProfileInspectorView: View {
                             Label("LIVE", systemImage: "record.circle")
                                 .font(.caption.weight(.bold))
                                 .foregroundStyle(.red)
-                            Text(String(format: "step %d · %@ = %.4f · iter %d · E = %.5f · max α = %.3f · ‖g‖ = %.2e",
+                            Text(String(format: "step %d · %@ = %.4f · iter %d · E = %.5f · %@ = %.3f · ‖g‖ = %.2e",
                                         liveRec.loadStep, vm.activeParamLabel, liveRec.mu, liveRec.innerIter,
-                                        liveRec.energy, liveRec.maxAlpha, liveRec.gradNorm))
+                                        liveRec.energy, innerMetricName, liveRec.maxAlpha, liveRec.gradNorm))
                         }
                         .font(.system(.caption, design: .monospaced))
                     }
@@ -45,9 +59,9 @@ public struct ProfileInspectorView: View {
                             Label("Inner \(idx + 1)/\(vm.innerFrames.count)", systemImage: "film")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(Color.accentColor)
-                            Text(String(format: "step %d · %@ = %.4f · iter %d · E = %.5f · max α = %.3f · ‖g‖ = %.2e",
+                            Text(String(format: "step %d · %@ = %.4f · iter %d · E = %.5f · %@ = %.3f · ‖g‖ = %.2e",
                                         fr.loadStep, vm.activeParamLabel, fr.mu, fr.innerIter,
-                                        fr.energy, fr.maxAlpha, fr.gradNorm))
+                                        fr.energy, innerMetricName, fr.maxAlpha, fr.gradNorm))
                         }
                         .font(.system(.caption, design: .monospaced))
                     }
@@ -61,7 +75,7 @@ public struct ProfileInspectorView: View {
                             Text("\(vm.activeParamLabel) = \(String(format: "%.5f", pt.mu))")
                             Text("\(vm.activeFormulation == .eulerian ? "J_α" : "E") = \(pt.energy.isFinite ? String(format: "%.5f", pt.energy) : "—")")
                             Text("\(vm.activeFormulation == .eulerian ? "P" : "σ") = \(pt.extra.deviceForceP.isFinite ? String(format: "%.5f", pt.extra.deviceForceP) : "—")")
-                            if is2DPF {
+                            if is2DPF || is1DPF {
                                 Text("max α = \(pt.extra.maxDamage.isFinite ? String(format: "%.3f", pt.extra.maxDamage) : "—")")
                                 Text("Γ = \(pt.extra.crackLength.isFinite ? String(format: "%.3f", pt.extra.crackLength) : "—")")
                             } else if is2DScalar {
@@ -88,7 +102,20 @@ public struct ProfileInspectorView: View {
                         .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                 }
 
-                if !is2DActive {
+                if is1DPF {
+                    Picker("1D Field", selection: Binding<Profile1DDisplayMode>(
+                        get: { effectivePF1DMode },
+                        set: { vm.pf1DProfileDisplayMode = $0 }
+                    )) {
+                        ForEach(availablePF1DModes) { m in
+                            Text(m.rawValue).tag(m)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .controlSize(.mini)
+                    .fixedSize()
+                } else if !is2DActive {
                     Toggle("Overlay F", isOn: $vm.showStretchFInProfile)
                         .font(.caption)
                         .toggleStyle(.checkbox)
@@ -281,12 +308,13 @@ public struct ProfileInspectorView: View {
                             profile: profile,
                             spinodal: spinodal,
                             showStretchF: vm.showStretchFInProfile,
-                            fieldLabel: model.fieldLabel
+                            fieldLabel: model.fieldLabel,
+                            pf1DDisplayMode: effectivePF1DMode
                         )
                         .frame(minHeight: 112)
 
                         DeformedBarStripView(profile: profile)
-                            .frame(height: 30)
+                            .frame(height: profile.substrateW != nil ? 44 : 30)
                             .padding(.horizontal, 48)
                             .padding(.bottom, 6)
                     }
@@ -349,14 +377,92 @@ private struct ProfileCurveCanvas: View {
     let spinodal: (Double, Double)?
     let showStretchF: Bool
     let fieldLabel: String
+    var pf1DDisplayMode: Profile1DDisplayMode = .damageAndStrain
 
     var body: some View {
         Canvas { ctx, size in
             let xs = profile.isEulerian ? profile.coordY : profile.coordX
-            let ys = profile.primaryField
+            let primarySeries: [Double]
+            let secondarySeries: [Double]?
+            let primaryColor: Color
+            let secondaryColor: Color
+            let primaryName: String
+            let secondaryName: String?
+            let secondaryFixedZeroOne: Bool
+
+            if profile.isPhaseField1D {
+                switch pf1DDisplayMode {
+                case .damageAndStrain:
+                    primarySeries = profile.primaryField
+                    secondarySeries = profile.alpha
+                    primaryColor = .blue
+                    secondaryColor = .red
+                    primaryName = "ε_f(X)"
+                    secondaryName = "α(X) ∈ [0,1]"
+                    secondaryFixedZeroOne = true
+                case .damageAlpha:
+                    primarySeries = profile.alpha ?? profile.primaryField
+                    secondarySeries = nil
+                    primaryColor = .red
+                    secondaryColor = .teal
+                    primaryName = "α(X)"
+                    secondaryName = nil
+                    secondaryFixedZeroOne = false
+                case .filmStrain:
+                    primarySeries = profile.primaryField
+                    secondarySeries = nil
+                    primaryColor = .blue
+                    secondaryColor = .teal
+                    primaryName = "ε_f(X)"
+                    secondaryName = nil
+                    secondaryFixedZeroOne = false
+                case .displacements:
+                    primarySeries = profile.displacementW
+                    secondarySeries = profile.substrateW
+                    primaryColor = .blue
+                    secondaryColor = .teal
+                    primaryName = "w_f(X)"
+                    secondaryName = profile.substrateW != nil ? "w_s(X)" : nil
+                    secondaryFixedZeroOne = false
+                case .subPlasticStrain:
+                    primarySeries = profile.substratePlasticStrain ?? profile.substrateStrain ?? profile.primaryField
+                    secondarySeries = nil
+                    primaryColor = .orange
+                    secondaryColor = .teal
+                    primaryName = profile.substratePlasticStrain != nil ? "p_sub(X)" : "ε_s(X)"
+                    secondaryName = nil
+                    secondaryFixedZeroOne = false
+                case .interfaceSlip:
+                    primarySeries = profile.interfaceSlip ?? profile.displacementW
+                    secondarySeries = nil
+                    primaryColor = .purple
+                    secondaryColor = .teal
+                    primaryName = "p_int(X)"
+                    secondaryName = nil
+                    secondaryFixedZeroOne = false
+                case .toughnessGc:
+                    primarySeries = profile.gcField ?? profile.primaryField
+                    secondarySeries = nil
+                    primaryColor = .green
+                    secondaryColor = .teal
+                    primaryName = "G_c(X)"
+                    secondaryName = nil
+                    secondaryFixedZeroOne = false
+                }
+            } else {
+                primarySeries = profile.primaryField
+                secondarySeries = showStretchF ? profile.stretchF : nil
+                primaryColor = .blue
+                secondaryColor = .teal
+                primaryName = fieldLabel
+                secondaryName = showStretchF ? "F(X)" : nil
+                secondaryFixedZeroOne = false
+            }
+
+            let ys = primarySeries
             guard xs.count >= 2, ys.count == xs.count else { return }
 
-            let padL: CGFloat = 58, padR: CGFloat = 20, padT: CGFloat = 12, padB: CGFloat = 22
+            let padL: CGFloat = 58, padR: CGFloat = secondaryFixedZeroOne ? 42 : 20, padT: CGFloat = 12, padB: CGFloat = 22
             let rect = CGRect(
                 x: padL, y: padT,
                 width: max(40, size.width - padL - padR),
@@ -368,13 +474,18 @@ private struct ProfileCurveCanvas: View {
             let xMax = max(xMin + 1e-6, xMaxRaw)
 
             var finiteYs = ys.filter(\.isFinite)
-            if showStretchF {
-                finiteYs.append(contentsOf: profile.stretchF.filter(\.isFinite))
+            if let sec = secondarySeries, !secondaryFixedZeroOne {
+                finiteYs.append(contentsOf: sec.filter(\.isFinite))
             }
             guard var yLo = finiteYs.min(), var yHi = finiteYs.max() else { return }
-            let dy = max(0.2, max(yHi - yLo, max(abs(yLo), abs(yHi)) * 1e-6))
+            let minSpan = profile.isPhaseField1D ? 0.02 : 0.2
+            let dy = max(minSpan, max(yHi - yLo, max(abs(yLo), abs(yHi)) * 1e-6))
             yLo -= 0.1 * dy
             yHi += 0.1 * dy
+            if profile.isPhaseField1D && pf1DDisplayMode == .damageAlpha {
+                yLo = min(yLo, -0.05)
+                yHi = max(yHi, 1.05)
+            }
 
             func pt(_ x: Double, _ y: Double) -> CGPoint {
                 let fx = (x - xMin) / (xMax - xMin)
@@ -382,8 +493,15 @@ private struct ProfileCurveCanvas: View {
                 return CGPoint(x: rect.minX + fx * rect.width, y: rect.maxY - fy * rect.height)
             }
 
+            func ptSecondary(_ x: Double, _ y: Double) -> CGPoint {
+                guard secondaryFixedZeroOne else { return pt(x, y) }
+                let fx = (x - xMin) / (xMax - xMin)
+                let fy = (y - (-0.05)) / 1.10
+                return CGPoint(x: rect.minX + fx * rect.width, y: rect.maxY - fy * rect.height)
+            }
+
             // Spinodal horizontal band (W'' < 0)
-            if let (sM, sP) = spinodal, sM.isFinite {
+            if !profile.isPhaseField1D, let (sM, sP) = spinodal, sM.isFinite {
                 let bandLo = max(yLo, sM)
                 let bandHi = min(yHi, sP.isFinite ? sP : yHi)
                 if bandHi > bandLo {
@@ -396,10 +514,10 @@ private struct ProfileCurveCanvas: View {
                 }
             }
 
-            // Frame & subtle midline
+            // Frame
             ctx.stroke(Path(rect), with: .color(Color.primary.opacity(0.20)), lineWidth: 0.9)
 
-            // Primary field curve eps(X) or eta(y) (breaks cleanly across any non-finite samples)
+            // Primary field curve
             var path = Path()
             var started = false
             for i in 0..<xs.count {
@@ -415,49 +533,148 @@ private struct ProfileCurveCanvas: View {
                     path.addLine(to: p)
                 }
             }
-            ctx.stroke(path, with: .color(.blue), lineWidth: 2.0)
+            ctx.stroke(path, with: .color(primaryColor), lineWidth: 2.0)
 
-            // Optional stretch F overlay
-            if showStretchF {
-                var fPath = Path()
-                var fStarted = false
-                for i in 0..<min(xs.count, profile.stretchF.count) {
-                    let fv = profile.stretchF[i]
-                    guard xs[i].isFinite && fv.isFinite else {
-                        fStarted = false
+            // Optional secondary overlay (α(X), w_s(X), or F(X))
+            if let sec = secondarySeries {
+                var sPath = Path()
+                var sStarted = false
+                for i in 0..<min(xs.count, sec.count) {
+                    let sv = sec[i]
+                    guard xs[i].isFinite && sv.isFinite else {
+                        sStarted = false
                         continue
                     }
-                    let p = pt(xs[i], fv)
-                    if !fStarted {
-                        fPath.move(to: p)
-                        fStarted = true
+                    let p = ptSecondary(xs[i], sv)
+                    if !sStarted {
+                        sPath.move(to: p)
+                        sStarted = true
                     } else {
-                        fPath.addLine(to: p)
+                        sPath.addLine(to: p)
                     }
                 }
-                ctx.stroke(fPath, with: .color(.teal), style: StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
+                if secondaryFixedZeroOne {
+                    ctx.stroke(sPath, with: .color(secondaryColor), lineWidth: 1.8)
+                } else {
+                    ctx.stroke(sPath, with: .color(secondaryColor), style: StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
+                }
             }
 
-            // Labels (right-aligned inside [0, padL - 6] so multi-digit values never clip on the left)
+            // Left axis labels
+            let fmt = abs(yHi - yLo) < 0.2 ? "%.3f" : "%.2f"
             ctx.draw(
-                Text(String(format: "%.2f", yHi)).font(.system(size: 9, design: .monospaced)).foregroundStyle(.secondary),
+                Text(String(format: fmt, yHi)).font(.system(size: 9, design: .monospaced)).foregroundStyle(.secondary),
                 at: CGPoint(x: padL - 6, y: rect.minY + 4),
                 anchor: .trailing
             )
             ctx.draw(
-                Text(String(format: "%.2f", yLo)).font(.system(size: 9, design: .monospaced)).foregroundStyle(.secondary),
+                Text(String(format: fmt, yLo)).font(.system(size: 9, design: .monospaced)).foregroundStyle(.secondary),
                 at: CGPoint(x: padL - 6, y: rect.maxY - 4),
                 anchor: .trailing
             )
-            ctx.draw(Text(fieldLabel).font(.system(size: 9.5, weight: .semibold)).foregroundStyle(.blue), at: CGPoint(x: rect.minX + 6, y: rect.minY + 9), anchor: .leading)
-            ctx.draw(Text(profile.isEulerian ? "y ∈ [0, λ]" : "X ∈ [0, 1]").font(.system(size: 9.5)).foregroundStyle(.secondary), at: CGPoint(x: rect.midX, y: rect.maxY + 11))
+
+            // Right axis labels when overlaying α(X) ∈ [0, 1]
+            if secondaryFixedZeroOne {
+                ctx.draw(
+                    Text("1.0").font(.system(size: 9, design: .monospaced)).foregroundStyle(secondaryColor),
+                    at: CGPoint(x: rect.maxX + 6, y: rect.minY + 4),
+                    anchor: .leading
+                )
+                ctx.draw(
+                    Text("0.0").font(.system(size: 9, design: .monospaced)).foregroundStyle(secondaryColor),
+                    at: CGPoint(x: rect.maxX + 6, y: rect.maxY - 4),
+                    anchor: .leading
+                )
+            }
+
+            ctx.draw(Text(primaryName).font(.system(size: 9.5, weight: .semibold)).foregroundStyle(primaryColor), at: CGPoint(x: rect.minX + 6, y: rect.minY + 9), anchor: .leading)
+            if let sName = secondaryName {
+                ctx.draw(Text(sName).font(.system(size: 9.5, weight: .semibold)).foregroundStyle(secondaryColor), at: CGPoint(x: rect.maxX - 6, y: rect.minY + 9), anchor: .trailing)
+            }
+            let xAxisText = profile.isEulerian
+                ? "y ∈ [0, λ]"
+                : (abs(xMax - 1.0) < 1e-6 ? "X ∈ [0, 1]" : String(format: "X ∈ [0, %.2g]", xMax))
+            ctx.draw(Text(xAxisText).font(.system(size: 9.5)).foregroundStyle(.secondary), at: CGPoint(x: rect.midX, y: rect.maxY + 11))
         }
     }
 }
 
-/// Visual 1D deformed bar with material marker beads colored by local strain ε(X) or anti-strain η(y).
+/// Visual 1D deformed bar (or stacked film + substrate bilayer) colored by local strain/damage/plasticity.
 private struct DeformedBarStripView: View {
     let profile: NodalProfile
+
+    private func damageColor(_ alpha: Double) -> Color {
+        let a = min(1.0, max(0.0, alpha))
+        if a < 0.5 {
+            let s = a / 0.5
+            return Color(red: 0.18 + 0.72 * s, green: 0.45 - 0.15 * s, blue: 0.78 - 0.58 * s)
+        } else {
+            let s = (a - 0.5) / 0.5
+            return Color(red: 0.90 - 0.65 * s, green: 0.30 - 0.25 * s, blue: 0.20 - 0.15 * s)
+        }
+    }
+
+    private func scalarColor(_ val: Double, lo: Double, span: Double, plasticPalette: Bool) -> Color {
+        let t = span > 1e-12 ? min(1.0, max(0.0, (val - lo) / span)) : (plasticPalette ? 0.0 : 0.5)
+        if plasticPalette {
+            return Color(red: 0.22 + 0.73 * t, green: 0.30 + 0.28 * t * (1.0 - t), blue: 0.38 - 0.32 * t)
+        }
+        return Color(red: 0.12 + 0.80 * t, green: 0.45 - 0.18 * t, blue: 0.82 - 0.68 * t)
+    }
+
+    private func drawStrip(
+        ctx: GraphicsContext,
+        size: CGSize,
+        xs: [Double],
+        coords: [Double],
+        yLo: Double,
+        ySpan: Double,
+        midY: CGFloat,
+        barHeight: CGFloat,
+        colorAtSegment: (Int) -> Color,
+        beadStride: Int = 28
+    ) {
+        let x0Ref = xs.first ?? 0.0
+        let xSpanRef = max(1e-9, (xs.last ?? 1.0) - x0Ref)
+
+        for i in 0..<(coords.count - 1) {
+            guard coords[i].isFinite, coords[i + 1].isFinite else { continue }
+            let px0 = CGFloat((coords[i] - yLo) / ySpan) * size.width
+            let px1 = CGFloat((coords[i + 1] - yLo) / ySpan) * size.width
+            let segRect = CGRect(
+                x: min(px0, px1),
+                y: midY - barHeight * 0.5,
+                width: max(1.0, abs(px1 - px0)),
+                height: barHeight
+            )
+            ctx.fill(Path(segRect), with: .color(colorAtSegment(i)))
+        }
+
+        for b in 0...beadStride {
+            let xTarget = x0Ref + xSpanRef * (Double(b) / Double(beadStride))
+            var lo = 0
+            var hi = xs.count - 2
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if xs[mid + 1] < xTarget { lo = mid + 1 } else { hi = mid }
+            }
+            guard xs[lo].isFinite, xs[lo + 1].isFinite, coords[lo].isFinite, coords[lo + 1].isFinite else { continue }
+            let denom = max(1e-12, xs[lo + 1] - xs[lo])
+            let frac = min(1.0, max(0.0, (xTarget - xs[lo]) / denom))
+            let yBead = coords[lo] + frac * (coords[lo + 1] - coords[lo])
+            let px = CGFloat((yBead - yLo) / ySpan) * size.width
+            let r: CGFloat = barHeight < 11 ? 1.9 : 2.3
+            let bead = CGRect(x: px - r, y: midY - r, width: 2 * r, height: 2 * r)
+            ctx.fill(Path(ellipseIn: bead), with: .color(.white.opacity(0.92)))
+            ctx.stroke(Path(ellipseIn: bead), with: .color(.black.opacity(0.45)), lineWidth: 0.7)
+        }
+
+        ctx.stroke(
+            Path(roundedRect: CGRect(x: 0, y: midY - barHeight * 0.5, width: size.width, height: barHeight), cornerRadius: 3),
+            with: .color(Color.primary.opacity(0.35)),
+            lineWidth: 1.0
+        )
+    }
 
     var body: some View {
         Canvas { ctx, size in
@@ -467,57 +684,59 @@ private struct DeformedBarStripView: View {
             guard ys.count >= 2, xs.count == ys.count, field.count == ys.count else { return }
 
             let finiteYs = ys.filter(\.isFinite)
-            let finiteField = field.filter(\.isFinite)
-            guard let yLo = finiteYs.min(), let yHiRaw = finiteYs.max(),
-                  let fLo = finiteField.min(), let fHiRaw = finiteField.max() else { return }
-            let ySpan = max(1e-6, yHiRaw - yLo)
-            let fSpan = fHiRaw - fLo
-            let midY = size.height * 0.5
+            guard var yLo = finiteYs.min(), var yHiRaw = finiteYs.max() else { return }
 
-            // Draw bar body colored piecewise by local field intensity
-            for i in 0..<(ys.count - 1) {
-                guard ys[i].isFinite, ys[i + 1].isFinite, field[i].isFinite, field[i + 1].isFinite else { continue }
-                let x0 = CGFloat((ys[i] - yLo) / ySpan) * size.width
-                let x1 = CGFloat((ys[i + 1] - yLo) / ySpan) * size.width
-                let fMid = 0.5 * (field[i] + field[i + 1])
-                let t = fSpan > 1e-12 ? min(1.0, max(0.0, (fMid - fLo) / fSpan)) : 0.5
-                let col = Color(
-                    red: 0.12 + 0.80 * t,
-                    green: 0.45 - 0.18 * t,
-                    blue: 0.82 - 0.68 * t
-                )
-                let segRect = CGRect(x: min(x0, x1), y: midY - 6, width: max(1.0, abs(x1 - x0)), height: 12)
-                ctx.fill(Path(segRect), with: .color(col))
-            }
-
-            // Material marker beads spaced uniformly in reference coordinate X in [0, 1]
-            // Uses exact monotone binary-search interpolation on profile.coordX for BOTH Lagrangian
-            // (including graded meshes beta > 0) and Eulerian formulations.
-            let nBeads = 28
-            for b in 0...nBeads {
-                let xTarget = Double(b) / Double(nBeads)
-                var lo = 0
-                var hi = xs.count - 2
-                while lo < hi {
-                    let mid = (lo + hi) / 2
-                    if xs[mid + 1] < xTarget { lo = mid + 1 } else { hi = mid }
+            if let wSub = profile.substrateW, wSub.count == xs.count {
+                let wFilm = profile.displacementW
+                let ySub: [Double] = (0..<xs.count).map { i in
+                    (wFilm.count == xs.count ? (ys[i] - wFilm[i]) : xs[i]) + wSub[i]
                 }
-                guard xs[lo].isFinite, xs[lo + 1].isFinite, ys[lo].isFinite, ys[lo + 1].isFinite else { continue }
-                let denom = max(1e-12, xs[lo + 1] - xs[lo])
-                let frac = min(1.0, max(0.0, (xTarget - xs[lo]) / denom))
-                let yBead = ys[lo] + frac * (ys[lo + 1] - ys[lo])
-                let px = CGFloat((yBead - yLo) / ySpan) * size.width
-                let bead = CGRect(x: px - 2.3, y: midY - 2.3, width: 4.6, height: 4.6)
-                ctx.fill(Path(ellipseIn: bead), with: .color(.white.opacity(0.92)))
-                ctx.stroke(Path(ellipseIn: bead), with: .color(.black.opacity(0.45)), lineWidth: 0.7)
-            }
+                let finiteSub = ySub.filter(\.isFinite)
+                if let sLo = finiteSub.min(), let sHi = finiteSub.max() {
+                    yLo = min(yLo, sLo)
+                    yHiRaw = max(yHiRaw, sHi)
+                }
+                let ySpan = max(1e-6, yHiRaw - yLo)
+                let alphaArr = profile.alpha ?? Array(repeating: 0.0, count: xs.count)
+                let subScalar = profile.substratePlasticStrain ?? profile.substrateStrain ?? Array(repeating: 0.0, count: xs.count)
+                let isPlastic = profile.substratePlasticStrain != nil
+                let finSubSc = subScalar.filter(\.isFinite)
+                let scLo = isPlastic ? 0.0 : (finSubSc.min() ?? 0.0)
+                let scHi = finSubSc.max() ?? 0.0
+                let scSpan = scHi - scLo
 
-            // Rounded bar frame
-            ctx.stroke(
-                Path(roundedRect: CGRect(x: 0, y: midY - 6, width: size.width, height: 12), cornerRadius: 3),
-                with: .color(Color.primary.opacity(0.35)),
-                lineWidth: 1.0
-            )
+                drawStrip(
+                    ctx: ctx, size: size, xs: xs, coords: ys,
+                    yLo: yLo, ySpan: ySpan, midY: size.height * 0.28, barHeight: 10,
+                    colorAtSegment: { i in damageColor(0.5 * (alphaArr[i] + alphaArr[i + 1])) }
+                )
+                drawStrip(
+                    ctx: ctx, size: size, xs: xs, coords: ySub,
+                    yLo: yLo, ySpan: ySpan, midY: size.height * 0.72, barHeight: 10,
+                    colorAtSegment: { i in
+                        scalarColor(0.5 * (subScalar[i] + subScalar[i + 1]), lo: scLo, span: scSpan, plasticPalette: isPlastic)
+                    }
+                )
+            } else if let alphaArr = profile.alpha, alphaArr.count == xs.count {
+                let ySpan = max(1e-6, yHiRaw - yLo)
+                drawStrip(
+                    ctx: ctx, size: size, xs: xs, coords: ys,
+                    yLo: yLo, ySpan: ySpan, midY: size.height * 0.5, barHeight: 12,
+                    colorAtSegment: { i in damageColor(0.5 * (alphaArr[i] + alphaArr[i + 1])) }
+                )
+            } else {
+                let finiteField = field.filter(\.isFinite)
+                guard let fLo = finiteField.min(), let fHiRaw = finiteField.max() else { return }
+                let ySpan = max(1e-6, yHiRaw - yLo)
+                let fSpan = fHiRaw - fLo
+                drawStrip(
+                    ctx: ctx, size: size, xs: xs, coords: ys,
+                    yLo: yLo, ySpan: ySpan, midY: size.height * 0.5, barHeight: 12,
+                    colorAtSegment: { i in
+                        scalarColor(0.5 * (field[i] + field[i + 1]), lo: fLo, span: fSpan, plasticPalette: false)
+                    }
+                )
+            }
         }
     }
 }

@@ -14,7 +14,7 @@ public struct SidebarInspector: View {
         VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    dimensionModeBar
+                    dimensionAndFamilyHeader
                     presetSection
                     if vm.isPhaseField2DMode {
                         phaseFieldModelSection
@@ -22,6 +22,9 @@ public struct SidebarInspector: View {
                     } else if vm.is2DMode {
                         potential2DSection
                         physicsAndMesh2DSection
+                    } else if vm.isPhaseField1DMode {
+                        phaseField1DModelSection
+                        phaseField1DMeshSection
                     } else {
                         potentialSection
                         physicsAndMeshSection
@@ -165,23 +168,84 @@ public struct SidebarInspector: View {
         .onChange(of: vm.ne) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.meshBeta) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.meshCenterGraded) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.oneDSolverMode) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.oneDSweepDirection) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.oneDLBFGSLoadSteps) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.oneDLBFGSGradTol) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.oneDLBFGSNoiseAmp) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pf1DSolverMode) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pf1DSweepDirection) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pf1DKind) { _, newKind in
+            if newKind == .at1 && !vm.pf1DIrreversible {
+                vm.pf1DIrreversible = true
+            }
+            vm.noteUserConfigEdit()
+        }
+        .onChange(of: vm.pf1DSplit) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pf1DIrreversible) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pf1DIrreversibilityMode) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pf1DYoungE) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pf1DGc) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pf1DEll) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pf1DKRes) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pf1DLengthL) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pf1DNe) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pf1DBC) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pf1DNotchKind) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pf1DUseGcDisorder) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pf1DGcDisorderSigma) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pf1DGcCorrelationLength) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pf1DGcDisorderSeed) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pf1DSubstrateMode) { _, _ in
+            if vm.pf1DRequiresLBFGS { vm.pf1DSolverMode = .quasiStaticLBFGS }
+            vm.noteUserConfigEdit()
+        }
+        .onChange(of: vm.pf1DInterfaceLaw) { _, _ in
+            if vm.pf1DRequiresLBFGS { vm.pf1DSolverMode = .quasiStaticLBFGS }
+            vm.noteUserConfigEdit()
+        }
+        .onChange(of: vm.pf1DInterfaceYieldStress) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pf1DInterfaceHardeningH) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pf1DSubLaw) { _, _ in
+            if vm.pf1DRequiresLBFGS { vm.pf1DSolverMode = .quasiStaticLBFGS }
+            vm.noteUserConfigEdit()
+        }
+        .onChange(of: vm.pf1DSubYoungE) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pf1DSubThicknessRatio) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pf1DSubYieldStress) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pf1DSubHardeningH) { _, _ in vm.noteUserConfigEdit() }
     }
 
-    // MARK: - 0. Dimension Mode Switcher
+    // MARK: - 0. Two-Level Dimension & Model Family Switcher
 
-    private var dimensionModeBar: some View {
-        Picker("Dimension", selection: Binding<DimensionMode>(
-            get: { vm.dimensionMode },
-            set: { vm.setDimensionMode($0) }
-        )) {
-            ForEach(DimensionMode.allCases) { mode in
-                Text(mode.rawValue).tag(mode)
+    private var dimensionAndFamilyHeader: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Picker("Dimension", selection: Binding<SpatialDimensionMode>(
+                get: { vm.spatialDimensionMode },
+                set: { vm.setSpatialDimensionMode($0) }
+            )) {
+                ForEach(SpatialDimensionMode.allCases) { dim in
+                    Text(dim.rawValue).tag(dim)
+                }
             }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .controlSize(.regular)
+            .help("Select spatial dimension: 1D (Hermite / P1 Bar) or 2D (Scalar B-Spline / Vectorial Q1)")
+
+            Picker("Model Family", selection: Binding<ModelFamilyMode>(
+                get: { vm.modelFamilyMode },
+                set: { vm.setModelFamilyMode($0) }
+            )) {
+                ForEach(ModelFamilyMode.allCases) { family in
+                    Text(family.label(for: vm.spatialDimensionMode)).tag(family)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .controlSize(.small)
+            .help("Select variational formulation family within the chosen spatial dimension")
         }
-        .labelsHidden()
-        .pickerStyle(.segmented)
-        .controlSize(.regular)
-        .help("Switch between 1D C¹ Hermite, 2D Scalar C¹ B-Spline, and 2D Vectorial Phase-Field Fracture")
     }
 
     // MARK: - 1. Examples & Benchmarks
@@ -217,6 +281,14 @@ public struct SidebarInspector: View {
                             Text(BuiltinPreset.scalar2DPeriodicSlip.rawValue).tag(Optional(BuiltinPreset.scalar2DPeriodicSlip))
                             Text(BuiltinPreset.scalar2DUniaxialShear.rawValue).tag(Optional(BuiltinPreset.scalar2DUniaxialShear))
                         }
+                    } else if vm.isPhaseField1DMode {
+                        Section("1D Phase-Field Fracture (P1 FEM)") {
+                            Text(BuiltinPreset.pf1DReversibleAT2Continuation.rawValue).tag(Optional(BuiltinPreset.pf1DReversibleAT2Continuation))
+                            Text(BuiltinPreset.pf1DFreestandingAT1.rawValue).tag(Optional(BuiltinPreset.pf1DFreestandingAT1))
+                            Text(BuiltinPreset.pf1DStiffWinklerCascade.rawValue).tag(Optional(BuiltinPreset.pf1DStiffWinklerCascade))
+                            Text(BuiltinPreset.pf1DStiffPlasticSlip.rawValue).tag(Optional(BuiltinPreset.pf1DStiffPlasticSlip))
+                            Text(BuiltinPreset.pf1DDeformablePlasticBilayer.rawValue).tag(Optional(BuiltinPreset.pf1DDeformablePlasticBilayer))
+                        }
                     } else {
                         Section("Lagrangian Strain-Gradient") {
                             Text(BuiltinPreset.st21Sec3.rawValue).tag(Optional(BuiltinPreset.st21Sec3))
@@ -236,12 +308,217 @@ public struct SidebarInspector: View {
                     ? "Custom 2D vectorial phase-field fracture configuration"
                     : (vm.is2DMode
                         ? "Custom 2D scalar strain-gradient configuration"
-                        : (vm.formulation == .eulerian
-                            ? "Custom Eulerian density-gradient configuration"
-                            : "Custom Lagrangian strain-gradient configuration"))))
+                        : (vm.isPhaseField1DMode
+                            ? "Custom 1D P1 phase-field fracture configuration"
+                            : (vm.formulation == .eulerian
+                                ? "Custom Eulerian density-gradient configuration"
+                                : "Custom Lagrangian strain-gradient configuration")))))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    // MARK: - 2D. 1D Phase-Field Fracture Model & Substrate
+
+    private var phaseField1DModelSection: some View {
+        SidebarCard(title: "1D Phase-Field Fracture", icon: "waveform.path.ecg.rectangle") {
+            VStack(alignment: .leading, spacing: 8) {
+                EnergyFunctionalFormulaCard(
+                    formulation: .phaseField1D,
+                    useElasticFoundation: vm.pf1DSubstrateMode != .none,
+                    cSym: 0.0,
+                    eulerianParam: vm.eulerianParam,
+                    pfKind: vm.pf1DKind,
+                    pfIrreversible: vm.pf1DKind == .at1 || vm.pf1DIrreversible,
+                    pf1DBC: vm.pf1DBC,
+                    pf1DSubstrateMode: vm.pf1DSubstrateMode
+                )
+
+                Picker("Model", selection: $vm.pf1DKind) {
+                    ForEach(PhaseFieldModelKind.allCases) { kind in
+                        Text(kind == .at1 ? "AT1 (Linear)" : "AT2 (Quad)").tag(kind)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .controlSize(.small)
+
+                Picker("Split", selection: $vm.pf1DSplit) {
+                    ForEach(PhaseField1DSplitKind.allCases) { sp in
+                        Text(sp == .tensionCompression ? "Tension Split" : "Isotropic").tag(sp)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .controlSize(.small)
+
+                Toggle("Irreversible damage (α̇ ≥ 0)", isOn: vm.pf1DKind == .at1 ? .constant(true) : $vm.pf1DIrreversible)
+                    .font(.callout)
+                    .disabled(vm.pf1DKind == .at1)
+
+                if vm.pf1DKind == .at1 || vm.pf1DIrreversible {
+                    Picker("Constraint", selection: $vm.pf1DIrreversibilityMode) {
+                        ForEach(PhaseFieldIrreversibilityMode.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .controlSize(.small)
+                }
+
+                Divider().padding(.vertical, 2)
+
+                LabeledNumberRow(label: "Film Young's E_f", value: $vm.pf1DYoungE)
+                LabeledNumberRow(label: "Toughness G_c", value: $vm.pf1DGc)
+                LabeledNumberRow(label: "Length scale ℓ", value: $vm.pf1DEll)
+                LabeledNumberRow(label: "Residual k", value: $vm.pf1DKRes)
+
+                let critStr: String = {
+                    let E = max(1e-8, vm.pf1DYoungE)
+                    let Gc = max(0.0, vm.pf1DGc)
+                    let ell = max(1e-8, vm.pf1DEll)
+                    if vm.pf1DKind == .at1 {
+                        let epsC = sqrt(3.0 * Gc / (8.0 * E * ell))
+                        return String(format: "AT1 nucleation ε_c ≈ %.4f · σ_c ≈ %.4f", epsC, E * epsC)
+                    } else {
+                        let epsP = sqrt(Gc / (3.0 * E * ell))
+                        return String(format: "AT2 peak ε_p ≈ %.4f · ℓ/L = %.3f", epsP, ell / max(1e-6, vm.pf1DLengthL))
+                    }
+                }()
+                Text(critStr)
+                    .font(.system(size: 9.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+
+                Picker("Defect / Notch", selection: $vm.pf1DNotchKind) {
+                    ForEach(PhaseField1DNotchKind.allCases) { notch in
+                        Text(notch.rawValue).tag(notch)
+                    }
+                }
+                .pickerStyle(.menu)
+
+                Toggle("Heterogeneous G_c(X) disorder", isOn: $vm.pf1DUseGcDisorder)
+                    .font(.callout)
+                if vm.pf1DUseGcDisorder {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Disorder CV σ")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text(String(format: "%.2f", vm.pf1DGcDisorderSigma))
+                                .font(.system(.caption, design: .monospaced))
+                                .foregroundStyle(Color.accentColor)
+                        }
+                        Slider(value: $vm.pf1DGcDisorderSigma, in: 0.02...0.50, step: 0.01)
+                            .controlSize(.small)
+                        LabeledNumberRow(label: "Corr. length ξ", value: $vm.pf1DGcCorrelationLength)
+                        HStack(spacing: 6) {
+                            Text("G_c seed")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            TextField("seed", value: $vm.pf1DGcDisorderSeed, formatter: POSIXFormatters.integer)
+                                .font(.system(.caption, design: .monospaced))
+                                .multilineTextAlignment(.trailing)
+                                .frame(width: 72)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                    }
+                    .padding(.leading, 8)
+                }
+
+                Divider().padding(.vertical, 2)
+
+                Picker("Substrate", selection: $vm.pf1DSubstrateMode) {
+                    ForEach(SubstrateMode1D.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                .pickerStyle(.menu)
+
+                if vm.pf1DSubstrateMode != .none {
+                    VStack(alignment: .leading, spacing: 4) {
+                        LabeledNumberRow(label: "Shear-lag λ₂", value: $vm.lam2)
+                        Picker("Interface Law", selection: $vm.pf1DInterfaceLaw) {
+                            ForEach(SubstratePlasticityKind.allCases) { law in
+                                Text(law.rawValue).tag(law)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .controlSize(.small)
+
+                        if vm.pf1DInterfaceLaw != .linearElastic {
+                            LabeledNumberRow(label: "Yield shear τ_y", value: $vm.pf1DInterfaceYieldStress)
+                            LabeledNumberRow(label: "Hardening H_int", value: $vm.pf1DInterfaceHardeningH)
+                            let ks = 1.0 / max(1e-8, vm.lam2 * vm.lam2)
+                            Text(String(format: "k_int = %.2f · yield slip w_y = %.3g", ks, vm.pf1DInterfaceYieldStress / ks))
+                                .font(.system(size: 9.5, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.leading, 8)
+                }
+
+                if vm.pf1DSubstrateMode == .deformableContinuum {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Picker("Substrate Law", selection: $vm.pf1DSubLaw) {
+                            ForEach(SubstrateLaw1D.allCases) { law in
+                                Text(law.rawValue).tag(law)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .controlSize(.small)
+
+                        LabeledNumberRow(label: "Sub. Young's E_s", value: $vm.pf1DSubYoungE)
+                        LabeledNumberRow(label: "Thickness h_s / h_f", value: $vm.pf1DSubThicknessRatio)
+                        if vm.pf1DSubLaw == .elastoplastic {
+                            LabeledNumberRow(label: "Sub. Yield σ_y,s", value: $vm.pf1DSubYieldStress)
+                            LabeledNumberRow(label: "Hardening H_s", value: $vm.pf1DSubHardeningH)
+                            let epsYs = vm.pf1DSubYieldStress / max(1e-8, vm.pf1DSubYoungE)
+                            Text(String(format: "Isotropic hardening · ε_y,s = %.3g", epsYs))
+                                .font(.system(size: 9.5, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.leading, 8)
+                }
+            }
+        }
+    }
+
+    private var phaseField1DMeshSection: some View {
+        SidebarCard(title: "1D Domain & P1 Mesh", icon: "ruler") {
+            VStack(alignment: .leading, spacing: 8) {
+                Picker("Boundary BC", selection: $vm.pf1DBC) {
+                    ForEach(EdgeBC1D.allCases) { bc in
+                        Text(bc.rawValue).tag(bc)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .controlSize(.small)
+
+                LabeledNumberRow(label: "Domain length L", value: $vm.pf1DLengthL)
+
+                HStack {
+                    Text("Elements Nₑ")
+                        .font(.callout)
+                    Spacer()
+                    TextField("", value: $vm.pf1DNe, formatter: POSIXFormatters.integer)
+                        .font(.system(.callout, design: .monospaced))
+                        .multilineTextAlignment(.trailing)
+                        .frame(width: 64)
+                        .textFieldStyle(.roundedBorder)
+                    Stepper("", value: $vm.pf1DNe, in: 20...1000, step: 20)
+                        .labelsHidden()
+                }
+
+                let safeNe = max(4, vm.pf1DNe)
+                let h = max(1e-6, vm.pf1DLengthL) / Double(safeNe)
+                let ratio = vm.pf1DEll / h
+                let dofsPerNode = (vm.pf1DSubstrateMode == .deformableContinuum) ? 3 : 2
+                Text(String(format: "h = %.4f · ℓ/h = %.1f · DOFs = %d", h, ratio, safeNe * dofsPerNode))
+                    .font(.system(size: 9.5, design: .monospaced))
+                    .foregroundStyle(ratio < 2.0 ? Color.orange : .secondary)
             }
         }
     }
@@ -1255,8 +1532,12 @@ public struct SidebarInspector: View {
     // MARK: - 4. Unified Solver / Continuation Engine
 
     private var recursionAndContinuationSection: some View {
-        let isLBFGS = vm.isPhaseField2DMode && vm.pfSolverMode == .quasiStaticLBFGS
-        let isIrrevPDAS = vm.isPhaseField2DMode && vm.pfSolverMode == .continuation && (vm.pfIrreversible || vm.pfKind == .at1)
+        let is2DPFLBFGS = vm.isPhaseField2DMode && vm.pfSolverMode == .quasiStaticLBFGS
+        let is1DPFLBFGS = vm.isPhaseField1DMode && vm.effectivePF1DSolverMode == .quasiStaticLBFGS
+        let is1DElasticLBFGS = vm.is1DElasticMode && vm.oneDSolverMode == .quasiStaticLBFGS
+        let isLBFGS = is2DPFLBFGS || is1DPFLBFGS || is1DElasticLBFGS
+        let isIrrevPDAS = (vm.isPhaseField2DMode && vm.pfSolverMode == .continuation && (vm.pfIrreversible || vm.pfKind == .at1))
+            || (vm.isPhaseField1DMode && vm.effectivePF1DSolverMode == .continuation && (vm.pf1DIrreversible || vm.pf1DKind == .at1))
         let cardTitle = isLBFGS ? "Quasi-Static L-BFGS Solver" : (isIrrevPDAS ? "Irreversible PDAS Solver" : "Continuation Engine")
         let cardIcon = isLBFGS ? "bolt.fill" : (isIrrevPDAS ? "dial.medium.fill" : "point.3.connected.trianglepath.dotted")
 
@@ -1266,7 +1547,7 @@ public struct SidebarInspector: View {
                     let bilayerActive = vm.useElasticFoundation && vm.pfUseBilayerSubstrate
                     Picker("Solver Mode", selection: $vm.pfSolverMode) {
                         Text("Continuation").tag(PhaseFieldSolverMode.continuation)
-                        Text("Quasi-Static L-BFGS").tag(PhaseFieldSolverMode.quasiStaticLBFGS)
+                        Text("L-BFGS").tag(PhaseFieldSolverMode.quasiStaticLBFGS)
                     }
                     .labelsHidden()
                     .pickerStyle(.segmented)
@@ -1277,9 +1558,34 @@ public struct SidebarInspector: View {
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
+                } else if vm.isPhaseField1DMode {
+                    Picker("Solver Mode", selection: Binding(
+                        get: { vm.effectivePF1DSolverMode },
+                        set: { vm.pf1DSolverMode = $0 }
+                    )) {
+                        Text("Continuation").tag(PhaseFieldSolverMode.continuation)
+                        Text("L-BFGS").tag(PhaseFieldSolverMode.quasiStaticLBFGS)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .controlSize(.small)
+                    .disabled(vm.pf1DRequiresLBFGS)
+                    if vm.pf1DRequiresLBFGS {
+                        Text("Plastic substrate/interface uses Quasi-Static L-BFGS.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                } else if vm.is1DElasticMode {
+                    Picker("Solver Mode", selection: $vm.oneDSolverMode) {
+                        Text("Continuation").tag(PhaseFieldSolverMode.continuation)
+                        Text("L-BFGS").tag(PhaseFieldSolverMode.quasiStaticLBFGS)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .controlSize(.small)
                 }
 
-                if isLBFGS {
+                if is2DPFLBFGS {
                     Text("MTM Cholesky Hessian-scaled L-BFGS · Augmented Lagrangian bounds · Multi-core Q1 (up to 1024×1024)")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
@@ -1370,8 +1676,198 @@ public struct SidebarInspector: View {
                                 .labelsHidden()
                         }
                     }
+                } else if is1DPFLBFGS {
+                    Text("Banded Block-SPD Preconditioned L-BFGS · Augmented Lagrangian bounds · Forward/Reverse/Cyclic sweeps")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    if PhaseFieldLBFGSBackend.isWolfeBackendAvailable {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("L-BFGS Engine")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Picker("L-BFGS Engine", selection: $vm.pfLBFGSBackend) {
+                                Text("Wolfe (MTM)").tag(PhaseFieldLBFGSBackend.wolfeMTM)
+                                Text("Native").tag(PhaseFieldLBFGSBackend.nativeSwift)
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.segmented)
+                            .controlSize(.small)
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Hessian Preconditioner")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Picker("Preconditioner", selection: $vm.pfLBFGSPreconditioner) {
+                            Text("Fixed MTM").tag(PhaseFieldPreconditionerKind.fixedUndamagedMTM)
+                            Text("Adaptive SPD").tag(PhaseFieldPreconditionerKind.adaptiveBlockSPD)
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .controlSize(.small)
+                    }
+
+                    Picker("Sweep", selection: $vm.pf1DSweepDirection) {
+                        ForEach(OneDSweepDirection.allCases) { dir in
+                            Text(dir.rawValue).tag(dir)
+                        }
+                    }
+                    .pickerStyle(.menu)
+
+                    pfBoundsAndLoadStepsControls
+
+                    HStack {
+                        Text("L-BFGS history m")
+                            .font(.callout)
+                        Spacer()
+                        Text("\(vm.pfLBFGSHistoryM)")
+                            .font(.system(.callout, design: .monospaced))
+                        Stepper("", value: $vm.pfLBFGSHistoryM, in: 5...30, step: 5)
+                            .labelsHidden()
+                    }
+
+                    LabeledNumberRow(label: "Init noise α/w", value: $vm.pfLBFGSNoiseAmp)
+                    HStack(spacing: 6) {
+                        Text("Noise seed")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        TextField("seed", value: $vm.pfLBFGSNoiseSeed, formatter: POSIXFormatters.integer)
+                            .font(.system(.caption, design: .monospaced))
+                            .multilineTextAlignment(.trailing)
+                            .frame(width: 72)
+                            .textFieldStyle(.roundedBorder)
+                    }
+
+                    LabeledNumberRow(label: "Precond grad tol", value: $vm.pfLBFGSGradTol)
+
+                    Toggle("Compute exact Morse n₋ (≤400 elts)", isOn: $vm.pfLBFGSComputeStability)
+                        .font(.caption)
+                        .disabled(vm.pf1DRequiresLBFGS || vm.pf1DNe > 400)
+
+                    Divider().padding(.vertical, 2)
+
+                    Toggle("Live inner-step preview", isOn: $vm.pfLiveInnerPreview)
+                        .font(.caption)
+                    Toggle("Record inner minimization steps", isOn: $vm.pfRecordInnerSteps)
+                        .font(.caption)
+                    if vm.pfRecordInnerSteps {
+                        HStack {
+                            Text("Frame stride")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text("every \(vm.pfInnerFrameStride) iters")
+                                .font(.system(.caption, design: .monospaced))
+                            Stepper("", value: $vm.pfInnerFrameStride, in: 1...50)
+                                .labelsHidden()
+                        }
+                    }
+                } else if is1DElasticLBFGS {
+                    Text("Banded Hessian-Scaled C¹ Hermite L-BFGS · Quasi-static loading/unloading hysteresis sweeps")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    if PhaseFieldLBFGSBackend.isWolfeBackendAvailable {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("L-BFGS Engine")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Picker("L-BFGS Engine", selection: $vm.pfLBFGSBackend) {
+                                Text("Wolfe (MTM)").tag(PhaseFieldLBFGSBackend.wolfeMTM)
+                                Text("Native").tag(PhaseFieldLBFGSBackend.nativeSwift)
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.segmented)
+                            .controlSize(.small)
+                        }
+                    }
+
+                    Picker("Sweep", selection: $vm.oneDSweepDirection) {
+                        ForEach(OneDSweepDirection.allCases) { dir in
+                            Text(dir.rawValue).tag(dir)
+                        }
+                    }
+                    .pickerStyle(.menu)
+
+                    HStack(spacing: 6) {
+                        Text("μ bounds")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        TextField("min", value: $vm.muMin, formatter: POSIXFormatters.decimal)
+                            .font(.system(.caption, design: .monospaced))
+                            .textFieldStyle(.roundedBorder)
+                        Text("–")
+                        TextField("max", value: $vm.muMax, formatter: POSIXFormatters.decimal)
+                            .font(.system(.caption, design: .monospaced))
+                            .textFieldStyle(.roundedBorder)
+                    }
+
+                    HStack {
+                        Text("Load steps")
+                            .font(.callout)
+                        Spacer()
+                        TextField("", value: $vm.oneDLBFGSLoadSteps, formatter: POSIXFormatters.integer)
+                            .font(.system(.callout, design: .monospaced))
+                            .multilineTextAlignment(.trailing)
+                            .frame(width: 64)
+                            .textFieldStyle(.roundedBorder)
+                        Stepper("", value: $vm.oneDLBFGSLoadSteps, in: 10...2000, step: 10)
+                            .labelsHidden()
+                    }
+
+                    HStack {
+                        Text("L-BFGS history m")
+                            .font(.callout)
+                        Spacer()
+                        Text("\(vm.pfLBFGSHistoryM)")
+                            .font(.system(.callout, design: .monospaced))
+                        Stepper("", value: $vm.pfLBFGSHistoryM, in: 5...30, step: 5)
+                            .labelsHidden()
+                    }
+
+                    LabeledNumberRow(label: "Init noise ε", value: $vm.oneDLBFGSNoiseAmp)
+                    HStack(spacing: 6) {
+                        Text("Noise seed")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        TextField("seed", value: $vm.pfLBFGSNoiseSeed, formatter: POSIXFormatters.integer)
+                            .font(.system(.caption, design: .monospaced))
+                            .multilineTextAlignment(.trailing)
+                            .frame(width: 72)
+                            .textFieldStyle(.roundedBorder)
+                    }
+
+                    LabeledNumberRow(label: "Precond grad tol", value: $vm.oneDLBFGSGradTol)
+                    Toggle("Compute exact Morse n₋ & κ", isOn: $vm.pfLBFGSComputeStability)
+                        .font(.caption)
+
+                    Divider().padding(.vertical, 2)
+
+                    Toggle("Live inner-step preview", isOn: $vm.pfLiveInnerPreview)
+                        .font(.caption)
+                    Toggle("Record inner minimization steps", isOn: $vm.pfRecordInnerSteps)
+                        .font(.caption)
+                    if vm.pfRecordInnerSteps {
+                        HStack {
+                            Text("Frame stride")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text("every \(vm.pfInnerFrameStride) iters")
+                                .font(.system(.caption, design: .monospaced))
+                            Stepper("", value: $vm.pfInnerFrameStride, in: 1...50)
+                                .labelsHidden()
+                        }
+                    }
                 } else if isIrrevPDAS {
-                    Text("Incremental AM + Exact Sparse PDAS · Discrete Q1 Conic Escape")
+                    let meshDesc = vm.isPhaseField1DMode ? "1D P1" : "Discrete Q1 Conic Escape"
+                    Text("Incremental AM + Exact Sparse PDAS · \(meshDesc)")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -1385,22 +1881,24 @@ public struct SidebarInspector: View {
 
                     Toggle("Live inner-step preview", isOn: $vm.pfLiveInnerPreview)
                         .font(.caption)
-                        .help("Stream evolving phase-field states live during inner Alternating Minimization iterations")
+                        .help("Stream evolving phase-field states live during \(vm.isPhaseField1DMode ? "1D PDAS" : "inner Alternating Minimization") iterations")
 
-                    Toggle("Record inner minimization steps", isOn: $vm.pfRecordInnerSteps)
-                        .font(.caption)
-                        .help("Store inner AM/PDAS convergence logs and snapshot frames for playback & CSV/PNG export")
+                    if !vm.isPhaseField1DMode {
+                        Toggle("Record inner minimization steps", isOn: $vm.pfRecordInnerSteps)
+                            .font(.caption)
+                            .help("Store inner AM/PDAS convergence logs and snapshot frames for playback & CSV/PNG export")
 
-                    if vm.pfRecordInnerSteps {
-                        HStack {
-                            Text("Frame stride")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Text("every \(vm.pfInnerFrameStride) iters")
-                                .font(.system(.caption, design: .monospaced))
-                            Stepper("", value: $vm.pfInnerFrameStride, in: 1...50)
-                                .labelsHidden()
+                        if vm.pfRecordInnerSteps {
+                            HStack {
+                                Text("Frame stride")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Text("every \(vm.pfInnerFrameStride) iters")
+                                    .font(.system(.caption, design: .monospaced))
+                                Stepper("", value: $vm.pfInnerFrameStride, in: 1...50)
+                                    .labelsHidden()
+                            }
                         }
                     }
                 } else {
@@ -1533,10 +2031,15 @@ public struct SidebarInspector: View {
         }
 
         let safeSteps = max(4, min(5000, vm.pfLBFGSLoadSteps))
-        let lo = max(0.0, min(vm.muMin, vm.muMax))
+        let allowNegativeMu = vm.isPhaseField1DMode && vm.effectivePF1DSolverMode == .quasiStaticLBFGS
+        let lo = allowNegativeMu ? min(vm.muMin, vm.muMax) : max(0.0, min(vm.muMin, vm.muMax))
         let hi = max(lo + 1e-3, max(vm.muMin, vm.muMax))
-        let dEps = (hi - lo) / Double(safeSteps)
-        Text(String(format: "Δε̄ = %.4g per step (%d uniform increments)", dEps, safeSteps))
+        let isCyclic1D = vm.isPhaseField1DMode && vm.effectivePF1DSolverMode == .quasiStaticLBFGS && vm.pf1DSweepDirection == .cyclic
+        let effIncrements = isCyclic1D ? max(2, safeSteps / 2) : safeSteps
+        let dEps = (hi - lo) / Double(effIncrements)
+        Text(isCyclic1D
+            ? String(format: "Δε̄ = %.4g per leg (%d steps cyclic)", dEps, 2 * effIncrements)
+            : String(format: "Δε̄ = %.4g per step (%d uniform increments)", dEps, safeSteps))
             .font(.system(size: 9.5, design: .monospaced))
             .foregroundStyle(.secondary)
     }
@@ -1593,9 +2096,12 @@ private struct RunFooterBar: View {
                     HStack {
                         Image(systemName: vm.isSolving ? "stop.fill" : "play.fill")
                         let runLabel: String = {
-                            if vm.isPhaseField2DMode && vm.pfSolverMode == .quasiStaticLBFGS {
+                            if (vm.isPhaseField2DMode && vm.pfSolverMode == .quasiStaticLBFGS)
+                                || (vm.isPhaseField1DMode && vm.effectivePF1DSolverMode == .quasiStaticLBFGS)
+                                || (vm.is1DElasticMode && vm.oneDSolverMode == .quasiStaticLBFGS) {
                                 return "Run Quasi-Static L-BFGS"
-                            } else if vm.isPhaseField2DMode && vm.pfSolverMode == .continuation && (vm.pfIrreversible || vm.pfKind == .at1) {
+                            } else if (vm.isPhaseField2DMode && vm.pfSolverMode == .continuation && (vm.pfIrreversible || vm.pfKind == .at1))
+                                || (vm.isPhaseField1DMode && vm.effectivePF1DSolverMode == .continuation && (vm.pf1DIrreversible || vm.pf1DKind == .at1)) {
                                 return "Run Irreversible PDAS"
                             } else {
                                 return "Run Continuation"
@@ -1967,6 +2473,8 @@ struct EnergyFunctionalFormulaCard: View {
     var pfIrreversible: Bool = false
     var pfBCX: EdgeBC2D = .dirichlet
     var pfBCY: EdgeBC2D = .natural
+    var pf1DBC: EdgeBC1D = .dirichlet
+    var pf1DSubstrateMode: SubstrateMode1D = .none
 
     private func base(_ s: String) -> Text {
         Text(s).font(.system(size: 11, weight: .medium, design: .serif))
@@ -2007,6 +2515,21 @@ struct EnergyFunctionalFormulaCard: View {
                 core = core + base(" + ½ λ") + sub("2") + sup("−2") + base("|w|") + sup("2")
             }
             return core + base(" ] dX")
+        case .phaseField1D:
+            let wTerm = (pfKind == .at2) ? (base("α") + sup("2") + base("/ℓ")) : base("α/ℓ")
+            let cwLabel = (pfKind == .at2) ? "2" : "8/3"
+            var core = base("E[w,α] = L") + sup("−1") + base("∫") + sub("0") + sup("L")
+                + base(" [ g(α)ψ") + sup("+") + base("(ε) + ψ") + sup("−") + base("(ε) + (G") + sub("c") + base("/\(cwLabel))(")
+                + wTerm + base(" + ℓ|α'|") + sup("2") + base(")")
+            switch pf1DSubstrateMode {
+            case .none:
+                break
+            case .stiffWinkler:
+                core = core + base(" + φ") + sub("int") + base("(w") + sub("f") + base(")")
+            case .deformableContinuum:
+                core = core + base(" + φ") + sub("int") + base("(w") + sub("f") + base("−w") + sub("s") + base(") + η") + sub("h") + base("ψ") + sub("s") + base("(ε") + sub("s") + base(")")
+            }
+            return core + base(" ] dX")
         case .eulerian:
             var core = base("J[X] = ∫") + sub("0") + sup("λ")
                 + base(" [ W(X') + ½ α (X'')") + sup("2")
@@ -2032,6 +2555,16 @@ struct EnergyFunctionalFormulaCard: View {
         case .phaseField2D:
             let irrev = pfIrreversible ? "Irrev (α̇≥0)" : "Reversible"
             return "\(pfKind == .at1 ? "AT1" : "AT2") · \(pfSplit.rawValue) · \(irrev) · \(pfBCX.rawValue)×\(pfBCY.rawValue)"
+        case .phaseField1D:
+            let irrev = pfIrreversible ? "Irrev (α̇≥0)" : "Reversible"
+            let subLabel: String = {
+                switch pf1DSubstrateMode {
+                case .none: return "Freestanding"
+                case .stiffWinkler: return "Stiff Sub."
+                case .deformableContinuum: return "Deformable Sub."
+                }
+            }()
+            return "\(pfKind == .at1 ? "AT1" : "AT2") · \(irrev) · \(pf1DBC.rawValue) · \(subLabel)"
         case .eulerian:
             let paramText = (eulerianParam == .meanAntiStrainP) ? "μ=1/λ" : "μ=λ"
             return "X(0)=0, X(λ)=1 · η=X'>0 · \(paramText) · P=dJ/dλ"

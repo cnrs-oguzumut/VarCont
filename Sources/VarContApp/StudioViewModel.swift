@@ -41,7 +41,7 @@ public enum PotentialSelection: String, CaseIterable, Identifiable, Sendable {
 
     public static func compatible(with formulation: FormulationKind) -> [PotentialSelection] {
         switch formulation {
-        case .lagrangian, .lagrangian2D, .phaseField2D:
+        case .lagrangian, .lagrangian2D, .phaseField2D, .phaseField1D:
             return [.st21, .custom]
         case .eulerian:
             return [.buriedATWReduced, .buriedATWOriginal, .st21Eulerian, .smooth2Well, .custom]
@@ -84,10 +84,40 @@ public struct PanelConfig: Identifiable, Equatable, Sendable {
     public var yZoom: ClosedRange<Double>? = nil
 }
 
-public enum DimensionMode: String, CaseIterable, Identifiable, Sendable {
+/// Top-level spatial dimension selector (Row 1 of the sidebar header).
+public enum SpatialDimensionMode: String, CaseIterable, Identifiable, Sendable {
     case oneD = "1D"
-    case twoD = "2D Scalar"
-    case phaseField2D = "2D Fracture"
+    case twoD = "2D"
+
+    public var id: String { rawValue }
+}
+
+/// Second-level model family selector (Row 2 of the sidebar header, adapts to `SpatialDimensionMode`).
+public enum ModelFamilyMode: String, CaseIterable, Identifiable, Sendable {
+    case elastic = "Elastic"
+    case phaseField = "Phase-Field"
+
+    public var id: String { rawValue }
+
+    public func label(for dim: SpatialDimensionMode) -> String {
+        switch (dim, self) {
+        case (.oneD, .elastic): return "Elastic"
+        case (.oneD, .phaseField): return "Phase-Field"
+        case (.twoD, .elastic): return "Scalar"
+        case (.twoD, .phaseField): return "Phase-Field"
+        }
+    }
+}
+
+/// Selectable 1D Phase-Field profile field overlay in the bottom inspector.
+public enum Profile1DDisplayMode: String, CaseIterable, Identifiable, Sendable {
+    case damageAndStrain = "α(X) & ε_f(X)"
+    case damageAlpha = "α(X) (Damage)"
+    case filmStrain = "ε_f(X) (Film Strain)"
+    case displacements = "w_f(X) & w_s(X)"
+    case subPlasticStrain = "p_sub(X) (Sub. Plasticity)"
+    case interfaceSlip = "p_int(X) (Interface Slip)"
+    case toughnessGc = "G_c(X) (Toughness)"
 
     public var id: String { rawValue }
 }
@@ -268,15 +298,65 @@ public final class StudioViewModel {
     public var pfRecordInnerSteps: Bool = false
     public var pfInnerFrameStride: Int = 5
 
+    // 1D Elastic L-BFGS parameters
+    public var oneDSolverMode: PhaseFieldSolverMode = .continuation
+    public var oneDSweepDirection: OneDSweepDirection = .forward
+    public var oneDLBFGSLoadSteps: Int = 80
+    public var oneDLBFGSGradTol: Double = 1e-7
+    public var oneDLBFGSNoiseAmp: Double = 1e-4
+
+    // 1D Phase-Field Fracture parameters
+    public var pf1DSolverMode: PhaseFieldSolverMode = .continuation
+    public var pf1DKind: PhaseFieldModelKind = .at2
+    public var pf1DSplit: PhaseField1DSplitKind = .tensionCompression
+    public var pf1DIrreversible: Bool = false
+    public var pf1DIrreversibilityMode: PhaseFieldIrreversibilityMode = .monotoneEverywhere
+    public var pf1DYoungE: Double = 1.0
+    public var pf1DGc: Double = 0.1
+    public var pf1DEll: Double = 0.04
+    public var pf1DKRes: Double = 1e-6
+    public var pf1DLengthL: Double = 1.0
+    public var pf1DNe: Int = 200
+    public var pf1DBC: EdgeBC1D = .dirichlet
+    public var pf1DSubstrateMode: SubstrateMode1D = .stiffWinkler
+    public var pf1DInterfaceLaw: SubstratePlasticityKind = .linearElastic
+    public var pf1DInterfaceYieldStress: Double = 0.2
+    public var pf1DInterfaceHardeningH: Double = 0.0
+    public var pf1DSubLaw: SubstrateLaw1D = .elastoplastic
+    public var pf1DSubYoungE: Double = 0.25
+    public var pf1DSubThicknessRatio: Double = 3.0
+    public var pf1DSubYieldStress: Double = 0.08
+    public var pf1DSubHardeningH: Double = 0.02
+    public var pf1DNotchKind: PhaseField1DNotchKind = .none
+    public var pf1DUseGcDisorder: Bool = false
+    public var pf1DGcDisorderSigma: Double = 0.08
+    public var pf1DGcCorrelationLength: Double = 0.08
+    public var pf1DGcDisorderSeed: Int = 42
+    public var pf1DSweepDirection: OneDSweepDirection = .forward
+    public var pf1DProfileDisplayMode: Profile1DDisplayMode = .damageAndStrain
+
+    public var is1DElasticMode: Bool { formulation == .lagrangian || formulation == .eulerian }
+    public var isPhaseField1DMode: Bool { formulation == .phaseField1D }
     public var is2DMode: Bool { formulation == .lagrangian2D }
     public var isPhaseField2DMode: Bool { formulation == .phaseField2D }
 
-    public var dimensionMode: DimensionMode {
-        switch formulation {
-        case .lagrangian2D: return .twoD
-        case .phaseField2D: return .phaseField2D
-        default: return .oneD
-        }
+    public var spatialDimensionMode: SpatialDimensionMode {
+        (formulation == .lagrangian2D || formulation == .phaseField2D) ? .twoD : .oneD
+    }
+
+    public var modelFamilyMode: ModelFamilyMode {
+        (formulation == .phaseField1D || formulation == .phaseField2D) ? .phaseField : .elastic
+    }
+
+    public var pf1DRequiresLBFGS: Bool {
+        guard isPhaseField1DMode else { return false }
+        let plasticInt = (pf1DSubstrateMode != .none && pf1DInterfaceLaw == .elastoplastic)
+        let plasticSub = (pf1DSubstrateMode == .deformableContinuum && pf1DSubLaw == .elastoplastic)
+        return plasticInt || plasticSub
+    }
+
+    public var effectivePF1DSolverMode: PhaseFieldSolverMode {
+        pf1DRequiresLBFGS ? .quasiStaticLBFGS : pf1DSolverMode
     }
 
     // Eulerian parameters
@@ -388,7 +468,7 @@ public final class StudioViewModel {
     public var playbackMode: PlaybackTimelineMode = .loadStepsOnly
     public var isPlayingInnerFrames: Bool = false
     public var isPlayingTimeline: Bool = false
-    public var liveInnerSnapshot: FieldSnapshot2D? = nil
+    public var liveInnerSnapshot: SpatialSnapshot? = nil
     public var liveInnerRecord: InnerIterationRecord? = nil
     private var timelinePlaybackTask: Task<Void, Never>? = nil
     private var timelinePlaybackGeneration: UInt64 = 0
@@ -697,6 +777,50 @@ public final class StudioViewModel {
                 "muMin": String(format: "%.6g", muMin),
                 "muMax": String(format: "%.6g", muMax)
             ]
+        case .phaseField1D:
+            let effectiveSolver = effectivePF1DSolverMode
+            meshInfo = [
+                "ne": "\(activeNe)",
+                "lengthL": String(format: "%.6g", pf1DLengthL),
+                "bc": pf1DBC.rawValue
+            ]
+            params = [
+                "damageModel": pf1DKind.rawValue,
+                "energySplit": pf1DSplit.rawValue,
+                "irreversible": "\((pf1DKind == .at1) ? true : pf1DIrreversible)",
+                "irreversibilityMode": pf1DIrreversibilityMode.rawValue,
+                "youngE": String(format: "%.6g", pf1DYoungE),
+                "toughnessGc": String(format: "%.6g", pf1DGc),
+                "lengthScaleEll": String(format: "%.6g", pf1DEll),
+                "residualStiffnessK": String(format: "%.6g", pf1DKRes),
+                "notch": pf1DNotchKind.rawValue,
+                "gcDisorder": pf1DUseGcDisorder
+                    ? String(format: "lognormal sigma=%.3g xi=%.3g seed=%d", pf1DGcDisorderSigma, pf1DGcCorrelationLength, pf1DGcDisorderSeed)
+                    : "none",
+                "substrateMode": pf1DSubstrateMode.rawValue,
+                "winklerLambda2": pf1DSubstrateMode == .none ? "inf" : String(format: "%.6g", lam2),
+                "interfaceLaw": pf1DSubstrateMode == .none ? "none" : pf1DInterfaceLaw.rawValue,
+                "interfaceYieldStress": (pf1DSubstrateMode != .none && pf1DInterfaceLaw != .linearElastic) ? String(format: "%.6g", pf1DInterfaceYieldStress) : "n/a",
+                "interfaceHardeningH": (pf1DSubstrateMode != .none && pf1DInterfaceLaw != .linearElastic) ? String(format: "%.6g", pf1DInterfaceHardeningH) : "n/a",
+                "subLaw": pf1DSubstrateMode == .deformableContinuum ? pf1DSubLaw.rawValue : "none",
+                "subYoungE": pf1DSubstrateMode == .deformableContinuum ? String(format: "%.6g", pf1DSubYoungE) : "n/a",
+                "subThicknessRatio": pf1DSubstrateMode == .deformableContinuum ? String(format: "%.6g", pf1DSubThicknessRatio) : "n/a",
+                "subYieldStress": (pf1DSubstrateMode == .deformableContinuum && pf1DSubLaw == .elastoplastic) ? String(format: "%.6g", pf1DSubYieldStress) : "n/a",
+                "subHardeningH": (pf1DSubstrateMode == .deformableContinuum && pf1DSubLaw == .elastoplastic) ? String(format: "%.6g", pf1DSubHardeningH) : "n/a",
+                "solverMode": effectiveSolver.rawValue,
+                "sweepDirection": pf1DSweepDirection.rawValue,
+                "muMin": String(format: "%.6g", muMin),
+                "muMax": String(format: "%.6g", muMax)
+            ]
+            if effectiveSolver == .quasiStaticLBFGS {
+                params["lbfgsBackend"] = pfLBFGSBackend.rawValue
+                params["lbfgsPreconditioner"] = pfLBFGSPreconditioner.rawValue
+                params["lbfgsLoadSteps"] = "\(pfLBFGSLoadSteps)"
+                params["lbfgsHistoryM"] = "\(pfLBFGSHistoryM)"
+                params["lbfgsGradTol"] = String(format: "%.3e", pfLBFGSGradTol)
+                params["lbfgsNoiseAmp"] = String(format: "%.3e", pfLBFGSNoiseAmp)
+                params["lbfgsNoiseSeed"] = "\(pfLBFGSNoiseSeed)"
+            }
         case .lagrangian, .eulerian:
             meshInfo = [
                 "ne": "\(activeNe)",
@@ -709,9 +833,19 @@ public final class StudioViewModel {
                 "lambda1": String(format: "%.6g", lam1),
                 "winklerLambda2": useElasticFoundation ? String(format: "%.6g", lam2) : "inf",
                 "alpha": String(format: "%.6g", alpha),
+                "solverMode": oneDSolverMode.rawValue,
+                "sweepDirection": oneDSweepDirection.rawValue,
                 "muMin": String(format: "%.6g", muMin),
                 "muMax": String(format: "%.6g", muMax)
             ]
+            if oneDSolverMode == .quasiStaticLBFGS {
+                params["lbfgsBackend"] = pfLBFGSBackend.rawValue
+                params["lbfgsLoadSteps"] = "\(oneDLBFGSLoadSteps)"
+                params["lbfgsHistoryM"] = "\(pfLBFGSHistoryM)"
+                params["lbfgsGradTol"] = String(format: "%.3e", oneDLBFGSGradTol)
+                params["lbfgsNoiseAmp"] = String(format: "%.3e", oneDLBFGSNoiseAmp)
+                params["lbfgsNoiseSeed"] = "\(pfLBFGSNoiseSeed)"
+            }
         }
 
         return SimulationParametersReceipt(
@@ -782,17 +916,16 @@ public final class StudioViewModel {
             let tag = liveInnerRecord.map {
                 String(format: "LIVE step %d · %@=%.4g · iter %d", $0.loadStep, activeParamLabel, $0.mu, $0.innerIter)
             } ?? "LIVE inner step"
-            return (.field2D(liveSnap), tag)
+            return (liveSnap, tag)
         }
         if inspectingInnerSteps,
            (isPlayingTimeline || inspection.hovered == nil),
-           !innerFrames.isEmpty,
-           let pfModel = model as? any PhaseField2DInspectable {
+           !innerFrames.isEmpty {
             let idx = min(max(0, selectedInnerFrameIndex), innerFrames.count - 1)
             let fr = innerFrames[idx]
-            if fr.zFree.count == pfModel.nFreeDOFs {
-                let tag = String(format: "Inner %d/%d · step %d · %@=%.4g · iter %d",
-                                 idx + 1, innerFrames.count, fr.loadStep, activeParamLabel, fr.mu, fr.innerIter)
+            let tag = String(format: "Inner %d/%d · step %d · %@=%.4g · iter %d",
+                             idx + 1, innerFrames.count, fr.loadStep, activeParamLabel, fr.mu, fr.innerIter)
+            if let pfModel = model as? any PhaseField2DInspectable, fr.zFree.count == pfModel.nFreeDOFs {
                 return (.field2D(pfModel.fieldSnapshot2D(
                     zFree: fr.zFree,
                     mu: fr.mu,
@@ -800,6 +933,15 @@ public final class StudioViewModel {
                     nodalSubstratePlasticStrain: fr.substratePlasticStrain,
                     nodalSubstrateVonMises: fr.substrateVonMises
                 )), tag)
+            } else if let pf1D = model as? PhaseField1DModel, fr.zFree.count == pf1D.nFreeDOFs {
+                return (.profile1D(pf1D.nodalProfile(
+                    wFree: fr.zFree,
+                    mu: fr.mu,
+                    nodalSlip: fr.substrateSlip,
+                    nodalSubPlastic: fr.substratePlasticStrain
+                )), tag)
+            } else if let m1D = model as? any VariationalModel1D, fr.zFree.count == m1D.nFreeDOFs {
+                return (.profile1D(m1D.nodalProfile(wFree: fr.zFree, mu: fr.mu)), tag)
             }
         }
         guard let target = inspection.active else { return nil }
@@ -819,6 +961,13 @@ public final class StudioViewModel {
                 nodalSubstrateSlip: target.point.substrateSlip,
                 nodalSubstratePlasticStrain: target.point.substratePlasticStrain,
                 nodalSubstrateVonMises: target.point.substrateVonMises
+            ))
+        } else if let pf1D = model as? PhaseField1DModel {
+            snap = .profile1D(pf1D.nodalProfile(
+                wFree: resolvedW,
+                mu: target.point.mu,
+                nodalSlip: target.point.substrateSlip,
+                nodalSubPlastic: target.point.substratePlasticStrain
             ))
         } else {
             snap = model.spatialSnapshot(wFree: resolvedW, mu: target.point.mu)
@@ -1017,14 +1166,30 @@ public final class StudioViewModel {
         )
     }
 
-    public func setDimensionMode(_ mode: DimensionMode) {
-        guard mode != dimensionMode else { return }
-        switch mode {
-        case .oneD:
+    public func setSpatialDimensionMode(_ dim: SpatialDimensionMode) {
+        guard dim != spatialDimensionMode else { return }
+        switch (dim, modelFamilyMode) {
+        case (.oneD, .elastic):
             applyPreset(.st21Sec4, autoRun: false)
-        case .twoD:
+        case (.oneD, .phaseField):
+            applyPreset(.pf1DReversibleAT2Continuation, autoRun: false)
+        case (.twoD, .elastic):
             applyPreset(.scalar2DSquare4Well, autoRun: false)
-        case .phaseField2D:
+        case (.twoD, .phaseField):
+            applyPreset(.pf2DAT2UniaxialStrip, autoRun: false)
+        }
+    }
+
+    public func setModelFamilyMode(_ family: ModelFamilyMode) {
+        guard family != modelFamilyMode else { return }
+        switch (spatialDimensionMode, family) {
+        case (.oneD, .elastic):
+            applyPreset(.st21Sec4, autoRun: false)
+        case (.oneD, .phaseField):
+            applyPreset(.pf1DReversibleAT2Continuation, autoRun: false)
+        case (.twoD, .elastic):
+            applyPreset(.scalar2DSquare4Well, autoRun: false)
+        case (.twoD, .phaseField):
             applyPreset(.pf2DAT2UniaxialStrip, autoRun: false)
         }
     }
@@ -1048,6 +1213,7 @@ public final class StudioViewModel {
         formulaError = nil
         formulaWarnings = []
         // Reset shared flags so no stale settings leak from a prior preset
+        meshBeta = 0.0
         meshCenterGraded = false
         deduplicateMirrorTwins = false
         computeH1 = false
@@ -1076,6 +1242,15 @@ public final class StudioViewModel {
         pfIrreversibilityMode = .monotoneEverywhere
         pfSolverMode = .continuation
         pfLBFGSLoadSteps = 48
+        oneDSolverMode = .continuation
+        oneDSweepDirection = .forward
+        pf1DSolverMode = .continuation
+        pf1DSweepDirection = .forward
+        pf1DInterfaceLaw = .linearElastic
+        pf1DSubLaw = .elastoplastic
+        pf1DUseGcDisorder = false
+        pf1DIrreversibilityMode = .monotoneEverywhere
+        pf1DProfileDisplayMode = .damageAndStrain
         eulerianParam = .meanAntiStrainP
         switch preset {
         case .st21Sec3:
@@ -1616,6 +1791,169 @@ public final class StudioViewModel {
                 PanelConfig(id: 2, xMeasure: .mu, yMeasure: .maxDamage),
                 PanelConfig(id: 3, xMeasure: .mu, yMeasure: .crackLength)
             ]
+
+        case .pf1DReversibleAT2Continuation:
+            formulation = .phaseField1D
+            pf1DSolverMode = .continuation
+            pf1DKind = .at2
+            pf1DSplit = .tensionCompression
+            pf1DIrreversible = false
+            pf1DYoungE = 1.0
+            pf1DGc = 0.08
+            pf1DEll = 0.05
+            pf1DKRes = 1e-6
+            pf1DLengthL = 1.0
+            pf1DNe = 160
+            pf1DBC = .dirichlet
+            pf1DSubstrateMode = .stiffWinkler
+            lam2 = 0.22
+            pf1DInterfaceLaw = .linearElastic
+            pf1DNotchKind = .none
+            meshBeta = 0.0
+            muScanMin = 0.25
+            muScanMax = 1.4
+            muMin = 0.0
+            muMax = 1.8
+            maxPrimaryModes = 4
+            maxDepth = 2
+            maxTotalBranches = 12
+            thetaMu = 0.5
+            dsInit = 0.04
+            dsMax = 0.12
+            maxSteps = 400
+            panels = [
+                PanelConfig(id: 0, xMeasure: .mu, yMeasure: .force),
+                PanelConfig(id: 1, xMeasure: .mu, yMeasure: .deltaEnergy),
+                PanelConfig(id: 2, xMeasure: .mu, yMeasure: .maxDamage),
+                PanelConfig(id: 3, xMeasure: .mu, yMeasure: .kappaRaw)
+            ]
+
+        case .pf1DFreestandingAT1:
+            formulation = .phaseField1D
+            pf1DSolverMode = .quasiStaticLBFGS
+            pf1DKind = .at1
+            pf1DSplit = .tensionCompression
+            pf1DIrreversible = true
+            pf1DYoungE = 1.0
+            pf1DGc = 0.1
+            pf1DEll = 0.025
+            pf1DKRes = 1e-6
+            pf1DLengthL = 1.0
+            pf1DNe = 200
+            pf1DBC = .dirichlet
+            pf1DSubstrateMode = .none
+            pf1DNotchKind = .centerNotch
+            meshBeta = 0.0
+            muScanMin = 0.1
+            muScanMax = 2.0
+            muMin = 0.0
+            muMax = 1.8
+            pfLBFGSLoadSteps = 60
+            panels = [
+                PanelConfig(id: 0, xMeasure: .mu, yMeasure: .force),
+                PanelConfig(id: 1, xMeasure: .mu, yMeasure: .energy),
+                PanelConfig(id: 2, xMeasure: .mu, yMeasure: .maxDamage),
+                PanelConfig(id: 3, xMeasure: .mu, yMeasure: .fractureEnergy)
+            ]
+
+        case .pf1DStiffWinklerCascade:
+            formulation = .phaseField1D
+            pf1DSolverMode = .quasiStaticLBFGS
+            pf1DKind = .at1
+            pf1DSplit = .tensionCompression
+            pf1DIrreversible = true
+            pf1DYoungE = 1.0
+            pf1DGc = 0.04
+            pf1DEll = 0.015
+            pf1DKRes = 1e-6
+            pf1DLengthL = 1.0
+            pf1DNe = 300
+            pf1DBC = .dirichlet
+            pf1DSubstrateMode = .stiffWinkler
+            lam2 = 0.08
+            pf1DInterfaceLaw = .linearElastic
+            pf1DNotchKind = .none
+            pf1DUseGcDisorder = true
+            pf1DGcDisorderSigma = 0.08
+            pf1DGcCorrelationLength = 0.05
+            pf1DGcDisorderSeed = 42
+            muScanMin = 0.2
+            muScanMax = 3.2
+            muMin = 0.0
+            muMax = 3.2
+            pfLBFGSLoadSteps = 80
+            panels = [
+                PanelConfig(id: 0, xMeasure: .mu, yMeasure: .force),
+                PanelConfig(id: 1, xMeasure: .mu, yMeasure: .crackLength),
+                PanelConfig(id: 2, xMeasure: .mu, yMeasure: .fractureEnergy),
+                PanelConfig(id: 3, xMeasure: .mu, yMeasure: .maxDamage)
+            ]
+
+        case .pf1DStiffPlasticSlip:
+            formulation = .phaseField1D
+            pf1DSolverMode = .quasiStaticLBFGS
+            pf1DKind = .at1
+            pf1DSplit = .tensionCompression
+            pf1DIrreversible = true
+            pf1DYoungE = 1.0
+            pf1DGc = 0.04
+            pf1DEll = 0.015
+            pf1DKRes = 1e-6
+            pf1DLengthL = 1.0
+            pf1DNe = 240
+            pf1DBC = .dirichlet
+            pf1DSubstrateMode = .stiffWinkler
+            lam2 = 0.08
+            pf1DInterfaceLaw = .elastoplastic
+            pf1DInterfaceYieldStress = 1.2
+            pf1DInterfaceHardeningH = 0.5
+            pf1DNotchKind = .centerNotch
+            muScanMin = 0.2
+            muScanMax = 2.8
+            muMin = 0.0
+            muMax = 2.8
+            pfLBFGSLoadSteps = 70
+            panels = [
+                PanelConfig(id: 0, xMeasure: .mu, yMeasure: .force),
+                PanelConfig(id: 1, xMeasure: .mu, yMeasure: .crackLength),
+                PanelConfig(id: 2, xMeasure: .mu, yMeasure: .elasticEnergy),
+                PanelConfig(id: 3, xMeasure: .mu, yMeasure: .maxDamage)
+            ]
+
+        case .pf1DDeformablePlasticBilayer:
+            formulation = .phaseField1D
+            pf1DSolverMode = .quasiStaticLBFGS
+            pf1DSweepDirection = .cyclic
+            pf1DKind = .at1
+            pf1DSplit = .tensionCompression
+            pf1DIrreversible = true
+            pf1DYoungE = 1.0
+            pf1DGc = 0.05
+            pf1DEll = 0.02
+            pf1DKRes = 1e-6
+            pf1DLengthL = 1.0
+            pf1DNe = 200
+            pf1DBC = .dirichlet
+            pf1DSubstrateMode = .deformableContinuum
+            lam2 = 0.1
+            pf1DInterfaceLaw = .linearElastic
+            pf1DSubLaw = .elastoplastic
+            pf1DSubYoungE = 0.25
+            pf1DSubThicknessRatio = 3.0
+            pf1DSubYieldStress = 0.08
+            pf1DSubHardeningH = 0.02
+            pf1DNotchKind = .centerNotch
+            muScanMin = 0.2
+            muScanMax = 2.4
+            muMin = 0.0
+            muMax = 2.4
+            pfLBFGSLoadSteps = 80
+            panels = [
+                PanelConfig(id: 0, xMeasure: .mu, yMeasure: .filmStress),
+                PanelConfig(id: 1, xMeasure: .mu, yMeasure: .force),
+                PanelConfig(id: 2, xMeasure: .mu, yMeasure: .maxDamage),
+                PanelConfig(id: 3, xMeasure: .mu, yMeasure: .elasticEnergy)
+            ]
         }
 
         refreshPotentialPreview()
@@ -1924,6 +2262,14 @@ public final class StudioViewModel {
 
     /// Recomputes `formulaError`, `formulaWarnings`, and cached preview data outside `View.body`.
     public func refreshPotentialPreview() {
+        if formulation == .phaseField1D {
+            formulaError = nil
+            formulaWarnings = []
+            potentialPreview = nil
+            spinodalMap2D = nil
+            pfStabilityMap = nil
+            return
+        }
         if formulation == .phaseField2D {
             formulaError = nil
             formulaWarnings = []
@@ -2145,6 +2491,54 @@ public final class StudioViewModel {
 
     public func buildModel() -> (any VariationalModel)? {
         refreshPotentialPreview()
+        if formulation == .phaseField1D {
+            if pf1DRequiresLBFGS && pf1DSolverMode != .quasiStaticLBFGS {
+                pf1DSolverMode = .quasiStaticLBFGS
+            }
+            let clampedNe = max(10, min(1000, pf1DNe))
+            if clampedNe != pf1DNe { pf1DNe = clampedNe }
+            let safeL = max(0.05, pf1DLengthL.isFinite ? pf1DLengthL : 1.0)
+            if safeL != pf1DLengthL { pf1DLengthL = safeL }
+            let safeE = max(1e-6, pf1DYoungE.isFinite ? pf1DYoungE : 1.0)
+            let safeGc = max(1e-7, pf1DGc.isFinite ? pf1DGc : 0.1)
+            let safeEll = max(1e-4, pf1DEll.isFinite ? pf1DEll : 0.04)
+            let safeKRes = max(1e-9, min(0.05, pf1DKRes.isFinite ? pf1DKRes : 1e-6))
+            if pf1DKind == .at1 && !pf1DIrreversible { pf1DIrreversible = true }
+            let effectiveIrrev = (pf1DKind == .at1) ? true : pf1DIrreversible
+            let safeLam2 = max(1e-4, lam2.isFinite ? lam2 : 0.1)
+            let subMat = SubstrateMaterial1D(
+                law: pf1DSubLaw,
+                youngE: max(1e-6, pf1DSubYoungE.isFinite ? pf1DSubYoungE : 0.25),
+                thicknessRatio: max(1e-4, pf1DSubThicknessRatio.isFinite ? pf1DSubThicknessRatio : 3.0),
+                yieldStress: max(1e-7, pf1DSubYieldStress.isFinite ? pf1DSubYieldStress : 0.08),
+                hardeningH: max(0.0, pf1DSubHardeningH.isFinite ? pf1DSubHardeningH : 0.02)
+            )
+            return PhaseField1DModel(
+                youngE: safeE,
+                pfKind: pf1DKind,
+                splitKind: pf1DSplit,
+                gc: safeGc,
+                ell: safeEll,
+                kRes: safeKRes,
+                substrateMode: pf1DSubstrateMode,
+                lam2: pf1DSubstrateMode == .none ? .infinity : safeLam2,
+                interfacePlasticity: pf1DSubstrateMode == .none ? .linearElastic : pf1DInterfaceLaw,
+                interfaceYieldStress: max(1e-6, pf1DInterfaceYieldStress),
+                interfaceHardeningH: max(0.0, pf1DInterfaceHardeningH),
+                substrate: subMat,
+                irreversible: effectiveIrrev,
+                irreversibilityMode: pf1DIrreversibilityMode,
+                notchKind: pf1DNotchKind,
+                gcDisorderSigma: pf1DUseGcDisorder ? min(1.0, max(0.0, pf1DGcDisorderSigma)) : 0.0,
+                gcCorrelationLength: max(1e-3, pf1DGcCorrelationLength),
+                gcDisorderSeed: UInt64(bitPattern: Int64(pf1DGcDisorderSeed)),
+                ne: clampedNe,
+                lengthL: safeL,
+                bc: pf1DBC,
+                meshBeta: 0.0,
+                meshCenterGraded: false
+            )
+        }
         if formulation == .phaseField2D {
             if useElasticFoundation && pfUseBilayerSubstrate && pfSolverMode != .quasiStaticLBFGS {
                 pfSolverMode = .quasiStaticLBFGS
@@ -2353,7 +2747,7 @@ public final class StudioViewModel {
         if safeBeta != meshBeta { meshBeta = safeBeta }
         let mesh = HermiteMesh1D(ne: clampedNe, beta: safeBeta, center: meshCenterGraded)
         switch formulation {
-        case .lagrangian, .lagrangian2D, .phaseField2D:
+        case .lagrangian, .lagrangian2D, .phaseField2D, .phaseField1D:
             let safeLam1 = max(1e-5, lam1.isFinite ? lam1 : 0.0167)
             if safeLam1 != lam1 { lam1 = safeLam1 }
             let safeLam2 = max(1e-4, lam2.isFinite ? lam2 : 0.45)
@@ -2427,7 +2821,8 @@ public final class StudioViewModel {
         )
         let clampedLoadSteps = max(4, min(5000, pfLBFGSLoadSteps))
         if clampedLoadSteps != pfLBFGSLoadSteps { pfLBFGSLoadSteps = clampedLoadSteps }
-        let irrevSteps: Int? = (formulation == .phaseField2D && (pfKind == .at1 || pfIrreversible)) ? clampedLoadSteps : nil
+        let irrevSteps: Int? = ((formulation == .phaseField2D && (pfKind == .at1 || pfIrreversible))
+            || (formulation == .phaseField1D && (pf1DKind == .at1 || pf1DIrreversible || pf1DRequiresLBFGS))) ? clampedLoadSteps : nil
         return ExplorerOptions(
             muScanMin: scanLo,
             muScanMax: scanHi,
@@ -2467,7 +2862,10 @@ public final class StudioViewModel {
         expOpts.innerFrameStride = strideVal
         expOpts.emitLiveInnerStates = pfLiveInnerPreview
 
-        let isLBFGSMode = (formulation == .phaseField2D && pfSolverMode == .quasiStaticLBFGS)
+        let isLBFGS2D = (formulation == .phaseField2D && pfSolverMode == .quasiStaticLBFGS)
+        let isLBFGS1DElastic = (is1DElasticMode && oneDSolverMode == .quasiStaticLBFGS)
+        let isLBFGS1DPF = (formulation == .phaseField1D && effectivePF1DSolverMode == .quasiStaticLBFGS)
+        let isLBFGSMode = isLBFGS2D || isLBFGS1DElastic || isLBFGS1DPF
         let lbfgsOpts = PhaseFieldLBFGSOptions(
             muMin: expOpts.continuation.muMin,
             muMax: expOpts.continuation.muMax,
@@ -2486,6 +2884,24 @@ public final class StudioViewModel {
             innerFrameStride: strideVal,
             emitLiveInnerStates: pfLiveInnerPreview
         )
+        let oneDLBFGSOpts = OneDLBFGSOptions(
+            backend: pfLBFGSBackend,
+            preconditioner: pfLBFGSPreconditioner,
+            muStart: expOpts.continuation.muMin,
+            muEnd: expOpts.continuation.muMax,
+            sweepDirection: (formulation == .phaseField1D) ? pf1DSweepDirection : oneDSweepDirection,
+            nSteps: max(4, min(5000, is1DElasticMode ? oneDLBFGSLoadSteps : pfLBFGSLoadSteps)),
+            historyM: max(3, min(40, pfLBFGSHistoryM)),
+            maxItersPerStep: 1500,
+            gradTol: max(1e-10, min(1e-2, is1DElasticMode ? oneDLBFGSGradTol : pfLBFGSGradTol)),
+            alConstraintTol: 1e-5,
+            noiseAmplitude: max(0.0, min(0.25, is1DElasticMode ? oneDLBFGSNoiseAmp : pfLBFGSNoiseAmp)),
+            noiseSeed: UInt64(max(0, pfLBFGSNoiseSeed)),
+            computeStability: is1DElasticMode ? pfLBFGSComputeStability : (pfLBFGSComputeStability && !pf1DRequiresLBFGS && pf1DNe <= 400),
+            recordInnerHistory: pfRecordInnerSteps,
+            innerFrameStride: strideVal,
+            emitLiveInnerStates: pfLiveInnerPreview
+        )
         solveGeneration &+= 1
         let gen = solveGeneration
 
@@ -2498,22 +2914,35 @@ public final class StudioViewModel {
         liveInnerSnapshot = nil
         liveInnerRecord = nil
 
-        if let pfModel = model as? any PhaseField2DInspectable, pfLiveInnerPreview {
-            // Prepare live streaming workspace right away so curves & 2D fields animate live as steps solve
-            activeModel = pfModel
-            activeContinuationOptions = expOpts.continuation
-            activeFormulation = pfModel.formulation
-            activeParamLabel = pfModel.parameterLabel
-            activeNe = pfModel.referenceElementCount
-            field2DShowWireframe = (pfModel.mesh.nx * pfModel.mesh.ny) <= 3600
-            let z0 = pfModel.homogeneousState(mu: expOpts.continuation.muMin)
-            if case .field2D(let s0) = pfModel.spatialSnapshot(wFree: z0, mu: expOpts.continuation.muMin) {
-                liveInnerSnapshot = s0
+        if pfLiveInnerPreview {
+            if let pfModel = model as? any PhaseField2DInspectable {
+                // Prepare live streaming workspace right away so curves & 2D fields animate live as steps solve
+                activeModel = pfModel
+                activeContinuationOptions = expOpts.continuation
+                activeFormulation = pfModel.formulation
+                activeParamLabel = pfModel.parameterLabel
+                activeNe = pfModel.referenceElementCount
+                field2DShowWireframe = (pfModel.mesh.nx * pfModel.mesh.ny) <= 3600
+                let z0 = pfModel.homogeneousState(mu: expOpts.continuation.muMin)
+                liveInnerSnapshot = pfModel.spatialSnapshot(wFree: z0, mu: expOpts.continuation.muMin)
+                let liveLabel = (pfModel is BilayerFracture2DModel)
+                    ? "Live 5-DOF Bilayer L-BFGS"
+                    : (isLBFGSMode ? "Live Quasi-Static L-BFGS" : "Live Irreversible Evolution")
+                tree = BifurcationTree(branches: [Branch(label: liveLabel, depth: 1, modeN: 1, sign: 1, muStart: expOpts.continuation.muMin)])
+            } else if model is PhaseField1DModel || model is any VariationalModel1D {
+                activeModel = model
+                activeContinuationOptions = expOpts.continuation
+                activeFormulation = model.formulation
+                activeParamLabel = model.parameterLabel
+                activeNe = model.referenceElementCount
+                let mu0 = (formulation == .phaseField1D) ? (oneDLBFGSOpts.sweepDirection == .reverse ? oneDLBFGSOpts.muEnd : oneDLBFGSOpts.muStart) : expOpts.continuation.muMin
+                let z0 = model.homogeneousState(mu: mu0)
+                liveInnerSnapshot = model.spatialSnapshot(wFree: z0, mu: mu0)
+                let liveLabel = (model is PhaseField1DModel)
+                    ? (isLBFGSMode ? "Live 1D Fracture L-BFGS" : "Live 1D PDAS Evolution")
+                    : "Live 1D L-BFGS"
+                tree = BifurcationTree(branches: [Branch(label: liveLabel, depth: 1, modeN: 1, sign: 1, muStart: mu0)])
             }
-            let liveLabel = (pfModel is BilayerFracture2DModel)
-                ? "Live 5-DOF Bilayer L-BFGS"
-                : (isLBFGSMode ? "Live Quasi-Static L-BFGS" : "Live Irreversible Evolution")
-            tree = BifurcationTree(branches: [Branch(label: liveLabel, depth: 1, modeN: 1, sign: 1, muStart: expOpts.continuation.muMin)])
         }
 
         isSolving = true
@@ -2578,7 +3007,7 @@ public final class StudioViewModel {
                     guard let self, self.solveGeneration == gen, self.isSolving else { return }
                     self.liveInnerRecord = rec
                     if let computedSnap {
-                        self.liveInnerSnapshot = computedSnap
+                        self.liveInnerSnapshot = .field2D(computedSnap)
                     }
                     if let completedBP {
                         if self.tree.branches.isEmpty {
@@ -2593,6 +3022,78 @@ public final class StudioViewModel {
                             colorIndex: 0
                         )
                     }
+                }
+            }
+        }
+
+        var oneDLiveCallback: (@Sendable (Branch, InnerIterationRecord?, InnerMinimizationFrame?) -> Void)? = nil
+        var pdas1DLiveCallback: (@Sendable (BifurcationTree) -> Void)? = nil
+        if pfLiveInnerPreview {
+            let live1DLock = NSLock()
+            nonisolated(unsafe) var last1DLiveEmit = Date.distantPast
+            let muMinDefault = expOpts.continuation.muMin
+            oneDLiveCallback = { [weak self] (br: Branch, rec: InnerIterationRecord?, optFrame: InnerMinimizationFrame?) in
+                let isMilestone = (rec == nil)
+                live1DLock.lock()
+                let now = Date()
+                let shouldEmit = isMilestone || now.timeIntervalSince(last1DLiveEmit) >= 0.06
+                if shouldEmit { last1DLiveEmit = now }
+                live1DLock.unlock()
+                guard shouldEmit else { return }
+
+                let optZ = optFrame?.zFree ?? br.points.last?.w
+                let optMu = rec?.mu ?? br.points.last?.mu ?? muMinDefault
+                var snap: SpatialSnapshot? = nil
+                if let z = optZ, z.count == model.nFreeDOFs {
+                    if let pf1D = model as? PhaseField1DModel {
+                        let slip = optFrame?.substrateSlip ?? br.points.last?.substrateSlip
+                        let subP = optFrame?.substratePlasticStrain ?? br.points.last?.substratePlasticStrain
+                        snap = .profile1D(pf1D.nodalProfile(wFree: z, mu: optMu, nodalSlip: slip, nodalSubPlastic: subP))
+                    } else {
+                        snap = model.spatialSnapshot(wFree: z, mu: optMu)
+                    }
+                }
+                let lastBP = isMilestone ? br.points.last : nil
+                let brLabel = br.label
+                Task { @MainActor [weak self] in
+                    guard let self, self.solveGeneration == gen, self.isSolving else { return }
+                    if let rec { self.liveInnerRecord = rec }
+                    if let snap { self.liveInnerSnapshot = snap }
+                    if let lastBP {
+                        if self.tree.branches.isEmpty {
+                            self.tree.branches.append(Branch(label: brLabel, depth: 1, modeN: 1, sign: 1, muStart: lastBP.mu))
+                        }
+                        self.tree.branches[0].points.append(lastBP)
+                        self.inspection.pinned = HoverInspectionState.Target(
+                            branchID: self.tree.branches[0].id,
+                            branchLabel: self.tree.branches[0].label,
+                            pointIndex: max(0, self.tree.branches[0].points.count - 1),
+                            point: lastBP,
+                            colorIndex: 0
+                        )
+                    }
+                }
+            }
+
+            pdas1DLiveCallback = { [weak self] (liveTree: BifurcationTree) in
+                guard let br = liveTree.branches.first, let lastBP = br.points.last else { return }
+                let snap: SpatialSnapshot? = (model as? PhaseField1DModel).map { pf1D in
+                    .profile1D(pf1D.nodalProfile(
+                        wFree: lastBP.w, mu: lastBP.mu,
+                        nodalSlip: lastBP.substrateSlip, nodalSubPlastic: lastBP.substratePlasticStrain
+                    ))
+                }
+                Task { @MainActor [weak self] in
+                    guard let self, self.solveGeneration == gen, self.isSolving else { return }
+                    self.tree = liveTree
+                    if let snap { self.liveInnerSnapshot = snap }
+                    self.inspection.pinned = HoverInspectionState.Target(
+                        branchID: br.id,
+                        branchLabel: br.label,
+                        pointIndex: max(0, br.points.count - 1),
+                        point: lastBP,
+                        colorIndex: 0
+                    )
                 }
             }
         }
@@ -2641,6 +3142,38 @@ public final class StudioViewModel {
                 } else {
                     resultTree = PhaseFieldSolvers.explore(model: pfModel, options: expOpts, onProgress: progressCallback)
                 }
+            } else if let pf1DModel = model as? PhaseField1DModel {
+                if isLBFGS1DPF {
+                    let (t, st) = OneDLBFGSSolver.solvePhaseField1DQuasiStaticLBFGS(
+                        model: pf1DModel, options: oneDLBFGSOpts, onProgress: progressCallback, onLivePreview: oneDLiveCallback
+                    )
+                    resultTree = t
+                    recordedRecs = st.innerRecords
+                    recordedFrames = st.innerFrames
+                    let usedBackend: PhaseFieldLBFGSBackend = (oneDLBFGSOpts.backend == .wolfeMTM && !PhaseFieldLBFGSBackend.isWolfeBackendAvailable)
+                        ? .nativeSwift : oneDLBFGSOpts.backend
+                    lbfgsSummary = String(
+                        format: "1D Fracture %@ · %d steps · %d iters · %.2fs",
+                        usedBackend.rawValue, st.totalLoadSteps, st.totalLBFGSIters, st.elapsedSeconds
+                    )
+                } else {
+                    resultTree = PhaseField1DSolvers.explore(
+                        model: pf1DModel, options: expOpts, onProgress: progressCallback, onLivePreview: pdas1DLiveCallback
+                    )
+                }
+            } else if isLBFGS1DElastic, let m1D = model as? any VariationalModel1D {
+                let (t, st) = OneDLBFGSSolver.solveElastic1DQuasiStaticLBFGS(
+                    model: m1D, options: oneDLBFGSOpts, onProgress: progressCallback, onLivePreview: oneDLiveCallback
+                )
+                resultTree = t
+                recordedRecs = st.innerRecords
+                recordedFrames = st.innerFrames
+                let usedBackend: PhaseFieldLBFGSBackend = (oneDLBFGSOpts.backend == .wolfeMTM && !PhaseFieldLBFGSBackend.isWolfeBackendAvailable)
+                    ? .nativeSwift : oneDLBFGSOpts.backend
+                lbfgsSummary = String(
+                    format: "1D %@ · %d steps · %d iters · %.2fs",
+                    usedBackend.rawValue, st.totalLoadSteps, st.totalLBFGSIters, st.elapsedSeconds
+                )
             } else {
                 resultTree = RecursiveExplorer.explore(model: model, options: expOpts, onProgress: progressCallback)
             }
@@ -2656,6 +3189,18 @@ public final class StudioViewModel {
                 self.activeFormulation = model.formulation
                 self.activeParamLabel = model.parameterLabel
                 self.activeNe = model.referenceElementCount
+                if let pf1D = model as? PhaseField1DModel {
+                    switch self.pf1DProfileDisplayMode {
+                    case .subPlasticStrain where !pf1D.usesSubstratePlasticHistory:
+                        self.pf1DProfileDisplayMode = .damageAndStrain
+                    case .interfaceSlip where !pf1D.usesInterfaceSlipHistory:
+                        self.pf1DProfileDisplayMode = .damageAndStrain
+                    case .toughnessGc where !pf1D.hasHeterogeneousGc:
+                        self.pf1DProfileDisplayMode = .damageAndStrain
+                    default:
+                        break
+                    }
+                }
                 if let pfModel = model as? any PhaseField2DInspectable {
                     self.field2DShowWireframe = (pfModel.mesh.nx * pfModel.mesh.ny) <= 3600
                 }
