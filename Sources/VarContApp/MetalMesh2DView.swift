@@ -148,6 +148,7 @@ public struct MeshAppearance: Equatable, Sendable {
     public var showEdges = true
     public var showOutline = true
     public var showArrows = false
+    public var deformScale: Float = 0.0
     public var solidFill = SIMD4<Float>(0.31, 0.55, 0.85, 0.30)
     public var edgeColor = SIMD4<Float>(1.0, 1.0, 1.0, 0.22)
     public var outlineColor = SIMD4<Float>(0.45, 0.78, 1.0, 0.92)
@@ -156,9 +157,31 @@ public struct MeshAppearance: Equatable, Sendable {
     public init() {}
 }
 
-// MARK: - Selectable 2D Scalar Field Modes
+/// Optional per-vertex 2D displacements `(u1, u2)` uploaded separately from reference `MeshGeometry`
+/// so dragging the deformation amplification slider updates only a GPU uniform with zero buffer/camera thrashing.
+public struct MeshDisplacements: Sendable {
+    public var version: Int
+    public var triDisplacements: [SIMD2<Float>]
+    public var edgeDisplacements: [SIMD2<Float>]
+    public var outlineDisplacements: [SIMD2<Float>]
+
+    public init(
+        version: Int,
+        triDisplacements: [SIMD2<Float>],
+        edgeDisplacements: [SIMD2<Float>],
+        outlineDisplacements: [SIMD2<Float>]
+    ) {
+        self.version = version
+        self.triDisplacements = triDisplacements
+        self.edgeDisplacements = edgeDisplacements
+        self.outlineDisplacements = outlineDisplacements
+    }
+}
+
+// MARK: - Selectable 2D Field Modes (Scalar & Vectorial Phase-Field Fracture)
 
 public enum Field2DDisplayMode: String, CaseIterable, Identifiable, Sendable {
+    // Stage 1: 2D Scalar Elasticity
     case gradNorm = "|∇u| (Strain Mag)"
     case gx = "gₓ = u_{,1}"
     case gy = "gᵧ = u_{,2}"
@@ -166,7 +189,22 @@ public enum Field2DDisplayMode: String, CaseIterable, Identifiable, Sendable {
     case totalU = "Displacement u"
     case ellipticity = "Ellipticity λ_min"
 
+    // Stage 2: 2D Vectorial Phase-Field Fracture
+    case damageAlpha = "α (Damage Phase Field)"
+    case vonMises = "σ_eq (Von Mises Stress)"
+    case psiPlus = "ψ⁺ (Tensile Energy)"
+    case dispMag = "|w| (Fluct. Disp)"
+    case dispU1 = "u₁ (X₁ Displacement)"
+    case dispU2 = "u₂ (X₂ Displacement)"
+
     public var id: String { rawValue }
+
+    public static func modes(for snap: FieldSnapshot2D) -> [Field2DDisplayMode] {
+        if snap.isPhaseField {
+            return [.damageAlpha, .vonMises, .psiPlus, .dispMag, .dispU1, .dispU2]
+        }
+        return [.gradNorm, .gx, .gy, .perturbationW, .totalU, .ellipticity]
+    }
 
     public var shortLabel: String {
         switch self {
@@ -176,21 +214,32 @@ public enum Field2DDisplayMode: String, CaseIterable, Identifiable, Sendable {
         case .perturbationW: return "w"
         case .totalU: return "u"
         case .ellipticity: return "λ_min(∇²f)"
+        case .damageAlpha: return "α"
+        case .vonMises: return "σ_eq"
+        case .psiPlus: return "ψ⁺"
+        case .dispMag: return "|w|"
+        case .dispU1: return "u₁"
+        case .dispU2: return "u₂"
         }
     }
 
     public var defaultColormap: MeshColormap {
         switch self {
-        case .gradNorm: return .viridis
-        case .gx, .gy, .perturbationW, .totalU, .ellipticity: return .coolwarm
+        case .gradNorm, .vonMises, .dispMag: return .viridis
+        case .damageAlpha, .psiPlus: return .inferno
+        case .gx, .gy, .perturbationW, .totalU, .ellipticity, .dispU1, .dispU2: return .coolwarm
         }
     }
 
     public var prefersSymmetricRange: Bool {
         switch self {
-        case .gy, .perturbationW, .ellipticity: return true
+        case .gy, .perturbationW, .ellipticity, .dispU1, .dispU2: return true
         default: return false
         }
+    }
+
+    public var fixedUnitRange: Bool {
+        self == .damageAlpha
     }
 
     public func values(from snap: FieldSnapshot2D) -> [Double] {
@@ -201,6 +250,12 @@ public enum Field2DDisplayMode: String, CaseIterable, Identifiable, Sendable {
         case .perturbationW: return snap.w
         case .totalU: return snap.u
         case .ellipticity: return snap.minEllipticity
+        case .damageAlpha: return snap.alpha ?? snap.w
+        case .vonMises: return snap.vonMises ?? snap.gradNorm
+        case .psiPlus: return snap.psiPlus ?? snap.gradNorm
+        case .dispMag: return snap.w
+        case .dispU1: return snap.u1 ?? snap.gx
+        case .dispU2: return snap.u2 ?? snap.gy
         }
     }
 }
@@ -209,53 +264,154 @@ public enum Field2DDisplayMode: String, CaseIterable, Identifiable, Sendable {
 
 public enum Field2DMeshBuilder {
 
-    /// Builds cached triangle-soup geometry + clean B-spline element grid lines + domain outline.
+    /// Builds cached triangle-soup geometry + clean element grid lines + domain outline
+    /// (supports both uniform grids and non-uniform isoparametric jittered Q1 meshes).
     public static func buildGeometry(for snap: FieldSnapshot2D) -> MeshGeometry {
         let gnx = snap.gridNx
         let gny = snap.gridNy
         let cellCount = max(0, (gnx - 1) * (gny - 1))
+        let vX = snap.vertexX
+        let vY = snap.vertexY
+        let hasExplicitVerts = (vX != nil && vY != nil && vX!.count >= gnx * gny && vY!.count >= gnx * gny)
+
+        @inline(__always) func posAt(_ ix: Int, _ iy: Int) -> SIMD2<Float> {
+            if hasExplicitVerts {
+                let idx = iy * gnx + ix
+                return SIMD2<Float>(Float(vX![idx]), Float(vY![idx]))
+            }
+            return SIMD2<Float>(Float(snap.xs[ix]), Float(snap.ys[iy]))
+        }
 
         var tri: [SIMD2<Float>] = []
         tri.reserveCapacity(cellCount * 6)
         for iy in 0..<(gny - 1) {
-            let y0 = Float(snap.ys[iy])
-            let y1 = Float(snap.ys[iy + 1])
             for ix in 0..<(gnx - 1) {
-                let x0 = Float(snap.xs[ix])
-                let x1 = Float(snap.xs[ix + 1])
-                let p00 = SIMD2<Float>(x0, y0)
-                let p10 = SIMD2<Float>(x1, y0)
-                let p11 = SIMD2<Float>(x1, y1)
-                let p01 = SIMD2<Float>(x0, y1)
+                let p00 = posAt(ix, iy)
+                let p10 = posAt(ix + 1, iy)
+                let p11 = posAt(ix + 1, iy + 1)
+                let p01 = posAt(ix, iy + 1)
                 tri.append(contentsOf: [p00, p10, p11, p00, p11, p01])
             }
         }
 
-        // B-spline element grid lines (nx x ny macro-elements rather than dense sub-triangles)
         var edges: [SIMD2<Float>] = []
+        var outline: [SIMD2<Float>] = []
         let lxF = Float(snap.lx)
         let lyF = Float(snap.ly)
-        edges.reserveCapacity((snap.nx + snap.ny + 2) * 2)
-        for ex in 1..<snap.nx {
-            let x = lxF * Float(ex) / Float(snap.nx)
-            edges.append(SIMD2<Float>(x, 0))
-            edges.append(SIMD2<Float>(x, lyF))
-        }
-        for ey in 1..<snap.ny {
-            let y = lyF * Float(ey) / Float(snap.ny)
-            edges.append(SIMD2<Float>(0, y))
-            edges.append(SIMD2<Float>(lxF, y))
+
+        if snap.isPhaseField {
+            // Per-cell Q1 edges & segmented boundary outline so deformed & jittered wireframes match exactly!
+            edges.reserveCapacity(((gnx - 1) * gny + gnx * (gny - 1)) * 2)
+            for iy in 0..<gny {
+                for ix in 0..<(gnx - 1) {
+                    edges.append(posAt(ix, iy))
+                    edges.append(posAt(ix + 1, iy))
+                }
+            }
+            for ix in 0..<gnx {
+                for iy in 0..<(gny - 1) {
+                    edges.append(posAt(ix, iy))
+                    edges.append(posAt(ix, iy + 1))
+                }
+            }
+            outline.reserveCapacity(((gnx - 1) * 2 + (gny - 1) * 2) * 2)
+            for ix in 0..<(gnx - 1) {
+                outline.append(posAt(ix, 0))
+                outline.append(posAt(ix + 1, 0))
+                outline.append(posAt(ix, gny - 1))
+                outline.append(posAt(ix + 1, gny - 1))
+            }
+            for iy in 0..<(gny - 1) {
+                outline.append(posAt(0, iy))
+                outline.append(posAt(0, iy + 1))
+                outline.append(posAt(gnx - 1, iy))
+                outline.append(posAt(gnx - 1, iy + 1))
+            }
+        } else {
+            // B-spline macro-element grid lines
+            edges.reserveCapacity((snap.nx + snap.ny + 2) * 2)
+            for ex in 1..<snap.nx {
+                let x = lxF * Float(ex) / Float(snap.nx)
+                edges.append(SIMD2<Float>(x, 0))
+                edges.append(SIMD2<Float>(x, lyF))
+            }
+            for ey in 1..<snap.ny {
+                let y = lyF * Float(ey) / Float(snap.ny)
+                edges.append(SIMD2<Float>(0, y))
+                edges.append(SIMD2<Float>(lxF, y))
+            }
+            outline = [
+                SIMD2(0, 0), SIMD2(lxF, 0),
+                SIMD2(lxF, 0), SIMD2(lxF, lyF),
+                SIMD2(lxF, lyF), SIMD2(0, lyF),
+                SIMD2(0, lyF), SIMD2(0, 0)
+            ]
         }
 
-        let outline: [SIMD2<Float>] = [
-            SIMD2(0, 0), SIMD2(lxF, 0),
-            SIMD2(lxF, 0), SIMD2(lxF, lyF),
-            SIMD2(lxF, lyF), SIMD2(0, lyF),
-            SIMD2(0, lyF), SIMD2(0, 0)
-        ]
-
-        let geomID = "\(snap.nx)x\(snap.ny)s\(snap.subdivisions)_\(snap.lx)_\(snap.ly)"
+        let geomID = "\(snap.isPhaseField ? "pf" : "sc")_\(snap.nx)x\(snap.ny)s\(snap.subdivisions)_\(snap.lx)_\(snap.ly)_\(snap.meshGeometryTag)"
         return MeshGeometry(id: geomID, triPositions: tri, edgePositions: edges, outlineSegments: outline)
+    }
+
+    /// Builds per-vertex total displacements `(u1, u2)` aligned 1:1 with `buildGeometry` for GPU-uniform deformation.
+    public static func buildDisplacements(for snap: FieldSnapshot2D, version: Int) -> MeshDisplacements? {
+        guard snap.isPhaseField, let u1 = snap.u1, let u2 = snap.u2 else { return nil }
+        let gnx = snap.gridNx
+        let gny = snap.gridNy
+        guard gnx >= 2, gny >= 2, u1.count >= gnx * gny, u2.count >= gnx * gny else { return nil }
+
+        @inline(__always) func dispAt(_ ix: Int, _ iy: Int) -> SIMD2<Float> {
+            let idx = iy * gnx + ix
+            return SIMD2<Float>(Float(u1[idx]), Float(u2[idx]))
+        }
+
+        var triD: [SIMD2<Float>] = []
+        triD.reserveCapacity((gnx - 1) * (gny - 1) * 6)
+        for iy in 0..<(gny - 1) {
+            for ix in 0..<(gnx - 1) {
+                let d00 = dispAt(ix, iy)
+                let d10 = dispAt(ix + 1, iy)
+                let d11 = dispAt(ix + 1, iy + 1)
+                let d01 = dispAt(ix, iy + 1)
+                triD.append(contentsOf: [d00, d10, d11, d00, d11, d01])
+            }
+        }
+
+        var edgeD: [SIMD2<Float>] = []
+        edgeD.reserveCapacity(((gnx - 1) * gny + gnx * (gny - 1)) * 2)
+        for iy in 0..<gny {
+            for ix in 0..<(gnx - 1) {
+                edgeD.append(dispAt(ix, iy))
+                edgeD.append(dispAt(ix + 1, iy))
+            }
+        }
+        for ix in 0..<gnx {
+            for iy in 0..<(gny - 1) {
+                edgeD.append(dispAt(ix, iy))
+                edgeD.append(dispAt(ix, iy + 1))
+            }
+        }
+
+        var outD: [SIMD2<Float>] = []
+        outD.reserveCapacity(((gnx - 1) * 2 + (gny - 1) * 2) * 2)
+        for ix in 0..<(gnx - 1) {
+            outD.append(dispAt(ix, 0))
+            outD.append(dispAt(ix + 1, 0))
+            outD.append(dispAt(ix, gny - 1))
+            outD.append(dispAt(ix + 1, gny - 1))
+        }
+        for iy in 0..<(gny - 1) {
+            outD.append(dispAt(0, iy))
+            outD.append(dispAt(0, iy + 1))
+            outD.append(dispAt(gnx - 1, iy))
+            outD.append(dispAt(gnx - 1, iy + 1))
+        }
+
+        return MeshDisplacements(
+            version: version,
+            triDisplacements: triD,
+            edgeDisplacements: edgeD,
+            outlineDisplacements: outD
+        )
     }
 
     /// Maps vertex field values to triangle-soup vertex buffer + auto-range `(vmin, vmax)`.
@@ -282,7 +438,10 @@ public enum Field2DMeshBuilder {
         if !lo.isFinite || !hi.isFinite {
             lo = 0; hi = 1
         }
-        if mode.prefersSymmetricRange {
+        if mode.fixedUnitRange {
+            lo = 0.0
+            hi = 1.0
+        } else if mode.prefersSymmetricRange {
             let m = max(abs(lo), abs(hi), 1e-4)
             lo = -m
             hi = m
@@ -308,12 +467,18 @@ public enum Field2DMeshBuilder {
         return (MeshValues(version: version, perVertex: perV), lo, hi)
     }
 
-    /// Pre-tessellates MTM-style halo + foreground 2D quiver arrows representing strain vector `nabla u = (gx, gy)`.
-    public static func buildStrainQuiver(for snap: FieldSnapshot2D, version: Int) -> MeshQuiver {
+    /// Pre-tessellates MTM-style halo + foreground 2D quiver arrows representing strain `nabla u` or displacement `w`.
+    public static func buildStrainQuiver(
+        for snap: FieldSnapshot2D,
+        version: Int,
+        deformScale: Float = 0.0
+    ) -> MeshQuiver {
         let gnx = snap.gridNx
         let gny = snap.gridNy
         let strideX = max(1, gnx / 14)
         let strideY = max(1, gny / 10)
+        let u1Arr = snap.u1
+        let u2Arr = snap.u2
 
         var maxMag: Double = 1e-8
         for idx in 0..<snap.gradNorm.count {
@@ -350,8 +515,11 @@ public enum Field2DMeshBuilder {
             out.append(contentsOf: [hL, hR, tip])
         }
 
+        let vX = snap.vertexX
+        let vY = snap.vertexY
+        let hasExplicitVerts = (vX != nil && vY != nil && vX!.count >= gnx * gny && vY!.count >= gnx * gny)
+
         for iy in stride(from: strideY / 2, to: gny, by: strideY) {
-            let y = Float(snap.ys[iy])
             for ix in stride(from: strideX / 2, to: gnx, by: strideX) {
                 let idx = iy * gnx + ix
                 let gx = snap.gx[idx]
@@ -360,7 +528,12 @@ public enum Field2DMeshBuilder {
                 guard mag.isFinite && mag > 1e-6 * maxMag else { continue }
                 let len = max(0.22 * maxArrowLen, Float(mag / maxMag) * maxArrowLen)
                 let dir = SIMD2<Float>(Float(gx / mag), Float(gy / mag))
-                let center = SIMD2<Float>(Float(snap.xs[ix]), y)
+                var center = hasExplicitVerts
+                    ? SIMD2<Float>(Float(vX![idx]), Float(vY![idx]))
+                    : SIMD2<Float>(Float(snap.xs[ix]), Float(snap.ys[iy]))
+                if deformScale != 0.0, let u1Arr, let u2Arr, idx < u1Arr.count, idx < u2Arr.count {
+                    center += deformScale * SIMD2<Float>(Float(u1Arr[idx]), Float(u2Arr[idx]))
+                }
                 let origin = center - dir * (0.5 * len)
                 let sw = maxArrowLen * 0.065
                 let hl = len * 0.34
@@ -390,21 +563,117 @@ public enum Field2DMeshBuilder {
         return MeshQuiver(version: version, arrowCount: count, haloTriangles: haloTris, arrowTriangles: arrowTris)
     }
 
-    /// Bilinear interpolation of any scalar field at hovered world coordinate `(wx, wy)`.
-    public static func sample(snap: FieldSnapshot2D, field: [Double], at world: SIMD2<Float>) -> Double? {
-        guard snap.gridNx >= 2, snap.gridNy >= 2, field.count >= snap.gridNx * snap.gridNy else { return nil }
-        let x = Double(world.x)
-        let y = Double(world.y)
-        guard x.isFinite && y.isFinite, x >= 0.0 && x <= snap.lx && y >= 0.0 && y <= snap.ly else { return nil }
-        let fx = (x / max(1e-12, snap.lx)) * Double(snap.gridNx - 1)
-        let fy = (y / max(1e-12, snap.ly)) * Double(snap.gridNy - 1)
-        let ix = min(snap.gridNx - 2, max(0, Int(floor(fx))))
-        let iy = min(snap.gridNy - 2, max(0, Int(floor(fy))))
+    /// Bilinear / barycentric interpolation of any scalar field at hovered world coordinate `(wx, wy)`
+    /// (exact on uniform, non-uniform jittered, and GPU-deformed meshes).
+    public static func sample(
+        snap: FieldSnapshot2D,
+        field: [Double],
+        at world: SIMD2<Float>,
+        deformScale: Float = 0.0
+    ) -> Double? {
+        let gnx = snap.gridNx
+        let gny = snap.gridNy
+        guard gnx >= 2, gny >= 2, field.count >= gnx * gny else { return nil }
+        let px = Double(world.x)
+        let py = Double(world.y)
+        guard px.isFinite && py.isFinite else { return nil }
+
+        let vX = snap.vertexX
+        let vY = snap.vertexY
+        let hasExplicitVerts = (vX != nil && vY != nil && vX!.count >= gnx * gny && vY!.count >= gnx * gny)
+
+        @inline(__always) func baryHit(
+            _ x0: Double, _ y0: Double, _ f0: Double,
+            _ x1: Double, _ y1: Double, _ f1: Double,
+            _ x2: Double, _ y2: Double, _ f2: Double
+        ) -> Double? {
+            let d = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
+            guard abs(d) > 1e-18 else { return nil }
+            let l0 = ((y1 - y2) * (px - x2) + (x2 - x1) * (py - y2)) / d
+            let l1 = ((y2 - y0) * (px - x2) + (x0 - x2) * (py - y2)) / d
+            let l2 = 1.0 - l0 - l1
+            if l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4 {
+                return l0 * f0 + l1 * f1 + l2 * f2
+            }
+            return nil
+        }
+
+        if deformScale != 0.0, snap.isPhaseField, let u1 = snap.u1, let u2 = snap.u2,
+           u1.count >= gnx * gny, u2.count >= gnx * gny {
+            let ds = Double(deformScale)
+            let hx = snap.lx / Double(max(1, gnx - 1))
+            let hy = snap.ly / Double(max(1, gny - 1))
+            let padX = abs(ds) * snap.maxAbsU1 + 0.30 * hx
+            let padY = abs(ds) * snap.maxAbsU2 + 0.30 * hy
+            let xLo = max(0, Int(floor(((px - padX) / max(1e-12, snap.lx)) * Double(gnx - 1))))
+            let xHi = min(gnx - 2, Int(ceil(((px + padX) / max(1e-12, snap.lx)) * Double(gnx - 1))))
+            let yLo = max(0, Int(floor(((py - padY) / max(1e-12, snap.ly)) * Double(gny - 1))))
+            let yHi = min(gny - 2, Int(ceil(((py + padY) / max(1e-12, snap.ly)) * Double(gny - 1))))
+            guard xLo <= xHi, yLo <= yHi else { return nil }
+            for iy in yLo...yHi {
+                let r0 = iy * gnx
+                let r1 = (iy + 1) * gnx
+                for ix in xLo...xHi {
+                    let i00 = r0 + ix, i10 = r0 + ix + 1, i11 = r1 + ix + 1, i01 = r1 + ix
+                    let x00 = (hasExplicitVerts ? vX![i00] : snap.xs[ix]) + ds * u1[i00]
+                    let y00 = (hasExplicitVerts ? vY![i00] : snap.ys[iy]) + ds * u2[i00]
+                    let x10 = (hasExplicitVerts ? vX![i10] : snap.xs[ix + 1]) + ds * u1[i10]
+                    let y10 = (hasExplicitVerts ? vY![i10] : snap.ys[iy]) + ds * u2[i10]
+                    let x11 = (hasExplicitVerts ? vX![i11] : snap.xs[ix + 1]) + ds * u1[i11]
+                    let y11 = (hasExplicitVerts ? vY![i11] : snap.ys[iy + 1]) + ds * u2[i11]
+                    let x01 = (hasExplicitVerts ? vX![i01] : snap.xs[ix]) + ds * u1[i01]
+                    let y01 = (hasExplicitVerts ? vY![i01] : snap.ys[iy + 1]) + ds * u2[i01]
+                    let minX = min(min(x00, x10), min(x11, x01))
+                    let maxX = max(max(x00, x10), max(x11, x01))
+                    guard px >= minX && px <= maxX else { continue }
+                    let minY = min(min(y00, y10), min(y11, y01))
+                    let maxY = max(max(y00, y10), max(y11, y01))
+                    guard py >= minY && py <= maxY else { continue }
+                    if let hit = baryHit(x00, y00, field[i00], x10, y10, field[i10], x11, y11, field[i11]) {
+                        return hit
+                    }
+                    if let hit = baryHit(x00, y00, field[i00], x11, y11, field[i11], x01, y01, field[i01]) {
+                        return hit
+                    }
+                }
+            }
+            return nil
+        }
+
+        if hasExplicitVerts {
+            // O(1) local 3x3 cell search around nominal cell (valid for any jitter <= 0.25)
+            let fx = (px / max(1e-12, snap.lx)) * Double(gnx - 1)
+            let fy = (py / max(1e-12, snap.ly)) * Double(gny - 1)
+            let cx = min(gnx - 2, max(0, Int(floor(fx))))
+            let cy = min(gny - 2, max(0, Int(floor(fy))))
+            let yLo = max(0, cy - 1), yHi = min(gny - 2, cy + 1)
+            let xLo = max(0, cx - 1), xHi = min(gnx - 2, cx + 1)
+            for iy in yLo...yHi {
+                let r0 = iy * gnx
+                let r1 = (iy + 1) * gnx
+                for ix in xLo...xHi {
+                    let i00 = r0 + ix, i10 = r0 + ix + 1, i11 = r1 + ix + 1, i01 = r1 + ix
+                    if let hit = baryHit(vX![i00], vY![i00], field[i00], vX![i10], vY![i10], field[i10], vX![i11], vY![i11], field[i11]) {
+                        return hit
+                    }
+                    if let hit = baryHit(vX![i00], vY![i00], field[i00], vX![i11], vY![i11], field[i11], vX![i01], vY![i01], field[i01]) {
+                        return hit
+                    }
+                }
+            }
+            return nil
+        }
+
+        guard px >= 0.0 && px <= snap.lx && py >= 0.0 && py <= snap.ly else { return nil }
+        let fx = (px / max(1e-12, snap.lx)) * Double(gnx - 1)
+        let fy = (py / max(1e-12, snap.ly)) * Double(gny - 1)
+        let ix = min(gnx - 2, max(0, Int(floor(fx))))
+        let iy = min(gny - 2, max(0, Int(floor(fy))))
         let tx = fx - Double(ix)
         let ty = fy - Double(iy)
 
-        let r0 = iy * snap.gridNx
-        let r1 = (iy + 1) * snap.gridNx
+        let r0 = iy * gnx
+        let r1 = (iy + 1) * gnx
         let v00 = field[r0 + ix]
         let v10 = field[r0 + ix + 1]
         let v01 = field[r1 + ix]
@@ -420,6 +689,7 @@ public enum Field2DMeshBuilder {
 public struct MetalMesh2DView: NSViewRepresentable {
     public var geometry: MeshGeometry?
     public var values: MeshValues?
+    public var displacements: MeshDisplacements? = nil
     public var quiver: MeshQuiver? = nil
     public var appearance: MeshAppearance
     public var fitToken: Int = 0
@@ -463,6 +733,7 @@ public struct MetalMesh2DView: NSViewRepresentable {
         r.update(
             geometry: geometry,
             values: values,
+            displacements: displacements,
             quiver: quiver,
             appearance: appearance,
             fitToken: fitToken,
@@ -611,8 +882,8 @@ public final class MetalMesh2DRenderer: NSObject, MTKViewDelegate {
         var scale: SIMD2<Float>
         var vmin: Float
         var vmax: Float
-        var pad0: Float
-        var useValues: Int32
+        var deformScale: Float
+        var hasDisp: Int32
         var color: SIMD4<Float>
     }
 
@@ -634,6 +905,9 @@ public final class MetalMesh2DRenderer: NSObject, MTKViewDelegate {
     private var edgeBuffer: MTLBuffer?, edgeCount = 0
     private var outlineBuffer: MTLBuffer?, outlineCount = 0
     private var valueBuffer: MTLBuffer?
+    private var triDispBuffer: MTLBuffer?
+    private var edgeDispBuffer: MTLBuffer?
+    private var outlineDispBuffer: MTLBuffer?
     private var quiverHaloBuffer: MTLBuffer?, quiverHaloCount = 0
     private var quiverArrowBuffer: MTLBuffer?, quiverArrowCount = 0
     private var quiverArrowColor = SIMD4<Float>(0.99, 0.99, 1.0, 0.94)
@@ -641,17 +915,22 @@ public final class MetalMesh2DRenderer: NSObject, MTKViewDelegate {
 
     private var geometryID: String?
     private var valuesVersion: Int?
+    private var displacementsVersion: Int?
     private var quiverVersion: Int?
     private var appearance = MeshAppearance()
     private var fitToken = -1
     private var zoomInToken = 0
     private var zoomOutToken = 0
     private var bounds: (min: SIMD2<Float>, max: SIMD2<Float>) = (.zero, SIMD2(1, 0.7))
+    private var refTriPositions: [SIMD2<Float>] = []
+    private var refTriDisplacements: [SIMD2<Float>] = []
 
     private var center = SIMD2<Float>(0.5, 0.35)
     private var zoom: Float = 100
     private var lastReportedZoomPct: Int = -1
     private var needsFit = true
+    private var cachedDeformBoundsKey: (geomID: String?, dispVer: Int?, scaleBits: UInt32)? = nil
+    private var cachedDeformBounds: (min: SIMD2<Float>, max: SIMD2<Float>)? = nil
 
     func setup(device: MTLDevice) -> Bool {
         self.device = device
@@ -693,6 +972,7 @@ public final class MetalMesh2DRenderer: NSObject, MTKViewDelegate {
     func update(
         geometry: MeshGeometry?,
         values: MeshValues?,
+        displacements: MeshDisplacements?,
         quiver: MeshQuiver?,
         appearance newAppearance: MeshAppearance,
         fitToken newFit: Int,
@@ -704,6 +984,7 @@ public final class MetalMesh2DRenderer: NSObject, MTKViewDelegate {
             geometryID = geometry?.id
             upload(geometry)
             valuesVersion = nil
+            displacementsVersion = nil
             dirty = true
         }
         if values?.version != valuesVersion {
@@ -712,6 +993,21 @@ public final class MetalMesh2DRenderer: NSObject, MTKViewDelegate {
                 valueBuffer = makeBuffer(v.perVertex)
             } else {
                 valueBuffer = nil
+            }
+            dirty = true
+        }
+        if displacements?.version != displacementsVersion {
+            displacementsVersion = displacements?.version
+            if let d = displacements, d.triDisplacements.count == triCount {
+                triDispBuffer = makeBuffer(d.triDisplacements)
+                edgeDispBuffer = (d.edgeDisplacements.count == edgeCount) ? makeBuffer(d.edgeDisplacements) : nil
+                outlineDispBuffer = (d.outlineDisplacements.count == outlineCount) ? makeBuffer(d.outlineDisplacements) : nil
+                refTriDisplacements = d.triDisplacements
+            } else {
+                triDispBuffer = nil
+                edgeDispBuffer = nil
+                outlineDispBuffer = nil
+                refTriDisplacements = []
             }
             dirty = true
         }
@@ -730,6 +1026,7 @@ public final class MetalMesh2DRenderer: NSObject, MTKViewDelegate {
             }
             dirty = true
         }
+        let scaleChanged = newAppearance.deformScale != appearance.deformScale
         if newAppearance != appearance { appearance = newAppearance; dirty = true }
         if newFit != fitToken { fitToken = newFit; needsFit = true; dirty = true }
         if newZoomIn != zoomInToken {
@@ -742,6 +1039,7 @@ public final class MetalMesh2DRenderer: NSObject, MTKViewDelegate {
             let s = viewSize
             zoom(by: 1.0 / 1.35, around: CGPoint(x: CGFloat(s.x * 0.5), y: CGFloat(s.y * 0.5)))
         }
+        if scaleChanged && !needsFit { notifyZoom() }
         if dirty { view?.needsDisplay = true }
     }
 
@@ -749,10 +1047,12 @@ public final class MetalMesh2DRenderer: NSObject, MTKViewDelegate {
         guard let g else {
             triBuffer = nil; edgeBuffer = nil; outlineBuffer = nil
             triCount = 0; edgeCount = 0; outlineCount = 0
+            refTriPositions = []; refTriDisplacements = []
             return
         }
         triBuffer = makeBuffer(g.triPositions)
         triCount = g.triPositions.count
+        refTriPositions = g.triPositions
         edgeBuffer = makeBuffer(g.edgePositions)
         edgeCount = g.edgePositions.count
         outlineBuffer = makeBuffer(g.outlineSegments)
@@ -767,6 +1067,31 @@ public final class MetalMesh2DRenderer: NSObject, MTKViewDelegate {
         bounds = newBounds
     }
 
+    private var activeFitBounds: (min: SIMD2<Float>, max: SIMD2<Float>) {
+        let s = appearance.deformScale
+        guard abs(s) > 1e-6, refTriPositions.count == refTriDisplacements.count, !refTriPositions.isEmpty else {
+            return bounds
+        }
+        let key = (geometryID, displacementsVersion, s.bitPattern)
+        if let ck = cachedDeformBoundsKey, ck == key, let cb = cachedDeformBounds {
+            return cb
+        }
+        var bMin = SIMD2<Float>(Float.greatestFiniteMagnitude, Float.greatestFiniteMagnitude)
+        var bMax = SIMD2<Float>(-Float.greatestFiniteMagnitude, -Float.greatestFiniteMagnitude)
+        for i in 0..<refTriPositions.count {
+            let p = refTriPositions[i] + s * refTriDisplacements[i]
+            if p.x.isFinite && p.y.isFinite {
+                bMin = simd_min(bMin, p)
+                bMax = simd_max(bMax, p)
+            }
+        }
+        guard bMin.x.isFinite, bMax.x >= bMin.x else { return bounds }
+        let res = (bMin, bMax)
+        cachedDeformBoundsKey = key
+        cachedDeformBounds = res
+        return res
+    }
+
     private var viewSize: SIMD2<Float> {
         guard let v = view else { return SIMD2(1, 1) }
         return SIMD2(Float(max(1, v.bounds.width)), Float(max(1, v.bounds.height)))
@@ -774,12 +1099,14 @@ public final class MetalMesh2DRenderer: NSObject, MTKViewDelegate {
 
     private var fitZoomValue: Float {
         let size = viewSize
-        let ext = simd_max(bounds.max - bounds.min, SIMD2(1e-6, 1e-6))
+        let b = activeFitBounds
+        let ext = simd_max(b.max - b.min, SIMD2(1e-6, 1e-6))
         return max(1e-6, min(size.x / ext.x, size.y / ext.y) * 0.90)
     }
 
-    private func notifyZoom() {
-        let rel = zoom / fitZoomValue
+    private func notifyZoom(fitZoom: Float? = nil) {
+        let fz = fitZoom ?? fitZoomValue
+        let rel = zoom / fz
         let pct = Int(round(rel * 100))
         guard pct != lastReportedZoomPct else { return }
         lastReportedZoomPct = pct
@@ -790,13 +1117,17 @@ public final class MetalMesh2DRenderer: NSObject, MTKViewDelegate {
     }
 
     func fit(redraw: Bool = true) {
-        zoom = fitZoomValue
-        center = (bounds.min + bounds.max) * 0.5
+        let b = activeFitBounds
+        let size = viewSize
+        let ext = simd_max(b.max - b.min, SIMD2(1e-6, 1e-6))
+        let fz = max(1e-6, min(size.x / ext.x, size.y / ext.y) * 0.90)
+        zoom = fz
+        center = (b.min + b.max) * 0.5
         needsFit = false
         if redraw {
             view?.needsDisplay = true
         }
-        notifyZoom()
+        notifyZoom(fitZoom: fz)
     }
 
     func pan(dx: Float, dy: Float) {
@@ -813,7 +1144,7 @@ public final class MetalMesh2DRenderer: NSObject, MTKViewDelegate {
         zoom = min(fz * 250.0, max(fz * 0.1, zoom * factor))
         center = world - offset / zoom
         view?.needsDisplay = true
-        notifyZoom()
+        notifyZoom(fitZoom: fz)
     }
 
     func zoomToViewRect(_ r: CGRect) {
@@ -828,7 +1159,7 @@ public final class MetalMesh2DRenderer: NSObject, MTKViewDelegate {
         center = newCenter
         needsFit = false
         view?.needsDisplay = true
-        notifyZoom()
+        notifyZoom(fitZoom: fz)
     }
 
     func hover(at p: CGPoint) {
@@ -858,11 +1189,13 @@ public final class MetalMesh2DRenderer: NSObject, MTKViewDelegate {
 
         let size = viewSize
         let scale = SIMD2(2 * zoom / size.x, 2 * zoom / size.y)
-        func uniforms(_ color: SIMD4<Float>, useValues: Bool = false) -> Uniforms {
+        func uniforms(_ color: SIMD4<Float>, hasDisp: Bool = false) -> Uniforms {
             Uniforms(
                 center: center, scale: scale,
                 vmin: appearance.rangeMin, vmax: appearance.rangeMax,
-                pad0: 0, useValues: useValues ? 1 : 0, color: color
+                deformScale: appearance.deformScale,
+                hasDisp: (hasDisp && appearance.deformScale != 0.0) ? 1 : 0,
+                color: color
             )
         }
         func setU(_ u: Uniforms) {
@@ -871,55 +1204,65 @@ public final class MetalMesh2DRenderer: NSObject, MTKViewDelegate {
             enc.setFragmentBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 0)
         }
 
-        // 1. Filled smooth C^1 B-spline triangles
+        // 1. Filled triangles (smooth B-spline or Q1 FEM, optionally GPU-deformed)
         if appearance.showFill, let tb = triBuffer, triCount > 0 {
+            let hasD = triDispBuffer != nil
             if let vb = valueBuffer {
                 if lutColormap != appearance.colormap { makeLUT(appearance.colormap) }
                 if let lut = lutTexture {
                     enc.setRenderPipelineState(fillPipeline)
                     enc.setVertexBuffer(tb, offset: 0, index: 0)
                     enc.setVertexBuffer(vb, offset: 0, index: 1)
+                    enc.setVertexBuffer(triDispBuffer ?? tb, offset: 0, index: 3)
                     enc.setFragmentTexture(lut, index: 0)
-                    setU(uniforms(SIMD4(1, 1, 1, 1), useValues: true))
+                    setU(uniforms(SIMD4(1, 1, 1, 1), hasDisp: hasD))
                 } else {
                     enc.setRenderPipelineState(solidPipeline)
                     enc.setVertexBuffer(tb, offset: 0, index: 0)
-                    setU(uniforms(appearance.solidFill))
+                    enc.setVertexBuffer(triDispBuffer ?? tb, offset: 0, index: 3)
+                    setU(uniforms(appearance.solidFill, hasDisp: hasD))
                 }
             } else {
                 enc.setRenderPipelineState(solidPipeline)
                 enc.setVertexBuffer(tb, offset: 0, index: 0)
-                setU(uniforms(appearance.solidFill))
+                enc.setVertexBuffer(triDispBuffer ?? tb, offset: 0, index: 3)
+                setU(uniforms(appearance.solidFill, hasDisp: hasD))
             }
             enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: triCount)
         }
 
-        // 2. B-spline element wireframe overlay
+        // 2. Element wireframe overlay
         if appearance.showEdges, let eb = edgeBuffer, edgeCount > 0 {
+            let hasD = edgeDispBuffer != nil
             enc.setRenderPipelineState(solidPipeline)
             enc.setVertexBuffer(eb, offset: 0, index: 0)
-            setU(uniforms(appearance.edgeColor))
+            enc.setVertexBuffer(edgeDispBuffer ?? eb, offset: 0, index: 3)
+            setU(uniforms(appearance.edgeColor, hasDisp: hasD))
             enc.drawPrimitives(type: .line, vertexStart: 0, vertexCount: edgeCount)
         }
 
         // 3. Domain border outline
         if appearance.showOutline, let ob = outlineBuffer, outlineCount > 0 {
+            let hasD = outlineDispBuffer != nil
             enc.setRenderPipelineState(solidPipeline)
             enc.setVertexBuffer(ob, offset: 0, index: 0)
-            setU(uniforms(appearance.outlineColor))
+            enc.setVertexBuffer(outlineDispBuffer ?? ob, offset: 0, index: 3)
+            setU(uniforms(appearance.outlineColor, hasDisp: hasD))
             enc.drawPrimitives(type: .line, vertexStart: 0, vertexCount: outlineCount)
         }
 
-        // 4. Strain vector quiver arrows (contrast halo + foreground arrow)
+        // 4. Quiver arrows (already positioned in deformed coordinates when deformScale != 0)
         if appearance.showArrows, let ab = quiverArrowBuffer, quiverArrowCount > 0 {
             enc.setRenderPipelineState(solidPipeline)
             if let hb = quiverHaloBuffer, quiverHaloCount > 0, quiverHaloColor.w > 0.001 {
                 enc.setVertexBuffer(hb, offset: 0, index: 0)
-                setU(uniforms(quiverHaloColor))
+                enc.setVertexBuffer(hb, offset: 0, index: 3)
+                setU(uniforms(quiverHaloColor, hasDisp: false))
                 enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: quiverHaloCount)
             }
             enc.setVertexBuffer(ab, offset: 0, index: 0)
-            setU(uniforms(quiverArrowColor))
+            enc.setVertexBuffer(ab, offset: 0, index: 3)
+            setU(uniforms(quiverArrowColor, hasDisp: false))
             enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: quiverArrowCount)
         }
 
@@ -943,13 +1286,16 @@ public final class MetalMesh2DRenderer: NSObject, MTKViewDelegate {
     static let shaderSource = """
     #include <metal_stdlib>
     using namespace metal;
-    struct Uniforms { float2 center; float2 scale; float vmin; float vmax; float pad0; int useValues; float4 color; };
+    struct Uniforms { float2 center; float2 scale; float vmin; float vmax; float deformScale; int hasDisp; float4 color; };
     struct VOut { float4 pos [[position]]; float t; float4 color; };
 
     vertex VOut fill_vertex(uint vid [[vertex_id]], const device float2* pos [[buffer(0)]],
-                            const device float* val [[buffer(1)]], constant Uniforms& u [[buffer(2)]]) {
+                            const device float* val [[buffer(1)]], constant Uniforms& u [[buffer(2)]],
+                            const device float2* disp [[buffer(3)]]) {
         VOut o;
-        o.pos = float4((pos[vid] - u.center) * u.scale, 0.0, 1.0);
+        float2 p = pos[vid];
+        if (u.hasDisp != 0) { p += u.deformScale * disp[vid]; }
+        o.pos = float4((p - u.center) * u.scale, 0.0, 1.0);
         float v = val[vid];
         o.t = isfinite(v) ? clamp((v - u.vmin) / max(u.vmax - u.vmin, 1e-20), 0.0, 1.0) : 0.0;
         o.color = u.color;
@@ -959,9 +1305,12 @@ public final class MetalMesh2DRenderer: NSObject, MTKViewDelegate {
         constexpr sampler s(filter::linear, address::clamp_to_edge);
         return lut.sample(s, float2(in.t, 0.5));
     }
-    vertex VOut solid_vertex(uint vid [[vertex_id]], const device float2* pos [[buffer(0)]], constant Uniforms& u [[buffer(2)]]) {
+    vertex VOut solid_vertex(uint vid [[vertex_id]], const device float2* pos [[buffer(0)]],
+                             constant Uniforms& u [[buffer(2)]], const device float2* disp [[buffer(3)]]) {
         VOut o;
-        o.pos = float4((pos[vid] - u.center) * u.scale, 0.0, 1.0);
+        float2 p = pos[vid];
+        if (u.hasDisp != 0) { p += u.deformScale * disp[vid]; }
+        o.pos = float4((p - u.center) * u.scale, 0.0, 1.0);
         o.t = 0.0;
         o.color = u.color;
         return o;

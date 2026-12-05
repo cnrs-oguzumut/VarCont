@@ -20,3 +20,4 @@ DerivedData/
 cloudflare-license-worker/node_modules
 cloudflare-license-worker/.wrangler
 cloudflare-license-worker/.dev.vars
+Sources/CAlglib/alglib/

@@ -128,6 +128,9 @@ public struct UpperBandedMatrix: Sendable, Equatable {
 
 /// Linear algebra and root-finding routines powered by Apple Accelerate (LAPACK & SparseSolvers).
 public enum AccelerateLA {
+    /// Serializes unsymmetric `SparseFactor(SparseFactorizationLUTPP / QR, ...)` calls to prevent
+    /// concurrent thread-safety crashes inside macOS `libSparse.dylib`.
+    internal static let sparseDirectLULock = NSLock()
 
     /// Compute the `k` smallest algebraic eigenvalues (and optionally eigenvectors) of symmetric banded `K`.
     /// Never fatally traps on non-finite input or LAPACK convergence failure; returns empty arrays on error.
@@ -545,6 +548,8 @@ public enum AccelerateLA {
                                 zeroTolerance: 1e-15
                             )
 
+                            sparseDirectLULock.lock()
+                            defer { sparseDirectLULock.unlock() }
                             let factors = SparseFactor(SparseFactorizationLUTPP, mat, sfopts, nfopts)
                             defer { SparseCleanup(factors) }
                             guard factors.status == SparseStatusOK else { return false }

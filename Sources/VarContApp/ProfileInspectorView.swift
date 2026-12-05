@@ -11,9 +11,14 @@ public struct ProfileInspectorView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            let is2DActive = vm.activeFormulation == .lagrangian2D
+            let is2DScalar = vm.activeFormulation == .lagrangian2D
+            let is2DPF = vm.activeFormulation == .phaseField2D
+            let is2DActive = is2DScalar || is2DPF
             HStack(spacing: 10) {
-                Label(is2DActive ? "2D Field" : "Profile & Bar", systemImage: is2DActive ? "square.grid.3x3.fill" : "waveform.path")
+                Label(
+                    is2DPF ? "2D Fracture Field" : (is2DScalar ? "2D Field" : "Profile & Bar"),
+                    systemImage: is2DActive ? "square.grid.3x3.fill" : "waveform.path"
+                )
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                     .fixedSize()
@@ -27,21 +32,26 @@ public struct ProfileInspectorView: View {
                             Text("\(vm.activeParamLabel) = \(String(format: "%.5f", pt.mu))")
                             Text("\(vm.activeFormulation == .eulerian ? "J_α" : "E") = \(pt.energy.isFinite ? String(format: "%.5f", pt.energy) : "—")")
                             Text("\(vm.activeFormulation == .eulerian ? "P" : "σ") = \(pt.extra.deviceForceP.isFinite ? String(format: "%.5f", pt.extra.deviceForceP) : "—")")
-                            if is2DActive {
+                            if is2DPF {
+                                Text("max α = \(pt.extra.maxDamage.isFinite ? String(format: "%.3f", pt.extra.maxDamage) : "—")")
+                                Text("Γ = \(pt.extra.crackLength.isFinite ? String(format: "%.3f", pt.extra.crackLength) : "—")")
+                            } else if is2DScalar {
                                 Text("‖u_{,2}‖ = \(pt.extra.transverseNormL2.isFinite ? String(format: "%.3e", pt.extra.transverseNormL2) : "—")")
                             }
                             Text("κ = \(pt.kappaRaw.isFinite ? String(format: "%.3e", pt.kappaRaw) : "—")")
-                            Text(pt.nNeg == 0 ? "Stable (0)" : (pt.nNeg < 0 ? "Unknown (?)" : "Unstable (\(pt.nNeg))"))
-                                .foregroundStyle(pt.nNeg == 0 ? .green : (pt.nNeg < 0 ? .orange : .red))
+                            Text(pt.nNeg == 0 ? "Stable (0)" : (pt.nNeg < 0 ? "n₋ unchecked" : "Unstable (\(pt.nNeg))"))
+                                .foregroundStyle(pt.nNeg == 0 ? Color.green : (pt.nNeg < 0 ? Color.secondary : Color.red))
                                 .fontWeight(.semibold)
                         }
                         .font(.system(.caption, design: .monospaced))
                     }
                     .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                 } else {
-                    Text(is2DActive
-                        ? "Hover or click a curve to inspect its 2D GPU strain/displacement field"
-                        : "Hover or click a curve to inspect its spatial profile")
+                    Text(is2DPF
+                        ? "Hover or click a curve to inspect the 2D damage phase field α & deformed Q1 mesh"
+                        : (is2DScalar
+                            ? "Hover or click a curve to inspect its 2D GPU strain/displacement field"
+                            : "Hover or click a curve to inspect its spatial profile"))
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                         .lineLimit(1)
@@ -66,8 +76,10 @@ public struct ProfileInspectorView: View {
 
             if let target = vm.inspection.active,
                let model = vm.activeModel,
-               target.point.w.count == model.nFreeDOFs {
-                let snapshot = model.spatialSnapshot(wFree: target.point.w, mu: target.point.mu)
+               let resolvedW: [Double] = (target.point.w.count == model.nFreeDOFs)
+                    ? target.point.w
+                    : (target.point.w.isEmpty ? model.homogeneousState(mu: target.point.mu) : nil) {
+                let snapshot = model.spatialSnapshot(wFree: resolvedW, mu: target.point.mu)
                 let spinodal = model.spinodalInterval1D
 
                 switch snapshot {
@@ -92,6 +104,9 @@ public struct ProfileInspectorView: View {
                         var hasher = Hasher()
                         hasher.combine(target.point.id)
                         hasher.combine(target.branchID)
+                        hasher.combine(target.point.mu.bitPattern)
+                        hasher.combine(snap.isPhaseField)
+                        hasher.combine(snap.meshGeometryTag)
                         hasher.combine(snap.nx)
                         hasher.combine(snap.ny)
                         hasher.combine(snap.subdivisions)
@@ -99,7 +114,7 @@ public struct ProfileInspectorView: View {
                         hasher.combine(snap.ly.bitPattern)
                         return hasher.finalize()
                     }()
-                    Field2DInspectorView(snapshot: snap, snapshotKey: snapKey)
+                    Field2DInspectorView(snapshot: snap, snapshotKey: snapKey, deformScale: $vm.field2DDeformScale)
                 }
             } else {
                 Text("No active equilibrium state selected.")

@@ -13,6 +13,8 @@ public final class SparseSymbolicCache: @unchecked Sendable {
     private let lock = NSLock()
     private var symbolic: SparseOpaqueSymbolicFactorization? = nil
     private var didAttempt: Bool = false
+    private var symbolicChol: SparseOpaqueSymbolicFactorization? = nil
+    private var didAttemptChol: Bool = false
 
     public init(n: Int, colStarts: [Int], rowIndices: [Int32]) {
         self.n = n
@@ -24,59 +26,314 @@ public final class SparseSymbolicCache: @unchecked Sendable {
         if let sym = symbolic {
             SparseCleanup(sym)
         }
+        if let symC = symbolicChol {
+            SparseCleanup(symC)
+        }
     }
 
     /// Invokes `body` with a cached symbolic factorization for `SparseFactorizationLDLTTPP`,
-    /// guaranteeing `self` (and the C symbolic object) remain alive for the entire duration of `body`.
+    /// holding `lock` across `body` so concurrent tasks sharing a pattern cannot race on the C symbolic handle.
     func withSymbolicLDLTTPP<R>(_ body: (SparseOpaqueSymbolicFactorization) -> R) -> R? {
-        let sym: SparseOpaqueSymbolicFactorization? = {
-            lock.lock()
-            defer { lock.unlock() }
-            if didAttempt {
-                return symbolic
-            }
+        lock.lock()
+        defer { lock.unlock() }
+        if !didAttempt {
             didAttempt = true
-            guard n > 0, colStarts.count == n + 1, !rowIndices.isEmpty else { return nil }
-
-            var cs = colStarts
-            var ri = rowIndices
-            let built: SparseOpaqueSymbolicFactorization = cs.withUnsafeMutableBufferPointer { csPtr in
-                ri.withUnsafeMutableBufferPointer { riPtr in
-                    var attrs = SparseAttributes_t()
-                    attrs.kind = SparseSymmetric
-                    attrs.triangle = SparseUpperTriangle
-                    let structure = SparseMatrixStructure(
-                        rowCount: Int32(n),
-                        columnCount: Int32(n),
-                        columnStarts: csPtr.baseAddress!,
-                        rowIndices: riPtr.baseAddress!,
-                        attributes: attrs,
-                        blockSize: 1
-                    )
-                    let sfopts = SparseSymbolicFactorOptions(
-                        control: SparseDefaultControl,
-                        orderMethod: SparseOrderDefault,
-                        order: nil,
-                        ignoreRowsAndColumns: nil,
-                        malloc: malloc,
-                        free: free,
-                        reportError: { _ in }
-                    )
-                    return SparseFactor(SparseFactorizationLDLTTPP, structure, sfopts)
+            if n > 0 && colStarts.count == n + 1 && !rowIndices.isEmpty {
+                var cs = colStarts
+                var ri = rowIndices
+                let built: SparseOpaqueSymbolicFactorization = cs.withUnsafeMutableBufferPointer { csPtr in
+                    ri.withUnsafeMutableBufferPointer { riPtr in
+                        var attrs = SparseAttributes_t()
+                        attrs.kind = SparseSymmetric
+                        attrs.triangle = SparseUpperTriangle
+                        let structure = SparseMatrixStructure(
+                            rowCount: Int32(n),
+                            columnCount: Int32(n),
+                            columnStarts: csPtr.baseAddress!,
+                            rowIndices: riPtr.baseAddress!,
+                            attributes: attrs,
+                            blockSize: 1
+                        )
+                        let sfopts = SparseSymbolicFactorOptions(
+                            control: SparseDefaultControl,
+                            orderMethod: SparseOrderAMD,
+                            order: nil,
+                            ignoreRowsAndColumns: nil,
+                            malloc: malloc,
+                            free: free,
+                            reportError: { _ in }
+                        )
+                        return SparseFactor(SparseFactorizationLDLTTPP, structure, sfopts)
+                    }
+                }
+                if built.status == SparseStatusOK {
+                    symbolic = built
+                } else {
+                    SparseCleanup(built)
                 }
             }
-            if built.status == SparseStatusOK {
-                symbolic = built
-                return built
-            } else {
-                SparseCleanup(built)
-                return nil
-            }
-        }()
-        guard let sym else { return nil }
+        }
+        guard let sym = symbolic else { return nil }
         return withExtendedLifetime(self) {
             body(sym)
         }
+    }
+
+    /// Invokes `body` with a cached symbolic factorization for `SparseFactorizationCholesky` (SPD, AMD ordering).
+    func withSymbolicCholesky<R>(_ body: (SparseOpaqueSymbolicFactorization) -> R) -> R? {
+        lock.lock()
+        defer { lock.unlock() }
+        if !didAttemptChol {
+            didAttemptChol = true
+            if n > 0 && colStarts.count == n + 1 && !rowIndices.isEmpty {
+                var cs = colStarts
+                var ri = rowIndices
+                let built: SparseOpaqueSymbolicFactorization = cs.withUnsafeMutableBufferPointer { csPtr in
+                    ri.withUnsafeMutableBufferPointer { riPtr in
+                        var attrs = SparseAttributes_t()
+                        attrs.kind = SparseSymmetric
+                        attrs.triangle = SparseUpperTriangle
+                        let structure = SparseMatrixStructure(
+                            rowCount: Int32(n),
+                            columnCount: Int32(n),
+                            columnStarts: csPtr.baseAddress!,
+                            rowIndices: riPtr.baseAddress!,
+                            attributes: attrs,
+                            blockSize: 1
+                        )
+                        let sfopts = SparseSymbolicFactorOptions(
+                            control: SparseDefaultControl,
+                            orderMethod: SparseOrderAMD,
+                            order: nil,
+                            ignoreRowsAndColumns: nil,
+                            malloc: malloc,
+                            free: free,
+                            reportError: { _ in }
+                        )
+                        return SparseFactor(SparseFactorizationCholesky, structure, sfopts)
+                    }
+                }
+                if built.status == SparseStatusOK {
+                    symbolicChol = built
+                } else {
+                    SparseCleanup(built)
+                }
+            }
+        }
+        guard let sym = symbolicChol else { return nil }
+        return withExtendedLifetime(self) {
+            body(sym)
+        }
+    }
+}
+
+/// Persistent SPD Cholesky factor (`P = L L^T`) backed by Apple Accelerate `SparseFactorizationCholesky`.
+/// Factor once and apply `P^(-1) q` in O(nnz(L)) across thousands of preconditioned L-BFGS iterations.
+public final class SparseCholeskyFactor: @unchecked Sendable {
+    public let n: Int
+    private let cache: SparseSymbolicCache
+    private let lock = NSLock()
+    private var numeric: SparseOpaqueFactorization_Double
+    private var subPLPS: SparseOpaqueSubfactor_Double
+    private var subPLPST: SparseOpaqueSubfactor_Double
+    private let fallbackInvDiag: [Double]
+    private let fallbackInvSqrtDiag: [Double]
+    private var validNumeric: Bool
+    private var validSubfactor: Bool
+
+    /// Factor SPD sparse matrix `A`. If `A` is near-semidefinite, automatically retries with tiny diagonal regularization;
+    /// falls back cleanly to Jacobi diagonal inverse if Cholesky still fails (never crashes).
+    public init(matrix: SparseSymmetricCSC) {
+        self.n = matrix.n
+        self.cache = matrix.pattern.symbolicCache
+        var invD = [Double](repeating: 1.0, count: matrix.n)
+        var invSqrtD = [Double](repeating: 1.0, count: matrix.n)
+        var maxDiag = 1e-12
+        for j in 0..<matrix.n {
+            let d = matrix.diagonal(j)
+            if d.isFinite && d > maxDiag { maxDiag = d }
+        }
+        for j in 0..<matrix.n {
+            let d = matrix.diagonal(j)
+            let inv = (d.isFinite && d > 1e-14 * maxDiag) ? (1.0 / d) : (1.0 / max(1e-12, maxDiag))
+            invD[j] = inv
+            invSqrtD[j] = sqrt(max(0.0, inv))
+        }
+        self.fallbackInvDiag = invD
+        self.fallbackInvSqrtDiag = invSqrtD
+
+        func attemptFactor(_ values: [Double]) -> SparseOpaqueFactorization_Double? {
+            var cs = matrix.pattern.colStarts
+            var ri = matrix.pattern.rowIndices
+            var vals = values
+            return matrix.pattern.symbolicCache.withSymbolicCholesky { sym -> SparseOpaqueFactorization_Double? in
+                cs.withUnsafeMutableBufferPointer { csPtr in
+                    ri.withUnsafeMutableBufferPointer { riPtr in
+                        vals.withUnsafeMutableBufferPointer { valPtr in
+                            var attrs = SparseAttributes_t()
+                            attrs.kind = SparseSymmetric
+                            attrs.triangle = SparseUpperTriangle
+                            let structure = SparseMatrixStructure(
+                                rowCount: Int32(matrix.n),
+                                columnCount: Int32(matrix.n),
+                                columnStarts: csPtr.baseAddress!,
+                                rowIndices: riPtr.baseAddress!,
+                                attributes: attrs,
+                                blockSize: 1
+                            )
+                            let mat = SparseMatrix_Double(structure: structure, data: valPtr.baseAddress!)
+                            let nfopts = SparseNumericFactorOptions(
+                                control: SparseDefaultControl,
+                                scalingMethod: SparseScalingDefault,
+                                scaling: nil,
+                                pivotTolerance: 0.0,
+                                zeroTolerance: 1e-15
+                            )
+                            let f = SparseFactor(sym, mat, nfopts)
+                            if f.status == SparseStatusOK {
+                                return f
+                            }
+                            SparseCleanup(f)
+                            return nil
+                        }
+                    }
+                }
+            } ?? nil
+        }
+
+        if let f0 = attemptFactor(matrix.values) {
+            self.numeric = f0
+            self.validNumeric = true
+        } else {
+            // Retry with mild diagonal regularization for nearly singular cracked meshes
+            var shifted = matrix.values
+            let reg = max(1e-10, 1e-8 * maxDiag)
+            for j in 0..<matrix.n {
+                shifted[matrix.pattern.diagOffsets[j]] += reg
+            }
+            if let f1 = attemptFactor(shifted) {
+                self.numeric = f1
+                self.validNumeric = true
+            } else {
+                // Keep a dummy unallocated handle and mark invalid so solve() uses fallbackInvDiag safely
+                self.numeric = SparseOpaqueFactorization_Double()
+                self.validNumeric = false
+            }
+        }
+
+        if self.validNumeric {
+            let sub = SparseCreateSubfactor(SparseSubfactorPLPS, self.numeric)
+            if sub.contents != SparseSubfactorInvalid {
+                self.subPLPS = sub
+                self.subPLPST = SparseGetTranspose(sub)
+                self.validSubfactor = true
+            } else {
+                SparseCleanup(sub)
+                self.subPLPS = SparseOpaqueSubfactor_Double()
+                self.subPLPST = SparseOpaqueSubfactor_Double()
+                self.validSubfactor = false
+            }
+        } else {
+            self.subPLPS = SparseOpaqueSubfactor_Double()
+            self.subPLPST = SparseOpaqueSubfactor_Double()
+            self.validSubfactor = false
+        }
+    }
+
+    deinit {
+        if validSubfactor {
+            SparseCleanup(subPLPST)
+            SparseCleanup(subPLPS)
+        }
+        if validNumeric {
+            SparseCleanup(numeric)
+        }
+    }
+
+    public var isCholeskyActive: Bool { validNumeric }
+
+    /// Solve `A * x = rhs` using the cached Cholesky factor (or diagonal Jacobi fallback).
+    public func solve(_ rhs: [Double]) -> [Double] {
+        precondition(rhs.count == n)
+        guard n > 0 else { return [] }
+        if !validNumeric {
+            var out = [Double](repeating: 0.0, count: n)
+            for i in 0..<n { out[i] = fallbackInvDiag[i] * rhs[i] }
+            return out
+        }
+        var b = rhs
+        var x = [Double](repeating: 0.0, count: n)
+        lock.lock()
+        defer { lock.unlock() }
+        withExtendedLifetime(cache) {
+            b.withUnsafeMutableBufferPointer { bPtr in
+                x.withUnsafeMutableBufferPointer { xPtr in
+                    let bVec = DenseVector_Double(count: Int32(n), data: bPtr.baseAddress!)
+                    let xVec = DenseVector_Double(count: Int32(n), data: xPtr.baseAddress!)
+                    SparseSolve(numeric, bVec, xVec)
+                }
+            }
+        }
+        if x.allSatisfy(\.isFinite) {
+            return x
+        }
+        for i in 0..<n { x[i] = fallbackInvDiag[i] * rhs[i] }
+        return x
+    }
+
+    /// MTM Cholesky half-factor gradient transform `g_z = M^(-1) g_x` where `M = P L P^T` (`A = M M^T`).
+    public func applyHalfInverse(_ g: [Double]) -> [Double] {
+        precondition(g.count == n)
+        guard n > 0 else { return [] }
+        if !validSubfactor {
+            var out = [Double](repeating: 0.0, count: n)
+            for i in 0..<n { out[i] = fallbackInvSqrtDiag[i] * g[i] }
+            return out
+        }
+        var b = g
+        var x = [Double](repeating: 0.0, count: n)
+        lock.lock()
+        defer { lock.unlock() }
+        withExtendedLifetime(cache) {
+            b.withUnsafeMutableBufferPointer { bPtr in
+                x.withUnsafeMutableBufferPointer { xPtr in
+                    let bVec = DenseVector_Double(count: Int32(n), data: bPtr.baseAddress!)
+                    let xVec = DenseVector_Double(count: Int32(n), data: xPtr.baseAddress!)
+                    SparseSolve(subPLPS, bVec, xVec)
+                }
+            }
+        }
+        if x.allSatisfy(\.isFinite) { return x }
+        for i in 0..<n { x[i] = fallbackInvSqrtDiag[i] * g[i] }
+        return x
+    }
+
+    /// MTM Cholesky half-factor displacement transform `dx = M^(-T) z` (exact adjoint of `applyHalfInverse`,
+    /// satisfying `applyHalfInverseTranspose(applyHalfInverse(b)) == A^(-1) b`).
+    public func applyHalfInverseTranspose(_ z: [Double]) -> [Double] {
+        precondition(z.count == n)
+        guard n > 0 else { return [] }
+        if !validSubfactor {
+            var out = [Double](repeating: 0.0, count: n)
+            for i in 0..<n { out[i] = fallbackInvSqrtDiag[i] * z[i] }
+            return out
+        }
+        var b = z
+        var x = [Double](repeating: 0.0, count: n)
+        lock.lock()
+        defer { lock.unlock() }
+        withExtendedLifetime(cache) {
+            b.withUnsafeMutableBufferPointer { bPtr in
+                x.withUnsafeMutableBufferPointer { xPtr in
+                    let bVec = DenseVector_Double(count: Int32(n), data: bPtr.baseAddress!)
+                    let xVec = DenseVector_Double(count: Int32(n), data: xPtr.baseAddress!)
+                    SparseSolve(subPLPST, bVec, xVec)
+                }
+            }
+        }
+        if x.allSatisfy(\.isFinite) { return x }
+        for i in 0..<n { x[i] = fallbackInvSqrtDiag[i] * z[i] }
+        return x
     }
 }
 
@@ -211,6 +468,26 @@ public struct SparseSymmetricCSC: Sendable, Equatable {
         var out = self
         for j in 0..<n {
             out.values[pattern.diagOffsets[j]] += shift
+        }
+        return out
+    }
+
+    /// Return a copy with rows/columns where `fixedMask[i] == true` zeroed off-diagonal and set to `diagonal` on diagonal.
+    /// Reuses the exact cached `SparseSymmetricPattern` and `SparseSymbolicCache` (zero symbolic re-factorization!).
+    /// Preserves the exact Sylvester inertia `nNeg` of the free submatrix whenever `diagonal > 0` (adds `|fixed|` to `nPos`).
+    public func withFixedDOFs(_ fixedMask: [Bool], diagonal: Double = 1.0) -> SparseSymmetricCSC {
+        precondition(fixedMask.count == n)
+        var out = self
+        let cs = pattern.colStarts
+        let ri = pattern.rowIndices
+        for j in 0..<n {
+            let fixJ = fixedMask[j]
+            for idx in cs[j]..<cs[j + 1] {
+                let i = Int(ri[idx])
+                if fixJ || fixedMask[i] {
+                    out.values[idx] = (i == j) ? diagonal : 0.0
+                }
+            }
         }
         return out
     }
@@ -528,6 +805,69 @@ extension AccelerateLA {
         let rc = SparseGetInertia(factors, &nPos, &nZero, &nNeg)
         guard rc == 0 else { return nil }
         return (Int(nPos), Int(nZero), Int(nNeg))
+    }
+
+    /// Fast in-place fixed-DOF sparse symmetric solve reusing the cached symbolic factorization (zero re-ordering).
+    /// Returns `x` with `x[i] = 0` for all `fixedMask[i] == true`.
+    public static func solveSparseFixed(
+        _ S: SparseSymmetricCSC,
+        rhs: [Double],
+        fixedMask: [Bool]
+    ) -> [Double]? {
+        guard S.n > 0, rhs.count == S.n, fixedMask.count == S.n,
+              S.values.allSatisfy(\.isFinite), rhs.allSatisfy(\.isFinite) else { return nil }
+        let kMod = S.withFixedDOFs(fixedMask)
+        var rhsMod = rhs
+        for i in 0..<S.n where fixedMask[i] { rhsMod[i] = 0.0 }
+        guard let factors = factorSparseLDLTTPP(kMod) else { return nil }
+        defer { SparseCleanup(factors) }
+        guard var x = solveWithFactors(factors, rhs: rhsMod) else { return nil }
+        for i in 0..<S.n where fixedMask[i] { x[i] = 0.0 }
+        return x
+    }
+
+    /// Exact Sylvester negative-eigenvalue count of the free submatrix `K_II` (`fixedMask[i] == false`),
+    /// reusing the cached symbolic factorization of `S` (zero re-ordering).
+    public static func countNegativeEigenvaluesFixed(
+        _ S: SparseSymmetricCSC,
+        fixedMask: [Bool],
+        zeroTol: Double = 1e-13
+    ) -> Int? {
+        guard S.n > 0, fixedMask.count == S.n, S.values.allSatisfy(\.isFinite) else { return nil }
+        let kMod = S.withFixedDOFs(fixedMask)
+        return countNegativeEigenvalues(.sparse(kMod), zeroTol: zeroTol)
+    }
+
+    /// Bordered Keller solve with in-place fixed-DOF elimination (reuses cached symbolic factorization!).
+    /// Sets `dw[i] = 0` for every `fixedMask[i] == true`.
+    public static func solveBorderedSparseFixed(
+        K: SparseSymmetricCSC,
+        Rmu: [Double],
+        rowW: [Double],
+        rowMu: Double,
+        rhsW: [Double],
+        rhsArc: Double,
+        metricS: SymmetricStiffness?,
+        fixedMask: [Bool]
+    ) -> (dw: [Double], dmu: Double)? {
+        let n = K.n
+        guard n > 0, fixedMask.count == n, Rmu.count == n, rowW.count == n, rhsW.count == n else { return nil }
+        let kMod = K.withFixedDOFs(fixedMask)
+        var rMuMod = Rmu
+        var rhsWMod = rhsW
+        var rwFull = metricS != nil ? metricS!.matVec(rowW) : rowW
+        for i in 0..<n where fixedMask[i] {
+            rMuMod[i] = 0.0
+            rhsWMod[i] = 0.0
+            rwFull[i] = 0.0
+        }
+        guard let (dwRaw, dmu) = solveBorderedSparse(
+            K: kMod, Rmu: rMuMod, rowW: rwFull, rowMu: rowMu,
+            rhsW: rhsWMod, rhsArc: rhsArc, metricS: nil, active: nil
+        ) else { return nil }
+        var dw = dwRaw
+        for i in 0..<n where fixedMask[i] { dw[i] = 0.0 }
+        return (dw, dmu)
     }
 
     // MARK: - Unified SymmetricStiffness APIs
@@ -1432,7 +1772,7 @@ extension AccelerateLA {
                             let mat = SparseMatrix_Double(structure: structure, data: valPtr.baseAddress!)
                             let sfopts = SparseSymbolicFactorOptions(
                                 control: SparseDefaultControl,
-                                orderMethod: SparseOrderDefault, // COLAMD for 2D sparsity!
+                                orderMethod: SparseOrderCOLAMD, // Single-threaded COLAMD avoids MT-METIS race in libSparse
                                 order: nil,
                                 ignoreRowsAndColumns: nil,
                                 malloc: malloc,
@@ -1449,6 +1789,8 @@ extension AccelerateLA {
                             let bVec = DenseVector_Double(count: Int32(m), data: rhsPtr.baseAddress!)
                             let xVec = DenseVector_Double(count: Int32(m), data: solPtr.baseAddress!)
 
+                            sparseDirectLULock.lock()
+                            defer { sparseDirectLULock.unlock() }
                             if #available(macOS 15.5, *) {
                                 let factors = SparseFactor(SparseFactorizationLUTPP, mat, sfopts, nfopts)
                                 defer { SparseCleanup(factors) }

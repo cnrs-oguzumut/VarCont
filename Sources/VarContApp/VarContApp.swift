@@ -43,7 +43,7 @@ struct VarContApp: App {
 
                 Menu("Load Preset") {
                     Section("1D Benchmarks") {
-                        ForEach(BuiltinPreset.allCases.filter { !$0.is2D }) { preset in
+                        ForEach(BuiltinPreset.allCases.filter { !$0.is2D && !$0.isPhaseField2D }) { preset in
                             Button(preset.rawValue) {
                                 vm.applyPreset(preset, autoRun: true)
                             }
@@ -52,6 +52,14 @@ struct VarContApp: App {
                     Divider()
                     Section("2D Scalar (C¹ B-Spline)") {
                         ForEach(BuiltinPreset.allCases.filter(\.is2D)) { preset in
+                            Button(preset.rawValue) {
+                                vm.applyPreset(preset, autoRun: true)
+                            }
+                        }
+                    }
+                    Divider()
+                    Section("2D Phase-Field Fracture (Q1)") {
+                        ForEach(BuiltinPreset.allCases.filter(\.isPhaseField2D)) { preset in
                             Button(preset.rawValue) {
                                 vm.applyPreset(preset, autoRun: true)
                             }
@@ -161,8 +169,8 @@ struct VarContRootView: View {
                 ProfileInspectorView(vm: vm)
                     .frame(
                         minHeight: 195,
-                        idealHeight: vm.activeFormulation == .lagrangian2D ? 300 : 220,
-                        maxHeight: 520
+                        idealHeight: (vm.activeFormulation == .lagrangian2D || vm.activeFormulation == .phaseField2D) ? 310 : 220,
+                        maxHeight: 540
                     )
             }
             .frame(minWidth: 540, maxWidth: .infinity, maxHeight: .infinity)

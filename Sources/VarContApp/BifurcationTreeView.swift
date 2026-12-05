@@ -107,6 +107,7 @@ public struct BifurcationTreeView: View {
         let isHidden = vm.hiddenBranchIDs.contains(br.id)
         let color = Color(nsColor: ScientificPalette.nsColor(branchIndex: index, depth: br.depth, colorByDepth: vm.colorByDepth))
         let hasStable = br.points.contains { $0.nNeg == 0 }
+        let allUnchecked = !br.points.isEmpty && br.points.allSatisfy { $0.nNeg < 0 }
 
         return HStack(spacing: 7) {
             if br.depth >= 2 {
@@ -144,7 +145,7 @@ public struct BifurcationTreeView: View {
                         .foregroundStyle(color)
                         .clipShape(RoundedRectangle(cornerRadius: 3))
                 }
-                Text("\(br.points.count) pts · \(br.folds.count) folds · \(br.maxwells.count) GEM · \(hasStable ? "has stable" : "unstable")")
+                Text("\(br.points.count) pts · \(br.folds.count) folds · \(br.maxwells.count) GEM · \(allUnchecked ? "n₋ unchecked" : (hasStable ? "has stable" : "unstable"))")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -231,7 +232,8 @@ public struct BifurcationTreeView: View {
     private func trivialBPRow(bif: BifurcationPoint) -> some View {
         HStack(spacing: 6) {
             VStack(alignment: .leading, spacing: 1) {
-                Text("n = \(bif.modeN) (\(bif.direction > 0 ? "entry" : "exit"))")
+                let tagPart = bif.symmetryTag.map { " · \($0)" } ?? ""
+                Text("n = \(bif.modeN)\(tagPart) (\(bif.direction > 0 ? "entry" : "exit"))")
                     .font(.caption.weight(.medium))
                 Text("\(vm.activeParamLabel) = \(String(format: "%.6f", bif.muC))")
                     .font(.system(.caption2, design: .monospaced))

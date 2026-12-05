@@ -334,7 +334,7 @@ public enum RecursiveExplorer {
                     w: g.w,
                     energy: g.st.energy,
                     force: g.st.force,
-                    ampS: model.normS(g.w),
+                    ampS: model.normS(zip(g.w, model.homogeneousState(mu: g.mu)).map(-)),
                     kappaRaw: kappaRawBP,
                     kappaH1: kappaH1BP,
                     eigIndex: idxZero,
@@ -564,20 +564,20 @@ public enum RecursiveExplorer {
         var tree = BifurcationTree()
         let nFree = model.nFreeDOFs
 
-        // 1. Sample trivial branch (or solve fixed-mu initial branch when c_sym > 0)
+        // 1. Sample trivial/homogeneous branch (or solve fixed-mu initial branch when unfolded)
         if model.hasTrivialBranch {
             onProgress?(ExplorationProgress(fraction: 0.05, statusText: "Scanning trivial branch spectrum...", branchesFound: 0, secondaryBPsFound: 0))
-            let w0 = Array(repeating: 0.0, count: nFree)
             let nTriv = 120
             let muLo = options.continuation.muMin
             let muHi = options.continuation.muMax
             for i in 0..<nTriv {
                 if Task.isCancelled { break }
                 let mu = muLo + (muHi - muLo) * Double(i) / Double(max(1, nTriv - 1))
-                let st = model.evalState(wFree: w0, mu: mu, needJac: true)
+                let wHom = model.homogeneousState(mu: mu)
+                let st = model.evalState(wFree: wHom, mu: mu, needJac: true)
                 if st.valid {
                     tree.trivialSamples.append(ContinuationEngine.makeBranchPoint(
-                        model: model, w: w0, mu: mu, state: st, tMu: 1.0,
+                        model: model, w: wHom, mu: mu, state: st, tMu: 1.0,
                         computeH1: options.continuation.computeH1,
                         trackedEigsCount: options.continuation.trackedEigsCount
                     ))
@@ -625,7 +625,10 @@ public enum RecursiveExplorer {
                 if Task.isCancelled || tree.branches.count >= options.maxTotalBranches { break }
                 let isEven = (bif.modeN % 2 == 0)
                 let signs: [Int]
-                if isEven && options.traceBothSignsForEvenModes {
+                if bif.symmetryTag != nil {
+                    // Canonical torus stripe/square mode: +v and -v are exact periodic translations.
+                    signs = [1]
+                } else if isEven && options.traceBothSignsForEvenModes {
                     signs = [1, -1]
                 } else if !isEven && options.traceBothSignsForOddModes {
                     signs = [1, -1]
@@ -636,15 +639,16 @@ public enum RecursiveExplorer {
                 for sgn in signs {
                     if Task.isCancelled || tree.branches.count >= options.maxTotalBranches { break }
                     let sLabel = sgn > 0 ? "+v" : "−v"
-                    var pinDOFs: [Int] = []
-                    if options.autoPinEvenInteriorModes && isEven && sgn < 0 && model.supportsGoldstoneTranslation,
+                    var pinDOFs: [Int] = bif.suggestedPinDOFs
+                    if pinDOFs.isEmpty && options.autoPinEvenInteriorModes && isEven && sgn < 0 && model.supportsGoldstoneTranslation,
                        !model.defaultGoldstonePinDOFs.isEmpty {
                         pinDOFs = model.defaultGoldstonePinDOFs
                     }
 
+                    let descTag = bif.symmetryTag ?? sLabel
                     onProgress?(ExplorationProgress(
                         fraction: 0.12 + 0.45 * Double(idx) / Double(max(1, selectedBifs.count)),
-                        statusText: "Tracing primary branch n = \(bif.modeN) (\(sLabel))...",
+                        statusText: "Tracing primary branch n = \(bif.modeN) (\(descTag))...",
                         branchesFound: tree.branches.count,
                         secondaryBPsFound: tree.secondaryBifurcations.count
                     ))
@@ -658,9 +662,14 @@ public enum RecursiveExplorer {
                     contOpts.pinDOFs = pinDOFs
                     contOpts.muBifStart = bif.muC
 
-                    let label = (signs.count > 1)
-                        ? "n=\(bif.modeN) (\(sLabel))"
-                        : "n=\(bif.modeN)"
+                    let label: String
+                    if let tag = bif.symmetryTag {
+                        label = "n=\(bif.modeN) (\(tag))"
+                    } else if signs.count > 1 {
+                        label = "n=\(bif.modeN) (\(sLabel))"
+                    } else {
+                        label = "n=\(bif.modeN)"
+                    }
 
                     let br = ContinuationEngine.continueBranch(
                         model: model,
@@ -700,8 +709,9 @@ public enum RecursiveExplorer {
                 statusText: "Solving unfolded equilibrium at \(model.parameterLabel) = \(String(format: "%.3f", muInit))...",
                 branchesFound: 0, secondaryBPsFound: 0
             ))
+            let wInit = model.homogeneousState(mu: muInit)
             let wZero = Array(repeating: 0.0, count: nFree)
-            let initSol = ContinuationEngine.solveEquilibriumFixedMu(model: model, wInit: wZero, mu: muInit)
+            let initSol = ContinuationEngine.solveEquilibriumFixedMu(model: model, wInit: wInit, mu: muInit)
             if initSol.ok,
                let (twPlus, tmuPlus) = ContinuationEngine.computeTangent(
                    model: model, state: initSol.state, prevTW: wZero, prevTMu: 1.0,

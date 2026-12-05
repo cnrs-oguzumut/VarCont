@@ -51,6 +51,7 @@ public struct BifurcationWorkspaceView: View {
             Menu {
                 Button("ST21 Classic (E, ΔE, σ, κ)") { vm.applyMeasureSuite("ST21 Classic") }
                 Button("2D Scalar Classic (E, ΔE, σ, ‖u_{,2}‖_L²)") { vm.applyMeasureSuite("2D Scalar Classic") }
+                Button("2D Fracture Classic (σ, E, max α, Γ)") { vm.applyMeasureSuite("2D Fracture Classic") }
                 Button("Eulerian Classic (φ_L¹, ΔJ_α, P, κ)") { vm.applyMeasureSuite("Eulerian Classic") }
                 Button("Asymmetric Ends (ε/η at 0, 1, 0.5)") { vm.applyMeasureSuite("Asymmetric Ends") }
                 Button("Stability & Spectrum (κ, κ_H¹, Morse)") { vm.applyMeasureSuite("Stability & Spectrum") }
@@ -219,6 +220,10 @@ public struct BifurcationWorkspaceView: View {
                     vm.applyPreset(.st21Sec4, autoRun: true)
                 }
                 .buttonStyle(.borderedProminent)
+                Button("Run 2D AT2 Fracture") {
+                    vm.applyPreset(.pf2DAT2UniaxialStrip, autoRun: true)
+                }
+                .buttonStyle(.bordered)
                 Button("Run 2D Square 4-Well") {
                     vm.applyPreset(.scalar2DSquare4Well, autoRun: true)
                 }
@@ -536,7 +541,7 @@ private struct CrosshairOverlayView: View {
                             ctx.stroke(hLine, with: .color(Color.accentColor.opacity(0.65)), style: dash)
 
                             let ring = CGRect(x: sp.x - 5.5, y: sp.y - 5.5, width: 11, height: 11)
-                            let dotColor: Color = target.point.nNeg == 0 ? .green : (target.point.nNeg < 0 ? .orange : .red)
+                            let dotColor: Color = target.point.nNeg == 0 ? .green : (target.point.nNeg < 0 ? .accentColor : .red)
                             ctx.fill(Path(ellipseIn: ring), with: .color(dotColor))
                             ctx.stroke(Path(ellipseIn: ring), with: .color(.white), lineWidth: 1.8)
                         }
@@ -546,8 +551,8 @@ private struct CrosshairOverlayView: View {
                     if showReadout && bounds.plotRect.width > 120 {
                         let pt = target.point
                         let dELabel = (formulation == .eulerian) ? "ΔJ" : "ΔE"
-                        let stabColor: Color = pt.nNeg == 0 ? .green : (pt.nNeg < 0 ? .orange : .red)
-                        let stabText = pt.nNeg == 0 ? "STABLE" : (pt.nNeg < 0 ? "UNKNOWN" : "UNSTABLE")
+                        let stabColor: Color = pt.nNeg == 0 ? .green : (pt.nNeg < 0 ? .secondary : .red)
+                        let stabText = pt.nNeg == 0 ? "STABLE" : (pt.nNeg < 0 ? "UNCHECKED" : "UNSTABLE")
                         HStack(spacing: 7) {
                             Circle()
                                 .fill(stabColor)

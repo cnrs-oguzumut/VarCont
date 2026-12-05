@@ -16,7 +16,10 @@ public struct SidebarInspector: View {
                 VStack(alignment: .leading, spacing: 14) {
                     dimensionModeBar
                     presetSection
-                    if vm.is2DMode {
+                    if vm.isPhaseField2DMode {
+                        phaseFieldModelSection
+                        phaseFieldDomainAndMeshSection
+                    } else if vm.is2DMode {
                         potential2DSection
                         physicsAndMesh2DSection
                     } else {
@@ -59,14 +62,58 @@ public struct SidebarInspector: View {
         .onChange(of: vm.nx2D) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.ny2D) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.transverseBC2D) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pfKind) { _, newKind in
+            if newKind == .at1 && !vm.pfIrreversible {
+                vm.pfIrreversible = true
+            }
+            vm.noteUserConfigEdit()
+            vm.refreshPotentialPreview()
+        }
+        .onChange(of: vm.pfIrreversible) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
+        .onChange(of: vm.pfIrreversibilityMode) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pfPlaneKind) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
+        .onChange(of: vm.pfSplit) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
+        .onChange(of: vm.pfYoungE) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
+        .onChange(of: vm.pfPoissonNu) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
+        .onChange(of: vm.pfCubicTextureF) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
+        .onChange(of: vm.pfCubicAngleDeg) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
+        .onChange(of: vm.pfGc) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
+        .onChange(of: vm.pfEll) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
+        .onChange(of: vm.pfKRes) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
+        .onChange(of: vm.pfLoadingKind) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
+        .onChange(of: vm.pfCustomE11) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
+        .onChange(of: vm.pfCustomE22) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
+        .onChange(of: vm.pfCustomE12) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
+        .onChange(of: vm.pfNotchKind) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pfBCX) { _, _ in vm.noteUserConfigEdit(); if vm.isPhaseField2DMode && !vm.useElasticFoundation { vm.refreshPotentialPreview() } }
+        .onChange(of: vm.pfBCY) { _, _ in vm.noteUserConfigEdit(); if vm.isPhaseField2DMode && !vm.useElasticFoundation { vm.refreshPotentialPreview() } }
+        .onChange(of: vm.pfLx) { _, _ in vm.noteUserConfigEdit(); if vm.isPhaseField2DMode && !vm.useElasticFoundation { vm.refreshPotentialPreview() } }
+        .onChange(of: vm.pfLy) { _, _ in vm.noteUserConfigEdit(); if vm.isPhaseField2DMode && !vm.useElasticFoundation { vm.refreshPotentialPreview() } }
+        .onChange(of: vm.pfNx) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pfNy) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pfMeshJitter) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pfSolverMode) { _, newMode in
+            if newMode == .continuation {
+                if vm.pfNx > 64 { vm.pfNx = 64 }
+                if vm.pfNy > 64 { vm.pfNy = 64 }
+            }
+            vm.noteUserConfigEdit()
+        }
+        .onChange(of: vm.pfLBFGSBackend) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pfLBFGSPreconditioner) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pfLBFGSLoadSteps) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pfLBFGSHistoryM) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pfLBFGSNoiseAmp) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pfLBFGSNoiseSeed) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pfLBFGSGradTol) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.twoWellA) { _, _ in
             vm.noteUserConfigEdit()
             vm.syncScanWindowToPotential()
             vm.refreshPotentialPreview()
         }
         .onChange(of: vm.lam1) { _, _ in vm.noteUserConfigEdit() }
-        .onChange(of: vm.lam2) { _, _ in vm.noteUserConfigEdit() }
-        .onChange(of: vm.useElasticFoundation) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.lam2) { _, _ in vm.noteUserConfigEdit(); if vm.isPhaseField2DMode { vm.refreshPotentialPreview() } }
+        .onChange(of: vm.useElasticFoundation) { _, _ in vm.noteUserConfigEdit(); if vm.isPhaseField2DMode { vm.refreshPotentialPreview() } }
         .onChange(of: vm.alpha) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.cSym) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.ne) { _, _ in vm.noteUserConfigEdit() }
@@ -88,7 +135,7 @@ public struct SidebarInspector: View {
         .labelsHidden()
         .pickerStyle(.segmented)
         .controlSize(.regular)
-        .help("Switch between 1D C¹ Hermite and 2D Scalar C¹ Quadratic B-Spline continuation")
+        .help("Switch between 1D C¹ Hermite, 2D Scalar C¹ B-Spline, and 2D Vectorial Phase-Field Fracture")
     }
 
     // MARK: - 1. Examples & Benchmarks
@@ -108,7 +155,16 @@ public struct SidebarInspector: View {
                         Text("Custom Configuration").tag(BuiltinPreset?.none)
                         Divider()
                     }
-                    if vm.is2DMode {
+                    if vm.isPhaseField2DMode {
+                        Section("2D Phase-Field Fracture (Q1 FEM)") {
+                            Text(BuiltinPreset.pf2DNiCubicAnisotropic.rawValue).tag(Optional(BuiltinPreset.pf2DNiCubicAnisotropic))
+                            Text(BuiltinPreset.pf2DAT2UniaxialStrip.rawValue).tag(Optional(BuiltinPreset.pf2DAT2UniaxialStrip))
+                            Text(BuiltinPreset.pf2DAT2ThinFilmSubstrate.rawValue).tag(Optional(BuiltinPreset.pf2DAT2ThinFilmSubstrate))
+                            Text(BuiltinPreset.pf2DAT1UniaxialStrip.rawValue).tag(Optional(BuiltinPreset.pf2DAT1UniaxialStrip))
+                            Text(BuiltinPreset.pf2DAT1IrreversibleAmor.rawValue).tag(Optional(BuiltinPreset.pf2DAT1IrreversibleAmor))
+                            Text(BuiltinPreset.pf2DPureShearMiehe.rawValue).tag(Optional(BuiltinPreset.pf2DPureShearMiehe))
+                        }
+                    } else if vm.is2DMode {
                         Section("2D Scalar Strain-Gradient (C¹ B-Spline)") {
                             Text(BuiltinPreset.scalar2DSquare4Well.rawValue).tag(Optional(BuiltinPreset.scalar2DSquare4Well))
                             Text(BuiltinPreset.scalar2DST21Strip.rawValue).tag(Optional(BuiltinPreset.scalar2DST21Strip))
@@ -130,14 +186,349 @@ public struct SidebarInspector: View {
                 .labelsHidden()
                 .pickerStyle(.menu)
 
-                Text(vm.selectedPreset?.subtitle ?? (vm.is2DMode
-                    ? "Custom 2D scalar strain-gradient configuration"
-                    : (vm.formulation == .eulerian
-                        ? "Custom Eulerian density-gradient configuration"
-                        : "Custom Lagrangian strain-gradient configuration")))
+                Text(vm.selectedPreset?.subtitle ?? (vm.isPhaseField2DMode
+                    ? "Custom 2D vectorial phase-field fracture configuration"
+                    : (vm.is2DMode
+                        ? "Custom 2D scalar strain-gradient configuration"
+                        : (vm.formulation == .eulerian
+                            ? "Custom Eulerian density-gradient configuration"
+                            : "Custom Lagrangian strain-gradient configuration"))))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    // MARK: - 2C. 2D Vectorial Phase-Field Fracture Constitutive Model
+
+    private var phaseFieldModelSection: some View {
+        SidebarCard(title: "2D Phase-Field Fracture", icon: "bolt.horizontal.circle") {
+            VStack(alignment: .leading, spacing: 8) {
+                EnergyFunctionalFormulaCard(
+                    formulation: .phaseField2D,
+                    useElasticFoundation: vm.useElasticFoundation,
+                    cSym: 0.0,
+                    eulerianParam: vm.eulerianParam,
+                    pfKind: vm.pfKind,
+                    pfSplit: vm.pfSplit,
+                    pfIrreversible: vm.pfKind == .at1 || vm.pfIrreversible,
+                    pfBCX: vm.pfBCX,
+                    pfBCY: vm.pfBCY
+                )
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Damage Model")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Picker("Damage Model", selection: $vm.pfKind) {
+                        Text("AT2 (Smooth)").tag(PhaseFieldModelKind.at2)
+                        Text("AT1 (Threshold)").tag(PhaseFieldModelKind.at1)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .controlSize(.small)
+                }
+
+                Toggle("Irreversibility (α̇ ≥ 0)", isOn: vm.pfKind == .at1 ? .constant(true) : $vm.pfIrreversible)
+                    .font(.callout)
+                    .disabled(vm.pfKind == .at1)
+                    .help(vm.pfKind == .at1 ? "AT1 fracture is always irreversible (α̇ ≥ 0)." : "Enforce unilateral damage irreversibility α̇(x) ≥ 0.")
+
+                if vm.pfIrreversible || vm.pfKind == .at1 {
+                    Picker("Irreversibility Law", selection: $vm.pfIrreversibilityMode) {
+                        Text("Pointwise (α̇ ≥ 0)").tag(PhaseFieldIrreversibilityMode.monotoneEverywhere)
+                        Text("Crack-Set (α ≥ 0.95)").tag(PhaseFieldIrreversibilityMode.crackSetThreshold)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .controlSize(.small)
+                    .help("Pointwise enforces α̇(x) ≥ 0 everywhere; Crack-Set (Degeiter & Salman Eq. 14) locks only fully cracked nodes α ≥ 0.95 so cell interiors can relax into polygonal/hexagonal cells.")
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("2D Elasticity")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Picker("2D Elasticity", selection: $vm.pfPlaneKind) {
+                        Text("Plane Stress").tag(PlaneElasticityKind.planeStress)
+                        Text("Plane Strain").tag(PlaneElasticityKind.planeStrain)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .controlSize(.small)
+                }
+
+                Picker("Energy Split", selection: $vm.pfSplit) {
+                    ForEach(ElasticEnergySplit.allCases) { sp in
+                        Text(sp.rawValue).tag(sp)
+                    }
+                }
+                .pickerStyle(.menu)
+
+                LabeledNumberRow(label: "Young's modulus E", value: $vm.pfYoungE)
+                if vm.pfSplit == .cubic {
+                    let fClamped = min(1.0, max(0.0, vm.pfCubicTextureF.isFinite ? vm.pfCubicTextureF : 0.0))
+                    let c11 = 284.5 - 37.5 * fClamped
+                    let c12 = 115.5 + 37.5 * fClamped
+                    let c44 = 84.5 + 37.5 * fClamped
+                    let zenerA = (2.0 * c44) / max(1e-9, c11 - c12)
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack {
+                            Text("Cubic texture f")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text(String(format: "f = %.2f · A = %.2f", fClamped, zenerA))
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(fClamped > 1e-4 ? Color.accentColor : .secondary)
+                        }
+                        Slider(value: $vm.pfCubicTextureF, in: 0.0...1.0, step: 0.05)
+                            .controlSize(.small)
+                    }
+                    LabeledNumberRow(label: "Crystal angle φ (°)", value: $vm.pfCubicAngleDeg)
+                } else {
+                    LabeledNumberRow(label: "Poisson's ratio ν", value: $vm.pfPoissonNu)
+                }
+                LabeledNumberRow(label: "Toughness G_c", value: $vm.pfGc)
+                LabeledNumberRow(label: "Length scale ℓ", value: $vm.pfEll)
+                LabeledNumberRow(label: "Residual stiffness k", value: $vm.pfKRes)
+
+                Toggle("Winkler substrate (λ₂ < ∞)", isOn: $vm.useElasticFoundation)
+                    .font(.callout)
+                if vm.useElasticFoundation {
+                    LabeledNumberRow(label: "Substrate scale λ₂", value: $vm.lam2)
+                }
+
+                if let stabMap = vm.pfStabilityMap, stabMap.isValid {
+                    Divider().padding(.vertical, 2)
+                    VStack(alignment: .leading, spacing: 5) {
+                        PhaseFieldGrowthRateMiniMapView(data: stabMap)
+                            .frame(height: 122)
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.primary.opacity(0.10), lineWidth: 1))
+
+                        let showIrrev = vm.pfIrreversible || vm.pfKind == .at1
+                        if showIrrev {
+                            let uniStr = stabMap.muUnilateral.isFinite
+                                ? String(format: "%.3f", stabMap.muUnilateral)
+                                : "∞"
+                            if vm.pfKind == .at1 {
+                                let at1Text = (stabMap.muThreshold > stabMap.muElasticThreshold * 1.005)
+                                    ? String(format: "ε̄_e=%.3f · ε̄_b=%.3f · ε̄_s=%@", stabMap.muElasticThreshold, stabMap.muThreshold, uniStr)
+                                    : String(format: "ε̄_e=ε̄_b=%.3f · ε̄_s=%@ (δα≥0)", stabMap.muElasticThreshold, uniStr)
+                                Text(at1Text)
+                                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
+                                    .help("ε̄_e: AT1 elastic damage nucleation threshold. ε̄_b: rate-bifurcation strain where min_q S(q; ε̄) = 0. ε̄_s: unilateral fixed-load stability limit where F₂[δα; ε̄] ≤ 0 first admits δα(x) ≥ 0 despite S(0) > 0.")
+                            } else {
+                                Text(String(format: "ε̄_b=%.3f (rate) · ε̄_s=%@ (δα≥0)", stabMap.muThreshold, uniStr))
+                                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
+                                    .help("ε̄_b: rate-bifurcation strain where min_q S(q; ε̄) = 0 (forward loading α̇ ≥ 0). ε̄_s: unilateral fixed-load stability limit where F₂[δα; ε̄] ≤ 0 first admits a non-negative perturbation δα(x) ≥ 0 despite the homogeneous zero-mode penalty S(0) = H_αα(0) > 0.")
+                            }
+
+                            HStack(spacing: 6) {
+                                if stabMap.hasFiniteWavelength {
+                                    let shiftPct = stabMap.wavelengthShiftFraction * 100.0
+                                    let wText = stabMap.widthUnilateral.isFinite ? String(format: " · w_s=%.2f", stabMap.widthUnilateral) : ""
+                                    Text(String(format: "λ_g=%.3f (%+.1f%%)%@", stabMap.lambdaGrowth, shiftPct, wText))
+                                        .font(.system(size: 9.5, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.85)
+                                    Spacer(minLength: 2)
+                                    Button("L=λ") { vm.applyGrowthRateWavelength(periods: 1) }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.mini)
+                                        .help("Set square domain Lx = Ly = λ_growth (1 period)")
+                                    Button("2λ") { vm.applyGrowthRateWavelength(periods: 2) }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.mini)
+                                        .help("Set square domain Lx = Ly = 2·λ_growth (2 periods)")
+                                } else {
+                                    let wDomText = (stabMap.widthUnilateral.isFinite && stabMap.widthUnilateral < 1.9 * max(vm.pfLx, vm.pfLy))
+                                        ? String(format: " · w_s=%.2f", stabMap.widthUnilateral)
+                                        : ""
+                                    Text("Type-II (finite Ω)\(wDomText)")
+                                        .font(.system(size: 9.5, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        } else {
+                            HStack(spacing: 6) {
+                                if stabMap.hasFiniteWavelength {
+                                    let shiftPct = stabMap.wavelengthShiftFraction * 100.0
+                                    Text(String(format: "ε̄_c=%.3f · λ_g=%.3f (%+.1f%%)", stabMap.muThreshold, stabMap.lambdaGrowth, shiftPct))
+                                        .font(.system(size: 9.5, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.85)
+                                } else {
+                                    Text(String(format: "ε̄_c=%.3f · Type-II (q→0)", stabMap.muThreshold))
+                                        .font(.system(size: 9.5, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer(minLength: 2)
+                                if stabMap.hasFiniteWavelength {
+                                    Button("L=λ") { vm.applyGrowthRateWavelength(periods: 1) }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.mini)
+                                        .help("Set square domain Lx = Ly = λ_growth (1 period)")
+                                    Button("2λ") { vm.applyGrowthRateWavelength(periods: 2) }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.mini)
+                                        .help("Set square domain Lx = Ly = 2·λ_growth (2 periods)")
+                                }
+                            }
+                        }
+                    }
+                } else if vm.pfStabilityMap != nil {
+                    let ratio = vm.useElasticFoundation && vm.lam2 > 1e-6 ? (vm.pfEll / vm.lam2) : 0.0
+                    Label(
+                        vm.useElasticFoundation
+                            ? String(format: "Homogeneous state stable for all ε̄ (substrate too stiff: ℓ/λ₂ = %.2f; increase λ₂ or reduce ℓ)", ratio)
+                            : "No linear fracture instability detected for this loading tensor",
+                        systemImage: "info.circle.fill"
+                    )
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    // MARK: - 3C. 2D Phase-Field Loading, BCs & Q1 Mesh
+
+    private var phaseFieldDomainAndMeshSection: some View {
+        let minNx = (vm.pfBCX == .periodic) ? 3 : 4
+        let minNy = (vm.pfBCY == .periodic) ? 3 : 4
+        let maxMesh = (vm.pfSolverMode == .quasiStaticLBFGS) ? 256 : 64
+        let cNx = max(minNx, min(maxMesh, vm.pfNx))
+        let cNy = max(minNy, min(maxMesh, vm.pfNy))
+        let hMax = max(max(0.1, vm.pfLx) / Double(cNx), max(0.1, vm.pfLy) / Double(cNy))
+        let ellOverH = max(1e-4, vm.pfEll) / max(1e-6, hMax)
+        let nNodesEst = ((vm.pfBCX == .periodic) ? cNx : (cNx + 1)) * ((vm.pfBCY == .periodic) ? cNy : (cNy + 1))
+
+        return SidebarCard(title: "Loading, BCs & Q1 Mesh", icon: "square.grid.2x2") {
+            VStack(alignment: .leading, spacing: 8) {
+                Picker("Loading", selection: $vm.pfLoadingKind) {
+                    ForEach(PhaseFieldLoadingKind.allCases) { lk in
+                        Text(lk.rawValue).tag(lk)
+                    }
+                }
+                .pickerStyle(.menu)
+
+                if vm.pfLoadingKind == .custom {
+                    HStack(spacing: 4) {
+                        Text("E₀").font(.caption).foregroundStyle(.secondary)
+                        TextField("E11", value: $vm.pfCustomE11, formatter: POSIXFormatters.decimal)
+                            .font(.system(.caption, design: .monospaced)).textFieldStyle(.roundedBorder)
+                        TextField("E22", value: $vm.pfCustomE22, formatter: POSIXFormatters.decimal)
+                            .font(.system(.caption, design: .monospaced)).textFieldStyle(.roundedBorder)
+                        TextField("E12", value: $vm.pfCustomE12, formatter: POSIXFormatters.decimal)
+                            .font(.system(.caption, design: .monospaced)).textFieldStyle(.roundedBorder)
+                    }
+                }
+
+                Picker("Initial Notch", selection: $vm.pfNotchKind) {
+                    ForEach(PhaseFieldNotchKind.allCases) { nk in
+                        Text(nk.rawValue).tag(nk)
+                    }
+                }
+                .pickerStyle(.menu)
+
+                Divider().padding(.vertical, 2)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("X₁ Boundary (X₁ = 0, Lx)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Picker("X1 BC", selection: $vm.pfBCX) {
+                        Text("Dirichlet").tag(EdgeBC2D.dirichlet)
+                        Text("Periodic").tag(EdgeBC2D.periodic)
+                        Text("Natural").tag(EdgeBC2D.natural)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .controlSize(.small)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("X₂ Boundary (X₂ = 0, Ly)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Picker("X2 BC", selection: $vm.pfBCY) {
+                        Text("Natural").tag(EdgeBC2D.natural)
+                        Text("Periodic").tag(EdgeBC2D.periodic)
+                        Text("Dirichlet").tag(EdgeBC2D.dirichlet)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .controlSize(.small)
+                }
+
+                HStack(spacing: 6) {
+                    Text("Domain Lx × Ly")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    TextField("Lx", value: $vm.pfLx, formatter: POSIXFormatters.decimal)
+                        .font(.system(.caption, design: .monospaced))
+                        .frame(width: 52)
+                        .textFieldStyle(.roundedBorder)
+                    Text("×").font(.caption).foregroundStyle(.secondary)
+                    TextField("Ly", value: $vm.pfLy, formatter: POSIXFormatters.decimal)
+                        .font(.system(.caption, design: .monospaced))
+                        .frame(width: 52)
+                        .textFieldStyle(.roundedBorder)
+                }
+
+                HStack(spacing: 6) {
+                    Text("Mesh Nx × Ny")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    TextField("Nx", value: $vm.pfNx, formatter: POSIXFormatters.integer)
+                        .font(.system(.caption, design: .monospaced))
+                        .frame(width: 44)
+                        .textFieldStyle(.roundedBorder)
+                    Text("×").font(.caption).foregroundStyle(.secondary)
+                    TextField("Ny", value: $vm.pfNy, formatter: POSIXFormatters.integer)
+                        .font(.system(.caption, design: .monospaced))
+                        .frame(width: 44)
+                        .textFieldStyle(.roundedBorder)
+                }
+
+                HStack(spacing: 6) {
+                    Text("Mesh jitter")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Slider(value: $vm.pfMeshJitter, in: 0.0...0.25, step: 0.05)
+                        .frame(width: 92)
+                    Text(String(format: "%.0f%%", vm.pfMeshJitter * 100.0))
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 30, alignment: .trailing)
+                }
+                .help("Perturb Q1 quad corners (periodic-safe) to eliminate Cartesian 0°/90° grid bias in crack angles")
+
+                Text(String(format: "Q1 FEM · ~%d DOFs · ℓ/h = %.2f", nNodesEst * 3, ellOverH))
+                    .font(.caption2)
+                    .foregroundStyle(ellOverH < 1.5 ? Color.orange : Color.secondary)
+
+                if ellOverH < 1.5 {
+                    Label("Under-resolved: increase Nx/Ny or ℓ so ℓ/h ≥ 2.", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
     }
@@ -600,106 +991,212 @@ public struct SidebarInspector: View {
         }
     }
 
-    // MARK: - 4. Unified Continuation Engine
+    // MARK: - 4. Unified Solver / Continuation Engine
 
     private var recursionAndContinuationSection: some View {
-        SidebarCard(title: "Continuation Engine", icon: "point.3.connected.trianglepath.dotted") {
+        let isLBFGS = vm.isPhaseField2DMode && vm.pfSolverMode == .quasiStaticLBFGS
+        let cardTitle = isLBFGS ? "Quasi-Static L-BFGS Solver" : "Continuation Engine"
+        let cardIcon = isLBFGS ? "bolt.fill" : "point.3.connected.trianglepath.dotted"
+
+        return SidebarCard(title: cardTitle, icon: cardIcon) {
             VStack(alignment: .leading, spacing: 8) {
-                Text("Unified Keller arclength · Exact Morse index")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                HStack {
-                    Text("Recursion Depth")
-                        .font(.callout)
-                    Spacer()
-                    Picker("", selection: $vm.maxDepth) {
-                        Text("1 (Prim)").tag(1)
-                        Text("2 (+Sec)").tag(2)
-                        Text("3 (+Tert)").tag(3)
+                if vm.isPhaseField2DMode {
+                    Picker("Solver Mode", selection: $vm.pfSolverMode) {
+                        Text("Continuation").tag(PhaseFieldSolverMode.continuation)
+                        Text("Quasi-Static L-BFGS").tag(PhaseFieldSolverMode.quasiStaticLBFGS)
                     }
                     .labelsHidden()
                     .pickerStyle(.segmented)
-                    .frame(width: 175)
+                    .controlSize(.small)
                 }
 
-                HStack {
-                    Text("Primary modes")
-                        .font(.callout)
-                    Spacer()
-                    Text("\(vm.maxPrimaryModes)")
-                        .font(.system(.callout, design: .monospaced))
-                    Stepper("", value: $vm.maxPrimaryModes, in: 1...8)
-                        .labelsHidden()
-                }
-
-                HStack {
-                    Text("Max branches")
-                        .font(.callout)
-                    Spacer()
-                    Text("\(vm.maxTotalBranches)")
-                        .font(.system(.callout, design: .monospaced))
-                    Stepper("", value: $vm.maxTotalBranches, in: 2...40, step: 2)
-                        .labelsHidden()
-                }
-
-                HStack(spacing: 6) {
-                    Text("BP scan")
-                        .font(.caption)
+                if isLBFGS {
+                    Text("MTM Cholesky Hessian-scaled L-BFGS · Augmented Lagrangian bounds · Multi-core Q1 (up to 256×256)")
+                        .font(.caption2)
                         .foregroundStyle(.secondary)
-                    TextField("min", value: $vm.muScanMin, formatter: POSIXFormatters.decimal)
-                        .font(.system(.caption, design: .monospaced))
-                        .textFieldStyle(.roundedBorder)
-                    Text("–")
-                    TextField("max", value: $vm.muScanMax, formatter: POSIXFormatters.decimal)
-                        .font(.system(.caption, design: .monospaced))
-                        .textFieldStyle(.roundedBorder)
-                }
+                        .fixedSize(horizontal: false, vertical: true)
 
-                HStack(spacing: 6) {
-                    Text("μ bounds")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    TextField("min", value: $vm.muMin, formatter: POSIXFormatters.decimal)
-                        .font(.system(.caption, design: .monospaced))
-                        .textFieldStyle(.roundedBorder)
-                    Text("–")
-                    TextField("max", value: $vm.muMax, formatter: POSIXFormatters.decimal)
-                        .font(.system(.caption, design: .monospaced))
-                        .textFieldStyle(.roundedBorder)
-                }
-
-                Toggle("Trace ±v on even modes", isOn: $vm.traceBothSignsEven)
-                    .font(.caption)
-                Toggle("Trace ±v on secondary BPs", isOn: $vm.traceBothSignsSecondary)
-                    .font(.caption)
-                Toggle("Auto-pin interior Goldstone modes", isOn: $vm.autoPinEvenInterior)
-                    .font(.caption)
-                Toggle("Compute generalized κ_H¹ (slower)", isOn: $vm.computeH1)
-                    .font(.caption)
-
-                DisclosureGroup("Advanced Arclength", isExpanded: $vm.showAdvancedContinuation) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        LabeledNumberRow(label: "Weight θ_μ", value: $vm.thetaMu)
-                        LabeledNumberRow(label: "Initial step ds₀", value: $vm.dsInit)
-                        LabeledNumberRow(label: "Max step ds_max", value: $vm.dsMax)
-                        HStack {
-                            Text("Max steps")
+                    if PhaseFieldLBFGSBackend.isWolfeBackendAvailable {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("L-BFGS Engine")
                                 .font(.caption)
-                            Spacer()
-                            TextField("", value: $vm.maxSteps, formatter: POSIXFormatters.integer)
-                                .font(.system(.caption, design: .monospaced))
-                                .frame(width: 66)
-                                .textFieldStyle(.roundedBorder)
+                                .foregroundStyle(.secondary)
+                            Picker("L-BFGS Engine", selection: $vm.pfLBFGSBackend) {
+                                Text("Wolfe (MTM)").tag(PhaseFieldLBFGSBackend.wolfeMTM)
+                                Text("Native").tag(PhaseFieldLBFGSBackend.nativeSwift)
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.segmented)
+                            .controlSize(.small)
                         }
-                        Toggle("Deduplicate mirror twins", isOn: $vm.deduplicateMirrorTwins)
-                            .font(.caption)
-                        Toggle("Trace ±v on odd modes", isOn: $vm.traceBothSignsOdd)
-                            .font(.caption)
                     }
-                    .padding(.top, 4)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Hessian Preconditioner")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Picker("Preconditioner", selection: $vm.pfLBFGSPreconditioner) {
+                            Text("Fixed MTM").tag(PhaseFieldPreconditionerKind.fixedUndamagedMTM)
+                            Text("Adaptive SPD").tag(PhaseFieldPreconditionerKind.adaptiveBlockSPD)
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .controlSize(.small)
+                    }
+
+                    HStack(spacing: 6) {
+                        Text("μ bounds")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        TextField("min", value: $vm.muMin, formatter: POSIXFormatters.decimal)
+                            .font(.system(.caption, design: .monospaced))
+                            .textFieldStyle(.roundedBorder)
+                        Text("–")
+                        TextField("max", value: $vm.muMax, formatter: POSIXFormatters.decimal)
+                            .font(.system(.caption, design: .monospaced))
+                            .textFieldStyle(.roundedBorder)
+                    }
+
+                    HStack {
+                        Text("Load steps")
+                            .font(.callout)
+                        Spacer()
+                        TextField("", value: $vm.pfLBFGSLoadSteps, formatter: POSIXFormatters.integer)
+                            .font(.system(.callout, design: .monospaced))
+                            .multilineTextAlignment(.trailing)
+                            .frame(width: 54)
+                            .textFieldStyle(.roundedBorder)
+                        Stepper("", value: $vm.pfLBFGSLoadSteps, in: 8...400, step: 8)
+                            .labelsHidden()
+                    }
+
+                    HStack {
+                        Text("L-BFGS history m")
+                            .font(.callout)
+                        Spacer()
+                        Text("\(vm.pfLBFGSHistoryM)")
+                            .font(.system(.callout, design: .monospaced))
+                        Stepper("", value: $vm.pfLBFGSHistoryM, in: 5...30, step: 5)
+                            .labelsHidden()
+                    }
+
+                    LabeledNumberRow(label: "Init noise ε (T²)", value: $vm.pfLBFGSNoiseAmp)
+
+                    HStack(spacing: 6) {
+                        Text("Noise seed")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        TextField("seed", value: $vm.pfLBFGSNoiseSeed, formatter: POSIXFormatters.integer)
+                            .font(.system(.caption, design: .monospaced))
+                            .multilineTextAlignment(.trailing)
+                            .frame(width: 72)
+                            .textFieldStyle(.roundedBorder)
+                    }
+
+                    LabeledNumberRow(label: "Precond grad tol", value: $vm.pfLBFGSGradTol)
+
+                    Toggle("Compute exact Morse n₋ (≤32²)", isOn: $vm.pfLBFGSComputeStability)
+                        .font(.caption)
+                        .disabled(vm.pfNx * vm.pfNy * 3 > 3600)
+                        .help(vm.pfNx * vm.pfNy * 3 > 3600 ? "Disabled automatically above 3,600 DOFs (~32×32)" : "Evaluate exact sparse Sylvester inertia n₋ at each load step")
+                } else {
+                    Text("Unified Keller arclength · Exact Morse index")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Recursion Depth")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Picker("", selection: $vm.maxDepth) {
+                            Text("1 (Prim)").tag(1)
+                            Text("2 (+Sec)").tag(2)
+                            Text("3 (+Tert)").tag(3)
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .controlSize(.small)
+                    }
+
+                    HStack {
+                        Text("Primary modes")
+                            .font(.callout)
+                        Spacer()
+                        Text("\(vm.maxPrimaryModes)")
+                            .font(.system(.callout, design: .monospaced))
+                        Stepper("", value: $vm.maxPrimaryModes, in: 1...8)
+                            .labelsHidden()
+                    }
+
+                    HStack {
+                        Text("Max branches")
+                            .font(.callout)
+                        Spacer()
+                        Text("\(vm.maxTotalBranches)")
+                            .font(.system(.callout, design: .monospaced))
+                        Stepper("", value: $vm.maxTotalBranches, in: 2...40, step: 2)
+                            .labelsHidden()
+                    }
+
+                    HStack(spacing: 6) {
+                        Text("BP scan")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        TextField("min", value: $vm.muScanMin, formatter: POSIXFormatters.decimal)
+                            .font(.system(.caption, design: .monospaced))
+                            .textFieldStyle(.roundedBorder)
+                        Text("–")
+                        TextField("max", value: $vm.muScanMax, formatter: POSIXFormatters.decimal)
+                            .font(.system(.caption, design: .monospaced))
+                            .textFieldStyle(.roundedBorder)
+                    }
+
+                    HStack(spacing: 6) {
+                        Text("μ bounds")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        TextField("min", value: $vm.muMin, formatter: POSIXFormatters.decimal)
+                            .font(.system(.caption, design: .monospaced))
+                            .textFieldStyle(.roundedBorder)
+                        Text("–")
+                        TextField("max", value: $vm.muMax, formatter: POSIXFormatters.decimal)
+                            .font(.system(.caption, design: .monospaced))
+                            .textFieldStyle(.roundedBorder)
+                    }
+
+                    Toggle("Trace ±v on even modes", isOn: $vm.traceBothSignsEven)
+                        .font(.caption)
+                    Toggle("Trace ±v on secondary BPs", isOn: $vm.traceBothSignsSecondary)
+                        .font(.caption)
+                    Toggle("Auto-pin interior Goldstone modes", isOn: $vm.autoPinEvenInterior)
+                        .font(.caption)
+                    Toggle("Compute generalized κ_H¹ (slower)", isOn: $vm.computeH1)
+                        .font(.caption)
+
+                    DisclosureGroup("Advanced Arclength", isExpanded: $vm.showAdvancedContinuation) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            LabeledNumberRow(label: "Weight θ_μ", value: $vm.thetaMu)
+                            LabeledNumberRow(label: "Initial step ds₀", value: $vm.dsInit)
+                            LabeledNumberRow(label: "Max step ds_max", value: $vm.dsMax)
+                            HStack {
+                                Text("Max steps")
+                                    .font(.caption)
+                                Spacer()
+                                TextField("", value: $vm.maxSteps, formatter: POSIXFormatters.integer)
+                                    .font(.system(.caption, design: .monospaced))
+                                    .frame(width: 66)
+                                    .textFieldStyle(.roundedBorder)
+                            }
+                            Toggle("Deduplicate mirror twins", isOn: $vm.deduplicateMirrorTwins)
+                                .font(.caption)
+                            Toggle("Trace ±v on odd modes", isOn: $vm.traceBothSignsOdd)
+                                .font(.caption)
+                        }
+                        .padding(.top, 4)
+                    }
+                    .font(.caption.weight(.medium))
                 }
-                .font(.caption.weight(.medium))
             }
         }
     }
@@ -755,7 +1252,10 @@ private struct RunFooterBar: View {
                 } label: {
                     HStack {
                         Image(systemName: vm.isSolving ? "stop.fill" : "play.fill")
-                        Text(vm.isSolving ? "Cancel" : "Run Continuation")
+                        let runLabel = (vm.isPhaseField2DMode && vm.pfSolverMode == .quasiStaticLBFGS)
+                            ? "Run Quasi-Static L-BFGS"
+                            : "Run Continuation"
+                        Text(vm.isSolving ? "Cancel" : runLabel)
                             .fontWeight(.semibold)
                     }
                     .frame(maxWidth: .infinity)
@@ -1011,6 +1511,103 @@ private struct SpinodalMiniMap2DView: View {
     }
 }
 
+/// Compact 2D wavevector-space growth-rate map `sigma(qx, qy) = -S(q)` (Degeiter & Salman Fig. 3):
+/// red = growing (`sigma > 0`), blue = decaying (`sigma < 0`), white contour at `sigma = 0`,
+/// gold crosshairs on fastest-growing peak spots.
+private struct PhaseFieldGrowthRateMiniMapView: View {
+    let data: PhaseFieldGrowthRateMap2D
+
+    var body: some View {
+        Canvas { ctx, size in
+            let n = data.gridN
+            guard n >= 2, data.sigmaGrid.count == n * n else { return }
+
+            let padL: CGFloat = 18
+            let padB: CGFloat = 14
+            let padT: CGFloat = 16
+            let padR: CGFloat = 8
+            let plotW = max(20, size.width - padL - padR)
+            let plotH = max(20, size.height - padT - padB)
+            let side = min(plotW, plotH)
+            let plotRect = CGRect(
+                x: padL + 0.5 * (plotW - side),
+                y: padT + 0.5 * (plotH - side),
+                width: side,
+                height: side
+            )
+
+            let maxPos = max(1e-6, data.maxGrowthRate.isFinite ? data.maxGrowthRate : 1.0)
+            var maxNeg = 1e-6
+            for v in data.sigmaGrid where v.isFinite && v < 0.0 {
+                if -v > maxNeg { maxNeg = -v }
+            }
+            let logNegScale = log1p(maxNeg / maxPos)
+
+            let cell = side / CGFloat(n)
+            for iy in 0..<n {
+                for ix in 0..<n {
+                    let v = data.sigmaGrid[iy * n + ix]
+                    guard v.isFinite else { continue }
+                    let col: Color
+                    if v > 0.0 {
+                        let t = min(1.0, max(0.0, v / maxPos))
+                        col = Color(red: 0.72 + 0.24 * t, green: 0.22 * (1.0 - t), blue: 0.14 * (1.0 - t))
+                    } else {
+                        let t = min(1.0, max(0.0, log1p(-v / maxPos) / max(1e-6, logNegScale)))
+                        col = Color(red: 0.12 + 0.16 * (1.0 - t), green: 0.24 + 0.26 * (1.0 - t), blue: 0.42 + 0.34 * (1.0 - t))
+                    }
+                    let rx = plotRect.minX + CGFloat(ix) * cell
+                    let ry = plotRect.maxY - CGFloat(iy + 1) * cell
+                    ctx.fill(Path(CGRect(x: rx, y: ry, width: cell + 0.6, height: cell + 0.6)), with: .color(col))
+
+                    // Subtle zero-level contour highlight where sigma changes sign
+                    if v > 0.0 && ix > 0 && ix + 1 < n && iy > 0 && iy + 1 < n {
+                        let n0 = data.sigmaGrid[iy * n + (ix - 1)]
+                        let n1 = data.sigmaGrid[iy * n + (ix + 1)]
+                        let n2 = data.sigmaGrid[(iy - 1) * n + ix]
+                        let n3 = data.sigmaGrid[(iy + 1) * n + ix]
+                        if n0 <= 0.0 || n1 <= 0.0 || n2 <= 0.0 || n3 <= 0.0 {
+                            ctx.fill(Path(CGRect(x: rx, y: ry, width: cell + 0.4, height: cell + 0.4)), with: .color(Color.white.opacity(0.65)))
+                        }
+                    }
+                }
+            }
+
+            // Axes qx = 0, qy = 0
+            let ox = plotRect.midX
+            let oy = plotRect.midY
+            var axes = Path()
+            axes.move(to: CGPoint(x: plotRect.minX, y: oy))
+            axes.addLine(to: CGPoint(x: plotRect.maxX, y: oy))
+            axes.move(to: CGPoint(x: ox, y: plotRect.minY))
+            axes.addLine(to: CGPoint(x: ox, y: plotRect.maxY))
+            ctx.stroke(axes, with: .color(Color.white.opacity(0.28)), style: StrokeStyle(lineWidth: 0.6, dash: [2, 2]))
+
+            // Peak spot crosshairs (4 spots for cubic equibiaxial, 2 spots for uniaxial)
+            if data.qMax > 1e-9 {
+                for spot in data.peakSpots {
+                    let sx = ox + CGFloat(spot.qx / data.qMax) * (0.5 * side)
+                    let sy = oy - CGFloat(spot.qy / data.qMax) * (0.5 * side)
+                    let r: CGFloat = 3.2
+                    var cross = Path()
+                    cross.addEllipse(in: CGRect(x: sx - r, y: sy - r, width: 2 * r, height: 2 * r))
+                    ctx.stroke(cross, with: .color(Color.yellow.opacity(0.95)), lineWidth: 1.2)
+                }
+            }
+
+            ctx.stroke(Path(plotRect), with: .color(Color.primary.opacity(0.22)), lineWidth: 0.8)
+            let header = data.isOriented
+                ? "σ(q) > 0 · \(data.peakSpots.count) spots"
+                : "σ(q) > 0 · isotropic ring"
+            ctx.draw(Text(header).font(.system(size: 8.5, weight: .semibold)).foregroundStyle(.red), at: CGPoint(x: padL, y: 8), anchor: .leading)
+            ctx.draw(Text(String(format: "±%.1f", data.qMax)).font(.system(size: 8, design: .monospaced)).foregroundStyle(.secondary), at: CGPoint(x: size.width - padR, y: 8), anchor: .trailing)
+            ctx.draw(Text("qx").font(.system(size: 8, design: .monospaced)).foregroundStyle(.secondary), at: CGPoint(x: plotRect.midX, y: size.height - 6))
+            ctx.draw(Text("qy").font(.system(size: 8, design: .monospaced)).foregroundStyle(.secondary), at: CGPoint(x: 9, y: plotRect.midY))
+        }
+        .background(Color(nsColor: .textBackgroundColor))
+    }
+}
+
 /// Live formula readout showing the exact 1D/2D variational energy functional being minimized.
 struct EnergyFunctionalFormulaCard: View {
     let formulation: FormulationKind
@@ -1019,6 +1616,11 @@ struct EnergyFunctionalFormulaCard: View {
     let eulerianParam: EulerianParameterKind
     var transverseBC2D: TransverseBC2D = .natural
     var loadingThetaDeg2D: Double = 0.0
+    var pfKind: PhaseFieldModelKind = .at2
+    var pfSplit: ElasticEnergySplit = .isotropic
+    var pfIrreversible: Bool = false
+    var pfBCX: EdgeBC2D = .dirichlet
+    var pfBCY: EdgeBC2D = .natural
 
     private func base(_ s: String) -> Text {
         Text(s).font(.system(size: 11, weight: .medium, design: .serif))
@@ -1049,6 +1651,16 @@ struct EnergyFunctionalFormulaCard: View {
             } else {
                 return core + base(" ] dX")
             }
+        case .phaseField2D:
+            let wTerm = (pfKind == .at2) ? (base("α") + sup("2") + base("/ℓ")) : base("α/ℓ")
+            let cwLabel = (pfKind == .at2) ? "2" : "8/3"
+            var core = base("E[u,α] = |Ω|") + sup("−1") + base("∫") + sub("Ω")
+                + base(" [ g(α)ψ") + sup("+") + base("(ε) + ψ") + sup("−") + base("(ε) + (G") + sub("c") + base("/\(cwLabel))(")
+                + wTerm + base(" + ℓ|∇α|") + sup("2") + base(")")
+            if useElasticFoundation {
+                core = core + base(" + ½ λ") + sub("2") + sup("−2") + base("|w|") + sup("2")
+            }
+            return core + base(" ] dX")
         case .eulerian:
             var core = base("J[X] = ∫") + sub("0") + sup("λ")
                 + base(" [ W(X') + ½ α (X'')") + sup("2")
@@ -1071,6 +1683,9 @@ struct EnergyFunctionalFormulaCard: View {
         case .lagrangian2D:
             let th = String(format: "%.0f°", loadingThetaDeg2D)
             return "X₁: hard w=0 · X₂: \(transverseBC2D.rawValue) · γ̄=(cos \(th), sin \(th)) · σ=dE/dγ̄"
+        case .phaseField2D:
+            let irrev = pfIrreversible ? "Irrev (α̇≥0)" : "Reversible"
+            return "\(pfKind == .at1 ? "AT1" : "AT2") · \(pfSplit.rawValue) · \(irrev) · \(pfBCX.rawValue)×\(pfBCY.rawValue)"
         case .eulerian:
             let paramText = (eulerianParam == .meanAntiStrainP) ? "μ=1/λ" : "μ=λ"
             return "X(0)=0, X(λ)=1 · η=X'>0 · \(paramText) · P=dJ/dλ"

@@ -515,6 +515,7 @@ public struct HelpGuideSheetView: View {
             }
             Spacer()
             Button("Use") {
+                vm.applyPreset(formulation == .eulerian ? .eulerianST21 : .st21Sec3, autoRun: false)
                 vm.formulation = formulation
                 vm.potentialSelection = .custom
                 vm.customFormula = formula

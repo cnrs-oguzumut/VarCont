@@ -1,0 +1,1044 @@
+import Foundation
+import Accelerate
+import CAlglib
+
+/// L-BFGS optimization backend for Quasi-Static Phase-Field Fracture.
+public enum PhaseFieldLBFGSBackend: String, CaseIterable, Identifiable, Sendable, Codable {
+    case nativeSwift = "Native L-BFGS"
+    case wolfeMTM = "Wolfe L-BFGS (MTM)"
+
+    public var id: String { rawValue }
+
+    /// True when the local compiled Wolfe L-BFGS backend is available in this build.
+    public static var isWolfeBackendAvailable: Bool {
+        vc_wolfe_is_available() != 0
+    }
+}
+
+/// Top-level solver strategy for 2D Vectorial Phase-Field Fracture.
+public enum PhaseFieldSolverMode: String, CaseIterable, Identifiable, Sendable, Codable {
+    case continuation = "Continuation"
+    case quasiStaticLBFGS = "Quasi-Static L-BFGS"
+
+    public var id: String { rawValue }
+}
+
+/// Hessian preconditioning policy for MTM-style variable-scaled L-BFGS.
+///
+/// Mathematically, rescaling variables via `z_tilde = L^T z` where `P = L L^T` is the reference
+/// block-SPD Hessian `P = diag(K_uu, H_aa)` is algebraically identical to Preconditioned L-BFGS
+/// with initial inverse Hessian `H_0 = gamma * P^(-1)` in the two-loop recursion.
+public enum PhaseFieldPreconditionerKind: String, CaseIterable, Identifiable, Sendable, Codable {
+    case fixedUndamagedMTM = "Fixed MTM"
+    case adaptiveBlockSPD = "Adaptive SPD"
+
+    public var id: String { rawValue }
+}
+
+/// Configuration for the Quasi-Static Augmented-Lagrangian Hessian-Preconditioned L-BFGS solver.
+public struct PhaseFieldLBFGSOptions: Sendable, Equatable {
+    public var muMin: Double
+    public var muMax: Double
+    public var nLoadSteps: Int
+    public var backend: PhaseFieldLBFGSBackend
+    public var preconditioner: PhaseFieldPreconditionerKind
+    public var historyM: Int
+    public var maxLBFGSIters: Int
+    public var gradTol: Double
+    public var alMaxOuter: Int
+    public var alConstraintTol: Double
+    /// Amplitude of deterministic zero-mean damage perturbation used to break symmetry on defect-free T² meshes.
+    public var noiseAmplitude: Double
+    public var noiseSeed: UInt64
+    /// Optional exact Morse index check on small meshes (disabled by default for high-res large-scale runs).
+    public var computeStability: Bool
+
+    public init(
+        muMin: Double = 0.0,
+        muMax: Double = 2.6,
+        nLoadSteps: Int = 50,
+        backend: PhaseFieldLBFGSBackend = .nativeSwift,
+        preconditioner: PhaseFieldPreconditionerKind = .adaptiveBlockSPD,
+        historyM: Int = 15,
+        maxLBFGSIters: Int = 350,
+        gradTol: Double = 1e-5,
+        alMaxOuter: Int = 6,
+        alConstraintTol: Double = 1e-5,
+        noiseAmplitude: Double = 0.01,
+        noiseSeed: UInt64 = 42,
+        computeStability: Bool = false
+    ) {
+        self.muMin = muMin
+        self.muMax = muMax
+        self.nLoadSteps = nLoadSteps
+        self.backend = backend
+        self.preconditioner = preconditioner
+        self.historyM = historyM
+        self.maxLBFGSIters = maxLBFGSIters
+        self.gradTol = gradTol
+        self.alMaxOuter = alMaxOuter
+        self.alConstraintTol = alConstraintTol
+        self.noiseAmplitude = noiseAmplitude
+        self.noiseSeed = noiseSeed
+        self.computeStability = computeStability
+    }
+}
+
+/// Summary statistics returned alongside a Quasi-Static L-BFGS run (for diagnostics & tests).
+public struct PhaseFieldLBFGSStats: Sendable {
+    public let totalLoadSteps: Int
+    public let totalLBFGSIters: Int
+    public let totalFunctionEvals: Int
+    public let preconditionerRefreshes: Int
+    public let maxConstraintViolation: Double
+    public let elapsedSeconds: Double
+}
+
+/// Quasi-Static Monolithic Variational Fracture Solver using:
+/// 1. **MTM Hessian-Preconditioned L-BFGS** (`H_0 = gamma * P^(-1)` with `P = diag(K_uu, H_aa)`
+///    factored via Apple Accelerate `SparseFactorizationCholesky`, supporting both Fixed Undamaged MTM
+///    and Adaptive Block-SPD Refresh policies).
+/// 2. **Exact Variational Augmented Lagrangian (Gerasimov & De Lorenzis)** for unilateral bounds
+///    `alpha_lower <= alpha <= 1` (enforcing both AT1 `alpha >= 0` and irreversibility `alpha_dot >= 0`
+///    inside a 100% smooth `C^1` unconstrained inner problem).
+/// 3. **Multi-core parallel Q1 element gradient evaluation** (`PhaseFieldFracture2DModel.evalEnergyAndGradient`)
+///    scaling smoothly up to `256 x 256` (~196k DOFs).
+public enum PhaseFieldLBFGSSolver {
+
+    // MARK: - Block-SPD Preconditioner Wrapper
+
+    private final class BlockSPDPreconditioner {
+        let mesh: QuadMesh2D
+        var cholU: SparseCholeskyFactor
+        var cholA: SparseCholeskyFactor
+        var refreshCount: Int = 1
+
+        init(model: PhaseFieldFracture2DModel, zRef: [Double], muRef: Double, undamaged: Bool, alphaDiagExtra: [Double]? = nil) {
+            self.mesh = model.mesh
+            let (kU, hA) = model.assembleBlockSPDPreconditioner(
+                zFree: zRef, mu: muRef, undamaged: undamaged, alphaDiagExtra: alphaDiagExtra
+            )
+            self.cholU = SparseCholeskyFactor(matrix: kU)
+            self.cholA = SparseCholeskyFactor(matrix: hA)
+        }
+
+        func refresh(model: PhaseFieldFracture2DModel, zRef: [Double], muRef: Double, alphaDiagExtra: [Double]? = nil) {
+            let (kU, hA) = model.assembleBlockSPDPreconditioner(
+                zFree: zRef, mu: muRef, undamaged: false, alphaDiagExtra: alphaDiagExtra
+            )
+            self.cholU = SparseCholeskyFactor(matrix: kU)
+            self.cholA = SparseCholeskyFactor(matrix: hA)
+            self.refreshCount += 1
+        }
+
+        /// Apply `x = P^(-1) * b` in O(nnz(L_u) + nnz(L_a)) using the cached Cholesky factors.
+        func applyInverse(_ b: [Double]) -> [Double] {
+            let nU = mesh.nFreeU
+            let nA = mesh.nNodes
+            var bU = [Double](repeating: 0.0, count: nU)
+            for iu in 0..<nU {
+                bU[iu] = b[mesh.uSubToCoupled[iu]]
+            }
+            var bA = [Double](repeating: 0.0, count: nA)
+            for nd in 0..<nA {
+                bA[nd] = b[mesh.alphaNodeToCoupled[nd]]
+            }
+            let xU = cholU.solve(bU)
+            let xA = cholA.solve(bA)
+            var out = [Double](repeating: 0.0, count: mesh.nFree)
+            for iu in 0..<nU {
+                out[mesh.uSubToCoupled[iu]] = xU[iu]
+            }
+            for nd in 0..<nA {
+                out[mesh.alphaNodeToCoupled[nd]] = xA[nd]
+            }
+            return out
+        }
+
+        /// MTM Cholesky half-factor gradient map `g_z = M^(-1) g_x` where `P = M M^T`.
+        func applyHalfInverse(_ g: [Double]) -> [Double] {
+            let nU = mesh.nFreeU
+            let nA = mesh.nNodes
+            var gU = [Double](repeating: 0.0, count: nU)
+            for iu in 0..<nU { gU[iu] = g[mesh.uSubToCoupled[iu]] }
+            var gA = [Double](repeating: 0.0, count: nA)
+            for nd in 0..<nA { gA[nd] = g[mesh.alphaNodeToCoupled[nd]] }
+            let zU = cholU.applyHalfInverse(gU)
+            let zA = cholA.applyHalfInverse(gA)
+            var out = [Double](repeating: 0.0, count: mesh.nFree)
+            for iu in 0..<nU { out[mesh.uSubToCoupled[iu]] = zU[iu] }
+            for nd in 0..<nA { out[mesh.alphaNodeToCoupled[nd]] = zA[nd] }
+            return out
+        }
+
+        /// MTM Cholesky half-factor displacement map `dx = M^(-T) z` (exact adjoint of `applyHalfInverse`).
+        func applyHalfInverseTranspose(_ z: [Double]) -> [Double] {
+            let nU = mesh.nFreeU
+            let nA = mesh.nNodes
+            var zU = [Double](repeating: 0.0, count: nU)
+            for iu in 0..<nU { zU[iu] = z[mesh.uSubToCoupled[iu]] }
+            var zA = [Double](repeating: 0.0, count: nA)
+            for nd in 0..<nA { zA[nd] = z[mesh.alphaNodeToCoupled[nd]] }
+            let dxU = cholU.applyHalfInverseTranspose(zU)
+            let dxA = cholA.applyHalfInverseTranspose(zA)
+            var out = [Double](repeating: 0.0, count: mesh.nFree)
+            for iu in 0..<nU { out[mesh.uSubToCoupled[iu]] = dxU[iu] }
+            for nd in 0..<nA { out[mesh.alphaNodeToCoupled[nd]] = dxA[nd] }
+            return out
+        }
+    }
+
+    // MARK: - Deterministic Reproducible Noise (SplitMix64)
+
+    private static func makeZeroMeanNoise(count: Int, seed: UInt64, areaWeights: [Double]) -> [Double] {
+        guard count > 0 else { return [] }
+        var state = seed == 0 ? 0x9E3779B97F4A7C15 : seed
+        var arr = [Double](repeating: 0.0, count: count)
+        for i in 0..<count {
+            state &+= 0x9E3779B97F4A7C15
+            var z = state
+            z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
+            z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
+            z = z ^ (z >> 31)
+            let u = Double(z >> 11) * (1.0 / Double(1 << 53)) // in [0, 1)
+            arr[i] = 2.0 * u - 1.0 // in [-1, 1)
+        }
+        let mean: Double
+        if areaWeights.count == count {
+            var weighted = 0.0
+            for i in 0..<count { weighted += arr[i] * areaWeights[i] }
+            mean = weighted
+        } else {
+            mean = arr.reduce(0.0, +) / Double(count)
+        }
+        for i in 0..<count { arr[i] -= mean }
+        return arr
+    }
+
+    // MARK: - Augmented Lagrangian Objective + Gradient
+
+    private static func evalAugmentedLagrangian(
+        model: PhaseFieldFracture2DModel,
+        z: [Double],
+        mu: Double,
+        alphaLower: [Double],
+        lamLo: [Double],
+        lamHi: [Double],
+        gamma: Double
+    ) -> (valid: Bool, alEnergy: Double, grad: [Double], baseEval: PhaseFieldFracture2DModel.GradientEval) {
+        let base = model.evalEnergyAndGradient(zFree: z, mu: mu)
+        guard base.valid else {
+            return (false, .nan, [], base)
+        }
+        let mesh = model.mesh
+        var grad = base.gradient
+        var alVal = base.energy
+        let inv2Gamma = 0.5 / gamma
+
+        for nd in 0..<mesh.nNodes {
+            let da = mesh.alphaNodeToCoupled[nd]
+            let aVal = z[da]
+            let w = mesh.nodalAreaWeights[nd]
+
+            // Lower bound: alpha >= alphaLower[nd]
+            let lLo = lamLo[nd]
+            let effLo = lLo + gamma * (alphaLower[nd] - aVal)
+            if effLo > 0.0 {
+                alVal += (w * inv2Gamma) * (effLo * effLo - lLo * lLo)
+                grad[da] -= w * effLo
+            } else if lLo > 0.0 {
+                alVal -= (w * inv2Gamma) * (lLo * lLo)
+            }
+
+            // Upper bound: alpha <= 1.0
+            let lHi = lamHi[nd]
+            let effHi = lHi + gamma * (aVal - 1.0)
+            if effHi > 0.0 {
+                alVal += (w * inv2Gamma) * (effHi * effHi - lHi * lHi)
+                grad[da] += w * effHi
+            } else if lHi > 0.0 {
+                alVal -= (w * inv2Gamma) * (lHi * lHi)
+            }
+        }
+        return (true, alVal, grad, base)
+    }
+
+    @inline(__always)
+    private static func dot(_ a: [Double], _ b: [Double]) -> Double {
+        var res = 0.0
+        vDSP_dotprD(a, 1, b, 1, &res, vDSP_Length(a.count))
+        return res
+    }
+
+    // MARK: - Inner Preconditioned L-BFGS Minimizer (H_0 = gamma * P^(-1))
+
+    private struct LBFGSResult {
+        var z: [Double]
+        var baseEval: PhaseFieldFracture2DModel.GradientEval
+        var iters: Int
+        var funcEvals: Int
+        var precondNorm: Double
+    }
+
+    private static func minimizePreconditionedLBFGS(
+        model: PhaseFieldFracture2DModel,
+        zInit: [Double],
+        mu: Double,
+        alphaLower: [Double],
+        lamLo: [Double],
+        lamHi: [Double],
+        gammaAL: Double,
+        precond: BlockSPDPreconditioner,
+        allowAdaptiveRefresh: Bool,
+        historyM: Int,
+        maxIters: Int,
+        gradTol: Double
+    ) -> LBFGSResult {
+        let n = model.mesh.nFree
+        let mCap = max(3, min(40, historyM))
+        var z = zInit
+        var ev = evalAugmentedLagrangian(
+            model: model, z: z, mu: mu, alphaLower: alphaLower, lamLo: lamLo, lamHi: lamHi, gamma: gammaAL
+        )
+        var fEvals = 1
+        guard ev.valid else {
+            return LBFGSResult(z: z, baseEval: ev.baseEval, iters: 0, funcEvals: fEvals, precondNorm: .nan)
+        }
+
+        // L-BFGS ring buffers (storing s, y, rho = 1/(s^T y), and yPy = y^T P^(-1) y for BB scaling)
+        var sList: [[Double]] = []
+        var yList: [[Double]] = []
+        var rhoList: [Double] = []
+        var yPyList: [Double] = []
+        sList.reserveCapacity(mCap)
+        yList.reserveCapacity(mCap)
+        rhoList.reserveCapacity(mCap)
+        yPyList.reserveCapacity(mCap)
+
+        var pg = precond.applyInverse(ev.grad)
+        var gNormP = sqrt(max(0.0, dot(ev.grad, pg)))
+        var iters = 0
+        var itersSinceRefresh = 0
+        var lastRefreshAlpha = [Double](repeating: 0.0, count: model.mesh.nNodes)
+        for nd in 0..<model.mesh.nNodes { lastRefreshAlpha[nd] = z[model.mesh.alphaNodeToCoupled[nd]] }
+
+        while iters < maxIters && gNormP > gradTol {
+            if Task.isCancelled { break }
+
+            // Preconditioned L-BFGS two-loop recursion with H_0 = bbScale * P^(-1)
+            let kHist = sList.count
+            var q = ev.grad
+            var alphas = [Double](repeating: 0.0, count: kHist)
+            for i in stride(from: kHist - 1, through: 0, by: -1) {
+                let ai = rhoList[i] * dot(sList[i], q)
+                alphas[i] = ai
+                let yi = yList[i]
+                var negAi = -ai
+                vDSP_vsmaD(yi, 1, &negAi, q, 1, &q, 1, vDSP_Length(n))
+            }
+
+            var r = precond.applyInverse(q)
+            if kHist > 0 {
+                let lastSy = 1.0 / rhoList[kHist - 1]
+                let lastYPy = yPyList[kHist - 1]
+                if lastYPy > 1e-24 && lastSy > 0.0 {
+                    var bb = min(1e3, max(1e-3, lastSy / lastYPy))
+                    vDSP_vsmulD(r, 1, &bb, &r, 1, vDSP_Length(n))
+                }
+            }
+
+            for i in 0..<kHist {
+                let beta = rhoList[i] * dot(yList[i], r)
+                var diff = alphas[i] - beta
+                vDSP_vsmaD(sList[i], 1, &diff, r, 1, &r, 1, vDSP_Length(n))
+            }
+
+            // Search direction d = -r; verify strict descent g^T d < 0
+            var d = [Double](repeating: 0.0, count: n)
+            var negOne = -1.0
+            vDSP_vsmulD(r, 1, &negOne, &d, 1, vDSP_Length(n))
+            var gDotD = dot(ev.grad, d)
+            if !(gDotD < 0.0) || !gDotD.isFinite {
+                // Reset history and fall back to preconditioned steepest descent -P^(-1) g
+                sList.removeAll(keepingCapacity: true)
+                yList.removeAll(keepingCapacity: true)
+                rhoList.removeAll(keepingCapacity: true)
+                yPyList.removeAll(keepingCapacity: true)
+                vDSP_vsmulD(pg, 1, &negOne, &d, 1, vDSP_Length(n))
+                gDotD = dot(ev.grad, d)
+                if !(gDotD < 0.0) || !gDotD.isFinite { break }
+            }
+
+            // Armijo backtracking line search (unit step tau = 1.0 tried first!)
+            let c1 = 1e-4
+            var tau = 1.0
+            var zNext = [Double](repeating: 0.0, count: n)
+            var evNext = ev
+            var accepted = false
+
+            for _ in 0..<18 {
+                vDSP_vsmaD(d, 1, &tau, z, 1, &zNext, 1, vDSP_Length(n))
+                let cand = evalAugmentedLagrangian(
+                    model: model, z: zNext, mu: mu, alphaLower: alphaLower, lamLo: lamLo, lamHi: lamHi, gamma: gammaAL
+                )
+                fEvals += 1
+                if cand.valid && cand.alEnergy <= ev.alEnergy + c1 * tau * gDotD + 1e-14 * max(1.0, abs(ev.alEnergy)) {
+                    evNext = cand
+                    accepted = true
+                    break
+                }
+                tau *= 0.5
+            }
+
+            if !accepted {
+                // If line search stalls with adaptive preconditioning, refresh SPD Hessian once and retry
+                if allowAdaptiveRefresh && itersSinceRefresh >= 4 {
+                    let alDiag = buildALDiagWeights(model: model, z: z, alphaLower: alphaLower, lamLo: lamLo, lamHi: lamHi, gamma: gammaAL)
+                    precond.refresh(model: model, zRef: z, muRef: mu, alphaDiagExtra: alDiag)
+                    sList.removeAll(keepingCapacity: true)
+                    yList.removeAll(keepingCapacity: true)
+                    rhoList.removeAll(keepingCapacity: true)
+                    yPyList.removeAll(keepingCapacity: true)
+                    pg = precond.applyInverse(ev.grad)
+                    gNormP = sqrt(max(0.0, dot(ev.grad, pg)))
+                    itersSinceRefresh = 0
+                    continue
+                }
+                break
+            }
+
+            // Compute secant pair (s, y)
+            var sVec = [Double](repeating: 0.0, count: n)
+            var yVec = [Double](repeating: 0.0, count: n)
+            vDSP_vsubD(z, 1, zNext, 1, &sVec, 1, vDSP_Length(n))
+            vDSP_vsubD(ev.grad, 1, evNext.grad, 1, &yVec, 1, vDSP_Length(n))
+
+            let sy = dot(sVec, yVec)
+            let ss = dot(sVec, sVec)
+            let yy = dot(yVec, yVec)
+
+            z = zNext
+            ev = evNext
+            iters += 1
+            itersSinceRefresh += 1
+
+            // Adaptive block-SPD refresh during violent snap-through crack propagation
+            var didRefresh = false
+            if allowAdaptiveRefresh && itersSinceRefresh >= 28 {
+                var maxShift = 0.0
+                for nd in 0..<model.mesh.nNodes {
+                    let sh = abs(z[model.mesh.alphaNodeToCoupled[nd]] - lastRefreshAlpha[nd])
+                    if sh > maxShift { maxShift = sh }
+                }
+                if maxShift > 0.12 || itersSinceRefresh >= 55 {
+                    let alDiag = buildALDiagWeights(model: model, z: z, alphaLower: alphaLower, lamLo: lamLo, lamHi: lamHi, gamma: gammaAL)
+                    precond.refresh(model: model, zRef: z, muRef: mu, alphaDiagExtra: alDiag)
+                    sList.removeAll(keepingCapacity: true)
+                    yList.removeAll(keepingCapacity: true)
+                    rhoList.removeAll(keepingCapacity: true)
+                    yPyList.removeAll(keepingCapacity: true)
+                    for nd in 0..<model.mesh.nNodes { lastRefreshAlpha[nd] = z[model.mesh.alphaNodeToCoupled[nd]] }
+                    itersSinceRefresh = 0
+                    didRefresh = true
+                }
+            }
+
+            if !didRefresh && sy > 1e-13 * sqrt(max(1e-30, ss * yy)) {
+                let pY = precond.applyInverse(yVec)
+                let yPy = dot(yVec, pY)
+                if yPy > 1e-30 {
+                    if sList.count == mCap {
+                        sList.removeFirst()
+                        yList.removeFirst()
+                        rhoList.removeFirst()
+                        yPyList.removeFirst()
+                    }
+                    sList.append(sVec)
+                    yList.append(yVec)
+                    rhoList.append(1.0 / sy)
+                    yPyList.append(yPy)
+                }
+            }
+
+            pg = precond.applyInverse(ev.grad)
+            gNormP = sqrt(max(0.0, dot(ev.grad, pg)))
+        }
+
+        return LBFGSResult(z: z, baseEval: ev.baseEval, iters: iters, funcEvals: fEvals, precondNorm: gNormP)
+    }
+
+    private final class WolfeCallbackContext {
+        let model: PhaseFieldFracture2DModel
+        let mu: Double
+        let alphaLower: [Double]
+        let lamLo: [Double]
+        let lamHi: [Double]
+        let gammaAL: Double
+        let precond: BlockSPDPreconditioner
+        var x0: [Double]
+
+        init(
+            model: PhaseFieldFracture2DModel,
+            mu: Double,
+            alphaLower: [Double],
+            lamLo: [Double],
+            lamHi: [Double],
+            gammaAL: Double,
+            precond: BlockSPDPreconditioner,
+            x0: [Double]
+        ) {
+            self.model = model
+            self.mu = mu
+            self.alphaLower = alphaLower
+            self.lamLo = lamLo
+            self.lamHi = lamHi
+            self.gammaAL = gammaAL
+            self.precond = precond
+            self.x0 = x0
+        }
+    }
+
+    /// Wolfe L-BFGS in exact MTM Cholesky-scaled coordinates `x = x0 + M^(-T) z`, `grad_z = M^(-1) grad_x`,
+    /// with automatic MTM stall-restart and adaptive SPD preconditioner refresh.
+    private static func minimizeWolfeMTM(
+        model: PhaseFieldFracture2DModel,
+        zInit: [Double],
+        mu: Double,
+        alphaLower: [Double],
+        lamLo: [Double],
+        lamHi: [Double],
+        gammaAL: Double,
+        precond: BlockSPDPreconditioner,
+        allowAdaptiveRefresh: Bool,
+        historyM: Int,
+        maxIters: Int,
+        gradTol: Double
+    ) -> LBFGSResult {
+        let n = model.mesh.nFree
+        var xCur = zInit
+        let baseInit = model.evalEnergyAndGradient(zFree: xCur, mu: mu)
+        var totalIters = 0
+        var totalFEvals = 1
+        var lastBase = baseInit
+        var lastNormP = Double.infinity
+
+        let maxRestarts = allowAdaptiveRefresh ? 3 : 0
+        let budgetPerRun = max(25, maxIters / (maxRestarts + 1))
+
+        let cCallback: vc_wolfe_fg_callback = { zPtr, nCount, outF, outG, shouldStop, rawCtx in
+            guard let zPtr, let outF, let outG, let shouldStop, let rawCtx else { return }
+            let ctx = Unmanaged<WolfeCallbackContext>.fromOpaque(rawCtx).takeUnretainedValue()
+            let nInt = Int(nCount)
+            var zArr = [Double](repeating: 0.0, count: nInt)
+            for i in 0..<nInt { zArr[i] = zPtr[i] }
+
+            // Map transformed coordinates z -> physical x = x0 + M^(-T) z
+            let dx = ctx.precond.applyHalfInverseTranspose(zArr)
+            var xArr = [Double](repeating: 0.0, count: nInt)
+            vDSP_vaddD(ctx.x0, 1, dx, 1, &xArr, 1, vDSP_Length(nInt))
+
+            let ev = PhaseFieldLBFGSSolver.evalAugmentedLagrangian(
+                model: ctx.model,
+                z: xArr,
+                mu: ctx.mu,
+                alphaLower: ctx.alphaLower,
+                lamLo: ctx.lamLo,
+                lamHi: ctx.lamHi,
+                gamma: ctx.gammaAL
+            )
+            guard ev.valid else {
+                outF.pointee = 1e30
+                for i in 0..<nInt { outG[i] = 0.0 }
+                shouldStop.pointee = 1
+                return
+            }
+
+            // Map physical gradient g_x -> transformed gradient g_z = M^(-1) g_x
+            let gz = ctx.precond.applyHalfInverse(ev.grad)
+            outF.pointee = ev.alEnergy
+            for i in 0..<nInt { outG[i] = gz[i] }
+
+            if Task.isCancelled {
+                shouldStop.pointee = 1
+            }
+        }
+
+        for run in 0...maxRestarts {
+            if Task.isCancelled { break }
+            let ctx = WolfeCallbackContext(
+                model: model, mu: mu, alphaLower: alphaLower, lamLo: lamLo, lamHi: lamHi,
+                gammaAL: gammaAL, precond: precond, x0: xCur
+            )
+            var zTrans = [Double](repeating: 0.0, count: n) // starts at z = 0 (x = x0)
+            var itersOut: Int32 = 0
+            var nfevOut: Int32 = 0
+            var termOut: Int32 = 0
+
+            // Because ||g_z||_2 = sqrt(g_x^T P^(-1) g_x) == gNormP identically, passing epsg = gradTol
+            // guarantees Wolfe L-BFGS terminates strictly on an accepted Wolfe iterate!
+            let opaque = Unmanaged.passUnretained(ctx).toOpaque()
+            _ = vc_wolfe_minlbfgs(
+                Int32(n),
+                &zTrans,
+                Int32(max(3, min(40, historyM))),
+                gradTol,
+                0.0,
+                0.0,
+                Int32(budgetPerRun),
+                cCallback,
+                opaque,
+                &itersOut,
+                &nfevOut,
+                &termOut
+            )
+
+            totalIters += Int(itersOut)
+            totalFEvals += Int(nfevOut)
+
+            let dx = precond.applyHalfInverseTranspose(zTrans)
+            vDSP_vaddD(xCur, 1, dx, 1, &xCur, 1, vDSP_Length(n))
+
+            // Evaluate exact AL state & preconditioned norm at the accepted iterate xCur
+            let evAcc = evalAugmentedLagrangian(
+                model: model, z: xCur, mu: mu,
+                alphaLower: alphaLower, lamLo: lamLo, lamHi: lamHi, gamma: gammaAL
+            )
+            totalFEvals += 1
+            if evAcc.valid {
+                lastBase = evAcc.baseEval
+                let gzAcc = precond.applyHalfInverse(evAcc.grad)
+                lastNormP = sqrt(max(0.0, dot(gzAcc, gzAcc)))
+            } else {
+                lastNormP = Double.infinity
+            }
+
+            if !allowAdaptiveRefresh || run >= maxRestarts || lastNormP <= gradTol || Task.isCancelled {
+                break
+            }
+            // MTM stall-restart: refresh SPD Hessian at current iterate and continue!
+            let alDiag = buildALDiagWeights(model: model, z: xCur, alphaLower: alphaLower, lamLo: lamLo, lamHi: lamHi, gamma: gammaAL)
+            precond.refresh(model: model, zRef: xCur, muRef: mu, alphaDiagExtra: alDiag)
+        }
+
+        return LBFGSResult(z: xCur, baseEval: lastBase, iters: totalIters, funcEvals: totalFEvals, precondNorm: lastNormP)
+    }
+
+    private static func buildALDiagWeights(
+        model: PhaseFieldFracture2DModel,
+        z: [Double],
+        alphaLower: [Double],
+        lamLo: [Double],
+        lamHi: [Double],
+        gamma: Double
+    ) -> [Double] {
+        let mesh = model.mesh
+        var diag = [Double](repeating: 0.0, count: mesh.nNodes)
+        for nd in 0..<mesh.nNodes {
+            let aVal = z[mesh.alphaNodeToCoupled[nd]]
+            let actLo = (lamLo[nd] + gamma * (alphaLower[nd] - aVal)) > 0.0
+            let actHi = (lamHi[nd] + gamma * (aVal - 1.0)) > 0.0
+            if actLo || actHi {
+                diag[nd] = mesh.nodalAreaWeights[nd] * gamma
+            }
+        }
+        return diag
+    }
+
+    // MARK: - Single Load Step (Augmented Lagrangian + Preconditioned L-BFGS)
+
+    private static func solveLoadStepAL(
+        model: PhaseFieldFracture2DModel,
+        zInit: [Double],
+        mu: Double,
+        alphaLower: [Double],
+        precond: BlockSPDPreconditioner,
+        options: PhaseFieldLBFGSOptions
+    ) -> (z: [Double], baseEval: PhaseFieldFracture2DModel.GradientEval, iters: Int, fEvals: Int, maxViolation: Double) {
+        let mesh = model.mesh
+        let nA = mesh.nNodes
+        let allowRefresh = (options.preconditioner == .adaptiveBlockSPD)
+
+        // Mesh-independent initial AL penalty scaled to Gc / ell
+        let gammaBase = 25.0 * max(1.0, model.gc / max(1e-4, model.ell))
+        var gamma = gammaBase
+        var lamLo = [Double](repeating: 0.0, count: nA)
+        var lamHi = [Double](repeating: 0.0, count: nA)
+        var z = zInit
+        var totalIters = 0
+        var totalFEvals = 0
+        var lastBase = model.evalEnergyAndGradient(zFree: z, mu: mu)
+        totalFEvals += 1
+        var maxViol = 0.0
+
+        var initViol = 0.0
+        for nd in 0..<nA {
+            let aVal = z[mesh.alphaNodeToCoupled[nd]]
+            initViol = max(initViol, max(alphaLower[nd] - aVal, aVal - 1.0))
+        }
+
+        let maxOuter = max(1, options.alMaxOuter)
+        for outer in 0..<maxOuter {
+            if Task.isCancelled { break }
+
+            // Only relax outer == 0 tolerance if initial iterate violates bounds; otherwise converge in 1 pass
+            let innerTol = (outer == 0 && initViol > options.alConstraintTol) ? max(options.gradTol, 1e-4) : options.gradTol
+            let innerBudget = max(40, options.maxLBFGSIters / max(1, outer == 0 ? 1 : 2))
+
+            let res: LBFGSResult
+            switch options.backend {
+            case .nativeSwift:
+                res = minimizePreconditionedLBFGS(
+                    model: model,
+                    zInit: z,
+                    mu: mu,
+                    alphaLower: alphaLower,
+                    lamLo: lamLo,
+                    lamHi: lamHi,
+                    gammaAL: gamma,
+                    precond: precond,
+                    allowAdaptiveRefresh: allowRefresh,
+                    historyM: options.historyM,
+                    maxIters: innerBudget,
+                    gradTol: innerTol
+                )
+            case .wolfeMTM:
+                if PhaseFieldLBFGSBackend.isWolfeBackendAvailable {
+                    res = minimizeWolfeMTM(
+                        model: model,
+                        zInit: z,
+                        mu: mu,
+                        alphaLower: alphaLower,
+                        lamLo: lamLo,
+                        lamHi: lamHi,
+                        gammaAL: gamma,
+                        precond: precond,
+                        allowAdaptiveRefresh: allowRefresh,
+                        historyM: options.historyM,
+                        maxIters: innerBudget,
+                        gradTol: innerTol
+                    )
+                } else {
+                    res = minimizePreconditionedLBFGS(
+                        model: model,
+                        zInit: z,
+                        mu: mu,
+                        alphaLower: alphaLower,
+                        lamLo: lamLo,
+                        lamHi: lamHi,
+                        gammaAL: gamma,
+                        precond: precond,
+                        allowAdaptiveRefresh: allowRefresh,
+                        historyM: options.historyM,
+                        maxIters: innerBudget,
+                        gradTol: innerTol
+                    )
+                }
+            }
+            z = res.z
+            lastBase = res.baseEval
+            totalIters += res.iters
+            totalFEvals += res.funcEvals
+            if Task.isCancelled {
+                return (z, lastBase, totalIters, totalFEvals, maxViol)
+            }
+
+            // Measure unilateral bound violation across all nodes
+            var prevViol = maxViol
+            if outer == 0 { prevViol = .infinity }
+            maxViol = 0.0
+            for nd in 0..<nA {
+                let aVal = z[mesh.alphaNodeToCoupled[nd]]
+                let vLo = max(0.0, alphaLower[nd] - aVal)
+                let vHi = max(0.0, aVal - 1.0)
+                if vLo > maxViol { maxViol = vLo }
+                if vHi > maxViol { maxViol = vHi }
+            }
+
+            if maxViol <= options.alConstraintTol && res.precondNorm <= options.gradTol * 1.15 {
+                break
+            }
+            if outer + 1 >= maxOuter { break }
+
+            // Augmented Lagrangian dual multiplier update
+            for nd in 0..<nA {
+                let aVal = z[mesh.alphaNodeToCoupled[nd]]
+                lamLo[nd] = max(0.0, lamLo[nd] + gamma * (alphaLower[nd] - aVal))
+                lamHi[nd] = max(0.0, lamHi[nd] + gamma * (aVal - 1.0))
+            }
+
+            // Escalate gamma gently if constraint violation did not contract sufficiently
+            if maxViol > 0.25 * prevViol {
+                gamma = min(gammaBase * 1e4, gamma * 4.0)
+            }
+
+            if allowRefresh {
+                let alDiag = buildALDiagWeights(model: model, z: z, alphaLower: alphaLower, lamLo: lamLo, lamHi: lamHi, gamma: gamma)
+                precond.refresh(model: model, zRef: z, muRef: mu, alphaDiagExtra: alDiag)
+            }
+        }
+
+        // Exact final projection onto [alphaLower, 1] when violation is already within tolerance
+        for nd in 0..<nA {
+            let da = mesh.alphaNodeToCoupled[nd]
+            z[da] = min(1.0, max(alphaLower[nd], z[da]))
+        }
+        lastBase = model.evalEnergyAndGradient(zFree: z, mu: mu)
+        totalFEvals += 1
+
+        return (z, lastBase, totalIters, totalFEvals, maxViol)
+    }
+
+    // MARK: - Public Quasi-Static Evolution Driver
+
+    /// Run a complete quasi-static load sweep `muMin -> muMax` using Hessian-Preconditioned L-BFGS + Augmented Lagrangian.
+    /// Returns a standard `BifurcationTree` compatible with all VarCont diagrams, Metal GPU rendering, and exporters.
+    public static func runQuasiStatic(
+        model: PhaseFieldFracture2DModel,
+        options: PhaseFieldLBFGSOptions,
+        onProgress: (@Sendable (ExplorationProgress) -> Void)? = nil
+    ) -> (tree: BifurcationTree, stats: PhaseFieldLBFGSStats) {
+        let t0 = Date()
+        var tree = BifurcationTree()
+        let mesh = model.mesh
+
+        let muLo = max(0.0, min(options.muMin, options.muMax))
+        let muHi = max(muLo + 1e-3, max(options.muMin, options.muMax))
+        let nBaseSteps = max(8, min(400, options.nLoadSteps))
+
+        // 1. Lightweight analytical homogeneous reference curve (no FEM solves needed!)
+        if model.hasTrivialBranch {
+            let nRef = 80
+            for i in 0..<nRef {
+                let mu = muLo + (muHi - muLo) * Double(i) / Double(max(1, nRef - 1))
+                let aH = model.homogeneousAlpha(mu: mu)
+                let eH = model.homogeneousEnergy(mu: mu)
+                let evH = model.material.evaluate(e11: mu * model.e0_11, e22: mu * model.e0_22, g12: mu * model.e0_g12)
+                let gH = (1.0 - aH) * (1.0 - aH) + model.kRes
+                let sigH = (gH * evH.sigPlus.0 + evH.sigMinus.0) * model.e0_11
+                         + (gH * evH.sigPlus.1 + evH.sigMinus.1) * model.e0_22
+                         + (gH * evH.sigPlus.2 + evH.sigMinus.2) * model.e0_g12
+                let wLoc = (model.pfKind == .at2) ? (aH * aH) : aH
+                let eFrac = (model.gc / (model.pfKind.cw * model.ell)) * wLoc
+                let extra = StateExtra(
+                    eHom: eH, dE: 0.0, maxField: aH, minField: aH, phiL1: aH, normL2: 0.0,
+                    fieldLeft: aH, fieldRight: aH, fieldMid: aH, lam: 1.0, p: mu, deviceForceP: sigH,
+                    betaS: .nan, nuS: .nan, transverseNormL2: 0.0,
+                    maxDamage: aH, crackLength: (eFrac * mesh.area) / max(1e-12, model.gc),
+                    elasticEnergy: max(0.0, eH - eFrac), fractureEnergy: eFrac
+                )
+                tree.trivialSamples.append(BranchPoint(
+                    mu: mu, w: [], energy: eH, force: sigH, ampS: 0.0,
+                    kappaRaw: .nan, kappaH1: .nan, nNeg: -1, tMu: 1.0, isFold: false, lowestEigs: [], extra: extra
+                ))
+            }
+        }
+
+        // 2. Factor reference undamaged SPD Hessian once (MTM preconditioner!)
+        onProgress?(ExplorationProgress(
+            fraction: 0.04,
+            statusText: "Factoring SPD Hessian preconditioner (\(options.preconditioner.rawValue), \(mesh.nFree) DOFs)...",
+            branchesFound: 0, secondaryBPsFound: 0
+        ))
+        let zZero = [Double](repeating: 0.0, count: mesh.nFree)
+        let precond = BlockSPDPreconditioner(
+            model: model, zRef: zZero, muRef: max(0.5, 0.5 * (muLo + muHi)), undamaged: true
+        )
+
+        let notchLower = model.initialNotchAlphaLowerBound()
+        var alphaLower = notchLower
+        var zCur = model.homogeneousState(mu: muLo)
+        for nd in 0..<mesh.nNodes {
+            let da = mesh.alphaNodeToCoupled[nd]
+            zCur[da] = max(alphaLower[nd], zCur[da])
+        }
+
+        let effectiveBackend: PhaseFieldLBFGSBackend = (options.backend == .wolfeMTM && !PhaseFieldLBFGSBackend.isWolfeBackendAvailable)
+            ? .nativeSwift
+            : options.backend
+
+        let noise = makeZeroMeanNoise(count: mesh.nNodes, seed: options.noiseSeed, areaWeights: mesh.nodalAreaWeights)
+        let noiseAmp = max(0.0, min(0.25, options.noiseAmplitude.isFinite ? options.noiseAmplitude : 0.0))
+
+        let irrevTag = model.irreversible
+            ? (model.irreversibilityMode == .crackSetThreshold ? "Irrev(α≥0.95)" : "Irrev")
+            : "Rev"
+        let modeTag = "\(model.pfKind == .at1 ? "AT1" : "AT2") \(irrevTag) \(effectiveBackend.rawValue) (\(options.preconditioner.rawValue))"
+        var branch = Branch(label: modeTag, depth: 1, modeN: 1, sign: 1, muStart: muLo)
+
+        var dMu = (muHi - muLo) / Double(nBaseSteps)
+        let dMuMin = max(1e-4, dMu * 0.08)
+        let dMuMax = dMu * 1.5
+        var muCur = muLo
+        var muPrev = muLo
+        var stepIdx = 0
+        let maxTotalSteps = max(500, nBaseSteps * 3)
+
+        var totalIters = 0
+        var totalFEvals = 0
+        var worstViol = 0.0
+        var lastPrecondAlpha = [Double](repeating: 0.0, count: mesh.nNodes)
+
+        while muCur <= muHi + 1e-9 && stepIdx < maxTotalSteps {
+            if Task.isCancelled {
+                branch.stopReason = "cancelled"
+                break
+            }
+
+            let frac = 0.06 + 0.90 * min(1.0, (muCur - muLo) / max(1e-9, muHi - muLo))
+            onProgress?(ExplorationProgress(
+                fraction: frac,
+                statusText: String(format: "L-BFGS step %d · %@ = %.3f (iters=%d)...", stepIdx + 1, model.parameterLabel, muCur, totalIters),
+                branchesFound: 1, secondaryBPsFound: 0
+            ))
+
+            // Build initial guess: warm-start from zCur; if still near-homogeneous on defect-free mesh,
+            // inject tiny deterministic noise so L-BFGS spontaneously nucleates cracks right past mu_c!
+            var zGuess = zCur
+            var curMinA = Double.infinity, curMaxA = -Double.infinity
+            for nd in 0..<mesh.nNodes {
+                let a = zCur[mesh.alphaNodeToCoupled[nd]]
+                if a < curMinA { curMinA = a }
+                if a > curMaxA { curMaxA = a }
+            }
+            let isNearHomogeneous = (curMaxA - curMinA) < 1e-3 && model.notchKind == .none
+            if isNearHomogeneous {
+                let aHom = model.homogeneousAlpha(mu: muCur)
+                for nd in 0..<mesh.nNodes {
+                    let da = mesh.alphaNodeToCoupled[nd]
+                    let pert = (noiseAmp > 0.0 && muCur > 1e-6) ? (noiseAmp * noise[nd]) : 0.0
+                    zGuess[da] = min(1.0, max(alphaLower[nd], aHom + pert))
+                }
+            } else {
+                for nd in 0..<mesh.nNodes {
+                    let da = mesh.alphaNodeToCoupled[nd]
+                    zGuess[da] = min(1.0, max(alphaLower[nd], zGuess[da]))
+                }
+            }
+
+            // Refresh Adaptive Block-SPD preconditioner at load step start if damage changed noticeably
+            if options.preconditioner == .adaptiveBlockSPD {
+                var maxShift = 0.0
+                for nd in 0..<mesh.nNodes {
+                    let sh = abs(zGuess[mesh.alphaNodeToCoupled[nd]] - lastPrecondAlpha[nd])
+                    if sh > maxShift { maxShift = sh }
+                }
+                if maxShift > 0.08 || stepIdx == 0 {
+                    precond.refresh(model: model, zRef: zGuess, muRef: max(1e-3, muCur))
+                    for nd in 0..<mesh.nNodes { lastPrecondAlpha[nd] = zGuess[mesh.alphaNodeToCoupled[nd]] }
+                }
+            }
+
+            let stepRes = solveLoadStepAL(
+                model: model,
+                zInit: zGuess,
+                mu: muCur,
+                alphaLower: alphaLower,
+                precond: precond,
+                options: options
+            )
+            totalIters += stepRes.iters
+            totalFEvals += stepRes.fEvals
+            if stepRes.maxViolation > worstViol { worstViol = stepRes.maxViolation }
+            if Task.isCancelled {
+                branch.stopReason = "cancelled"
+                break
+            }
+
+            // Adaptive step halving on large snap-through damage jump (strictly monotone via muPrev!)
+            var maxDeltaA = 0.0
+            for nd in 0..<mesh.nNodes {
+                let da = stepRes.z[mesh.alphaNodeToCoupled[nd]] - zCur[mesh.alphaNodeToCoupled[nd]]
+                if da > maxDeltaA { maxDeltaA = da }
+            }
+            let actualStep = muCur - muPrev
+            if stepIdx > 0 && maxDeltaA > 0.40 && actualStep > dMuMin * 1.5 {
+                dMu = max(dMuMin, actualStep * 0.45)
+                muCur = muPrev + dMu
+                if !lastPrecondAlpha.isEmpty { lastPrecondAlpha[0] = .infinity }
+                continue
+            }
+
+            // Accept step and update irreversible lower bound if enabled
+            let preStepAlphaLower = alphaLower
+            muPrev = muCur
+            zCur = stepRes.z
+            if model.irreversible {
+                switch model.irreversibilityMode {
+                case .monotoneEverywhere:
+                    for nd in 0..<mesh.nNodes {
+                        let da = mesh.alphaNodeToCoupled[nd]
+                        let aNew = min(1.0, max(alphaLower[nd], zCur[da]))
+                        alphaLower[nd] = aNew
+                        zCur[da] = aNew
+                    }
+                case .crackSetThreshold:
+                    for nd in 0..<mesh.nNodes {
+                        let da = mesh.alphaNodeToCoupled[nd]
+                        let aNew = min(1.0, max(alphaLower[nd], zCur[da]))
+                        zCur[da] = aNew
+                        if aNew >= model.crackLockThreshold {
+                            alphaLower[nd] = max(alphaLower[nd], aNew)
+                        }
+                    }
+                }
+            }
+
+            if stepRes.baseEval.valid {
+                if options.computeStability && mesh.nFree <= 3600 {
+                    let stFull = model.evalState(wFree: zCur, mu: muCur, needJac: true)
+                    if stFull.valid, case .sparse(let kFull) = stFull.stiffness {
+                        let fixed = PhaseFieldSolvers.computeCoupledActiveMask(
+                            model: model, zFree: zCur, residual: stFull.residual, stiffness: kFull, alphaLower: preStepAlphaLower
+                        ).fixedMask
+                        branch.points.append(PhaseFieldSolvers.makeActiveSetBranchPoint(
+                            model: model, z: zCur, mu: muCur, state: stFull, fixedMask: fixed,
+                            tMu: 1.0, computeH1: false, trackedEigsCount: 4
+                        ))
+                    }
+                } else {
+                    let extra = model.stateExtra(from: stepRes.baseEval, zFree: zCur, mu: muCur)
+                    let zHom = model.homogeneousState(mu: muCur)
+                    let ampEst = model.normS(zip(zCur, zHom).map(-))
+                    branch.points.append(BranchPoint(
+                        mu: muCur,
+                        w: zCur,
+                        energy: stepRes.baseEval.energy,
+                        force: stepRes.baseEval.force,
+                        ampS: ampEst,
+                        kappaRaw: .nan,
+                        kappaH1: .nan,
+                        nNeg: -1,
+                        tMu: 1.0,
+                        isFold: false,
+                        lowestEigs: [],
+                        extra: extra
+                    ))
+                }
+            }
+
+            if abs(muCur - muHi) < 1e-9 { break }
+            if maxDeltaA < 0.05 {
+                dMu = min(dMuMax, dMu * 1.15)
+            }
+            muCur = min(muHi, muCur + dMu)
+            stepIdx += 1
+        }
+
+        if branch.stopReason.isEmpty {
+            branch.stopReason = (muCur < muHi - 1e-6) ? "max_steps" : "mu_bounds"
+        }
+        tree.branches.append(branch)
+        let elapsed = Date().timeIntervalSince(t0)
+        tree.elapsedSeconds = elapsed
+
+        let stats = PhaseFieldLBFGSStats(
+            totalLoadSteps: branch.points.count,
+            totalLBFGSIters: totalIters,
+            totalFunctionEvals: totalFEvals,
+            preconditionerRefreshes: precond.refreshCount,
+            maxConstraintViolation: worstViol,
+            elapsedSeconds: elapsed
+        )
+        return (tree, stats)
+    }
+}

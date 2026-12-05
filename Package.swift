@@ -1,5 +1,11 @@
 // swift-tools-version: 6.0
 import PackageDescription
+import Foundation
+
+let packageDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+let hasLocalWolfeHeaders = FileManager.default.fileExists(
+    atPath: packageDir.appendingPathComponent("Sources/CAlglib/alglib/optimization.h").path
+)
 
 let package = Package(
     name: "VarCont",
@@ -28,8 +34,19 @@ let package = Package(
             ]
         ),
         .target(
+            name: "CAlglib",
+            publicHeadersPath: "include",
+            cxxSettings: hasLocalWolfeHeaders
+                ? [
+                    .define("AE_OS", to: "AE_POSIX"),
+                    .headerSearchPath("alglib"),
+                    .unsafeFlags(["-w", "-fvisibility=hidden", "-fvisibility-inlines-hidden"])
+                  ]
+                : []
+        ),
+        .target(
             name: "VarContCore",
-            dependencies: ["CAccelerateLAPACK"],
+            dependencies: ["CAccelerateLAPACK", "CAlglib"],
             linkerSettings: [
                 .linkedFramework("Accelerate")
             ]

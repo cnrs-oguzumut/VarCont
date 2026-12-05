@@ -13,7 +13,7 @@ private final class Field2DHUDState {
     var boxMarquee: CGRect? = nil
 }
 
-/// Memoizes CPU-side `MeshGeometry`, `MeshValues`, and `MeshQuiver` across SwiftUI view updates.
+/// Memoizes CPU-side `MeshGeometry`, `MeshValues`, `MeshDisplacements`, and `MeshQuiver` across SwiftUI view updates.
 @MainActor
 private final class Field2DMeshCache {
     private var lastGeomID: String?
@@ -22,11 +22,14 @@ private final class Field2DMeshCache {
     private var lastValKey: Int?
     private var cachedValues: (MeshValues, Float, Float)?
 
+    private var lastDispKey: Int?
+    private var cachedDisplacements: MeshDisplacements?
+
     private var lastQuiverKey: Int?
     private var cachedQuiver: MeshQuiver?
 
     func geometry(for snap: FieldSnapshot2D) -> MeshGeometry {
-        let gid = "\(snap.nx)x\(snap.ny)s\(snap.subdivisions)_\(snap.lx)_\(snap.ly)"
+        let gid = "\(snap.isPhaseField ? "pf" : "sc")_\(snap.nx)x\(snap.ny)s\(snap.subdivisions)_\(snap.lx)_\(snap.ly)_\(snap.meshGeometryTag)"
         if gid == lastGeomID, let g = cachedGeometry {
             return g
         }
@@ -46,25 +49,42 @@ private final class Field2DMeshCache {
         return built
     }
 
-    func quiver(for snap: FieldSnapshot2D, version: Int) -> MeshQuiver {
-        if version == lastQuiverKey, let q = cachedQuiver {
+    func displacements(for snap: FieldSnapshot2D, version: Int) -> MeshDisplacements? {
+        guard snap.isPhaseField else { return nil }
+        if version == lastDispKey {
+            return cachedDisplacements
+        }
+        let built = Field2DMeshBuilder.buildDisplacements(for: snap, version: version)
+        lastDispKey = version
+        cachedDisplacements = built
+        return built
+    }
+
+    func quiver(for snap: FieldSnapshot2D, version: Int, deformScale: Float) -> MeshQuiver {
+        var hasher = Hasher()
+        hasher.combine(version)
+        hasher.combine(Int(round(deformScale * 100)))
+        let qKey = hasher.finalize()
+        if qKey == lastQuiverKey, let q = cachedQuiver {
             return q
         }
-        let built = Field2DMeshBuilder.buildStrainQuiver(for: snap, version: version)
-        lastQuiverKey = version
+        let built = Field2DMeshBuilder.buildStrainQuiver(for: snap, version: qKey, deformScale: deformScale)
+        lastQuiverKey = qKey
         cachedQuiver = built
         return built
     }
 }
 
 /// Interactive GPU Metal 2D FEM Field Inspector synced at 120 fps with hovered/pinned bifurcation points.
+/// Supports both Stage 1 2D Scalar C¹ B-splines and Stage 2 2D Vectorial Phase-Field Fracture Q1 FEM (with GPU deformation).
 public struct Field2DInspectorView: View {
     let snapshot: FieldSnapshot2D
     let snapshotKey: Int
+    @Binding var deformScale: Double
 
-    @State private var displayMode: Field2DDisplayMode = .gradNorm
-    @State private var colormap: MeshColormap = .viridis
-    @State private var showWireframe: Bool = true
+    @State private var displayMode: Field2DDisplayMode
+    @State private var colormap: MeshColormap
+    @State private var showWireframe: Bool
     @State private var showQuiver: Bool = false
     @State private var boxZoomActive: Bool = false
     @State private var fitToken: Int = 0
@@ -73,42 +93,69 @@ public struct Field2DInspectorView: View {
     @State private var hud = Field2DHUDState()
     @State private var cache = Field2DMeshCache()
 
-    public init(snapshot: FieldSnapshot2D, snapshotKey: Int) {
+    public init(snapshot: FieldSnapshot2D, snapshotKey: Int, deformScale: Binding<Double> = .constant(0.0)) {
         self.snapshot = snapshot
         self.snapshotKey = snapshotKey
+        self._deformScale = deformScale
+        let initMode: Field2DDisplayMode = snapshot.isPhaseField ? .damageAlpha : .gradNorm
+        self._displayMode = State(initialValue: initMode)
+        self._colormap = State(initialValue: initMode.defaultColormap)
+        self._showWireframe = State(initialValue: (snapshot.nx * snapshot.ny) <= 3600)
+    }
+
+    private var availableModes: [Field2DDisplayMode] {
+        Field2DDisplayMode.modes(for: snapshot)
+    }
+
+    private var effectiveMode: Field2DDisplayMode {
+        availableModes.contains(displayMode) ? displayMode : (snapshot.isPhaseField ? .damageAlpha : .gradNorm)
+    }
+
+    private var effectiveColormap: MeshColormap {
+        availableModes.contains(displayMode) ? colormap : effectiveMode.defaultColormap
     }
 
     public var body: some View {
+        let mode = effectiveMode
+        let cmap = effectiveColormap
+        let effDeform = snapshot.isPhaseField ? Float(deformScale) : 0.0
         let geometry = cache.geometry(for: snapshot)
         var valHasher = Hasher()
         valHasher.combine(snapshotKey)
-        valHasher.combine(displayMode)
+        valHasher.combine(mode)
         let valVersion = valHasher.finalize()
-        let (values, vmin, vmax) = cache.values(for: snapshot, mode: displayMode, version: valVersion)
-        let quiver: MeshQuiver? = showQuiver ? cache.quiver(for: snapshot, version: snapshotKey) : nil
+        let (values, vmin, vmax) = cache.values(for: snapshot, mode: mode, version: valVersion)
+        let displacements = cache.displacements(for: snapshot, version: snapshotKey)
+        let quiver: MeshQuiver? = showQuiver
+            ? cache.quiver(for: snapshot, version: snapshotKey, deformScale: effDeform)
+            : nil
 
         var appearance = MeshAppearance()
-        appearance.colormap = colormap
+        appearance.colormap = cmap
         appearance.rangeMin = vmin
         appearance.rangeMax = vmax
         appearance.showEdges = showWireframe
         appearance.showArrows = showQuiver
+        appearance.deformScale = effDeform
 
         return VStack(spacing: 0) {
             // Controls bar
             HStack(spacing: 8) {
-                Picker("Field", selection: $displayMode) {
-                    ForEach(Field2DDisplayMode.allCases) { m in
+                Picker("Field", selection: Binding(
+                    get: { effectiveMode },
+                    set: { newMode in
+                        displayMode = newMode
+                        colormap = newMode.defaultColormap
+                    }
+                )) {
+                    ForEach(availableModes) { m in
                         Text(m.rawValue).tag(m)
                     }
                 }
                 .labelsHidden()
                 .pickerStyle(.menu)
                 .controlSize(.small)
-                .frame(width: 148)
-                .onChange(of: displayMode) { _, newMode in
-                    colormap = newMode.defaultColormap
-                }
+                .frame(width: 158)
 
                 Picker("Colormap", selection: $colormap) {
                     ForEach(MeshColormap.allCases) { c in
@@ -118,17 +165,32 @@ public struct Field2DInspectorView: View {
                 .labelsHidden()
                 .pickerStyle(.menu)
                 .controlSize(.small)
-                .frame(width: 106)
+                .frame(width: 102)
 
                 Toggle("Mesh", isOn: $showWireframe)
                     .toggleStyle(.checkbox)
                     .font(.caption)
                     .fixedSize()
 
-                Toggle("Quiver ∇u", isOn: $showQuiver)
+                Toggle(snapshot.isPhaseField ? "Quiver w" : "Quiver ∇u", isOn: $showQuiver)
                     .toggleStyle(.checkbox)
                     .font(.caption)
                     .fixedSize()
+
+                if snapshot.isPhaseField {
+                    HStack(spacing: 4) {
+                        Text("Deform")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Slider(value: $deformScale, in: 0.0...2.0, step: 0.05)
+                            .frame(width: 68)
+                        Text(String(format: "%.2f×", deformScale))
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 34, alignment: .trailing)
+                    }
+                    .fixedSize()
+                }
 
                 Divider().frame(height: 14)
 
@@ -147,7 +209,7 @@ public struct Field2DInspectorView: View {
 
                 Spacer(minLength: 4)
 
-                Field2DHoverReadoutView(snapshot: snapshot, displayMode: displayMode, hud: hud)
+                Field2DHoverReadoutView(snapshot: snapshot, displayMode: mode, deformScale: effDeform, hud: hud)
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
@@ -160,6 +222,7 @@ public struct Field2DInspectorView: View {
                     MetalMesh2DView(
                         geometry: geometry,
                         values: values,
+                        displacements: displacements,
                         quiver: quiver,
                         appearance: appearance,
                         fitToken: fitToken,
@@ -178,8 +241,8 @@ public struct Field2DInspectorView: View {
 
                 // Compact vertical colorbar
                 Colorbar2DView(
-                    colormap: colormap,
-                    label: displayMode.shortLabel,
+                    colormap: cmap,
+                    label: mode.shortLabel,
                     vmin: Double(vmin),
                     vmax: Double(vmax)
                 )
@@ -189,23 +252,57 @@ public struct Field2DInspectorView: View {
                 .background(Color(nsColor: .windowBackgroundColor))
             }
         }
+        .onAppear {
+            syncDefaultDisplayMode()
+        }
+        .onChange(of: snapshot.isPhaseField) { _, _ in
+            syncDefaultDisplayMode()
+        }
+        .onChange(of: snapshot.nx * snapshot.ny) { oldCount, newCount in
+            if newCount > 3600 {
+                showWireframe = false
+            } else if oldCount > 3600 {
+                showWireframe = true
+            }
+        }
+    }
+
+    private func syncDefaultDisplayMode() {
+        let target: Field2DDisplayMode = snapshot.isPhaseField ? .damageAlpha : .gradNorm
+        displayMode = target
+        colormap = target.defaultColormap
+        showWireframe = (snapshot.nx * snapshot.ny) <= 3600
     }
 }
 
 private struct Field2DHoverReadoutView: View {
     let snapshot: FieldSnapshot2D
     let displayMode: Field2DDisplayMode
+    let deformScale: Float
     let hud: Field2DHUDState
 
     var body: some View {
         if let pt = hud.hoveredWorld,
-           let val = Field2DMeshBuilder.sample(snap: snapshot, field: displayMode.values(from: snapshot), at: pt),
-           let ell = Field2DMeshBuilder.sample(snap: snapshot, field: snapshot.minEllipticity, at: pt) {
+           let val = Field2DMeshBuilder.sample(snap: snapshot, field: displayMode.values(from: snapshot), at: pt, deformScale: deformScale) {
             HStack(spacing: 6) {
                 Text(String(format: "(%.3f, %.3f)", pt.x, pt.y))
                 Text("\(displayMode.shortLabel)=\(String(format: "%.4g", val))")
                     .fontWeight(.semibold)
-                if ell < 0 {
+                if snapshot.isPhaseField {
+                    let aVal: Double? = (displayMode == .damageAlpha)
+                        ? val
+                        : (snapshot.alpha.flatMap { Field2DMeshBuilder.sample(snap: snapshot, field: $0, at: pt, deformScale: deformScale) })
+                    if let aVal, aVal > 0.85 {
+                        Text("CRACKED")
+                            .font(.system(size: 9, weight: .bold))
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(Color.red.opacity(0.22), in: RoundedRectangle(cornerRadius: 3))
+                            .foregroundStyle(.red)
+                    }
+                } else if !snapshot.isPhaseField,
+                          let ell = Field2DMeshBuilder.sample(snap: snapshot, field: snapshot.minEllipticity, at: pt),
+                          ell < 0 {
                     Text("SPINODAL")
                         .font(.system(size: 9, weight: .bold))
                         .padding(.horizontal, 4)
@@ -218,7 +315,7 @@ private struct Field2DHoverReadoutView: View {
             .foregroundStyle(.secondary)
             .lineLimit(1)
         } else {
-            Text("\(snapshot.nx)×\(snapshot.ny) C¹ B-spline · \(Int(round(hud.zoomRel * 100)))% · scroll zoom · drag pan · 2×click fit")
+            Text("\(snapshot.nx)×\(snapshot.ny) \(snapshot.meshKindLabel) · \(Int(round(hud.zoomRel * 100)))% · scroll zoom · drag pan · 2×click fit")
                 .font(.system(size: 10, design: .monospaced))
                 .foregroundStyle(.tertiary)
                 .lineLimit(1)

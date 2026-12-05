@@ -17,22 +17,30 @@ public struct StateExtra: Sendable, Equatable, Codable {
     public var betaS: Double
     public var nuS: Double
     public var transverseNormL2: Double
+    public var maxDamage: Double
+    public var crackLength: Double
+    public var elasticEnergy: Double
+    public var fractureEnergy: Double
 
     public static let zero = StateExtra(
         eHom: 0, dE: 0, maxField: 0, minField: 0, phiL1: 0, normL2: 0,
         fieldLeft: 0, fieldRight: 0, fieldMid: 0, lam: 1, p: 0,
-        deviceForceP: 0, betaS: .nan, nuS: .nan, transverseNormL2: 0.0
+        deviceForceP: 0, betaS: .nan, nuS: .nan, transverseNormL2: 0.0,
+        maxDamage: 0.0, crackLength: 0.0, elasticEnergy: 0.0, fractureEnergy: 0.0
     )
 
     private enum CodingKeys: String, CodingKey {
         case eHom, dE, maxField, minField, phiL1, normL2
         case fieldLeft, fieldRight, fieldMid, lam, p, deviceForceP, betaS, nuS, transverseNormL2
+        case maxDamage, crackLength, elasticEnergy, fractureEnergy
     }
 
     public init(
         eHom: Double, dE: Double, maxField: Double, minField: Double, phiL1: Double, normL2: Double,
         fieldLeft: Double, fieldRight: Double, fieldMid: Double, lam: Double, p: Double,
-        deviceForceP: Double, betaS: Double, nuS: Double, transverseNormL2: Double = 0.0
+        deviceForceP: Double, betaS: Double, nuS: Double, transverseNormL2: Double = 0.0,
+        maxDamage: Double = 0.0, crackLength: Double = 0.0,
+        elasticEnergy: Double = 0.0, fractureEnergy: Double = 0.0
     ) {
         self.eHom = eHom
         self.dE = dE
@@ -49,6 +57,10 @@ public struct StateExtra: Sendable, Equatable, Codable {
         self.betaS = betaS
         self.nuS = nuS
         self.transverseNormL2 = transverseNormL2
+        self.maxDamage = maxDamage
+        self.crackLength = crackLength
+        self.elasticEnergy = elasticEnergy
+        self.fractureEnergy = fractureEnergy
     }
 
     public init(from decoder: Decoder) throws {
@@ -68,6 +80,10 @@ public struct StateExtra: Sendable, Equatable, Codable {
         betaS = try c.decodeIfPresent(Double.self, forKey: .betaS) ?? .nan
         nuS = try c.decodeIfPresent(Double.self, forKey: .nuS) ?? .nan
         transverseNormL2 = try c.decodeIfPresent(Double.self, forKey: .transverseNormL2) ?? .nan
+        maxDamage = try c.decodeIfPresent(Double.self, forKey: .maxDamage) ?? .nan
+        crackLength = try c.decodeIfPresent(Double.self, forKey: .crackLength) ?? .nan
+        elasticEnergy = try c.decodeIfPresent(Double.self, forKey: .elasticEnergy) ?? .nan
+        fractureEnergy = try c.decodeIfPresent(Double.self, forKey: .fractureEnergy) ?? .nan
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -87,6 +103,10 @@ public struct StateExtra: Sendable, Equatable, Codable {
         try c.encode(betaS.isFinite ? betaS : nil, forKey: .betaS)
         try c.encode(nuS.isFinite ? nuS : nil, forKey: .nuS)
         try c.encode(transverseNormL2.isFinite ? transverseNormL2 : nil, forKey: .transverseNormL2)
+        try c.encode(maxDamage.isFinite ? maxDamage : nil, forKey: .maxDamage)
+        try c.encode(crackLength.isFinite ? crackLength : nil, forKey: .crackLength)
+        try c.encode(elasticEnergy.isFinite ? elasticEnergy : nil, forKey: .elasticEnergy)
+        try c.encode(fractureEnergy.isFinite ? fractureEnergy : nil, forKey: .fractureEnergy)
     }
 }
 
@@ -137,8 +157,25 @@ public struct FieldSnapshot2D: Sendable, Equatable {
     public let u: [Double]               // Total anti-plane displacement u(X1, X2)
     public let gx: [Double]              // Shear strain u_{,1}
     public let gy: [Double]              // Shear strain u_{,2}
-    public let gradNorm: [Double]        // |∇u| = sqrt(gx^2 + gy^2)
+    public let gradNorm: [Double]        // |∇u| = sqrt(gx^2 + gy^2) (or |w| in vectorial mode)
     public let minEllipticity: [Double]  // lambda_min(∇^2_g f) (< 0 inside spinodal zone)
+
+    // Optional vectorial / phase-field fracture fields (nil for scalar 2D models)
+    public let u1: [Double]?
+    public let u2: [Double]?
+    public let w1: [Double]?
+    public let w2: [Double]?
+    public let alpha: [Double]?          // Damage phase field in [0, 1]
+    public let vonMises: [Double]?       // Equivalent von Mises stress
+    public let psiPlus: [Double]?        // Tensile elastic energy density psi+
+    public let vertexX: [Double]?        // Optional explicit per-vertex X coords (length gridNx * gridNy) for non-uniform/jittered quads
+    public let vertexY: [Double]?        // Optional explicit per-vertex Y coords (length gridNx * gridNy) for non-uniform/jittered quads
+    public let maxAbsU1: Double          // Max |u1| across grid for O(1) deformed hover lookup
+    public let maxAbsU2: Double          // Max |u2| across grid for O(1) deformed hover lookup
+    public let meshKindLabel: String     // "C¹ B-spline" or "C⁰ Q1 FEM"
+    public let meshGeometryTag: String   // Cache-invalidation tag for non-uniform mesh geometry
+
+    public var isPhaseField: Bool { alpha != nil }
 
     public init(
         nx: Int, ny: Int, subdivisions: Int,
@@ -146,7 +183,18 @@ public struct FieldSnapshot2D: Sendable, Equatable {
         xs: [Double], ys: [Double],
         w: [Double], u: [Double],
         gx: [Double], gy: [Double],
-        gradNorm: [Double], minEllipticity: [Double]
+        gradNorm: [Double], minEllipticity: [Double],
+        u1: [Double]? = nil, u2: [Double]? = nil,
+        w1: [Double]? = nil, w2: [Double]? = nil,
+        alpha: [Double]? = nil,
+        vonMises: [Double]? = nil,
+        psiPlus: [Double]? = nil,
+        vertexX: [Double]? = nil,
+        vertexY: [Double]? = nil,
+        maxAbsU1: Double = 0.0,
+        maxAbsU2: Double = 0.0,
+        meshKindLabel: String = "C¹ B-spline",
+        meshGeometryTag: String = ""
     ) {
         self.nx = nx
         self.ny = ny
@@ -163,6 +211,19 @@ public struct FieldSnapshot2D: Sendable, Equatable {
         self.gy = gy
         self.gradNorm = gradNorm
         self.minEllipticity = minEllipticity
+        self.u1 = u1
+        self.u2 = u2
+        self.w1 = w1
+        self.w2 = w2
+        self.alpha = alpha
+        self.vonMises = vonMises
+        self.psiPlus = psiPlus
+        self.vertexX = vertexX
+        self.vertexY = vertexY
+        self.maxAbsU1 = maxAbsU1
+        self.maxAbsU2 = maxAbsU2
+        self.meshKindLabel = meshKindLabel
+        self.meshGeometryTag = meshGeometryTag
     }
 }
 
@@ -176,6 +237,7 @@ public enum FormulationKind: String, Sendable, CaseIterable, Codable {
     case lagrangian = "Lagrangian (ST21)"
     case eulerian = "Eulerian (Anti-Crack)"
     case lagrangian2D = "2D Scalar Elasticity"
+    case phaseField2D = "2D Phase-Field Fracture"
 }
 
 public enum EulerianParameterKind: String, Sendable, CaseIterable, Codable {
@@ -196,9 +258,11 @@ public protocol VariationalModel: Sendable {
     var hasTrivialBranch: Bool { get }
     var supportsGoldstoneTranslation: Bool { get }
     var hasPeriodicTransverseSymmetry: Bool { get }
+    var periodicMultiplicityCap: Int { get }
     var spinodalInterval1D: (Double, Double)? { get }
     var defaultGoldstonePinDOFs: [Int] { get }
 
+    func homogeneousState(mu: Double) -> [Double]
     func evalState(wFree: [Double], mu: Double, needJac: Bool) -> EvalState
     func spatialSnapshot(wFree: [Double], mu: Double) -> SpatialSnapshot
 
@@ -208,13 +272,23 @@ public protocol VariationalModel: Sendable {
     func modeNumberEstimate(_ v: [Double]) -> Int
     func translationModes(of wFree: [Double]) -> [[Double]]
     func reflect(_ wFree: [Double]) -> [Double]?
+    func decomposeDegenerateKernel(_ kernelVectors: [[Double]]) -> [(tag: String, vector: [Double], pinDOFs: [Int])]?
 }
 
 extension VariationalModel {
     public var spatialDimension: Int { 1 }
     public var hasPeriodicTransverseSymmetry: Bool { false }
+    public var periodicMultiplicityCap: Int { hasPeriodicTransverseSymmetry ? 2 : 1 }
     public var spinodalInterval1D: (Double, Double)? { nil }
     public var defaultGoldstonePinDOFs: [Int] { [] }
+
+    public func decomposeDegenerateKernel(_ kernelVectors: [[Double]]) -> [(tag: String, vector: [Double], pinDOFs: [Int])]? {
+        nil
+    }
+
+    public func homogeneousState(mu: Double) -> [Double] {
+        Array(repeating: 0.0, count: nFreeDOFs)
+    }
 
     public func dotS(_ a: [Double], _ b: [Double]) -> Double {
         metricMatrix.bilinear(a, b)
@@ -857,11 +931,28 @@ public enum BuiltinPreset: String, CaseIterable, Identifiable, Sendable {
     case scalar2DPeriodicSlip = "2D Periodic Slip Strip (Periodic BC)"
     case scalar2DUniaxialShear = "2D Uniaxial Double-Well (θ = 20°)"
 
+    case pf2DNiCubicAnisotropic = "2D Ni Cubic Anisotropic Thin Film (Equi-Biaxial, T²)"
+    case pf2DAT2UniaxialStrip = "2D AT2 Uniaxial Strip (Reversible Keller)"
+    case pf2DAT2ThinFilmSubstrate = "2D AT2 Thin-Film Fragmentation (Substrate, T²)"
+    case pf2DAT1UniaxialStrip = "2D AT1 Uniaxial Strip (Threshold Nucleation)"
+    case pf2DAT1IrreversibleAmor = "2D AT1 Irreversible Fracture (Amor Split)"
+    case pf2DPureShearMiehe = "2D Pure Shear Notched Fracture (Miehe Split)"
+
     public var id: String { rawValue }
 
     public var is2D: Bool {
         switch self {
         case .scalar2DST21Strip, .scalar2DSquare4Well, .scalar2DPeriodicSlip, .scalar2DUniaxialShear:
+            return true
+        default:
+            return false
+        }
+    }
+
+    public var isPhaseField2D: Bool {
+        switch self {
+        case .pf2DNiCubicAnisotropic, .pf2DAT2UniaxialStrip, .pf2DAT2ThinFilmSubstrate,
+             .pf2DAT1UniaxialStrip, .pf2DAT1IrreversibleAmor, .pf2DPureShearMiehe:
             return true
         default:
             return false
@@ -879,6 +970,12 @@ public enum BuiltinPreset: String, CaseIterable, Identifiable, Sendable {
         case .scalar2DSquare4Well: return "4-well crystal f(gx,gy) · c = 0.25, 18×16, transverse 2D branches"
         case .scalar2DPeriodicSlip: return "2D Frenkel–Kontorova · Periodic X₂ seam, 20×12, λ₁ = 0.045"
         case .scalar2DUniaxialShear: return "Landau double-well + shear · Dirichlet X₂, θ = 20°, 18×14"
+        case .pf2DNiCubicAnisotropic: return "Degeiter & Salman · Cubic Ni (f = 0.5, A = 1.60), T², stripes (0°) vs squares (45°)"
+        case .pf2DAT2UniaxialStrip: return "2D Vectorial AT2 · Isotropic, Plane Stress, 24×14 Q1, snap-back & Morse index"
+        case .pf2DAT2ThinFilmSubstrate: return "2D AT2 + Winkler substrate (λ₂ = 0.65) · Doubly-Periodic T², crack arrays"
+        case .pf2DAT1UniaxialStrip: return "2D Vectorial AT1 · Exact elastic threshold ε̄ₑ & unilateral localization (α̇ ≥ 0)"
+        case .pf2DAT1IrreversibleAmor: return "2D AT1 Irreversible (α̇ ≥ 0) · Amor split, Plane Strain, 32×18 Q1"
+        case .pf2DPureShearMiehe: return "2D Pure Shear Irreversible (SENS) · Miehe spectral split, Edge Notch, 24×24 Q1"
         }
     }
 }

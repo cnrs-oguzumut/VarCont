@@ -231,7 +231,7 @@ public enum VectorExporter {
         guard !vm.isSolving, !vm.tree.branches.isEmpty else { return }
         let sym: String
         switch vm.activeFormulation {
-        case .lagrangian:
+        case .lagrangian, .phaseField2D:
             sym = "\\bar{\\varepsilon}"
         case .lagrangian2D:
             sym = "\\bar{\\gamma}"

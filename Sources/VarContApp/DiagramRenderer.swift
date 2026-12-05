@@ -551,13 +551,13 @@ public enum DiagramRenderer {
         // Batch consecutive segments of the same stability class for ultra-fast drawing
         var i = 0
         while i < points.count - 1 {
-            let stable = (points[i].nNeg == 0 && points[i + 1].nNeg == 0)
+            let stable = (points[i].nNeg <= 0 && points[i + 1].nNeg <= 0)
             cg.setLineDash(phase: 0, lengths: stable ? [] : dashPattern)
             cg.beginPath()
             var started = false
             var hasSegments = false
             while i < points.count - 1 {
-                let segStable = (points[i].nNeg == 0 && points[i + 1].nNeg == 0)
+                let segStable = (points[i].nNeg <= 0 && points[i + 1].nNeg <= 0)
                 if segStable != stable { break }
                 let x0 = xm.value(for: points[i], ne: ne)
                 let y0 = ym.value(for: points[i], ne: ne)

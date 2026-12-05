@@ -1,6 +1,6 @@
 import Foundation
 
-/// A simple bifurcation point detected along the trivial branch w = 0.
+/// A bifurcation point detected along the trivial/homogeneous branch.
 public struct BifurcationPoint: Sendable, Identifiable {
     public let id: UUID
     public let muC: Double
@@ -8,6 +8,10 @@ public struct BifurcationPoint: Sendable, Identifiable {
     public let modeN: Int
     public let vC: [Double]       // S-normalized null eigenvector (||vC||_S = 1)
     public let direction: Int     // +1 if entering instability as mu increases, -1 if leaving
+    /// Optional equivariant symmetry label (e.g. `"stripe 0°"`, `"square 45°"`) for degenerate periodic BPs.
+    public let symmetryTag: String?
+    /// Optional symmetry-verified Goldstone pin DOFs for tracing this canonical periodic branch without drift.
+    public let suggestedPinDOFs: [Int]
 
     public init(
         id: UUID = UUID(),
@@ -15,7 +19,9 @@ public struct BifurcationPoint: Sendable, Identifiable {
         eigIndex: Int,
         modeN: Int,
         vC: [Double],
-        direction: Int
+        direction: Int,
+        symmetryTag: String? = nil,
+        suggestedPinDOFs: [Int] = []
     ) {
         self.id = id
         self.muC = muC
@@ -23,6 +29,8 @@ public struct BifurcationPoint: Sendable, Identifiable {
         self.modeN = modeN
         self.vC = vC
         self.direction = direction
+        self.symmetryTag = symmetryTag
+        self.suggestedPinDOFs = suggestedPinDOFs
     }
 }
 
@@ -219,10 +227,10 @@ public enum ContinuationEngine {
         let loMu = min(muMin, muMax)
         let hiMu = max(muMin, muMax)
         guard loMu.isFinite, hiMu.isFinite, hiMu > loMu else { return [] }
-        let w0 = Array(repeating: 0.0, count: nFree)
 
         func inertiaOf(_ mu: Double) -> Int? {
-            let st = model.evalState(wFree: w0, mu: mu, needJac: true)
+            let wHom = model.homogeneousState(mu: mu)
+            let st = model.evalState(wFree: wHom, mu: mu, needJac: true)
             guard st.valid, let K = st.stiffness else { return nil }
             return AccelerateLA.countNegativeEigenvalues(K)
         }
@@ -273,8 +281,10 @@ public enum ContinuationEngine {
                     }
                 }
             } else {
-                if model.hasPeriodicTransverseSymmetry && abs(nb - na) == 2 {
-                    // Exact O(2) periodic multiplicity-2 pair: keep one canonical representative
+                let multCap = model.periodicMultiplicityCap
+                if multCap > 1 && abs(nb - na) <= multCap && abs(nb - na) >= 2 {
+                    // Exact periodic multiplicity-2 (semi-periodic) or multiplicity-4 (T^2) crossing:
+                    // keep one canonical representative rather than emitting duplicate orbit modes.
                     let mIdx = min(na, nb)
                     isolated.append(nb > na ? (a, b, mIdx, mIdx + 1) : (a, b, mIdx + 1, mIdx))
                 } else {
@@ -292,7 +302,8 @@ public enum ContinuationEngine {
             let kReq = min(max(m + 3, 4), nFree)
 
             func eigM(_ mu: Double) -> Double {
-                let st = model.evalState(wFree: w0, mu: mu, needJac: true)
+                let wHom = model.homogeneousState(mu: mu)
+                let st = model.evalState(wFree: wHom, mu: mu, needJac: true)
                 guard st.valid, let K = st.stiffness else { return .nan }
                 let (vals, _) = AccelerateLA.smallestEigenpairs(K, k: kReq, computeVectors: false)
                 guard m < vals.count else { return .nan }
@@ -309,7 +320,8 @@ public enum ContinuationEngine {
                 muC = 0.5 * (a + b)
             }
 
-            let stC = model.evalState(wFree: w0, mu: muC, needJac: true)
+            let wHomC = model.homogeneousState(mu: muC)
+            let stC = model.evalState(wFree: wHomC, mu: muC, needJac: true)
             guard stC.valid, let Kc = stC.stiffness else { continue }
             let kVec = min(max(maxEigsCheck, m + 3), nFree)
             let (vals, vecs) = AccelerateLA.smallestEigenpairs(Kc, k: kVec, computeVectors: true)
@@ -326,18 +338,43 @@ public enum ContinuationEngine {
                     }
                 }
             }
-            var v = vecs[idxZero]
-            let vNormS = model.normS(v)
-            if vNormS > 0.0 {
-                let inv = 1.0 / vNormS
-                for i in 0..<v.count { v[i] *= inv }
-            }
-
-            model.canonicalizeEigenvectorSign(&v)
-
-            let modeN = model.modeNumberEstimate(v)
             let dir = nb > na ? 1 : -1
-            bifs.append(BifurcationPoint(muC: muC, eigIndex: m, modeN: modeN, vC: v, direction: dir))
+
+            // For degenerate periodic crossings (e.g. D4 4-spot or 2-spot on T²), ask the model
+            // for canonical equivariant branch seeds (stripes & squares) before falling back to a single mode.
+            let kScale = max(1.0, Kc.maxAbsDiagonal())
+            let degTol = max(1e-3, 5e-4 * kScale)
+            let kernelCap = max(2, model.periodicMultiplicityCap)
+            var kernelVecs: [[Double]] = []
+            if abs(vals[idxZero]) <= degTol {
+                for j in 0..<vals.count where abs(vals[j] - vals[idxZero]) <= degTol && abs(vals[j]) <= 2.0 * degTol {
+                    kernelVecs.append(vecs[j])
+                    if kernelVecs.count >= kernelCap { break }
+                }
+            }
+            if kernelVecs.count >= 2,
+               let decomposed = model.decomposeDegenerateKernel(kernelVecs),
+               !decomposed.isEmpty {
+                for item in decomposed {
+                    let modeN = model.modeNumberEstimate(item.vector)
+                    bifs.append(BifurcationPoint(
+                        muC: muC, eigIndex: m, modeN: modeN, vC: item.vector,
+                        direction: dir, symmetryTag: item.tag, suggestedPinDOFs: item.pinDOFs
+                    ))
+                }
+            } else {
+                var v = vecs[idxZero]
+                let vNormS = model.normS(v)
+                if vNormS > 0.0 {
+                    let inv = 1.0 / vNormS
+                    for i in 0..<v.count { v[i] *= inv }
+                }
+
+                model.canonicalizeEigenvectorSign(&v)
+
+                let modeN = model.modeNumberEstimate(v)
+                bifs.append(BifurcationPoint(muC: muC, eigIndex: m, modeN: modeN, vC: v, direction: dir))
+            }
         }
 
         bifs.sort { $0.muC < $1.muC }
@@ -355,7 +392,10 @@ public enum ContinuationEngine {
         isFold: Bool = false,
         trackedEigsCount: Int = 8
     ) -> BranchPoint {
-        let ampS = model.normS(w)
+        let wHom = model.homogeneousState(mu: mu)
+        var wFluct = w
+        for i in 0..<min(wFluct.count, wHom.count) { wFluct[i] -= wHom[i] }
+        let ampS = model.normS(wFluct)
         let resolvedSt: EvalState = (st.valid && st.stiffness != nil)
             ? st
             : model.evalState(wFree: w, mu: mu, needJac: true)
@@ -390,31 +430,57 @@ public enum ContinuationEngine {
             nNeg = -1
         }
 
-        // Neutralize exponentially small Goldstone translation noise on interior localized peaks
-        // (e.g., n=2 (-v) when lam2 = inf or c_sym = 0): if the sole negative eigenvalue is tiny
-        // compared to the next mode AND its eigenvector aligns with a translation generator,
-        // classify the state as neutrally stable (nNeg = 0).
-        if nNeg == 1,
+        // Neutralize exponentially small Goldstone translation noise (up to 1 mode in 1D / semi-periodic,
+        // or up to 2 modes on doubly-periodic T² for 2D square/checkerboard patterns):
+        // check each tiny negative eigenvalue against the S-orthonormalized translation tangent subspace.
+        if nNeg > 0,
            model.supportsGoldstoneTranslation,
            ampS > 1e-3,
-           let lam0 = vals.first,
-           vals.count >= 2,
-           vals[1] > 1e-10,
-           abs(lam0) < max(1e-5, 1e-3 * vals[1]) {
-            let (_, vecs) = AccelerateLA.smallestEigenpairs(K, k: 1, computeVectors: true)
-            if let v0 = vecs.first {
-                let normV = model.normS(v0)
-                if normV > 1e-12 {
-                    for gTrans in model.translationModes(of: w) {
-                        let normG = model.normS(gTrans)
-                        if normG > 1e-8 {
-                            let cosG = abs(model.dotS(v0, gTrans)) / (normV * normG)
-                            if cosG > 0.85 {
-                                nNeg = 0
-                                break
-                            }
+           !vals.isEmpty {
+            let rawTrans = model.translationModes(of: w)
+            var qTrans: [[Double]] = []
+            for raw in rawTrans {
+                var g = raw
+                for q in qTrans {
+                    let c = model.dotS(g, q)
+                    for i in 0..<g.count { g[i] -= c * q[i] }
+                }
+                let ng = model.normS(g)
+                if ng > 1e-8 {
+                    let inv = 1.0 / ng
+                    for i in 0..<g.count { g[i] *= inv }
+                    qTrans.append(g)
+                }
+            }
+            if !qTrans.isEmpty {
+                let refPos = vals.first(where: { $0 > 1e-10 }) ?? 0.0
+                let tinyTol = max(1e-5, 1e-3 * refPos)
+                let checkCount = min(nNeg, vals.count)
+                var hasTinyNeg = false
+                for j in 0..<checkCount where vals[j] < 0.0 && abs(vals[j]) < tinyTol {
+                    hasTinyNeg = true
+                    break
+                }
+                if hasTinyNeg {
+                    let (_, vecs) = AccelerateLA.smallestEigenpairs(K, k: checkCount, computeVectors: true)
+                    var neutralized = 0
+                    for j in 0..<min(checkCount, vecs.count) {
+                        guard neutralized < qTrans.count else { break }
+                        guard vals[j] < 0.0 && abs(vals[j]) < tinyTol else { continue }
+                        let vj = vecs[j]
+                        let normV = model.normS(vj)
+                        guard normV > 1e-12 else { continue }
+                        var projSq = 0.0
+                        for q in qTrans {
+                            let c = model.dotS(vj, q)
+                            projSq += c * c
+                        }
+                        let cosSubspace = sqrt(max(0.0, projSq)) / normV
+                        if cosSubspace > 0.85 {
+                            neutralized += 1
                         }
                     }
+                    nNeg = max(0, nNeg - neutralized)
                 }
             }
         }
@@ -819,6 +885,7 @@ public enum ContinuationEngine {
         pinDOFs: [Int] = []
     ) -> (w: [Double], mu: Double, state: EvalState, tW: [Double], tMu: Double)? {
         let active = activeIndices(n: model.nFreeDOFs, pinDOFs: pinDOFs)
+        let wHomC = model.homogeneousState(mu: bif.muC)
         var v = bif.vC.map { Double(sign) * $0 }
         for idx in pinDOFs where idx >= 0 && idx < v.count {
             v[idx] = 0.0
@@ -828,24 +895,52 @@ public enum ContinuationEngine {
         let invV = 1.0 / vNorm
         for i in 0..<v.count { v[i] *= invV }
 
+        // If the homogeneous branch moves with mu (e.g. AT2/AT1 alpha_hom(mu) != const),
+        // orthogonalize the switching predictor (v, 0) against the unit homogeneous tangent (tW_hom, tMu_hom)
+        // so the hyperplane corrector cannot slide back onto the homogeneous curve.
+        let epsHom = max(1e-6, 1e-5 * max(1.0, abs(bif.muC)))
+        let muPlus = bif.muC + epsHom
+        let muMinus = (model.formulation == .eulerian) ? max(1e-9, bif.muC - epsHom) : (bif.muC - epsHom)
+        let wHomPlus = model.homogeneousState(mu: muPlus)
+        let wHomMinus = model.homogeneousState(mu: muMinus)
+        let dMuSpan = muPlus - muMinus
+        var homSlope = Array(repeating: 0.0, count: v.count)
+        if dMuSpan > 1e-12 {
+            for i in 0..<v.count { homSlope[i] = (wHomPlus[i] - wHomMinus[i]) / dMuSpan }
+        }
+        let homNorm = sqrt(max(1e-30, model.dotS(homSlope, homSlope) + thetaMu))
+        let tHomW = homSlope.map { $0 / homNorm }
+        let tHomMu = 1.0 / homNorm
+
+        let projHom = model.dotS(v, tHomW)
+        var tSwitchW = zip(v, tHomW).map { $0 - projHom * $1 }
+        var tSwitchMu = -projHom * tHomMu
+        let swNorm = sqrt(max(1e-30, model.dotS(tSwitchW, tSwitchW) + thetaMu * tSwitchMu * tSwitchMu))
+        for i in 0..<tSwitchW.count { tSwitchW[i] /= swNorm }
+        tSwitchMu /= swNorm
+
         var dCur = delta
         for _ in 0..<6 {
-            let wPred = v.map { dCur * $0 }
-            let muPred = bif.muC
+            let wPred = zip(wHomC, tSwitchW).map { $0 + dCur * $1 }
+            let muPred = bif.muC + dCur * tSwitchMu
             let res = correctHyperplane(
                 model: model, wInit: wPred, muInit: muPred,
-                tW: v, tMu: 0.0, wPred: wPred, muPred: muPred,
+                tW: tSwitchW, tMu: tSwitchMu, wPred: wPred, muPred: muPred,
                 thetaMu: thetaMu, maxNewton: 14, active: active
             )
             if res.ok {
-                let amp = model.normS(res.w)
-                let align = abs(model.dotS(v, res.w)) / max(amp, 1e-15)
-                if amp > 0.25 * dCur && align > 0.85,
+                let wHomRes = model.homogeneousState(mu: res.mu)
+                let wFluct = zip(res.w, wHomRes).map(-)
+                let amp = model.normS(wFluct)
+                let align = abs(model.dotS(v, wFluct)) / max(amp, 1e-15)
+                if amp > 0.25 * dCur && align > 0.80,
                    var (tw, tmu) = computeTangent(
-                       model: model, state: res.state, prevTW: v, prevTMu: 0.0,
+                       model: model, state: res.state, prevTW: tSwitchW, prevTMu: tSwitchMu,
                        thetaMu: thetaMu, active: active
                    ) {
-                    if model.dotS(tw, res.w) < 0.0 {
+                    let dWFromBif = zip(res.w, wHomC).map(-)
+                    let dMuFromBif = res.mu - bif.muC
+                    if model.dotS(tw, dWFromBif) + thetaMu * tmu * dMuFromBif < 0.0 {
                         tw = tw.map { -$0 }
                         tmu = -tmu
                     }
@@ -912,7 +1007,7 @@ public enum ContinuationEngine {
                 ))
             }
         } else if let muBif = options.muBifStart {
-            let w0 = Array(repeating: 0.0, count: nFree)
+            let w0 = model.homogeneousState(mu: muBif)
             let st0 = model.evalState(wFree: w0, mu: muBif, needJac: true)
             if st0.valid {
                 branch.points.append(makeBranchPoint(
@@ -935,7 +1030,8 @@ public enum ContinuationEngine {
         let dsMin = max(1e-10, options.dsMin)
         let dsMax = max(dsMin, options.dsMax)
         var ds = min(dsMax, max(dsMin, options.dsInit))
-        let ampInit = model.normS(w)
+        let wHomInit = model.homogeneousState(mu: mu)
+        let ampInit = model.normS(zip(w, wHomInit).map(-))
         var maxAmpSeen = ampInit
         var leftTrivial = false
         var leftParent = (depth <= 1)
@@ -1018,17 +1114,21 @@ public enum ContinuationEngine {
                 let stNew = res.state
                 let nIt = res.iters
 
-                let ampPrev = model.normS(w)
-                let ampNew = model.normS(wNew)
+                let wHomPrev = model.homogeneousState(mu: mu)
+                let wHomNew = model.homogeneousState(mu: muNew)
+                let fluctPrev = zip(w, wHomPrev).map(-)
+                let fluctNew = zip(wNew, wHomNew).map(-)
+                let ampPrev = model.normS(fluctPrev)
+                let ampNew = model.normS(fluctNew)
 
                 if options.stopOnReconnect && model.hasTrivialBranch && leftTrivial && ampNew < 1e-6 && ampPrev > 0.20 {
                     ds *= 0.5
                     continue
                 }
 
-                // Check reconnection via sign flip across w = 0 onto -w twin
+                // Check reconnection via sign flip across homogeneous branch onto -fluct twin
                 if options.stopOnReconnect && model.hasTrivialBranch && leftTrivial && ampPrev > 1e-9 && ampNew > 1e-9 {
-                    let cosW = model.dotS(w, wNew) / (ampPrev * ampNew)
+                    let cosW = model.dotS(fluctPrev, fluctNew) / (ampPrev * ampNew)
                     if cosW < -0.25 && min(ampPrev, ampNew) < 2.0 {
                         if ampPrev > 0.05 && ds > dsMin * 4.0 {
                             ds *= 0.4
@@ -1036,7 +1136,7 @@ public enum ContinuationEngine {
                         }
                         let frac = ampPrev / (ampPrev + ampNew)
                         let muRec = extrapMuReconnect(mu + frac * (muNew - mu))
-                        let w0 = Array(repeating: 0.0, count: nFree)
+                        let w0 = model.homogeneousState(mu: muRec)
                         let st0 = model.evalState(wFree: w0, mu: muRec, needJac: true)
                         if st0.valid {
                             branch.points.append(makeBranchPoint(
@@ -1056,10 +1156,10 @@ public enum ContinuationEngine {
                     }
                 }
 
-                // Check clean reconnection directly onto w = 0
+                // Check clean reconnection directly onto homogeneous branch
                 if options.stopOnReconnect && model.hasTrivialBranch && leftTrivial && ampNew < 5e-4 {
                     let muRec = extrapMuReconnect(muNew)
-                    let w0 = Array(repeating: 0.0, count: nFree)
+                    let w0 = model.homogeneousState(mu: muRec)
                     let st0 = model.evalState(wFree: w0, mu: muRec, needJac: true)
                     if st0.valid {
                         branch.points.append(makeBranchPoint(

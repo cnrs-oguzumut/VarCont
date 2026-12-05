@@ -22,33 +22,42 @@ public enum BifurcationMeasure: String, CaseIterable, Identifiable, Sendable, Co
     case betaS = "Dense Fraction β_S"
     case nuS = "Light Mass ν_S"
     case transverseNorm = "Transverse Variation ‖u_{,2}‖_L²"
+    case maxDamage = "Peak Damage max(α)"
+    case crackLength = "Crack Length Γ"
+    case elasticEnergy = "Elastic Energy E_el"
+    case fractureEnergy = "Fracture Energy E_frac"
 
     public var id: String { rawValue }
 
     public func shortLabel(for formulation: FormulationKind, paramLabel: String) -> String {
         let isEul = (formulation == .eulerian)
         let is2D = (formulation == .lagrangian2D)
+        let isPF = (formulation == .phaseField2D)
         switch self {
         case .mu: return paramLabel
         case .energy: return isEul ? "J_α" : "E"
         case .deltaEnergy: return isEul ? "ΔJ_α" : "ΔE"
         case .force: return isEul ? "P" : "σ"
-        case .ampS: return is2D ? "‖∇w‖_L²" : "‖w'‖_L²"
-        case .phiL1: return "φ_L¹"
+        case .ampS: return isPF ? "‖δz‖_S" : (is2D ? "‖∇w‖_L²" : "‖w'‖_L²")
+        case .phiL1: return isPF ? "⟨α⟩" : "φ_L¹"
         case .normL2: return "‖w‖_L²"
         case .kappaRaw: return "κ_raw"
         case .kappaST21: return "κ (ST21)"
         case .kappaH1: return "κ_H¹"
         case .morseIndex: return "n₋"
-        case .maxField: return isEul ? "max η" : (is2D ? "max |∇u|" : "max ε")
-        case .minField: return isEul ? "min η" : (is2D ? "min |∇u|" : "min ε")
-        case .contrast: return isEul ? "max η − min η" : (is2D ? "max|∇u|−min|∇u|" : "max ε − min ε")
-        case .leftField: return isEul ? "η(0)" : (is2D ? "|∇u|(0)" : "ε(0)")
-        case .rightField: return isEul ? "η(λ)" : (is2D ? "|∇u|(L)" : "ε(1)")
-        case .midField: return isEul ? "η(λ/2)" : (is2D ? "|∇u|(mid)" : "ε(1/2)")
+        case .maxField: return isPF ? "max α" : (isEul ? "max η" : (is2D ? "max |∇u|" : "max ε"))
+        case .minField: return isPF ? "min α" : (isEul ? "min η" : (is2D ? "min |∇u|" : "min ε"))
+        case .contrast: return isPF ? "max α − min α" : (isEul ? "max η − min η" : (is2D ? "max|∇u|−min|∇u|" : "max ε − min ε"))
+        case .leftField: return isPF ? "α(0)" : (isEul ? "η(0)" : (is2D ? "|∇u|(0)" : "ε(0)"))
+        case .rightField: return isPF ? "α(L)" : (isEul ? "η(λ)" : (is2D ? "|∇u|(L)" : "ε(1)"))
+        case .midField: return isPF ? "α(mid)" : (isEul ? "η(λ/2)" : (is2D ? "|∇u|(mid)" : "ε(1/2)"))
         case .betaS: return "β_S"
         case .nuS: return "ν_S"
         case .transverseNorm: return "‖u_{,2}‖_L²"
+        case .maxDamage: return "max α"
+        case .crackLength: return "Γ"
+        case .elasticEnergy: return "E_el"
+        case .fractureEnergy: return "E_frac"
         }
     }
 
@@ -64,7 +73,7 @@ public enum BifurcationMeasure: String, CaseIterable, Identifiable, Sendable, Co
         case .kappaRaw: return pt.kappaRaw
         case .kappaST21: return pt.kappaRaw * Double(ne) / 1000.0
         case .kappaH1: return pt.kappaH1
-        case .morseIndex: return Double(pt.nNeg)
+        case .morseIndex: return pt.nNeg >= 0 ? Double(pt.nNeg) : .nan
         case .maxField: return pt.extra.maxField
         case .minField: return pt.extra.minField
         case .contrast: return pt.extra.maxField - pt.extra.minField
@@ -74,6 +83,10 @@ public enum BifurcationMeasure: String, CaseIterable, Identifiable, Sendable, Co
         case .betaS: return pt.extra.betaS
         case .nuS: return pt.extra.nuS
         case .transverseNorm: return pt.extra.transverseNormL2
+        case .maxDamage: return pt.extra.maxDamage
+        case .crackLength: return pt.extra.crackLength
+        case .elasticEnergy: return pt.extra.elasticEnergy
+        case .fractureEnergy: return pt.extra.fractureEnergy
         }
     }
 
@@ -99,6 +112,10 @@ public enum BifurcationMeasure: String, CaseIterable, Identifiable, Sendable, Co
         case .betaS: return bp.extra.betaS
         case .nuS: return bp.extra.nuS
         case .transverseNorm: return bp.extra.transverseNormL2
+        case .maxDamage: return bp.extra.maxDamage
+        case .crackLength: return bp.extra.crackLength
+        case .elasticEnergy: return bp.extra.elasticEnergy
+        case .fractureEnergy: return bp.extra.fractureEnergy
         }
     }
 
@@ -132,6 +149,13 @@ public enum BranchExporter {
             case "~": out += "\\~{}"
             case "→": out += "$\\to$"
             case "−": out += "$-$"
+            case "α̇": out += "$\\dot{\\alpha}$"
+            case "α": out += "$\\alpha$"
+            case "≥": out += "$\\ge$"
+            case "≤": out += "$\\le$"
+            case "°": out += "$^\\circ$"
+            case "±": out += "$\\pm$"
+            case "×": out += "$\\times$"
             default: out.append(ch)
             }
         }
@@ -140,7 +164,7 @@ public enum BranchExporter {
 
     public static func exportCSV(tree: BifurcationTree, ne: Int) -> String {
         var lines: [String] = [
-            "branch_label,depth,mode_n,sign,mu,energy,dE,force,amp_S,phi_L1,norm_L2,kappa_raw,kappa_ST21,kappa_H1,n_neg,is_fold,max_field,min_field,field_left,field_right,field_mid,beta_S,nu_S,transverse_norm_L2"
+            "branch_label,depth,mode_n,sign,mu,energy,dE,force,amp_S,phi_L1,norm_L2,kappa_raw,kappa_ST21,kappa_H1,n_neg,is_fold,max_field,min_field,field_left,field_right,field_mid,beta_S,nu_S,transverse_norm_L2,max_damage,crack_length,elastic_energy,fracture_energy"
         ]
         for br in tree.branches {
             let safeLabel = br.label.replacingOccurrences(of: ",", with: ";")
@@ -160,7 +184,7 @@ public enum BranchExporter {
                     fmtCSV(pt.kappaRaw),
                     fmtCSV(pt.kappaRaw * Double(ne) / 1000.0),
                     fmtCSV(pt.kappaH1),
-                    "\(pt.nNeg)",
+                    pt.nNeg >= 0 ? "\(pt.nNeg)" : "",
                     pt.isFold ? "1" : "0",
                     fmtCSV(pt.extra.maxField),
                     fmtCSV(pt.extra.minField),
@@ -169,7 +193,11 @@ public enum BranchExporter {
                     fmtCSV(pt.extra.fieldMid),
                     fmtCSV(pt.extra.betaS),
                     fmtCSV(pt.extra.nuS),
-                    fmtCSV(pt.extra.transverseNormL2)
+                    fmtCSV(pt.extra.transverseNormL2),
+                    fmtCSV(pt.extra.maxDamage),
+                    fmtCSV(pt.extra.crackLength),
+                    fmtCSV(pt.extra.elasticEnergy),
+                    fmtCSV(pt.extra.fractureEnergy)
                 ].joined(separator: ",")
                 lines.append(row)
             }
