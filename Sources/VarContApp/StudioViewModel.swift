@@ -320,6 +320,14 @@ public final class StudioViewModel {
     public var pfSubThicknessRatio: Double = 2.0
     public var pfSubYieldStress: Double = 0.15
     public var pfSubHardeningH: Double = 0.02
+    public var pfUseOutOfPlane: Bool = false
+    public var pfThicknessHf: Double = 0.06
+    public var pfOOPFoundation: OutOfPlaneFoundationKind2D = .bilateralWinkler
+    public var pfOOPKPerp: Double = 2.0
+    public var pfOOPCohesiveGamma: Double = 0.015
+    public var pfOOPContactPenaltyRatio: Double = 50.0
+    public var pfOOPDegradeBending: Bool = true
+    public var pfOOPImperfection: Double = 1e-3
     public var pfLoadingKind: PhaseFieldLoadingKind = .uniaxialStress
     public var pfCustomE11: Double = 1.0
     public var pfCustomE22: Double = 0.0
@@ -826,6 +834,14 @@ public final class StudioViewModel {
                     params["subHardeningH"] = String(format: "%.6g", pfSubHardeningH)
                 }
             }
+            if pfUseOutOfPlane {
+                params["outOfPlaneBucklingFvK"] = "true"
+                params["thicknessHf"] = String(format: "%.6g", pfThicknessHf)
+                params["oopFoundation"] = pfOOPFoundation.rawValue
+                params["oopKPerp"] = String(format: "%.6g", pfOOPKPerp)
+                params["oopDegradeBending"] = "\(pfOOPDegradeBending)"
+                params["oopImperfection"] = String(format: "%.6g", pfOOPImperfection)
+            }
             if pfUseGcDisorder {
                 params["gcDisorderLogNormal"] = "true"
                 params["gcDisorderSigma"] = String(format: "%.4g", pfGcDisorderSigma)
@@ -1281,6 +1297,16 @@ public final class StudioViewModel {
             pfSubThicknessRatio: pfSubThicknessRatio,
             pfSubYieldStress: pfSubYieldStress,
             pfSubHardeningH: pfSubHardeningH,
+            pfOutOfPlane: pfUseOutOfPlane ? OutOfPlanePlateConfig2D(
+                enabled: true,
+                thicknessHf: pfThicknessHf,
+                foundationKind: pfOOPFoundation,
+                kPerp: pfOOPKPerp,
+                cohesiveGamma: pfOOPCohesiveGamma,
+                contactPenaltyRatio: pfOOPContactPenaltyRatio,
+                degradeBending: pfOOPDegradeBending,
+                imperfectionAmp: pfOOPImperfection
+            ) : nil,
             pfLoadingKind: pfLoadingKind,
             pfCustomE11: pfCustomE11,
             pfCustomE22: pfCustomE22,
@@ -1423,6 +1449,18 @@ public final class StudioViewModel {
         pfSubThicknessRatio = c.pfSubThicknessRatio
         pfSubYieldStress = c.pfSubYieldStress
         pfSubHardeningH = c.pfSubHardeningH
+        if let oop = c.pfOutOfPlane {
+            pfUseOutOfPlane = oop.enabled
+            pfThicknessHf = oop.thicknessHf
+            pfOOPFoundation = oop.foundationKind
+            pfOOPKPerp = oop.kPerp
+            pfOOPCohesiveGamma = oop.cohesiveGamma
+            pfOOPContactPenaltyRatio = oop.contactPenaltyRatio
+            pfOOPDegradeBending = oop.degradeBending
+            pfOOPImperfection = oop.imperfectionAmp
+        } else {
+            pfUseOutOfPlane = false
+        }
         pfLoadingKind = c.pfLoadingKind
         pfCustomE11 = c.pfCustomE11
         pfCustomE22 = c.pfCustomE22
@@ -1854,6 +1892,14 @@ public final class StudioViewModel {
         useElasticFoundation = false
         pfSubstratePlasticity = .linearElastic
         pfUseBilayerSubstrate = false
+        pfUseOutOfPlane = false
+        pfThicknessHf = 0.06
+        pfOOPFoundation = .bilateralWinkler
+        pfOOPKPerp = 2.0
+        pfOOPCohesiveGamma = 0.015
+        pfOOPContactPenaltyRatio = 50.0
+        pfOOPDegradeBending = true
+        pfOOPImperfection = 1e-3
         pfSubLaw = .elastoplasticJ2
         pfUseGcDisorder = false
         cSym = 0.0
@@ -1876,6 +1922,10 @@ public final class StudioViewModel {
         pfIrreversibilityMode = .monotoneEverywhere
         pfSolverMode = .continuation
         pfLBFGSLoadSteps = 48
+        pfLBFGSHistoryM = 15
+        pfLBFGSGradTol = 1e-5
+        pfLBFGSNoiseAmp = 0.01
+        pfLBFGSComputeStability = false
         oneDSolverMode = .continuation
         oneDSweepDirection = .forward
         pf1DSolverMode = .continuation
@@ -2426,6 +2476,181 @@ public final class StudioViewModel {
                 PanelConfig(id: 3, xMeasure: .mu, yMeasure: .crackLength)
             ]
 
+        case .pf2DStretchedCrackBuckle:
+            formulation = .phaseField2D
+            pfKind = .at1
+            pfIrreversible = true
+            pfPlaneKind = .planeStress
+            pfSplit = .miehe
+            pfYoungE = 1.0
+            pfPoissonNu = 0.30
+            pfGc = 0.015
+            pfEll = 0.055
+            pfKRes = 1e-6
+            useElasticFoundation = false
+            pfUseOutOfPlane = true
+            pfThicknessHf = 0.008
+            pfOOPFoundation = .none
+            pfOOPKPerp = 0.0
+            pfOOPDegradeBending = true
+            pfOOPImperfection = 2e-3
+            pfSolverMode = .quasiStaticLBFGS
+            pfLBFGSLoadSteps = 40
+            pfLBFGSNoiseAmp = 0.0
+            pfLoadingKind = .uniaxialStrain
+            pfNotchKind = .centerNotch
+            pfBCX = .dirichlet
+            pfBCY = .natural
+            pfLx = 2.0
+            pfLy = 1.0
+            pfNx = 32
+            pfNy = 20
+            muScanMin = 0.0
+            muScanMax = 0.30
+            muMin = 0.0
+            muMax = 0.30
+            panels = [
+                PanelConfig(id: 0, xMeasure: .mu, yMeasure: .maxAbsWz),
+                PanelConfig(id: 1, xMeasure: .mu, yMeasure: .force),
+                PanelConfig(id: 2, xMeasure: .mu, yMeasure: .maxDamage),
+                PanelConfig(id: 3, xMeasure: .mu, yMeasure: .bendingEnergy)
+            ]
+
+        case .pf2DPeriodicHorizCrackBuckle:
+            formulation = .phaseField2D
+            pfKind = .at1
+            pfIrreversible = true
+            pfPlaneKind = .planeStress
+            pfSplit = .miehe
+            pfYoungE = 1.0
+            pfPoissonNu = 0.25
+            pfGc = 0.012
+            pfEll = 0.05
+            pfKRes = 1e-6
+            useElasticFoundation = true
+            lam2 = 0.40
+            pfUseOutOfPlane = true
+            pfThicknessHf = 0.06
+            pfOOPFoundation = .bilateralWinkler
+            pfOOPKPerp = 3.0
+            pfOOPDegradeBending = false
+            pfOOPImperfection = 2e-3
+            pfSolverMode = .quasiStaticLBFGS
+            pfLBFGSLoadSteps = 45
+            pfLBFGSNoiseAmp = 0.0
+            pfLoadingKind = .custom
+            pfCustomE11 = -0.25
+            pfCustomE22 = 1.0
+            pfCustomE12 = 0.0
+            pfNotchKind = .centerNotch
+            pfBCX = .periodic
+            pfBCY = .periodic
+            pfLx = 2.2
+            pfLy = 1.8
+            pfNx = 36
+            pfNy = 30
+            muScanMin = 0.0
+            muScanMax = 0.45
+            muMin = 0.0
+            muMax = 0.45
+            panels = [
+                PanelConfig(id: 0, xMeasure: .mu, yMeasure: .maxAbsWz),
+                PanelConfig(id: 1, xMeasure: .mu, yMeasure: .crackLength),
+                PanelConfig(id: 2, xMeasure: .mu, yMeasure: .force),
+                PanelConfig(id: 3, xMeasure: .mu, yMeasure: .bendingEnergy)
+            ]
+
+        case .pf2DCordillChannelBuckle:
+            formulation = .phaseField2D
+            pfKind = .at2
+            pfIrreversible = true
+            pfPlaneKind = .planeStress
+            pfSplit = .miehe
+            pfYoungE = 1.0
+            pfPoissonNu = 0.25
+            pfGc = 0.02
+            pfEll = 0.05
+            pfKRes = 1e-6
+            useElasticFoundation = true
+            lam2 = 0.35
+            pfUseBilayerSubstrate = true
+            pfSubstratePlasticity = .linearElastic
+            pfSubLaw = .elastoplasticJ2
+            pfSubYoungE = 0.35
+            pfSubPoissonNu = 0.42
+            pfSubThicknessRatio = 6.0
+            pfSubYieldStress = 0.04
+            pfSubHardeningH = 0.005
+            pfUseOutOfPlane = true
+            pfThicknessHf = 0.018
+            pfOOPFoundation = .unilateralCohesiveDelam
+            pfOOPKPerp = 0.35
+            pfOOPCohesiveGamma = 0.0015
+            pfOOPContactPenaltyRatio = 50.0
+            pfOOPDegradeBending = true
+            pfOOPImperfection = 2e-3
+            pfSolverMode = .quasiStaticLBFGS
+            pfLBFGSLoadSteps = 40
+            pfLBFGSNoiseAmp = 0.0
+            pfLoadingKind = .uniaxialStrain
+            pfNotchKind = .edgeNotch
+            pfBCX = .periodic
+            pfBCY = .natural
+            pfLx = 1.6
+            pfLy = 0.8
+            pfNx = 32
+            pfNy = 16
+            muScanMin = 0.0
+            muScanMax = 0.35
+            muMin = 0.0
+            muMax = 0.35
+            panels = [
+                PanelConfig(id: 0, xMeasure: .mu, yMeasure: .maxAbsWz),
+                PanelConfig(id: 1, xMeasure: .mu, yMeasure: .filmStress),
+                PanelConfig(id: 2, xMeasure: .mu, yMeasure: .maxDamage),
+                PanelConfig(id: 3, xMeasure: .mu, yMeasure: .bendingEnergy)
+            ]
+
+        case .pf2DPureShearBuckle:
+            formulation = .phaseField2D
+            pfKind = .at2
+            pfIrreversible = true
+            pfPlaneKind = .planeStress
+            pfSplit = .miehe
+            pfYoungE = 1.0
+            pfPoissonNu = 0.28
+            pfGc = 0.02
+            pfEll = 0.05
+            pfKRes = 1e-6
+            useElasticFoundation = false
+            pfUseOutOfPlane = true
+            pfThicknessHf = 0.03
+            pfOOPFoundation = .bilateralWinkler
+            pfOOPKPerp = 0.5
+            pfOOPDegradeBending = true
+            pfOOPImperfection = 2e-3
+            pfSolverMode = .quasiStaticLBFGS
+            pfLBFGSLoadSteps = 40
+            pfLBFGSNoiseAmp = 0.0
+            pfLoadingKind = .pureShear
+            pfNotchKind = .centerNotch
+            pfBCX = .dirichlet
+            pfBCY = .dirichlet
+            pfLx = 1.0
+            pfLy = 1.0
+            pfNx = 24
+            pfNy = 24
+            muScanMin = 0.0
+            muScanMax = 0.35
+            muMin = 0.0
+            muMax = 0.35
+            panels = [
+                PanelConfig(id: 0, xMeasure: .mu, yMeasure: .maxAbsWz),
+                PanelConfig(id: 1, xMeasure: .mu, yMeasure: .force),
+                PanelConfig(id: 2, xMeasure: .mu, yMeasure: .maxDamage),
+                PanelConfig(id: 3, xMeasure: .mu, yMeasure: .bendingEnergy)
+            ]
+
         case .pf1DReversibleAT2Continuation:
             formulation = .phaseField1D
             pf1DSolverMode = .continuation
@@ -2673,7 +2898,8 @@ public final class StudioViewModel {
         } else if formulation == .phaseField2D {
             let validPF: [Field2DDisplayMode] = [
                 .damageAlpha, .vonMises, .psiPlus, .dispMag, .dispU1, .dispU2,
-                .toughnessGc, .substrateSlip, .substratePlasticStrain, .substrateVonMises, .conicMode
+                .toughnessGc, .substrateSlip, .substratePlasticStrain, .substrateVonMises, .conicMode,
+                .bucklingWz, .minPrincipalStress
             ]
             if !validPF.contains(field2DDisplayMode) {
                 field2DDisplayMode = .damageAlpha
@@ -2696,7 +2922,8 @@ public final class StudioViewModel {
         } else if formulation == .phaseField2D {
             let validPF: [Field2DDisplayMode] = [
                 .damageAlpha, .vonMises, .psiPlus, .dispMag, .dispU1, .dispU2,
-                .toughnessGc, .substrateSlip, .substratePlasticStrain, .substrateVonMises, .conicMode
+                .toughnessGc, .substrateSlip, .substratePlasticStrain, .substrateVonMises, .conicMode,
+                .bucklingWz, .minPrincipalStress
             ]
             if !validPF.contains(field2DDisplayMode) {
                 field2DDisplayMode = .damageAlpha
@@ -3237,12 +3464,19 @@ public final class StudioViewModel {
                 activeParamLabel = pfModel.parameterLabel
                 activeNe = pfModel.referenceElementCount
                 field2DShowWireframe = (pfModel.mesh.nx * pfModel.mesh.ny) <= 3600
-                let z0 = pfModel.homogeneousState(mu: expOpts.continuation.muMin)
-                liveInnerSnapshot = pfModel.spatialSnapshot(wFree: z0, mu: expOpts.continuation.muMin)
-                let liveLabel = (pfModel is BilayerFracture2DModel)
-                    ? "Live 5-DOF Bilayer L-BFGS"
-                    : (isLBFGSMode ? "Live Quasi-Static L-BFGS" : "Live Irreversible Evolution")
-                tree = BifurcationTree(branches: [Branch(label: liveLabel, depth: 1, modeN: 1, sign: 1, muStart: expOpts.continuation.muMin)])
+                let liveMuStart: Double = (pfModel is BucklingFracture2DModel && expOpts.continuation.muMax <= 0.0 && expOpts.continuation.muMin < 0.0)
+                    ? expOpts.continuation.muMax
+                    : expOpts.continuation.muMin
+                let z0 = pfModel.homogeneousState(mu: liveMuStart)
+                liveInnerSnapshot = pfModel.spatialSnapshot(wFree: z0, mu: liveMuStart)
+                let liveLabel: String = {
+                    if let buck = pfModel as? BucklingFracture2DModel {
+                        return buck.bilayer != nil ? "Live 8-DOF FvK+MITC4" : "Live 6-DOF FvK+MITC4"
+                    }
+                    if pfModel is BilayerFracture2DModel { return "Live 5-DOF Bilayer L-BFGS" }
+                    return isLBFGSMode ? "Live Quasi-Static L-BFGS" : "Live Irreversible Evolution"
+                }()
+                tree = BifurcationTree(branches: [Branch(label: liveLabel, depth: 1, modeN: 1, sign: 1, muStart: liveMuStart)])
             } else if model is PhaseField1DModel || model is any VariationalModel1D {
                 lastSolvedConfig = runConfig
                 activeModel = model
@@ -3432,7 +3666,22 @@ public final class StudioViewModel {
             var lbfgsSummary: String? = nil
             var recordedRecs: [InnerIterationRecord] = []
             var recordedFrames: [InnerMinimizationFrame] = []
-            if let bilayerModel = model as? BilayerFracture2DModel {
+            if let buckModel = model as? BucklingFracture2DModel {
+                let (t, st) = PhaseFieldLBFGSSolver.runBucklingQuasiStatic(
+                    model: buckModel, options: lbfgsOpts, onProgress: progressCallback, onInnerEvent: innerCallback
+                )
+                resultTree = t
+                recordedRecs = st.innerRecords
+                recordedFrames = st.innerFrames
+                let usedBackend: PhaseFieldLBFGSBackend = (lbfgsOpts.backend == .wolfeMTM && !PhaseFieldLBFGSBackend.isWolfeBackendAvailable)
+                    ? .nativeSwift
+                    : lbfgsOpts.backend
+                let dofTag = (buckModel.bilayer != nil) ? "8-DOF FvK+MITC4" : "6-DOF FvK+MITC4"
+                lbfgsSummary = String(
+                    format: "%@ %@ · %d steps · %d iters · %d P-refreshes · %.2fs",
+                    dofTag, usedBackend.rawValue, st.totalLoadSteps, st.totalLBFGSIters, st.preconditionerRefreshes, st.elapsedSeconds
+                )
+            } else if let bilayerModel = model as? BilayerFracture2DModel {
                 let (t, st) = PhaseFieldLBFGSSolver.runBilayerQuasiStatic(
                     model: bilayerModel, options: lbfgsOpts, onProgress: progressCallback, onInnerEvent: innerCallback
                 )

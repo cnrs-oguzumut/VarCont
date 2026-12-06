@@ -374,6 +374,20 @@ public struct Field2DInspectorView: View {
                 colormap = fallback.defaultColormap
             }
         }
+        .onChange(of: snapshot.wz != nil) { _, hasWz in
+            if !hasWz && displayMode == .bucklingWz {
+                let fallback: Field2DDisplayMode = snapshot.isPhaseField ? .damageAlpha : .gradNorm
+                displayMode = fallback
+                colormap = fallback.defaultColormap
+            }
+        }
+        .onChange(of: snapshot.minPrincipalStress != nil) { _, hasSigMin in
+            if !hasSigMin && displayMode == .minPrincipalStress {
+                let fallback: Field2DDisplayMode = snapshot.isPhaseField ? .damageAlpha : .gradNorm
+                displayMode = fallback
+                colormap = fallback.defaultColormap
+            }
+        }
         .onChange(of: autoSelectConicToken) { _, _ in
             if let cm = snapshot.conicMode {
                 displayMode = .conicMode
@@ -438,7 +452,8 @@ private struct Field2DHoverReadoutView: View {
             .foregroundStyle(.secondary)
             .lineLimit(1)
         } else {
-            Text("\(snapshot.nx)×\(snapshot.ny) \(snapshot.meshKindLabel) · \(Int(round(hud.zoomRel * 100)))% · scroll zoom · drag pan · 2×click fit")
+            let wzSuffix = (snapshot.wz != nil) ? String(format: " · max|w_z|=%.3g", snapshot.maxAbsWz) : ""
+            Text("\(snapshot.nx)×\(snapshot.ny) \(snapshot.meshKindLabel)\(wzSuffix) · \(Int(round(hud.zoomRel * 100)))% · scroll zoom · drag pan · 2×click fit")
                 .font(.system(size: 10, design: .monospaced))
                 .foregroundStyle(.tertiary)
                 .lineLimit(1)

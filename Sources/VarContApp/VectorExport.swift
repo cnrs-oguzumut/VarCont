@@ -41,6 +41,10 @@ public enum VectorExporter {
                     if pf.hasNonlinearSubstrate { validPF.append(.substrateSlip) }
                     if pf.hasPlasticContinuumSubstrate { validPF.append(.substratePlasticStrain) }
                     if pf.hasCoupledSubstrate { validPF.append(.substrateVonMises) }
+                    if pf.hasOutOfPlaneBuckling {
+                        validPF.append(.bucklingWz)
+                        validPF.append(.minPrincipalStress)
+                    }
                 }
                 if validPF.contains(mode) { return (mode, colormap) }
                 return (.damageAlpha, Field2DDisplayMode.damageAlpha.defaultColormap)
@@ -1337,6 +1341,7 @@ public enum VectorExporter {
     ) -> [ResolvedAnimationFrame] {
         let pfModel = model as? PhaseFieldFracture2DModel
         let bilayerModel = model as? BilayerFracture2DModel
+        let buckModel = model as? BucklingFracture2DModel
         let pf1DModel = model as? PhaseField1DModel
         let m1DModel = model as? any VariationalModel1D
         let nDOFs = model.nFreeDOFs
@@ -1389,6 +1394,41 @@ public enum VectorExporter {
                         elasticEnergy: exBase.elasticEnergy, fractureEnergy: exBase.fractureEnergy,
                         filmStress: exBase.filmStress
                     )
+                    return BranchPoint(
+                        mu: fr.mu,
+                        w: [],
+                        energy: effEnergy,
+                        force: g.force,
+                        ampS: ex.normL2,
+                        kappaRaw: .nan,
+                        kappaH1: .nan,
+                        nNeg: -1,
+                        tMu: 1.0,
+                        isFold: false,
+                        extra: ex,
+                        substrateSlip: fr.substrateSlip,
+                        substratePlasticStrain: fr.substratePlasticStrain,
+                        substrateVonMises: fr.substrateVonMises
+                    )
+                }
+            } else if evaluateInnerPlotMeasures, let buckModel, fr.zFree.count == nDOFs {
+                let g = buckModel.evalEnergyAndGradient(zFree: fr.zFree, mu: fr.mu)
+                if g.valid {
+                    let exBase = buckModel.stateExtra(from: g, zFree: fr.zFree, mu: fr.mu)
+                    let effEnergy = buckModel.usesPlasticHistory ? fr.energy : g.energy
+                    let ex = buckModel.usesPlasticHistory
+                        ? StateExtra(
+                            eHom: exBase.eHom, dE: effEnergy - exBase.eHom,
+                            maxField: exBase.maxField, minField: exBase.minField, phiL1: exBase.phiL1, normL2: exBase.normL2,
+                            fieldLeft: exBase.fieldLeft, fieldRight: exBase.fieldRight, fieldMid: exBase.fieldMid,
+                            lam: exBase.lam, p: exBase.p, deviceForceP: exBase.deviceForceP,
+                            betaS: exBase.betaS, nuS: exBase.nuS, transverseNormL2: exBase.transverseNormL2,
+                            maxDamage: exBase.maxDamage, crackLength: exBase.crackLength,
+                            elasticEnergy: exBase.elasticEnergy, fractureEnergy: exBase.fractureEnergy,
+                            filmStress: exBase.filmStress,
+                            maxAbsWz: exBase.maxAbsWz, bendingEnergy: exBase.bendingEnergy
+                        )
+                        : exBase
                     return BranchPoint(
                         mu: fr.mu,
                         w: [],
@@ -2244,6 +2284,12 @@ public enum VectorExporter {
                             ]
                             if model is BilayerFracture2DModel {
                                 curves.append(("film_stress_vs_strain", .mu, .filmStress))
+                            } else if let buck = model as? BucklingFracture2DModel {
+                                curves.append(("max_wz_vs_strain", .mu, .maxAbsWz))
+                                curves.append(("bending_energy_vs_strain", .mu, .bendingEnergy))
+                                if buck.bilayer != nil {
+                                    curves.append(("film_stress_vs_strain", .mu, .filmStress))
+                                }
                             }
                             return curves
                         case .lagrangian2D:

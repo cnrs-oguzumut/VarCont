@@ -200,6 +200,8 @@ public enum Field2DDisplayMode: String, CaseIterable, Identifiable, Sendable, Co
     case substrateSlip = "p_s (Substrate Slip)"
     case substratePlasticStrain = "p_sub (Sub. Plastic Strain)"
     case substrateVonMises = "σ_sub (Sub. Von Mises)"
+    case bucklingWz = "w_z (Out-of-Plane Buckling)"
+    case minPrincipalStress = "σ_min (Compressive Zone)"
     case conicMode = "δα* (Critical Mode)"
 
     public var id: String { rawValue }
@@ -218,6 +220,12 @@ public enum Field2DDisplayMode: String, CaseIterable, Identifiable, Sendable, Co
             }
             if snap.substrateVonMises != nil {
                 list.append(.substrateVonMises)
+            }
+            if snap.wz != nil {
+                list.append(.bucklingWz)
+            }
+            if snap.minPrincipalStress != nil {
+                list.append(.minPrincipalStress)
             }
             if snap.conicMode != nil {
                 list.append(.conicMode)
@@ -245,6 +253,8 @@ public enum Field2DDisplayMode: String, CaseIterable, Identifiable, Sendable, Co
         case .substrateSlip: return "p_s"
         case .substratePlasticStrain: return "p_sub"
         case .substrateVonMises: return "σ_sub"
+        case .bucklingWz: return "w_z"
+        case .minPrincipalStress: return "σ_min"
         case .conicMode: return "δα*"
         }
     }
@@ -254,13 +264,13 @@ public enum Field2DDisplayMode: String, CaseIterable, Identifiable, Sendable, Co
         case .gradNorm, .vonMises, .dispMag, .toughnessGc, .substrateVonMises: return .viridis
         case .substrateSlip, .substratePlasticStrain: return .plasma
         case .damageAlpha, .psiPlus, .conicMode: return .inferno
-        case .gx, .gy, .perturbationW, .totalU, .ellipticity, .dispU1, .dispU2: return .coolwarm
+        case .gx, .gy, .perturbationW, .totalU, .ellipticity, .dispU1, .dispU2, .bucklingWz, .minPrincipalStress: return .coolwarm
         }
     }
 
     public var prefersSymmetricRange: Bool {
         switch self {
-        case .gy, .perturbationW, .ellipticity, .dispU1, .dispU2: return true
+        case .gy, .perturbationW, .ellipticity, .dispU1, .dispU2, .bucklingWz, .minPrincipalStress: return true
         default: return false
         }
     }
@@ -287,6 +297,8 @@ public enum Field2DDisplayMode: String, CaseIterable, Identifiable, Sendable, Co
         case .substrateSlip: return snap.substrateSlip ?? snap.w
         case .substratePlasticStrain: return snap.substratePlasticStrain ?? snap.w
         case .substrateVonMises: return snap.substrateVonMises ?? snap.w
+        case .bucklingWz: return snap.wz ?? snap.w
+        case .minPrincipalStress: return snap.minPrincipalStress ?? snap.w
         case .conicMode: return snap.conicMode ?? snap.w
         }
     }

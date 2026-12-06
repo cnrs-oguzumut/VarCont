@@ -483,6 +483,54 @@ package final class InnerTraceCollector: @unchecked Sendable {
         }
     }
 
+    func recordBuckling2DStep(
+        model: BucklingFracture2DModel,
+        loadStep: Int,
+        mu: Double,
+        outerPass: Int,
+        innerIter: Int,
+        funcEvals: Int,
+        energy: Double,
+        alEnergy: Double,
+        gradNorm: Double,
+        gammaAL: Double,
+        z: [Double],
+        alphaLower: [Double],
+        subPlasticHistory: J2PlasticHistory2D,
+        intSlipHistory: SubstratePlasticHistory? = nil,
+        forceFrame: Bool = false
+    ) {
+        appendAndEmit(
+            mesh: model.film.mesh,
+            loadStep: loadStep,
+            mu: mu,
+            outerPass: outerPass,
+            innerIter: innerIter,
+            funcEvals: funcEvals,
+            energy: energy,
+            alEnergy: alEnergy,
+            gradNorm: gradNorm,
+            gammaAL: gammaAL,
+            z: z,
+            alphaLower: alphaLower,
+            forceFrame: forceFrame
+        ) {
+            if let bi = model.bilayer {
+                let zPl = z.count >= model.nPlanarDOFs ? Array(z[0..<model.nPlanarDOFs]) : bi.homogeneousState(mu: mu)
+                let fields = bi.nodalSubstrateFields(
+                    zFree: zPl, mu: mu,
+                    subPlasticHistory: subPlasticHistory,
+                    intSlipHistory: intSlipHistory
+                )
+                return (fields.slip, fields.plasticStrain, fields.vonMises)
+            } else if model.film.hasNonlinearSubstrate {
+                let zFl = z.count >= model.nFilmDOFs ? Array(z[0..<model.nFilmDOFs]) : model.film.homogeneousState(mu: mu)
+                return (model.film.nodalSubstrateSlip(zFree: zFl, previous: intSlipHistory), nil, nil)
+            }
+            return (nil, nil, nil)
+        }
+    }
+
     func emitCompletedBranchPoint(_ bp: BranchPoint, loadStep: Int) {
         guard emitLive, let onLive else { return }
         let rec = InnerIterationRecord(
@@ -3515,5 +3563,945 @@ public enum PhaseFieldLBFGSSolver {
         }
         let kappaRaw = spec.eigenvalues.first ?? .nan
         return (kappaRaw, kappaRaw, nNeg, Array(spec.eigenvalues.prefix(4)), freeCount)
+    }
+
+    // MARK: - 2D Out-of-Plane Buckling + Phase-Field Fracture Solver (6-DOF & 8-DOF)
+
+    private final class BlockPlateSPDPreconditioner {
+        let filmMesh: QuadMesh2D
+        let subMesh: QuadMesh2D?
+        let nFilm: Int
+        let nPlanar: Int
+        let nPlate: Int
+        let nFree: Int
+        var cholUf: SparseCholeskyFactor
+        var cholUs: SparseCholeskyFactor?
+        var cholA: SparseCholeskyFactor
+        var cholPlate: SparseCholeskyFactor
+        var refreshCount: Int = 1
+
+        init(
+            model: BucklingFracture2DModel,
+            zRef: [Double],
+            muRef: Double,
+            undamaged: Bool,
+            alphaDiagExtra: [Double]? = nil,
+            subPlasticHistory: J2PlasticHistory2D? = nil,
+            intSlipHistory: SubstratePlasticHistory? = nil
+        ) {
+            self.filmMesh = model.film.mesh
+            self.subMesh = model.bilayer?.subMesh
+            self.nFilm = model.nFilmDOFs
+            self.nPlanar = model.nPlanarDOFs
+            self.nPlate = model.nPlateDOFs
+            self.nFree = model.nFreeDOFs
+            let blocks = model.assembleBlockPlateSPDPreconditioner(
+                zFree: zRef, mu: muRef, undamaged: undamaged, alphaDiagExtra: alphaDiagExtra,
+                subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory
+            )
+            self.cholUf = SparseCholeskyFactor(matrix: blocks.kFilmU)
+            self.cholUs = blocks.kSubU.map { SparseCholeskyFactor(matrix: $0) }
+            self.cholA = SparseCholeskyFactor(matrix: blocks.hAlpha)
+            self.cholPlate = SparseCholeskyFactor(matrix: blocks.kPlate)
+        }
+
+        func refresh(
+            model: BucklingFracture2DModel,
+            zRef: [Double],
+            muRef: Double,
+            alphaDiagExtra: [Double]? = nil,
+            subPlasticHistory: J2PlasticHistory2D? = nil,
+            intSlipHistory: SubstratePlasticHistory? = nil
+        ) {
+            let blocks = model.assembleBlockPlateSPDPreconditioner(
+                zFree: zRef, mu: muRef, undamaged: false, alphaDiagExtra: alphaDiagExtra,
+                subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory
+            )
+            self.cholUf = SparseCholeskyFactor(matrix: blocks.kFilmU)
+            self.cholUs = blocks.kSubU.map { SparseCholeskyFactor(matrix: $0) }
+            self.cholA = SparseCholeskyFactor(matrix: blocks.hAlpha)
+            self.cholPlate = SparseCholeskyFactor(matrix: blocks.kPlate)
+            self.refreshCount += 1
+        }
+
+        private func mapBlocks(_ v: [Double], _ fn: (SparseCholeskyFactor, [Double]) -> [Double]) -> [Double] {
+            let nUf = filmMesh.nFreeU
+            let nA = filmMesh.nNodes
+            var bUf = [Double](repeating: 0.0, count: nUf)
+            for iu in 0..<nUf { bUf[iu] = v[filmMesh.uSubToCoupled[iu]] }
+            var bA = [Double](repeating: 0.0, count: nA)
+            for nd in 0..<nA { bA[nd] = v[filmMesh.alphaNodeToCoupled[nd]] }
+
+            let yUf = fn(cholUf, bUf)
+            let yA = fn(cholA, bA)
+            let yP = fn(cholPlate, Array(v[nPlanar..<(nPlanar + nPlate)]))
+
+            var out = [Double](repeating: 0.0, count: nFree)
+            for iu in 0..<nUf { out[filmMesh.uSubToCoupled[iu]] = yUf[iu] }
+            if let sm = subMesh, let cUs = cholUs {
+                let nUs = sm.nFreeU
+                let yUs = fn(cUs, Array(v[nFilm..<(nFilm + nUs)]))
+                for iu in 0..<nUs { out[nFilm + iu] = yUs[iu] }
+            }
+            for nd in 0..<nA { out[filmMesh.alphaNodeToCoupled[nd]] = yA[nd] }
+            for i in 0..<nPlate { out[nPlanar + i] = yP[i] }
+            return out
+        }
+
+        func applyInverse(_ b: [Double]) -> [Double] { mapBlocks(b) { $0.solve($1) } }
+        func applyHalfInverse(_ g: [Double]) -> [Double] { mapBlocks(g) { $0.applyHalfInverse($1) } }
+        func applyHalfInverseTranspose(_ z: [Double]) -> [Double] { mapBlocks(z) { $0.applyHalfInverseTranspose($1) } }
+    }
+
+    private struct BucklingLBFGSResult {
+        var z: [Double]
+        var baseEval: BucklingFracture2DModel.GradientEval
+        var iters: Int
+        var funcEvals: Int
+        var precondNorm: Double
+    }
+
+    private static func evalBucklingAugmentedLagrangian(
+        model: BucklingFracture2DModel,
+        z: [Double],
+        mu: Double,
+        alphaLower: [Double],
+        lamLo: [Double],
+        lamHi: [Double],
+        gamma: Double,
+        subPlasticHistory: J2PlasticHistory2D,
+        intSlipHistory: SubstratePlasticHistory?
+    ) -> (valid: Bool, alEnergy: Double, grad: [Double], baseEval: BucklingFracture2DModel.GradientEval) {
+        let base = model.evalEnergyAndGradient(
+            zFree: z, mu: mu, subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory
+        )
+        guard base.valid else { return (false, .nan, [], base) }
+
+        var g = base.gradient
+        var alVal = base.energy
+        applyALBounds(
+            mesh: model.film.mesh, z: z, alphaLower: alphaLower,
+            lamLo: lamLo, lamHi: lamHi, gamma: gamma, alVal: &alVal, grad: &g
+        )
+        return (true, alVal, g, base)
+    }
+
+    private final class BucklingWolfeCallbackContext {
+        let model: BucklingFracture2DModel
+        let mu: Double
+        let alphaLower: [Double]
+        let lamLo: [Double]
+        let lamHi: [Double]
+        let gammaAL: Double
+        let precond: BlockPlateSPDPreconditioner
+        let subPlasticHistory: J2PlasticHistory2D
+        let intSlipHistory: SubstratePlasticHistory?
+        var x0: [Double]
+        let loadStep: Int
+        let outerPass: Int
+        let trace: InnerTraceCollector?
+        let baseFEvalCount: Int
+        var runIter: Int = 0
+        var runFEvals: Int = 0
+        var lastEvalZ: [Double] = []
+        var lastEvalX: [Double] = []
+        var lastEvalEnergy: Double = .nan
+        var lastEvalAlEnergy: Double = .nan
+        var lastEvalNormP: Double = .nan
+
+        init(
+            model: BucklingFracture2DModel,
+            mu: Double,
+            alphaLower: [Double],
+            lamLo: [Double],
+            lamHi: [Double],
+            gammaAL: Double,
+            precond: BlockPlateSPDPreconditioner,
+            subPlasticHistory: J2PlasticHistory2D,
+            intSlipHistory: SubstratePlasticHistory?,
+            x0: [Double],
+            loadStep: Int,
+            outerPass: Int,
+            trace: InnerTraceCollector?,
+            baseFEvalCount: Int
+        ) {
+            self.model = model
+            self.mu = mu
+            self.alphaLower = alphaLower
+            self.lamLo = lamLo
+            self.lamHi = lamHi
+            self.gammaAL = gammaAL
+            self.precond = precond
+            self.subPlasticHistory = subPlasticHistory
+            self.intSlipHistory = intSlipHistory
+            self.x0 = x0
+            self.loadStep = loadStep
+            self.outerPass = outerPass
+            self.trace = trace
+            self.baseFEvalCount = baseFEvalCount
+        }
+    }
+
+    private static func minimizeBucklingNativeLBFGS(
+        model: BucklingFracture2DModel,
+        zInit: [Double],
+        mu: Double,
+        alphaLower: [Double],
+        lamLo: [Double],
+        lamHi: [Double],
+        gammaAL: Double,
+        precond: BlockPlateSPDPreconditioner,
+        allowAdaptiveRefresh: Bool,
+        historyM: Int,
+        maxIters: Int,
+        gradTol: Double,
+        forceDownhillIters: Int = 0,
+        subPlasticHistory: J2PlasticHistory2D,
+        intSlipHistory: SubstratePlasticHistory?,
+        loadStep: Int = 0,
+        outerPass: Int = 0,
+        trace: InnerTraceCollector? = nil
+    ) -> BucklingLBFGSResult {
+        let fMesh = model.film.mesh
+        let n = model.nFreeDOFs
+        let mCap = max(3, min(40, historyM))
+        var z = zInit
+        var ev = evalBucklingAugmentedLagrangian(
+            model: model, z: z, mu: mu, alphaLower: alphaLower, lamLo: lamLo, lamHi: lamHi, gamma: gammaAL,
+            subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory
+        )
+        var fEvals = 1
+        guard ev.valid else {
+            return BucklingLBFGSResult(z: z, baseEval: ev.baseEval, iters: 0, funcEvals: fEvals, precondNorm: .nan)
+        }
+
+        var sList: [[Double]] = []
+        var yList: [[Double]] = []
+        var rhoList: [Double] = []
+        var yPyList: [Double] = []
+        sList.reserveCapacity(mCap); yList.reserveCapacity(mCap)
+        rhoList.reserveCapacity(mCap); yPyList.reserveCapacity(mCap)
+
+        var pg = precond.applyInverse(ev.grad)
+        var gNormP = sqrt(max(0.0, dot(ev.grad, pg)))
+        var iters = 0
+        var itersSinceRefresh = 0
+        var lastRefreshAlpha = [Double](repeating: 0.0, count: fMesh.nNodes)
+        for nd in 0..<fMesh.nNodes { lastRefreshAlpha[nd] = z[fMesh.alphaNodeToCoupled[nd]] }
+
+        trace?.recordBuckling2DStep(
+            model: model, loadStep: loadStep, mu: mu, outerPass: outerPass, innerIter: 0,
+            funcEvals: (trace?.totalFEvalsCount ?? 0) + fEvals,
+            energy: ev.baseEval.energy, alEnergy: ev.alEnergy, gradNorm: gNormP, gammaAL: gammaAL,
+            z: z, alphaLower: alphaLower, subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory,
+            forceFrame: false
+        )
+
+        while iters < maxIters && (gNormP > gradTol || iters < forceDownhillIters) {
+            if Task.isCancelled { break }
+            let kHist = sList.count
+            var q = ev.grad
+            var alphas = [Double](repeating: 0.0, count: kHist)
+            for i in stride(from: kHist - 1, through: 0, by: -1) {
+                let ai = rhoList[i] * dot(sList[i], q)
+                alphas[i] = ai
+                let yi = yList[i]
+                var negAi = -ai
+                vDSP_vsmaD(yi, 1, &negAi, q, 1, &q, 1, vDSP_Length(n))
+            }
+
+            var r = precond.applyInverse(q)
+            if kHist > 0 {
+                let lastSy = 1.0 / rhoList[kHist - 1]
+                let lastYPy = yPyList[kHist - 1]
+                if lastYPy > 1e-24 && lastSy > 0.0 {
+                    var bb = min(1e3, max(1e-3, lastSy / lastYPy))
+                    vDSP_vsmulD(r, 1, &bb, &r, 1, vDSP_Length(n))
+                }
+            }
+            for i in 0..<kHist {
+                let beta = rhoList[i] * dot(yList[i], r)
+                var diff = alphas[i] - beta
+                vDSP_vsmaD(sList[i], 1, &diff, r, 1, &r, 1, vDSP_Length(n))
+            }
+
+            var d = [Double](repeating: 0.0, count: n)
+            var negOne = -1.0
+            vDSP_vsmulD(r, 1, &negOne, &d, 1, vDSP_Length(n))
+            var gDotD = dot(ev.grad, d)
+            if !(gDotD < 0.0) || !gDotD.isFinite {
+                sList.removeAll(keepingCapacity: true); yList.removeAll(keepingCapacity: true)
+                rhoList.removeAll(keepingCapacity: true); yPyList.removeAll(keepingCapacity: true)
+                vDSP_vsmulD(pg, 1, &negOne, &d, 1, vDSP_Length(n))
+                gDotD = dot(ev.grad, d)
+                if !(gDotD < 0.0) || !gDotD.isFinite { break }
+            }
+
+            let c1 = 1e-4
+            var tau = 1.0
+            var zNext = [Double](repeating: 0.0, count: n)
+            var evNext = ev
+            var accepted = false
+            for _ in 0..<20 {
+                vDSP_vsmaD(d, 1, &tau, z, 1, &zNext, 1, vDSP_Length(n))
+                let cand = evalBucklingAugmentedLagrangian(
+                    model: model, z: zNext, mu: mu, alphaLower: alphaLower, lamLo: lamLo, lamHi: lamHi, gamma: gammaAL,
+                    subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory
+                )
+                fEvals += 1
+                if cand.valid && cand.alEnergy <= ev.alEnergy + c1 * tau * gDotD + 1e-14 * max(1.0, abs(ev.alEnergy)) {
+                    evNext = cand; accepted = true; break
+                }
+                tau *= 0.5
+            }
+
+            if !accepted {
+                if allowAdaptiveRefresh && itersSinceRefresh >= 4 {
+                    let alDiag = buildALDiagWeights(mesh: fMesh, z: z, alphaLower: alphaLower, lamLo: lamLo, lamHi: lamHi, gamma: gammaAL)
+                    precond.refresh(
+                        model: model, zRef: z, muRef: mu, alphaDiagExtra: alDiag,
+                        subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory
+                    )
+                    sList.removeAll(keepingCapacity: true); yList.removeAll(keepingCapacity: true)
+                    rhoList.removeAll(keepingCapacity: true); yPyList.removeAll(keepingCapacity: true)
+                    pg = precond.applyInverse(ev.grad)
+                    gNormP = sqrt(max(0.0, dot(ev.grad, pg)))
+                    itersSinceRefresh = 0
+                    continue
+                }
+                break
+            }
+
+            var sVec = [Double](repeating: 0.0, count: n)
+            var yVec = [Double](repeating: 0.0, count: n)
+            vDSP_vsubD(z, 1, zNext, 1, &sVec, 1, vDSP_Length(n))
+            vDSP_vsubD(ev.grad, 1, evNext.grad, 1, &yVec, 1, vDSP_Length(n))
+            let sy = dot(sVec, yVec)
+            let ss = dot(sVec, sVec)
+            let yy = dot(yVec, yVec)
+            if sy > 1e-14 * sqrt(max(1e-30, ss * yy)) {
+                let pY = precond.applyInverse(yVec)
+                let yPy = dot(yVec, pY)
+                if yPy > 1e-24 && yPy.isFinite {
+                    if sList.count == mCap {
+                        sList.removeFirst(); yList.removeFirst(); rhoList.removeFirst(); yPyList.removeFirst()
+                    }
+                    sList.append(sVec); yList.append(yVec); rhoList.append(1.0 / sy); yPyList.append(yPy)
+                }
+            }
+
+            z = zNext; ev = evNext; iters += 1; itersSinceRefresh += 1
+            pg = precond.applyInverse(ev.grad)
+            gNormP = sqrt(max(0.0, dot(ev.grad, pg)))
+
+            if allowAdaptiveRefresh && itersSinceRefresh >= 16 {
+                var maxShift = 0.0
+                for nd in 0..<fMesh.nNodes {
+                    let sh = abs(z[fMesh.alphaNodeToCoupled[nd]] - lastRefreshAlpha[nd])
+                    if sh > maxShift { maxShift = sh }
+                }
+                if maxShift > 0.12 {
+                    let alDiag = buildALDiagWeights(mesh: fMesh, z: z, alphaLower: alphaLower, lamLo: lamLo, lamHi: lamHi, gamma: gammaAL)
+                    precond.refresh(
+                        model: model, zRef: z, muRef: mu, alphaDiagExtra: alDiag,
+                        subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory
+                    )
+                    for nd in 0..<fMesh.nNodes { lastRefreshAlpha[nd] = z[fMesh.alphaNodeToCoupled[nd]] }
+                    sList.removeAll(keepingCapacity: true); yList.removeAll(keepingCapacity: true)
+                    rhoList.removeAll(keepingCapacity: true); yPyList.removeAll(keepingCapacity: true)
+                    pg = precond.applyInverse(ev.grad)
+                    gNormP = sqrt(max(0.0, dot(ev.grad, pg)))
+                    itersSinceRefresh = 0
+                }
+            }
+
+            trace?.recordBuckling2DStep(
+                model: model, loadStep: loadStep, mu: mu, outerPass: outerPass, innerIter: iters,
+                funcEvals: (trace?.totalFEvalsCount ?? 0) + fEvals,
+                energy: ev.baseEval.energy, alEnergy: ev.alEnergy, gradNorm: gNormP, gammaAL: gammaAL,
+                z: z, alphaLower: alphaLower, subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory,
+                forceFrame: false
+            )
+        }
+
+        return BucklingLBFGSResult(z: z, baseEval: ev.baseEval, iters: iters, funcEvals: fEvals, precondNorm: gNormP)
+    }
+
+    private static func minimizeBucklingWolfeMTM(
+        model: BucklingFracture2DModel,
+        zInit: [Double],
+        mu: Double,
+        alphaLower: [Double],
+        lamLo: [Double],
+        lamHi: [Double],
+        gammaAL: Double,
+        precond: BlockPlateSPDPreconditioner,
+        allowAdaptiveRefresh: Bool,
+        historyM: Int,
+        maxIters: Int,
+        gradTol: Double,
+        subPlasticHistory: J2PlasticHistory2D,
+        intSlipHistory: SubstratePlasticHistory?,
+        loadStep: Int = 0,
+        outerPass: Int = 0,
+        trace: InnerTraceCollector? = nil
+    ) -> BucklingLBFGSResult {
+        let fMesh = model.film.mesh
+        let n = model.nFreeDOFs
+        let maxRestarts = allowAdaptiveRefresh ? 3 : 0
+        let budgetPerRun = max(25, maxIters / (maxRestarts + 1))
+
+        var xCur = zInit
+        var totalIters = 0
+        var totalFEvals = 0
+
+        let ev0 = evalBucklingAugmentedLagrangian(
+            model: model, z: xCur, mu: mu, alphaLower: alphaLower, lamLo: lamLo, lamHi: lamHi, gamma: gammaAL,
+            subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory
+        )
+        totalFEvals += 1
+        guard ev0.valid else {
+            return BucklingLBFGSResult(z: xCur, baseEval: ev0.baseEval, iters: 0, funcEvals: totalFEvals, precondNorm: .nan)
+        }
+        var lastBase = ev0.baseEval
+        let gz0 = precond.applyHalfInverse(ev0.grad)
+        var lastNormP = sqrt(max(0.0, dot(gz0, gz0)))
+        if lastNormP <= gradTol {
+            return BucklingLBFGSResult(z: xCur, baseEval: lastBase, iters: 0, funcEvals: totalFEvals, precondNorm: lastNormP)
+        }
+
+        trace?.recordBuckling2DStep(
+            model: model, loadStep: loadStep, mu: mu, outerPass: outerPass, innerIter: 0,
+            funcEvals: (trace?.totalFEvalsCount ?? 0) + totalFEvals,
+            energy: ev0.baseEval.energy, alEnergy: ev0.alEnergy, gradNorm: lastNormP, gammaAL: gammaAL,
+            z: xCur, alphaLower: alphaLower, subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory,
+            forceFrame: false
+        )
+
+        let cCallback: vc_wolfe_fg_callback = { zPtr, nCount, outF, outG, shouldStop, rawCtx in
+            guard let zPtr, let outF, let outG, let shouldStop, let rawCtx else { return }
+            let ctx = Unmanaged<BucklingWolfeCallbackContext>.fromOpaque(rawCtx).takeUnretainedValue()
+            let nInt = Int(nCount)
+            var zArr = [Double](repeating: 0.0, count: nInt)
+            for i in 0..<nInt { zArr[i] = zPtr[i] }
+            let dx = ctx.precond.applyHalfInverseTranspose(zArr)
+            var xArr = [Double](repeating: 0.0, count: nInt)
+            vDSP_vaddD(ctx.x0, 1, dx, 1, &xArr, 1, vDSP_Length(nInt))
+            let ev = PhaseFieldLBFGSSolver.evalBucklingAugmentedLagrangian(
+                model: ctx.model, z: xArr, mu: ctx.mu,
+                alphaLower: ctx.alphaLower, lamLo: ctx.lamLo, lamHi: ctx.lamHi, gamma: ctx.gammaAL,
+                subPlasticHistory: ctx.subPlasticHistory, intSlipHistory: ctx.intSlipHistory
+            )
+            ctx.runFEvals += 1
+            guard ev.valid else {
+                outF.pointee = 1e30
+                for i in 0..<nInt { outG[i] = 0.0 }
+                shouldStop.pointee = 1
+                return
+            }
+            let gz = ctx.precond.applyHalfInverse(ev.grad)
+            outF.pointee = ev.alEnergy
+            for i in 0..<nInt { outG[i] = gz[i] }
+            var normSq = 0.0
+            vDSP_dotprD(gz, 1, gz, 1, &normSq, vDSP_Length(nInt))
+            ctx.lastEvalZ = zArr; ctx.lastEvalX = xArr
+            ctx.lastEvalEnergy = ev.baseEval.energy; ctx.lastEvalAlEnergy = ev.alEnergy
+            ctx.lastEvalNormP = sqrt(max(0.0, normSq))
+            if Task.isCancelled { shouldStop.pointee = 1 }
+        }
+
+        let cStepCallback: vc_wolfe_step_callback = { zPtr, nCount, fVal, rawCtx in
+            guard let zPtr, let rawCtx else { return }
+            let ctx = Unmanaged<BucklingWolfeCallbackContext>.fromOpaque(rawCtx).takeUnretainedValue()
+            guard let trace = ctx.trace else { return }
+            let nInt = Int(nCount)
+            let matched = (ctx.lastEvalZ.count == nInt && zip(0..<nInt, ctx.lastEvalZ).allSatisfy { zPtr[$0.0] == $0.1 })
+            let xArr: [Double]; let energyVal: Double; let alVal: Double; let gNormVal: Double
+            if matched {
+                xArr = ctx.lastEvalX; energyVal = ctx.lastEvalEnergy; alVal = ctx.lastEvalAlEnergy; gNormVal = ctx.lastEvalNormP
+            } else {
+                var zArr = [Double](repeating: 0.0, count: nInt)
+                for i in 0..<nInt { zArr[i] = zPtr[i] }
+                let dx = ctx.precond.applyHalfInverseTranspose(zArr)
+                var tmp = [Double](repeating: 0.0, count: nInt)
+                vDSP_vaddD(ctx.x0, 1, dx, 1, &tmp, 1, vDSP_Length(nInt))
+                xArr = tmp
+                let evStep = PhaseFieldLBFGSSolver.evalBucklingAugmentedLagrangian(
+                    model: ctx.model, z: xArr, mu: ctx.mu,
+                    alphaLower: ctx.alphaLower, lamLo: ctx.lamLo, lamHi: ctx.lamHi, gamma: ctx.gammaAL,
+                    subPlasticHistory: ctx.subPlasticHistory, intSlipHistory: ctx.intSlipHistory
+                )
+                if evStep.valid {
+                    let gz = ctx.precond.applyHalfInverse(evStep.grad)
+                    var n2 = 0.0
+                    vDSP_dotprD(gz, 1, gz, 1, &n2, vDSP_Length(nInt))
+                    energyVal = evStep.baseEval.energy
+                    alVal = evStep.alEnergy
+                    gNormVal = sqrt(max(0.0, n2))
+                } else {
+                    energyVal = fVal; alVal = fVal; gNormVal = .nan
+                }
+            }
+            let iterIdx = ctx.runIter; ctx.runIter += 1
+            trace.recordBuckling2DStep(
+                model: ctx.model, loadStep: ctx.loadStep, mu: ctx.mu, outerPass: ctx.outerPass, innerIter: iterIdx,
+                funcEvals: ctx.baseFEvalCount + ctx.runFEvals, energy: energyVal, alEnergy: alVal, gradNorm: gNormVal,
+                gammaAL: ctx.gammaAL, z: xArr, alphaLower: ctx.alphaLower,
+                subPlasticHistory: ctx.subPlasticHistory, intSlipHistory: ctx.intSlipHistory, forceFrame: false
+            )
+        }
+
+        let wantStepCB = (trace?.isActive == true)
+        var runIterBase = 0
+        for run in 0...maxRestarts {
+            if Task.isCancelled { break }
+            let ctx = BucklingWolfeCallbackContext(
+                model: model, mu: mu, alphaLower: alphaLower, lamLo: lamLo, lamHi: lamHi, gammaAL: gammaAL,
+                precond: precond, subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory,
+                x0: xCur, loadStep: loadStep, outerPass: outerPass, trace: trace,
+                baseFEvalCount: (trace?.totalFEvalsCount ?? 0) + totalFEvals
+            )
+            ctx.runIter = runIterBase
+            var zTrans = [Double](repeating: 0.0, count: n)
+            var itersOut: Int32 = 0, nfevOut: Int32 = 0, termOut: Int32 = 0
+            let opaque = Unmanaged.passUnretained(ctx).toOpaque()
+            _ = vc_wolfe_minlbfgs(
+                Int32(n), &zTrans, Int32(max(3, min(40, historyM))), gradTol, 0.0, 0.0, Int32(budgetPerRun),
+                cCallback, wantStepCB ? cStepCallback : nil, opaque, &itersOut, &nfevOut, &termOut
+            )
+            runIterBase = ctx.runIter
+            totalIters += Int(itersOut)
+            totalFEvals += Int(nfevOut) + max(0, ctx.runFEvals - Int(nfevOut))
+
+            let xPrev = xCur
+            let dx = precond.applyHalfInverseTranspose(zTrans)
+            vDSP_vaddD(xCur, 1, dx, 1, &xCur, 1, vDSP_Length(n))
+
+            let evAcc = evalBucklingAugmentedLagrangian(
+                model: model, z: xCur, mu: mu, alphaLower: alphaLower, lamLo: lamLo, lamHi: lamHi, gamma: gammaAL,
+                subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory
+            )
+            totalFEvals += 1
+            lastBase = evAcc.baseEval
+            if evAcc.valid {
+                let gzAcc = precond.applyHalfInverse(evAcc.grad)
+                lastNormP = sqrt(max(0.0, dot(gzAcc, gzAcc)))
+            } else {
+                xCur = xPrev
+                lastNormP = Double.infinity
+            }
+
+            if !allowAdaptiveRefresh || run >= maxRestarts || lastNormP <= gradTol || Task.isCancelled { break }
+            let alDiag = buildALDiagWeights(mesh: fMesh, z: xCur, alphaLower: alphaLower, lamLo: lamLo, lamHi: lamHi, gamma: gammaAL)
+            precond.refresh(
+                model: model, zRef: xCur, muRef: mu, alphaDiagExtra: alDiag,
+                subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory
+            )
+        }
+        return BucklingLBFGSResult(z: xCur, baseEval: lastBase, iters: totalIters, funcEvals: totalFEvals, precondNorm: lastNormP)
+    }
+
+    private static func solveBucklingLoadStepAL(
+        model: BucklingFracture2DModel,
+        zInit: [Double],
+        mu: Double,
+        alphaLower: [Double],
+        precond: BlockPlateSPDPreconditioner,
+        options: PhaseFieldLBFGSOptions,
+        didSeedBuckling: Bool,
+        subPlasticHistory: J2PlasticHistory2D,
+        intSlipHistory: SubstratePlasticHistory?,
+        loadStep: Int = 0,
+        trace: InnerTraceCollector? = nil
+    ) -> (z: [Double], baseEval: BucklingFracture2DModel.GradientEval, iters: Int, fEvals: Int, maxViolation: Double) {
+        let fMesh = model.film.mesh
+        let nA = fMesh.nNodes
+        let allowRefresh = (options.preconditioner == .adaptiveBlockSPD)
+        let gammaBase = 25.0 * max(1.0, model.film.gc / max(1e-4, model.film.ell))
+        var gamma = gammaBase
+        var lamLo = [Double](repeating: 0.0, count: nA)
+        var lamHi = [Double](repeating: 0.0, count: nA)
+        var z = zInit
+        var totalIters = 0
+        var totalFEvals = 0
+        var lastBase = model.evalEnergyAndGradient(
+            zFree: z, mu: mu, subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory
+        )
+        totalFEvals += 1
+        trace?.totalFEvalsCount += 1
+        var maxViol = 0.0
+
+        var initViol = 0.0
+        for nd in 0..<nA {
+            let aVal = z[fMesh.alphaNodeToCoupled[nd]]
+            initViol = max(initViol, max(alphaLower[nd] - aVal, aVal - 1.0))
+        }
+        maxViol = initViol
+
+        let effectiveBackend: PhaseFieldLBFGSBackend = (options.backend == .wolfeMTM && !PhaseFieldLBFGSBackend.isWolfeBackendAvailable)
+            ? .nativeSwift : options.backend
+
+        let maxOuter = max(1, options.alMaxOuter)
+        for outerPass in 0..<maxOuter {
+            if Task.isCancelled { break }
+            var tolInner = (outerPass == 0 && initViol > options.alConstraintTol) ? max(options.gradTol, 1e-4) : options.gradTol
+            if didSeedBuckling && outerPass == 0 {
+                tolInner = min(tolInner, 1e-10)
+            }
+            let innerBudget = max(40, options.maxLBFGSIters / max(1, outerPass == 0 ? 1 : 2))
+            var res: BucklingLBFGSResult
+            if effectiveBackend == .wolfeMTM {
+                res = minimizeBucklingWolfeMTM(
+                    model: model, zInit: z, mu: mu, alphaLower: alphaLower, lamLo: lamLo, lamHi: lamHi, gammaAL: gamma,
+                    precond: precond, allowAdaptiveRefresh: allowRefresh, historyM: options.historyM,
+                    maxIters: innerBudget, gradTol: tolInner,
+                    subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory,
+                    loadStep: loadStep, outerPass: outerPass, trace: trace
+                )
+                totalIters += res.iters
+                totalFEvals += res.funcEvals
+                trace?.totalFEvalsCount += res.funcEvals
+                if !res.baseEval.valid || (didSeedBuckling && outerPass == 0 && res.iters < 2) {
+                    let natRes = minimizeBucklingNativeLBFGS(
+                        model: model, zInit: res.baseEval.valid ? res.z : z, mu: mu,
+                        alphaLower: alphaLower, lamLo: lamLo, lamHi: lamHi, gammaAL: gamma, precond: precond,
+                        allowAdaptiveRefresh: allowRefresh, historyM: options.historyM,
+                        maxIters: max(60, options.maxLBFGSIters / 2), gradTol: tolInner,
+                        forceDownhillIters: (didSeedBuckling && outerPass == 0) ? 5 : 0,
+                        subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory,
+                        loadStep: loadStep, outerPass: outerPass, trace: trace
+                    )
+                    res.z = natRes.z; res.baseEval = natRes.baseEval
+                    res.iters += natRes.iters; res.funcEvals += natRes.funcEvals; res.precondNorm = natRes.precondNorm
+                    totalIters += natRes.iters
+                    totalFEvals += natRes.funcEvals
+                    trace?.totalFEvalsCount += natRes.funcEvals
+                }
+            } else {
+                res = minimizeBucklingNativeLBFGS(
+                    model: model, zInit: z, mu: mu, alphaLower: alphaLower, lamLo: lamLo, lamHi: lamHi, gammaAL: gamma,
+                    precond: precond, allowAdaptiveRefresh: allowRefresh, historyM: options.historyM,
+                    maxIters: innerBudget, gradTol: tolInner,
+                    forceDownhillIters: (didSeedBuckling && outerPass == 0) ? 5 : 0,
+                    subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory,
+                    loadStep: loadStep, outerPass: outerPass, trace: trace
+                )
+                totalIters += res.iters
+                totalFEvals += res.funcEvals
+                trace?.totalFEvalsCount += res.funcEvals
+            }
+            guard res.baseEval.valid else {
+                lastBase = res.baseEval; return (z, lastBase, totalIters, totalFEvals, maxViol)
+            }
+            z = res.z; lastBase = res.baseEval
+
+            let prevViol = (outerPass == 0) ? Double.infinity : maxViol
+            var viol = 0.0
+            for nd in 0..<nA {
+                let da = fMesh.alphaNodeToCoupled[nd]
+                let aVal = z[da]
+                let cLo = alphaLower[nd] - aVal
+                let cHi = aVal - 1.0
+                if cLo > viol { viol = cLo }
+                if cHi > viol { viol = cHi }
+            }
+            maxViol = viol
+            let needAnother = !(didSeedBuckling && outerPass == 0)
+            if viol <= options.alConstraintTol && res.precondNorm <= options.gradTol * 1.15 && needAnother { break }
+            if outerPass + 1 >= maxOuter { break }
+
+            for nd in 0..<nA {
+                let da = fMesh.alphaNodeToCoupled[nd]
+                let aVal = z[da]
+                lamLo[nd] = max(0.0, lamLo[nd] + gamma * (alphaLower[nd] - aVal))
+                lamHi[nd] = max(0.0, lamHi[nd] + gamma * (aVal - 1.0))
+            }
+
+            if viol > 0.25 * prevViol {
+                gamma = min(1e6 * gammaBase, 4.0 * gamma)
+            }
+            if allowRefresh {
+                let alDiag = buildALDiagWeights(mesh: fMesh, z: z, alphaLower: alphaLower, lamLo: lamLo, lamHi: lamHi, gamma: gamma)
+                precond.refresh(
+                    model: model, zRef: z, muRef: mu, alphaDiagExtra: alDiag,
+                    subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory
+                )
+            }
+        }
+
+        for nd in 0..<nA {
+            let da = fMesh.alphaNodeToCoupled[nd]
+            z[da] = min(1.0, max(alphaLower[nd], z[da]))
+        }
+        lastBase = model.evalEnergyAndGradient(
+            zFree: z, mu: mu, subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory
+        )
+        totalFEvals += 1
+        trace?.totalFEvalsCount += 1
+        if let trace, trace.isActive, lastBase.valid, (totalIters > 0 || loadStep == 0) {
+            var gProj = lastBase.gradient
+            for nd in 0..<nA {
+                let da = fMesh.alphaNodeToCoupled[nd]
+                let a = z[da]
+                if a <= alphaLower[nd] + 1e-12 && gProj[da] > 0.0 {
+                    gProj[da] = 0.0
+                } else if a >= 1.0 - 1e-12 && gProj[da] < 0.0 {
+                    gProj[da] = 0.0
+                }
+            }
+            let gzFin = precond.applyHalfInverse(gProj)
+            let gFinNorm = sqrt(max(0.0, dot(gzFin, gzFin)))
+            trace.recordBuckling2DStep(
+                model: model,
+                loadStep: loadStep,
+                mu: mu,
+                outerPass: maxOuter - 1,
+                innerIter: totalIters,
+                funcEvals: trace.totalFEvalsCount,
+                energy: lastBase.energy,
+                alEnergy: lastBase.energy,
+                gradNorm: gFinNorm,
+                gammaAL: gamma,
+                z: z,
+                alphaLower: alphaLower,
+                subPlasticHistory: subPlasticHistory,
+                intSlipHistory: intSlipHistory,
+                forceFrame: true
+            )
+        }
+        return (z, lastBase, totalIters, totalFEvals, maxViol)
+    }
+
+    /// Runs Monolithic Preconditioned Quasi-Static L-BFGS + Augmented-Lagrangian damage bounds on
+    /// `BucklingFracture2DModel` (6-DOF single-layer or 8-DOF coupled bilayer FvK + MITC4 plate).
+    public static func runBucklingQuasiStatic(
+        model: BucklingFracture2DModel,
+        options: PhaseFieldLBFGSOptions,
+        onProgress: (@Sendable (ExplorationProgress) -> Void)? = nil,
+        onInnerEvent: (@Sendable (InnerStepLiveEvent) -> Void)? = nil
+    ) -> (tree: BifurcationTree, stats: PhaseFieldLBFGSStats) {
+        let t0 = Date()
+        var tree = BifurcationTree()
+        let film = model.film
+        let fMesh = film.mesh
+
+        let muLo = min(options.muMin, options.muMax)
+        let muHi = max(muLo + 1e-4, max(options.muMin, options.muMax))
+        let isPureCompression = (muHi <= 0.0 && muLo < 0.0)
+        let muStartVal = isPureCompression ? muHi : muLo
+        let muEndVal = isPureCompression ? muLo : muHi
+        let nSteps = max(4, min(5000, options.nLoadSteps))
+
+        onProgress?(ExplorationProgress(
+            fraction: 0.04,
+            statusText: "Factoring FvK+MITC4 SPD preconditioner (\(model.nFreeDOFs) DOFs)...",
+            branchesFound: 0, secondaryBPsFound: 0
+        ))
+
+        let zZero = [Double](repeating: 0.0, count: model.nFreeDOFs)
+        let precond = BlockPlateSPDPreconditioner(
+            model: model, zRef: zZero, muRef: max(0.5, 0.5 * (abs(muLo) + abs(muHi))), undamaged: true
+        )
+
+        var alphaLower = model.initialNotchAlphaLowerBound()
+        var zCur = model.homogeneousState(mu: muStartVal)
+        for nd in 0..<fMesh.nNodes {
+            let da = fMesh.alphaNodeToCoupled[nd]
+            zCur[da] = max(alphaLower[nd], zCur[da])
+        }
+        model.addSmoothPlateImperfection(to: &zCur)
+
+        let effectiveBackend: PhaseFieldLBFGSBackend = (options.backend == .wolfeMTM && !PhaseFieldLBFGSBackend.isWolfeBackendAvailable)
+            ? .nativeSwift : options.backend
+        let noise = makeZeroMeanNoise(count: fMesh.nNodes, seed: options.noiseSeed, areaWeights: fMesh.nodalAreaWeights)
+        let noiseAmp = max(0.0, min(0.25, options.noiseAmplitude.isFinite ? options.noiseAmplitude : 0.0))
+
+        let dofTag = (model.bilayer != nil) ? "8-DOF Bilayer FvK+MITC4" : "6-DOF FvK+MITC4"
+        let irrevTag = film.irreversible ? (film.irreversibilityMode == .crackSetThreshold ? "Irrev(α≥0.95)" : "Irrev") : "Rev"
+        let modeTag = "\(dofTag) \(film.pfKind == .at1 ? "AT1" : "AT2") \(irrevTag) \(effectiveBackend.rawValue)"
+        var branch = Branch(label: modeTag, depth: 1, modeN: 1, sign: 1, muStart: muStartVal)
+
+        var muPrev = muStartVal
+        var totalIters = 0
+        var totalFEvals = 0
+        var worstViol = 0.0
+        var lastPrecondAlpha = [Double](repeating: 0.0, count: fMesh.nNodes)
+        var subPlasticHistory = model.makeZeroSubstratePlasticHistory()
+        var intSlipHistory: SubstratePlasticHistory? = model.usesPlasticSubstrateHistory ? model.makeZeroInterfaceSlipHistory() : nil
+        var hasYieldedSubstrate = false
+        let trace = (options.recordInnerHistory || (options.emitLiveInnerStates && onInnerEvent != nil))
+            ? InnerTraceCollector(
+                recordHistory: options.recordInnerHistory,
+                emitLive: options.emitLiveInnerStates && onInnerEvent != nil,
+                frameStride: options.innerFrameStride,
+                maxFrameBytes: options.maxInnerFrameBytes,
+                onLive: onInnerEvent
+            ) : nil
+
+        for stepIdx in 0...nSteps {
+            if Task.isCancelled { branch.stopReason = "cancelled"; break }
+
+            let muCur = (stepIdx == nSteps)
+                ? muEndVal
+                : (muStartVal + (muEndVal - muStartVal) * Double(stepIdx) / Double(nSteps))
+            let frac = 0.06 + 0.90 * (Double(stepIdx) / Double(max(1, nSteps)))
+            onProgress?(ExplorationProgress(
+                fraction: frac,
+                statusText: String(format: "%@ step %d/%d · %@ = %.3f (iters=%d)...", dofTag, stepIdx, nSteps, model.parameterLabel, muCur, totalIters),
+                branchesFound: 1, secondaryBPsFound: 0
+            ))
+
+            var zGuess = zCur
+            var curMinA = Double.infinity, curMaxA = -Double.infinity
+            for nd in 0..<fMesh.nNodes {
+                let a = zCur[fMesh.alphaNodeToCoupled[nd]]
+                if a < curMinA { curMinA = a }
+                if a > curMaxA { curMaxA = a }
+            }
+            if (curMaxA - curMinA) < 1e-3 && film.notchKind == .none {
+                let aHom = film.homogeneousAlpha(mu: muCur)
+                for nd in 0..<fMesh.nNodes {
+                    let da = fMesh.alphaNodeToCoupled[nd]
+                    let pert = (noiseAmp > 0.0 && abs(muCur) > 1e-6) ? (noiseAmp * noise[nd]) : 0.0
+                    zGuess[da] = min(1.0, max(alphaLower[nd], aHom + pert))
+                }
+            } else {
+                for nd in 0..<fMesh.nNodes {
+                    let da = fMesh.alphaNodeToCoupled[nd]
+                    zGuess[da] = min(1.0, max(alphaLower[nd], zGuess[da]))
+                }
+            }
+
+            // Re-seed transverse w_z imperfection smoothly if plate is still flat once loading / compressive stress develops
+            var maxAbsW = 0.0
+            for nd in 0..<model.plateMesh.nNodes {
+                let dw = model.plateMesh.wDOF[nd]
+                if dw >= 0 { maxAbsW = max(maxAbsW, abs(zGuess[model.nPlanarDOFs + dw])) }
+            }
+            var didSeedBuckling = false
+            if model.outOfPlane.imperfectionAmp > 0.0 && maxAbsW < 1e-4 * model.thicknessHf && (abs(muCur) > 1e-4 || curMaxA > 0.25) {
+                model.addSmoothPlateImperfection(to: &zGuess, amplitudeScale: max(2e-3, model.outOfPlane.imperfectionAmp))
+                didSeedBuckling = true
+            }
+
+            if options.preconditioner == .adaptiveBlockSPD {
+                var maxShift = 0.0
+                for nd in 0..<fMesh.nNodes {
+                    let sh = abs(zGuess[fMesh.alphaNodeToCoupled[nd]] - lastPrecondAlpha[nd])
+                    if sh > maxShift { maxShift = sh }
+                }
+                if maxShift > 0.08 || stepIdx == 0 || model.hasNonlinearSubstrate || hasYieldedSubstrate {
+                    precond.refresh(
+                        model: model, zRef: zGuess, muRef: muCur,
+                        subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory
+                    )
+                    for nd in 0..<fMesh.nNodes { lastPrecondAlpha[nd] = zGuess[fMesh.alphaNodeToCoupled[nd]] }
+                }
+            }
+
+            var stepRes = solveBucklingLoadStepAL(
+                model: model, zInit: zGuess, mu: muCur, alphaLower: alphaLower, precond: precond,
+                options: options, didSeedBuckling: didSeedBuckling,
+                subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory,
+                loadStep: stepIdx, trace: trace
+            )
+            totalIters += stepRes.iters; totalFEvals += stepRes.fEvals
+            if stepRes.maxViolation > worstViol { worstViol = stepRes.maxViolation }
+            if Task.isCancelled { branch.stopReason = "cancelled"; break }
+
+            if !stepRes.baseEval.valid && stepIdx > 0 {
+                let muMid = 0.5 * (muPrev + muCur)
+                let midRes = solveBucklingLoadStepAL(
+                    model: model, zInit: zCur, mu: muMid, alphaLower: alphaLower, precond: precond,
+                    options: options, didSeedBuckling: false,
+                    subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory
+                )
+                totalIters += midRes.iters; totalFEvals += midRes.fEvals
+                if midRes.baseEval.valid {
+                    let retryRes = solveBucklingLoadStepAL(
+                        model: model, zInit: midRes.z, mu: muCur, alphaLower: alphaLower, precond: precond,
+                        options: options, didSeedBuckling: didSeedBuckling,
+                        subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory
+                    )
+                    totalIters += retryRes.iters; totalFEvals += retryRes.fEvals
+                    if retryRes.maxViolation > worstViol { worstViol = retryRes.maxViolation }
+                    stepRes = retryRes
+                }
+            }
+            guard stepRes.baseEval.valid else { branch.stopReason = "eval_failed"; break }
+
+            let preSubH = subPlasticHistory
+            let preIntH = intSlipHistory
+            muPrev = muCur
+            zCur = stepRes.z
+            if film.irreversible {
+                switch film.irreversibilityMode {
+                case .monotoneEverywhere:
+                    for nd in 0..<fMesh.nNodes {
+                        let da = fMesh.alphaNodeToCoupled[nd]
+                        let aNew = min(1.0, max(alphaLower[nd], zCur[da]))
+                        alphaLower[nd] = aNew; zCur[da] = aNew
+                    }
+                case .crackSetThreshold:
+                    for nd in 0..<fMesh.nNodes {
+                        let da = fMesh.alphaNodeToCoupled[nd]
+                        let aNew = min(1.0, max(alphaLower[nd], zCur[da]))
+                        zCur[da] = aNew
+                        if aNew >= film.crackLockThreshold { alphaLower[nd] = max(alphaLower[nd], aNew) }
+                    }
+                }
+            }
+
+            let stepSlip: [Float]?
+            let stepSubP: [Float]?
+            let stepSubVM: [Float]?
+            if let bi = model.bilayer {
+                let zPl = Array(zCur[0..<model.nPlanarDOFs])
+                let flds = bi.nodalSubstrateFields(zFree: zPl, mu: muCur, subPlasticHistory: preSubH, intSlipHistory: preIntH)
+                stepSlip = flds.slip; stepSubP = flds.plasticStrain; stepSubVM = flds.vonMises
+            } else if film.hasNonlinearSubstrate {
+                stepSlip = film.nodalSubstrateSlip(zFree: Array(zCur[0..<model.nFilmDOFs]), previous: preIntH)
+                stepSubP = nil; stepSubVM = nil
+            } else {
+                stepSlip = nil; stepSubP = nil; stepSubVM = nil
+            }
+
+            if model.usesPlasticHistory {
+                let committed = model.commitStepHistory(zFree: zCur, mu: muCur, subPlasticHistory: preSubH, intSlipHistory: preIntH)
+                subPlasticHistory = committed.sub
+                intSlipHistory = committed.intSlip
+                if model.hasPlasticContinuumSubstrate && !hasYieldedSubstrate {
+                    hasYieldedSubstrate = subPlasticHistory.p.contains { $0 > 1e-12 }
+                }
+            }
+
+            let fluct = zip(zCur, model.homogeneousState(mu: muCur)).map(-)
+            let ampS = model.normS(fluct)
+            let extra = model.stateExtra(from: stepRes.baseEval, zFree: zCur, mu: muCur)
+            let bp = BranchPoint(
+                mu: muCur, w: zCur, energy: stepRes.baseEval.energy, force: stepRes.baseEval.force, ampS: ampS,
+                kappaRaw: .nan, kappaH1: .nan, nNeg: -1, tMu: isPureCompression ? -1.0 : 1.0,
+                isFold: false, lowestEigs: [], extra: extra,
+                substrateSlip: stepSlip, substratePlasticStrain: stepSubP, substrateVonMises: stepSubVM
+            )
+            branch.points.append(bp)
+            trace?.emitCompletedBranchPoint(bp, loadStep: stepIdx)
+        }
+
+        if branch.stopReason.isEmpty { branch.stopReason = "completed" }
+        tree.branches.append(branch)
+        let elapsed = Date().timeIntervalSince(t0)
+        tree.elapsedSeconds = elapsed
+        let stats = PhaseFieldLBFGSStats(
+            totalLoadSteps: max(0, branch.points.count - 1),
+            totalLBFGSIters: totalIters,
+            totalFunctionEvals: totalFEvals,
+            preconditionerRefreshes: precond.refreshCount,
+            maxConstraintViolation: worstViol,
+            elapsedSeconds: elapsed,
+            innerRecords: trace?.records ?? [],
+            innerFrames: trace?.frames ?? []
+        )
+        return (tree, stats)
     }
 }

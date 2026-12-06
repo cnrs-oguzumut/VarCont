@@ -119,6 +119,18 @@ public struct SidebarInspector: View {
         .onChange(of: vm.pfSubThicknessRatio) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfSubYieldStress) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfSubHardeningH) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pfUseOutOfPlane) { _, on in
+            if !vm.isSuppressingPresetEdits && on { vm.pfSolverMode = .quasiStaticLBFGS }
+            vm.noteUserConfigEdit()
+            if vm.isPhaseField2DMode { vm.refreshPotentialPreview() }
+        }
+        .onChange(of: vm.pfThicknessHf) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pfOOPFoundation) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pfOOPKPerp) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pfOOPCohesiveGamma) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pfOOPContactPenaltyRatio) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pfOOPDegradeBending) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pfOOPImperfection) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfLoadingKind) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
         .onChange(of: vm.pfCustomE11) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
         .onChange(of: vm.pfCustomE22) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
@@ -273,6 +285,12 @@ public struct SidebarInspector: View {
                             Text(BuiltinPreset.pf2DAT1UniaxialStrip.rawValue).tag(Optional(BuiltinPreset.pf2DAT1UniaxialStrip))
                             Text(BuiltinPreset.pf2DAT1IrreversibleAmor.rawValue).tag(Optional(BuiltinPreset.pf2DAT1IrreversibleAmor))
                             Text(BuiltinPreset.pf2DPureShearMiehe.rawValue).tag(Optional(BuiltinPreset.pf2DPureShearMiehe))
+                        }
+                        Section("2D Out-of-Plane Buckling + Fracture (FvK+MITC4)") {
+                            Text(BuiltinPreset.pf2DStretchedCrackBuckle.rawValue).tag(Optional(BuiltinPreset.pf2DStretchedCrackBuckle))
+                            Text(BuiltinPreset.pf2DPeriodicHorizCrackBuckle.rawValue).tag(Optional(BuiltinPreset.pf2DPeriodicHorizCrackBuckle))
+                            Text(BuiltinPreset.pf2DCordillChannelBuckle.rawValue).tag(Optional(BuiltinPreset.pf2DCordillChannelBuckle))
+                            Text(BuiltinPreset.pf2DPureShearBuckle.rawValue).tag(Optional(BuiltinPreset.pf2DPureShearBuckle))
                         }
                     } else if vm.is2DMode {
                         Section("2D Scalar Strain-Gradient (C¹ B-Spline)") {
@@ -538,7 +556,8 @@ public struct SidebarInspector: View {
                     pfSplit: vm.pfSplit,
                     pfIrreversible: vm.pfKind == .at1 || vm.pfIrreversible,
                     pfBCX: vm.pfBCX,
-                    pfBCY: vm.pfBCY
+                    pfBCY: vm.pfBCY,
+                    pfUseOutOfPlane: vm.pfUseOutOfPlane
                 )
 
                 VStack(alignment: .leading, spacing: 4) {
@@ -783,6 +802,73 @@ public struct SidebarInspector: View {
                                     .font(.system(size: 9.5, design: .monospaced))
                                     .foregroundStyle(.secondary)
                             }
+                        }
+                        .padding(.leading, 8)
+                    }
+                }
+
+                Divider().padding(.vertical, 2)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle("Out-of-Plane Buckling w_z (FvK+MITC4)", isOn: $vm.pfUseOutOfPlane)
+                        .font(.callout)
+                        .help("Couple 3-DOF MITC4 plate bending & Föppl–von Kármán nonlinear membrane strain (½|∇w_z|²) to capture tensile crack-induced compressive buckling.")
+
+                    if vm.pfUseOutOfPlane {
+                        VStack(alignment: .leading, spacing: 4) {
+                            LabeledNumberRow(label: "Film thickness h_f", value: $vm.pfThicknessHf)
+
+                            Picker("Transverse Φ_⊥", selection: $vm.pfOOPFoundation) {
+                                ForEach(OutOfPlaneFoundationKind2D.allCases) { fk in
+                                    Text(fk.rawValue).tag(fk)
+                                }
+                            }
+                            .pickerStyle(.menu)
+                            .controlSize(.small)
+
+                            if vm.pfOOPFoundation != .none {
+                                LabeledNumberRow(label: "Transverse k_⊥", value: $vm.pfOOPKPerp)
+                            }
+                            if vm.pfOOPFoundation == .unilateralCohesiveDelam {
+                                LabeledNumberRow(label: "Delam. Energy Γ_int", value: $vm.pfOOPCohesiveGamma)
+                            }
+                            if vm.pfOOPFoundation == .unilateralContact || vm.pfOOPFoundation == .unilateralCohesiveDelam {
+                                LabeledNumberRow(label: "Contact penalty k₋/k₊", value: $vm.pfOOPContactPenaltyRatio)
+                            }
+                            Toggle("Degrade bending g(α)", isOn: $vm.pfOOPDegradeBending)
+                                .font(.caption)
+                            LabeledNumberRow(label: "Imperfection / h_f", value: $vm.pfOOPImperfection)
+
+                            let nu = vm.pfPoissonNu
+                            let dTilde: Double = {
+                                if let buck = vm.activeModel as? BucklingFracture2DModel {
+                                    return buck.bendingModulusD
+                                }
+                                if vm.pfSplit.isCubicAnisotropic {
+                                    let matC = ElasticMaterial2D(
+                                        youngE: max(1e-6, vm.pfYoungE),
+                                        poissonNu: nu,
+                                        planeKind: vm.pfPlaneKind,
+                                        split: vm.pfSplit,
+                                        cubicTextureF: vm.pfCubicTextureF,
+                                        cubicAngleDeg: vm.pfCubicAngleDeg,
+                                        cubicSingleCrystal: (vm.pfCubicC11, vm.pfCubicC12, vm.pfCubicC44),
+                                        normalizeCubicByYoungE: vm.pfNormalizeCubicByE
+                                    )
+                                    return matC.cubicVoigt.c00 * (vm.pfThicknessHf * vm.pfThicknessHf) / 12.0
+                                }
+                                return (vm.pfYoungE / max(1e-9, 1.0 - nu * nu)) * (vm.pfThicknessHf * vm.pfThicknessHf) / 12.0
+                            }()
+                            let hasFoundation = (vm.pfOOPFoundation != .none && vm.pfOOPKPerp > 0.0)
+                            let sigC = hasFoundation
+                                ? (2.0 * sqrt(dTilde * vm.pfOOPKPerp))
+                                : (Double.pi * Double.pi * dTilde / max(1e-8, max(vm.pfLx, vm.pfLy) * max(vm.pfLx, vm.pfLy)))
+                            let lamWr = hasFoundation
+                                ? String(format: "%.3f", 2.0 * Double.pi * pow(dTilde / vm.pfOOPKPerp, 0.25))
+                                : "∞"
+                            Text(String(format: "D̃=%.2e · |σ_c|=%.3g · λ_wr=%@", dTilde, sigC, lamWr))
+                                .font(.system(size: 9.5, design: .monospaced))
+                                .foregroundStyle(.secondary)
                         }
                         .padding(.leading, 8)
                     }
@@ -1056,8 +1142,14 @@ public struct SidebarInspector: View {
                     }
                 }
 
-                let dofsPerNode = (vm.useElasticFoundation && vm.pfUseBilayerSubstrate) ? 5 : 3
-                let meshTag = (vm.useElasticFoundation && vm.pfUseBilayerSubstrate) ? "Q1 FEM (5-DOF)" : "Q1 FEM"
+                let baseDofs = (vm.useElasticFoundation && vm.pfUseBilayerSubstrate) ? 5 : 3
+                let dofsPerNode = baseDofs + (vm.pfUseOutOfPlane ? 3 : 0)
+                let meshTag: String = {
+                    if vm.pfUseOutOfPlane {
+                        return (vm.useElasticFoundation && vm.pfUseBilayerSubstrate) ? "Q1+MITC4 (8-DOF)" : "Q1+MITC4 (6-DOF)"
+                    }
+                    return (vm.useElasticFoundation && vm.pfUseBilayerSubstrate) ? "Q1 FEM (5-DOF)" : "Q1 FEM"
+                }()
                 Text(String(format: "%@ · ~%d DOFs · ℓ/h = %.2f", meshTag, nNodesEst * dofsPerNode, ellOverH))
                     .font(.caption2)
                     .foregroundStyle(ellOverH < 1.5 ? Color.orange : Color.secondary)
@@ -1546,6 +1638,7 @@ public struct SidebarInspector: View {
             VStack(alignment: .leading, spacing: 8) {
                 if vm.isPhaseField2DMode {
                     let bilayerActive = vm.useElasticFoundation && vm.pfUseBilayerSubstrate
+                    let mustUseLBFGS = bilayerActive || vm.pfUseOutOfPlane
                     Picker("Solver Mode", selection: $vm.pfSolverMode) {
                         Text("Continuation").tag(PhaseFieldSolverMode.continuation)
                         Text("L-BFGS").tag(PhaseFieldSolverMode.quasiStaticLBFGS)
@@ -1553,8 +1646,13 @@ public struct SidebarInspector: View {
                     .labelsHidden()
                     .pickerStyle(.segmented)
                     .controlSize(.small)
-                    .disabled(bilayerActive)
-                    if bilayerActive {
+                    .disabled(mustUseLBFGS)
+                    if vm.pfUseOutOfPlane {
+                        let dofLabel = bilayerActive ? "8-DOF Bilayer FvK+MITC4" : "6-DOF FvK+MITC4"
+                        Text("\(dofLabel) uses Block-SPD Quasi-Static L-BFGS.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    } else if bilayerActive {
                         Text("5-DOF Bilayer uses 3-Block SPD Quasi-Static L-BFGS.")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
@@ -1649,7 +1747,7 @@ public struct SidebarInspector: View {
                     LabeledNumberRow(label: "Precond grad tol", value: $vm.pfLBFGSGradTol)
 
                     let isBilayer2D = (vm.useElasticFoundation && vm.pfUseBilayerSubstrate)
-                    let estDOFs2D = vm.pfNx * vm.pfNy * (isBilayer2D ? 5 : 3)
+                    let estDOFs2D = vm.pfNx * vm.pfNy * ((isBilayer2D ? 5 : 3) + (vm.pfUseOutOfPlane ? 3 : 0))
                     Toggle("Monitor stability n₋ & κ (Cholesky-shift)", isOn: $vm.pfLBFGSComputeStability)
                         .font(.caption)
                         .help(estDOFs2D <= 3600
@@ -2039,7 +2137,8 @@ public struct SidebarInspector: View {
         }
 
         let safeSteps = max(4, min(5000, vm.pfLBFGSLoadSteps))
-        let allowNegativeMu = vm.isPhaseField1DMode && vm.effectivePF1DSolverMode == .quasiStaticLBFGS
+        let allowNegativeMu = (vm.isPhaseField1DMode && vm.effectivePF1DSolverMode == .quasiStaticLBFGS)
+            || (vm.isPhaseField2DMode && vm.pfUseOutOfPlane)
         let lo = allowNegativeMu ? min(vm.muMin, vm.muMax) : max(0.0, min(vm.muMin, vm.muMax))
         let hi = max(lo + 1e-3, max(vm.muMin, vm.muMax))
         let isCyclic1D = vm.isPhaseField1DMode && vm.effectivePF1DSolverMode == .quasiStaticLBFGS && vm.pf1DSweepDirection == .cyclic
@@ -2481,6 +2580,7 @@ struct EnergyFunctionalFormulaCard: View {
     var pfIrreversible: Bool = false
     var pfBCX: EdgeBC2D = .dirichlet
     var pfBCY: EdgeBC2D = .natural
+    var pfUseOutOfPlane: Bool = false
     var pf1DSplit: PhaseField1DSplitKind = .isotropic
     var pf1DBC: EdgeBC1D = .dirichlet
     var pf1DSubstrateMode: SubstrateMode1D = .none
@@ -2522,6 +2622,9 @@ struct EnergyFunctionalFormulaCard: View {
                 + wTerm + base(" + ℓ|∇α|") + sup("2") + base(")")
             if useElasticFoundation {
                 core = core + base(" + ½ λ") + sub("2") + sup("−2") + base("|w|") + sup("2")
+            }
+            if pfUseOutOfPlane {
+                core = core + base(" + Ψ") + sub("bend,MITC4") + base("(w") + sub("z") + base(",θ) + Φ") + sub("⊥") + base("(w") + sub("z") + base(")")
             }
             return core + base(" ] dX")
         case .phaseField1D:
@@ -2567,7 +2670,8 @@ struct EnergyFunctionalFormulaCard: View {
             return "X₁: hard w=0 · X₂: \(transverseBC2D.rawValue) · γ̄=(cos \(th), sin \(th)) · σ=dE/dγ̄"
         case .phaseField2D:
             let irrev = pfIrreversible ? "Irrev (α̇≥0)" : "Reversible"
-            return "\(pfKind == .at1 ? "AT1" : "AT2") · \(pfSplit.rawValue) · \(irrev) · \(pfBCX.rawValue)×\(pfBCY.rawValue)"
+            let oopTag = pfUseOutOfPlane ? " · FvK+MITC4" : ""
+            return "\(pfKind == .at1 ? "AT1" : "AT2") · \(pfSplit.rawValue) · \(irrev) · \(pfBCX.rawValue)×\(pfBCY.rawValue)\(oopTag)"
         case .phaseField1D:
             let irrev = pfIrreversible ? "Irrev (α̇≥0)" : "Reversible"
             let splitLabel = (pf1DSplit == .isotropic) ? "No Split" : "Tension Split"

@@ -142,6 +142,12 @@ public struct ProfileInspectorView: View {
                     .disabled(vm.isCheckingConic || (vm.activeModel?.nFreeDOFs ?? 0) > 20_000)
                     .fixedSize()
                     .help((vm.activeModel?.nFreeDOFs ?? 0) > 20_000 ? "Discrete conic check is limited to ≤ 20,000 DOFs" : "Solve exact discrete Q1 conic Rayleigh problem min_{δα ≥ 0} F₂[δα] on this FEM mesh state and preview δα*(x)")
+                } else if let buckModel = vm.activeModel as? BucklingFracture2DModel, !vm.isSolving {
+                    Text(buckModel.bilayer != nil ? "8-DOF FvK+MITC4" : "6-DOF FvK+MITC4")
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
+                        .help("Föppl–von Kármán nonlinear membrane + MITC4 out-of-plane plate buckling model")
                 } else if vm.activeModel is BilayerFracture2DModel, !vm.isSolving {
                     Text("5-DOF Bilayer")
                         .font(.system(size: 10.5, weight: .semibold, design: .monospaced))

@@ -27,6 +27,8 @@ public enum BifurcationMeasure: String, CaseIterable, Identifiable, Sendable, Co
     case elasticEnergy = "Elastic Energy E_el"
     case fractureEnergy = "Fracture Energy E_frac"
     case filmStress = "Film Stress σ_film"
+    case maxAbsWz = "Peak Buckling max |w_z|"
+    case bendingEnergy = "Bending Energy E_bend"
 
     public var id: String { rawValue }
 
@@ -60,6 +62,8 @@ public enum BifurcationMeasure: String, CaseIterable, Identifiable, Sendable, Co
         case .elasticEnergy: return "E_el"
         case .fractureEnergy: return "E_frac"
         case .filmStress: return "σ_f"
+        case .maxAbsWz: return "max |w_z|"
+        case .bendingEnergy: return "E_bend"
         }
     }
 
@@ -90,6 +94,8 @@ public enum BifurcationMeasure: String, CaseIterable, Identifiable, Sendable, Co
         case .elasticEnergy: return pt.extra.elasticEnergy
         case .fractureEnergy: return pt.extra.fractureEnergy
         case .filmStress: return pt.extra.filmStress.isFinite ? pt.extra.filmStress : pt.extra.deviceForceP
+        case .maxAbsWz: return pt.extra.maxAbsWz
+        case .bendingEnergy: return pt.extra.bendingEnergy
         }
     }
 
@@ -120,6 +126,8 @@ public enum BifurcationMeasure: String, CaseIterable, Identifiable, Sendable, Co
         case .elasticEnergy: return bp.extra.elasticEnergy
         case .fractureEnergy: return bp.extra.fractureEnergy
         case .filmStress: return bp.extra.filmStress.isFinite ? bp.extra.filmStress : bp.extra.deviceForceP
+        case .maxAbsWz: return bp.extra.maxAbsWz
+        case .bendingEnergy: return bp.extra.bendingEnergy
         }
     }
 
@@ -177,8 +185,11 @@ public enum BranchExporter {
     public static func exportCSV(tree: BifurcationTree, ne: Int, includeTrivial: Bool = false) -> String {
         let hasFilmStress = tree.branches.contains { $0.points.contains { $0.extra.filmStress.isFinite } }
             || tree.trivialSamples.contains { $0.extra.filmStress.isFinite }
+        let hasBuckling = tree.branches.contains { $0.points.contains { $0.extra.maxAbsWz != 0.0 || $0.extra.bendingEnergy != 0.0 } }
+            || tree.trivialSamples.contains { $0.extra.maxAbsWz != 0.0 || $0.extra.bendingEnergy != 0.0 }
         var header = "branch_label,depth,mode_n,sign,mu,energy,dE,force,amp_S,phi_L1,norm_L2,kappa_raw,kappa_ST21,kappa_H1,n_neg,is_fold,max_field,min_field,field_left,field_right,field_mid,beta_S,nu_S,transverse_norm_L2,max_damage,crack_length,elastic_energy,fracture_energy"
         if hasFilmStress { header += ",film_stress" }
+        if hasBuckling { header += ",max_abs_wz,bending_energy" }
         var lines: [String] = [header]
         lines.reserveCapacity(tree.branches.reduce(tree.trivialSamples.count + 1) { $0 + $1.points.count })
 
@@ -217,6 +228,10 @@ public enum BranchExporter {
             if hasFilmStress {
                 cols.append(fmtCSV(pt.extra.filmStress))
             }
+            if hasBuckling {
+                cols.append(fmtCSV(pt.extra.maxAbsWz))
+                cols.append(fmtCSV(pt.extra.bendingEnergy))
+            }
             lines.append(cols.joined(separator: ","))
         }
 
@@ -243,9 +258,13 @@ public enum BranchExporter {
         if snapshot.isPhaseField {
             let hasPSub = (snapshot.substratePlasticStrain != nil)
             let hasVMSub = (snapshot.substrateVonMises != nil)
+            let hasWz = (snapshot.wz != nil)
+            let hasSigMin = (snapshot.minPrincipalStress != nil)
             var header = "ix,iy,x,y,x_deformed,y_deformed,alpha,u1,u2,w1,w2,psi_plus,sigma_vm,conic_delta_alpha"
             if hasPSub { header += ",p_sub" }
             if hasVMSub { header += ",sigma_sub" }
+            if hasWz { header += ",w_z" }
+            if hasSigMin { header += ",sigma_min" }
             lines.append(header)
             let alphas = snapshot.alpha ?? []
             let u1s = snapshot.u1 ?? []
@@ -257,6 +276,8 @@ public enum BranchExporter {
             let conic = snapshot.conicMode ?? []
             let pSub = snapshot.substratePlasticStrain ?? []
             let vmSub = snapshot.substrateVonMises ?? []
+            let wzs = snapshot.wz ?? []
+            let sigMins = snapshot.minPrincipalStress ?? []
             let vx = snapshot.vertexX
             let vy = snapshot.vertexY
             for iy in 0..<gny {
@@ -287,6 +308,14 @@ public enum BranchExporter {
                     if hasVMSub {
                         let vmsStr = idx < vmSub.count ? fmtCSV(vmSub[idx]) : ""
                         rowStr += ",\(vmsStr)"
+                    }
+                    if hasWz {
+                        let wzStr = idx < wzs.count ? fmtCSV(wzs[idx]) : ""
+                        rowStr += ",\(wzStr)"
+                    }
+                    if hasSigMin {
+                        let smStr = idx < sigMins.count ? fmtCSV(sigMins[idx]) : ""
+                        rowStr += ",\(smStr)"
                     }
                     lines.append(rowStr)
                 }

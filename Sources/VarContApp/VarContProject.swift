@@ -65,6 +65,7 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
     public var pfSubThicknessRatio: Double
     public var pfSubYieldStress: Double
     public var pfSubHardeningH: Double
+    public var pfOutOfPlane: OutOfPlanePlateConfig2D? = nil
     public var pfLoadingKind: PhaseFieldLoadingKind
     public var pfCustomE11: Double
     public var pfCustomE22: Double
@@ -282,7 +283,8 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
         }
 
         if cfg.formulation == .phaseField2D {
-            if cfg.useElasticFoundation && cfg.pfUseBilayerSubstrate && cfg.pfSolverMode != .quasiStaticLBFGS {
+            let oopEnabled = (cfg.pfOutOfPlane?.enabled == true)
+            if ((cfg.useElasticFoundation && cfg.pfUseBilayerSubstrate) || oopEnabled) && cfg.pfSolverMode != .quasiStaticLBFGS {
                 cfg.pfSolverMode = .quasiStaticLBFGS
             }
             let minNx = (cfg.pfBCX == .periodic) ? 3 : 4
@@ -423,6 +425,11 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
                     bcY: cfg.pfBCY,
                     meshJitter: safeJitter
                 )
+                if oopEnabled, let oop = cfg.pfOutOfPlane {
+                    let buckModel = BucklingFracture2DModel(base: .bilayer(model), outOfPlane: oop)
+                    cfg.pfOutOfPlane = buckModel.outOfPlane
+                    return (buckModel, cfg, nil)
+                }
                 return (model, cfg, nil)
             }
 
@@ -449,6 +456,11 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
                 pinholeSeed: UInt64(bitPattern: Int64(cfg.pfPinholeSeed)),
                 mesh: meshQ1
             )
+            if oopEnabled, let oop = cfg.pfOutOfPlane {
+                let buckModel = BucklingFracture2DModel(base: .singleLayer(model), outOfPlane: oop)
+                cfg.pfOutOfPlane = buckModel.outOfPlane
+                return (buckModel, cfg, nil)
+            }
             return (model, cfg, nil)
         }
 

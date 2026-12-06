@@ -22,19 +22,22 @@ public struct StateExtra: Sendable, Equatable, Codable {
     public var elasticEnergy: Double
     public var fractureEnergy: Double
     public var filmStress: Double
+    public var maxAbsWz: Double
+    public var bendingEnergy: Double
 
     public static let zero = StateExtra(
         eHom: 0, dE: 0, maxField: 0, minField: 0, phiL1: 0, normL2: 0,
         fieldLeft: 0, fieldRight: 0, fieldMid: 0, lam: 1, p: 0,
         deviceForceP: 0, betaS: .nan, nuS: .nan, transverseNormL2: 0.0,
         maxDamage: 0.0, crackLength: 0.0, elasticEnergy: 0.0, fractureEnergy: 0.0,
-        filmStress: .nan
+        filmStress: .nan, maxAbsWz: 0.0, bendingEnergy: 0.0
     )
 
     private enum CodingKeys: String, CodingKey {
         case eHom, dE, maxField, minField, phiL1, normL2
         case fieldLeft, fieldRight, fieldMid, lam, p, deviceForceP, betaS, nuS, transverseNormL2
         case maxDamage, crackLength, elasticEnergy, fractureEnergy, filmStress
+        case maxAbsWz, bendingEnergy
     }
 
     public init(
@@ -43,7 +46,9 @@ public struct StateExtra: Sendable, Equatable, Codable {
         deviceForceP: Double, betaS: Double, nuS: Double, transverseNormL2: Double = 0.0,
         maxDamage: Double = 0.0, crackLength: Double = 0.0,
         elasticEnergy: Double = 0.0, fractureEnergy: Double = 0.0,
-        filmStress: Double = .nan
+        filmStress: Double = .nan,
+        maxAbsWz: Double = 0.0,
+        bendingEnergy: Double = 0.0
     ) {
         self.eHom = eHom
         self.dE = dE
@@ -65,6 +70,8 @@ public struct StateExtra: Sendable, Equatable, Codable {
         self.elasticEnergy = elasticEnergy
         self.fractureEnergy = fractureEnergy
         self.filmStress = filmStress
+        self.maxAbsWz = maxAbsWz
+        self.bendingEnergy = bendingEnergy
     }
 
     public init(from decoder: Decoder) throws {
@@ -89,6 +96,8 @@ public struct StateExtra: Sendable, Equatable, Codable {
         elasticEnergy = try c.decodeIfPresent(Double.self, forKey: .elasticEnergy) ?? .nan
         fractureEnergy = try c.decodeIfPresent(Double.self, forKey: .fractureEnergy) ?? .nan
         filmStress = try c.decodeIfPresent(Double.self, forKey: .filmStress) ?? .nan
+        maxAbsWz = try c.decodeIfPresent(Double.self, forKey: .maxAbsWz) ?? 0.0
+        bendingEnergy = try c.decodeIfPresent(Double.self, forKey: .bendingEnergy) ?? 0.0
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -113,6 +122,8 @@ public struct StateExtra: Sendable, Equatable, Codable {
         try c.encode(elasticEnergy.isFinite ? elasticEnergy : nil, forKey: .elasticEnergy)
         try c.encode(fractureEnergy.isFinite ? fractureEnergy : nil, forKey: .fractureEnergy)
         try c.encode(filmStress.isFinite ? filmStress : nil, forKey: .filmStress)
+        try c.encode(maxAbsWz.isFinite ? maxAbsWz : 0.0, forKey: .maxAbsWz)
+        try c.encode(bendingEnergy.isFinite ? bendingEnergy : 0.0, forKey: .bendingEnergy)
     }
 }
 
@@ -216,11 +227,14 @@ public struct FieldSnapshot2D: Sendable, Equatable {
     public let substrateSlip: [Double]?  // Optional substrate plastic/yielded slip field p_s(X) on display grid
     public let substratePlasticStrain: [Double]? // Optional 2D bilayer substrate equivalent plastic strain p_sub(X) on display grid
     public let substrateVonMises: [Double]?      // Optional 2D bilayer substrate von Mises stress sigma_sub(X) on display grid
+    public let wz: [Double]?                     // Optional out-of-plane buckling deflection w_z(X) on display grid
+    public let minPrincipalStress: [Double]?     // Optional minimum principal stress sigma_min(X) (compressive pockets)
     public let vertexX: [Double]?        // Optional explicit per-vertex X coords (length gridNx * gridNy) for non-uniform/jittered quads
     public let vertexY: [Double]?        // Optional explicit per-vertex Y coords (length gridNx * gridNy) for non-uniform/jittered quads
     public var conicMode: [Double]?      // Optional discrete Q1 unilateral instability mode δα*(x) >= 0 on display grid
     public let maxAbsU1: Double          // Max |u1| across grid for O(1) deformed hover lookup
     public let maxAbsU2: Double          // Max |u2| across grid for O(1) deformed hover lookup
+    public let maxAbsWz: Double          // Max |w_z| across grid for buckling HUD & color range
     public let meshKindLabel: String     // "C¹ B-spline" or "C⁰ Q1 FEM"
     public let meshGeometryTag: String   // Cache-invalidation tag for non-uniform mesh geometry
 
@@ -248,11 +262,14 @@ public struct FieldSnapshot2D: Sendable, Equatable {
         substrateSlip: [Double]? = nil,
         substratePlasticStrain: [Double]? = nil,
         substrateVonMises: [Double]? = nil,
+        wz: [Double]? = nil,
+        minPrincipalStress: [Double]? = nil,
         vertexX: [Double]? = nil,
         vertexY: [Double]? = nil,
         conicMode: [Double]? = nil,
         maxAbsU1: Double = 0.0,
         maxAbsU2: Double = 0.0,
+        maxAbsWz: Double = 0.0,
         meshKindLabel: String = "C¹ B-spline",
         meshGeometryTag: String = ""
     ) {
@@ -282,11 +299,14 @@ public struct FieldSnapshot2D: Sendable, Equatable {
         self.substrateSlip = substrateSlip
         self.substratePlasticStrain = substratePlasticStrain
         self.substrateVonMises = substrateVonMises
+        self.wz = wz
+        self.minPrincipalStress = minPrincipalStress
         self.vertexX = vertexX
         self.vertexY = vertexY
         self.conicMode = conicMode
         self.maxAbsU1 = maxAbsU1
         self.maxAbsU2 = maxAbsU2
+        self.maxAbsWz = maxAbsWz
         self.meshKindLabel = meshKindLabel
         self.meshGeometryTag = meshGeometryTag
     }
@@ -374,6 +394,7 @@ public protocol PhaseField2DInspectable: VariationalModel {
     var usesPlasticSubstrateHistory: Bool { get }
     var hasCoupledSubstrate: Bool { get }
     var hasPlasticContinuumSubstrate: Bool { get }
+    var hasOutOfPlaneBuckling: Bool { get }
     func fieldSnapshot2D(
         zFree: [Double],
         mu: Double,
@@ -381,6 +402,10 @@ public protocol PhaseField2DInspectable: VariationalModel {
         nodalSubstratePlasticStrain: [Float]?,
         nodalSubstrateVonMises: [Float]?
     ) -> FieldSnapshot2D
+}
+
+extension PhaseField2DInspectable {
+    public var hasOutOfPlaneBuckling: Bool { false }
 }
 
 /// Specialized protocol for 1D C^1 cubic Hermite variational models (preserves exact 1D APIs).
@@ -1021,6 +1046,10 @@ public enum BuiltinPreset: String, CaseIterable, Identifiable, Sendable, Codable
     case pf2DAT1UniaxialStrip = "2D AT1 Uniaxial Strip (Threshold Nucleation)"
     case pf2DAT1IrreversibleAmor = "2D AT1 Irreversible Fracture (Amor Split)"
     case pf2DPureShearMiehe = "2D Pure Shear Notched Fracture (Miehe Split)"
+    case pf2DStretchedCrackBuckle = "2D Stretched Cracked Sheet — Flank Buckling"
+    case pf2DPeriodicHorizCrackBuckle = "2D Periodic Horizontal Crack → Flank Buckling"
+    case pf2DCordillChannelBuckle = "2D Bilayer Channel Cracks + Poisson Buckling (Cordill)"
+    case pf2DPureShearBuckle = "2D Pure Shear Notched Film — Tip Buckling (Brighenti)"
 
     case pf1DReversibleAT2Continuation = "1D AT2 Reversible Bar (Keller + BPs)"
     case pf1DFreestandingAT1 = "1D AT1 Freestanding Bar (Single Crack)"
@@ -1052,7 +1081,8 @@ public enum BuiltinPreset: String, CaseIterable, Identifiable, Sendable, Codable
     public var isPhaseField2D: Bool {
         switch self {
         case .pf2DNiCubicAnisotropic, .pf2DAT2UniaxialStrip, .pf2DAT2ThinFilmSubstrate,
-             .pf2DAT1UniaxialStrip, .pf2DAT1IrreversibleAmor, .pf2DPureShearMiehe:
+             .pf2DAT1UniaxialStrip, .pf2DAT1IrreversibleAmor, .pf2DPureShearMiehe,
+             .pf2DStretchedCrackBuckle, .pf2DPeriodicHorizCrackBuckle, .pf2DCordillChannelBuckle, .pf2DPureShearBuckle:
             return true
         default:
             return false
@@ -1076,6 +1106,10 @@ public enum BuiltinPreset: String, CaseIterable, Identifiable, Sendable, Codable
         case .pf2DAT1UniaxialStrip: return "2D Vectorial AT1 · Exact elastic threshold ε̄ₑ & unilateral localization (α̇ ≥ 0)"
         case .pf2DAT1IrreversibleAmor: return "2D AT1 Irreversible (α̇ ≥ 0) · Amor split, Plane Strain, 32×18 Q1"
         case .pf2DPureShearMiehe: return "2D Pure Shear Irreversible (SENS) · Miehe spectral split, Edge Notch, 24×24 Q1"
+        case .pf2DStretchedCrackBuckle: return "6-DOF FvK+MITC4 Sheet · Pure tension crack opening → compressive flank buckling w_z"
+        case .pf2DPeriodicHorizCrackBuckle: return "6-DOF FvK+MITC4 · Periodic T², uniaxial vertical stress (E₁₁=-ν, E₂₂=1) → horizontal crack saturation → strip buckling w_z"
+        case .pf2DCordillChannelBuckle: return "8-DOF FvK Bilayer · Channel cracks + J₂/Poisson transverse σ₂₂ < 0 → blister buckling"
+        case .pf2DPureShearBuckle: return "6-DOF FvK+MITC4 Shear · Center crack → diagonal compressive tip buckling w_z"
         case .pf1DReversibleAT2Continuation: return "1D AT2 + Winkler (λ₂ = 0.22) · Reversible Keller continuation & secondary BPs"
         case .pf1DFreestandingAT1: return "1D AT1 Irreversible · ℓ = 0.025, center defect, analytic σ_c & G_c snap-down"
         case .pf1DStiffWinklerCascade: return "1D AT1 + Stiff Winkler (λ₂ = 0.08) · Quenched G_c disorder, multi-crack cascade"
