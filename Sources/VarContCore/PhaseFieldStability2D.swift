@@ -1361,7 +1361,9 @@ extension PhaseFieldFracture2DModel {
         state: EvalState? = nil,
         alphaLower: [Double]? = nil,
         skipWhenUnconstrainedStable: Bool = false,
-        substrateHistory: SubstratePlasticHistory? = nil
+        substrateHistory: SubstratePlasticHistory? = nil,
+        precomputedUnconstrainedNNeg: Int? = nil,
+        precomputedSeedMode: [Double]? = nil
     ) -> DiscreteConicStabilityResult {
         let nNodes = mesh.nNodes
         let nFree = mesh.nFree
@@ -1470,9 +1472,9 @@ extension PhaseFieldFracture2DModel {
             )
         }
 
-        var nNegUnconstrained = -1
-        var eigSeedV0: [Double]? = nil
-        if nFree <= 20_000 {
+        var nNegUnconstrained = precomputedUnconstrainedNNeg ?? -1
+        var eigSeedV0: [Double]? = precomputedSeedMode
+        if precomputedUnconstrainedNNeg == nil && nFree <= 20_000 {
             let kRed = kFull.withFixedDOFs(fixedMask)
             nNegUnconstrained = AccelerateLA.countNegativeEigenvalues(.sparse(kRed)) ?? -1
 
@@ -1522,17 +1524,16 @@ extension PhaseFieldFracture2DModel {
                     }
                     nNegUnconstrained = max(0, nNegUnconstrained - neutralized)
                 }
-            } else if nFree <= 7500 && nNegUnconstrained > 0 {
+            } else if nFree <= 7500 && nNegUnconstrained > 0 && eigSeedV0 == nil {
                 let (_, vecs) = AccelerateLA.smallestEigenpairs(.sparse(kRed), k: 1, computeVectors: true)
                 eigSeedV0 = vecs.first
             }
-
-            if skipWhenUnconstrainedStable && nNegUnconstrained == 0 {
-                return DiscreteConicStabilityResult(
-                    lambdaCone: .nan, nNegUnconstrained: 0, isUnilaterallyStable: true,
-                    isPurelyBilateral: isPurelyBilateral, modeDeltaAlpha: zerosA, modeCoupled: zerosCoupled, freeConeNodes: freeConeNodes
-                )
-            }
+        }
+        if skipWhenUnconstrainedStable && nNegUnconstrained == 0 {
+            return DiscreteConicStabilityResult(
+                lambdaCone: .nan, nNegUnconstrained: 0, isUnilaterallyStable: true,
+                isPurelyBilateral: isPurelyBilateral, modeDeltaAlpha: zerosA, modeCoupled: zerosCoupled, freeConeNodes: freeConeNodes
+            )
         }
 
         // Factor K_uu once at current (u, alpha) state (regularizing rigid modes only if completely unpinned)

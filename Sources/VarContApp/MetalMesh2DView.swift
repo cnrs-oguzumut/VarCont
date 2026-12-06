@@ -6,7 +6,7 @@ import VarContCore
 
 // MARK: - Scientific Colormaps (256-entry GPU RGBA8 LUT, adapted from MTM LatticeLauncher)
 
-public enum MeshColormap: String, CaseIterable, Identifiable, Sendable {
+public enum MeshColormap: String, CaseIterable, Identifiable, Sendable, Codable {
     case coolwarm = "Cool–Warm"
     case viridis = "Viridis"
     case plasma = "Plasma"
@@ -180,7 +180,7 @@ public struct MeshDisplacements: Sendable {
 
 // MARK: - Selectable 2D Field Modes (Scalar & Vectorial Phase-Field Fracture)
 
-public enum Field2DDisplayMode: String, CaseIterable, Identifiable, Sendable {
+public enum Field2DDisplayMode: String, CaseIterable, Identifiable, Sendable, Codable {
     // Stage 1: 2D Scalar Elasticity
     case gradNorm = "|∇u| (Strain Mag)"
     case gx = "gₓ = u_{,1}"

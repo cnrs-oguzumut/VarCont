@@ -1,7 +1,7 @@
 import Foundation
 
 /// A bifurcation point detected along the trivial/homogeneous branch.
-public struct BifurcationPoint: Sendable, Identifiable {
+public struct BifurcationPoint: Sendable, Identifiable, Codable {
     public let id: UUID
     public let muC: Double
     public let eigIndex: Int
@@ -12,6 +12,34 @@ public struct BifurcationPoint: Sendable, Identifiable {
     public let symmetryTag: String?
     /// Optional symmetry-verified Goldstone pin DOFs for tracing this canonical periodic branch without drift.
     public let suggestedPinDOFs: [Int]
+
+    private enum CodingKeys: String, CodingKey {
+        case id, muC, eigIndex, modeN, vCData, direction, symmetryTag, suggestedPinDOFs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        muC = try c.decode(Double.self, forKey: .muC)
+        eigIndex = try c.decode(Int.self, forKey: .eigIndex)
+        modeN = try c.decode(Int.self, forKey: .modeN)
+        vC = try PackedVectorCodec.unpackDoubles(try c.decode(Data.self, forKey: .vCData))
+        direction = try c.decode(Int.self, forKey: .direction)
+        symmetryTag = try c.decodeIfPresent(String.self, forKey: .symmetryTag)
+        suggestedPinDOFs = try c.decode([Int].self, forKey: .suggestedPinDOFs)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(muC, forKey: .muC)
+        try c.encode(eigIndex, forKey: .eigIndex)
+        try c.encode(modeN, forKey: .modeN)
+        try c.encode(PackedVectorCodec.packDoubles(vC), forKey: .vCData)
+        try c.encode(direction, forKey: .direction)
+        try c.encodeIfPresent(symmetryTag, forKey: .symmetryTag)
+        try c.encode(suggestedPinDOFs, forKey: .suggestedPinDOFs)
+    }
 
     public init(
         id: UUID = UUID(),
@@ -35,7 +63,7 @@ public struct BifurcationPoint: Sendable, Identifiable {
 }
 
 /// A single equilibrium state along a traced branch.
-public struct BranchPoint: Sendable, Identifiable {
+public struct BranchPoint: Sendable, Identifiable, Codable {
     public let id: UUID
     public let mu: Double
     public let w: [Double]
@@ -55,6 +83,69 @@ public struct BranchPoint: Sendable, Identifiable {
     public let substratePlasticStrain: [Float]?
     /// Optional compact nodal 2D bilayer substrate von Mises stress `sigma_sub` (`count == mesh.nNodes`).
     public let substrateVonMises: [Float]?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, mu, wData, energy, force, ampS, kappaRaw, kappaH1, nNeg, tMu, isFold
+        case lowestEigs, extra, substrateSlipData, substratePlasticStrainData, substrateVonMisesData
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        mu = try c.decode(Double.self, forKey: .mu)
+        w = try PackedVectorCodec.unpackDoubles(try c.decode(Data.self, forKey: .wData))
+        energy = try c.decode(Double.self, forKey: .energy)
+        force = try c.decode(Double.self, forKey: .force)
+        ampS = try c.decode(Double.self, forKey: .ampS)
+        kappaRaw = try c.decode(Double.self, forKey: .kappaRaw)
+        kappaH1 = try c.decode(Double.self, forKey: .kappaH1)
+        nNeg = try c.decode(Int.self, forKey: .nNeg)
+        tMu = try c.decode(Double.self, forKey: .tMu)
+        isFold = try c.decode(Bool.self, forKey: .isFold)
+        lowestEigs = try c.decode([Double].self, forKey: .lowestEigs)
+        extra = try c.decode(StateExtra.self, forKey: .extra)
+        if let d = try c.decodeIfPresent(Data.self, forKey: .substrateSlipData) {
+            substrateSlip = try PackedVectorCodec.unpackFloats(d)
+        } else {
+            substrateSlip = nil
+        }
+        if let d = try c.decodeIfPresent(Data.self, forKey: .substratePlasticStrainData) {
+            substratePlasticStrain = try PackedVectorCodec.unpackFloats(d)
+        } else {
+            substratePlasticStrain = nil
+        }
+        if let d = try c.decodeIfPresent(Data.self, forKey: .substrateVonMisesData) {
+            substrateVonMises = try PackedVectorCodec.unpackFloats(d)
+        } else {
+            substrateVonMises = nil
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(mu, forKey: .mu)
+        try c.encode(PackedVectorCodec.packDoubles(w), forKey: .wData)
+        try c.encode(energy, forKey: .energy)
+        try c.encode(force, forKey: .force)
+        try c.encode(ampS, forKey: .ampS)
+        try c.encode(kappaRaw, forKey: .kappaRaw)
+        try c.encode(kappaH1, forKey: .kappaH1)
+        try c.encode(nNeg, forKey: .nNeg)
+        try c.encode(tMu, forKey: .tMu)
+        try c.encode(isFold, forKey: .isFold)
+        try c.encode(lowestEigs, forKey: .lowestEigs)
+        try c.encode(extra, forKey: .extra)
+        if let substrateSlip {
+            try c.encode(PackedVectorCodec.packFloats(substrateSlip), forKey: .substrateSlipData)
+        }
+        if let substratePlasticStrain {
+            try c.encode(PackedVectorCodec.packFloats(substratePlasticStrain), forKey: .substratePlasticStrainData)
+        }
+        if let substrateVonMises {
+            try c.encode(PackedVectorCodec.packFloats(substrateVonMises), forKey: .substrateVonMisesData)
+        }
+    }
 
     public init(
         id: UUID = UUID(),
@@ -94,7 +185,7 @@ public struct BranchPoint: Sendable, Identifiable {
 }
 
 /// A traced equilibrium branch with refined folds, Maxwell points, and metadata.
-public struct Branch: Sendable, Identifiable {
+public struct Branch: Sendable, Identifiable, Codable {
     public let id: UUID
     public var label: String
     public var depth: Int             // 0 = trivial/root, 1 = primary, 2 = secondary, 3 = tertiary
@@ -144,7 +235,7 @@ public struct Branch: Sendable, Identifiable {
 }
 
 /// Configuration for Keller S-weighted pseudo-arclength continuation.
-public struct ContinuationOptions: Sendable, Equatable {
+public struct ContinuationOptions: Sendable, Equatable, Codable {
     public var muMin: Double
     public var muMax: Double
     public var dsInit: Double
@@ -160,6 +251,58 @@ public struct ContinuationOptions: Sendable, Equatable {
     public var pinDOFs: [Int]
     public var muBifStart: Double?
     public var startPointOverride: (w: [Double], mu: Double)?
+
+    private enum CodingKeys: String, CodingKey {
+        case muMin, muMax, dsInit, dsMin, dsMax, maxSteps, thetaMu
+        case stopOnReconnect, computeH1, refineFolds, refineMaxwells, trackedEigsCount
+        case pinDOFs, muBifStart, startPointOverrideWData, startPointOverrideMu
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        muMin = try c.decode(Double.self, forKey: .muMin)
+        muMax = try c.decode(Double.self, forKey: .muMax)
+        dsInit = try c.decode(Double.self, forKey: .dsInit)
+        dsMin = try c.decode(Double.self, forKey: .dsMin)
+        dsMax = try c.decode(Double.self, forKey: .dsMax)
+        maxSteps = try c.decode(Int.self, forKey: .maxSteps)
+        thetaMu = try c.decode(Double.self, forKey: .thetaMu)
+        stopOnReconnect = try c.decode(Bool.self, forKey: .stopOnReconnect)
+        computeH1 = try c.decode(Bool.self, forKey: .computeH1)
+        refineFolds = try c.decode(Bool.self, forKey: .refineFolds)
+        refineMaxwells = try c.decode(Bool.self, forKey: .refineMaxwells)
+        trackedEigsCount = try c.decode(Int.self, forKey: .trackedEigsCount)
+        pinDOFs = try c.decode([Int].self, forKey: .pinDOFs)
+        muBifStart = try c.decodeIfPresent(Double.self, forKey: .muBifStart)
+        if let wData = try c.decodeIfPresent(Data.self, forKey: .startPointOverrideWData),
+           let muVal = try c.decodeIfPresent(Double.self, forKey: .startPointOverrideMu) {
+            startPointOverride = (w: try PackedVectorCodec.unpackDoubles(wData), mu: muVal)
+        } else {
+            startPointOverride = nil
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(muMin, forKey: .muMin)
+        try c.encode(muMax, forKey: .muMax)
+        try c.encode(dsInit, forKey: .dsInit)
+        try c.encode(dsMin, forKey: .dsMin)
+        try c.encode(dsMax, forKey: .dsMax)
+        try c.encode(maxSteps, forKey: .maxSteps)
+        try c.encode(thetaMu, forKey: .thetaMu)
+        try c.encode(stopOnReconnect, forKey: .stopOnReconnect)
+        try c.encode(computeH1, forKey: .computeH1)
+        try c.encode(refineFolds, forKey: .refineFolds)
+        try c.encode(refineMaxwells, forKey: .refineMaxwells)
+        try c.encode(trackedEigsCount, forKey: .trackedEigsCount)
+        try c.encode(pinDOFs, forKey: .pinDOFs)
+        try c.encodeIfPresent(muBifStart, forKey: .muBifStart)
+        if let start = startPointOverride {
+            try c.encode(PackedVectorCodec.packDoubles(start.w), forKey: .startPointOverrideWData)
+            try c.encode(start.mu, forKey: .startPointOverrideMu)
+        }
+    }
 
     public static func == (lhs: ContinuationOptions, rhs: ContinuationOptions) -> Bool {
         lhs.muMin == rhs.muMin &&

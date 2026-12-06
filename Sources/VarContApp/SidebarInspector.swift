@@ -66,7 +66,7 @@ public struct SidebarInspector: View {
         .onChange(of: vm.ny2D) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.transverseBC2D) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfKind) { _, newKind in
-            if newKind == .at1 && !vm.pfIrreversible {
+            if !vm.isSuppressingPresetEdits && newKind == .at1 && !vm.pfIrreversible {
                 vm.pfIrreversible = true
             }
             vm.noteUserConfigEdit()
@@ -76,7 +76,7 @@ public struct SidebarInspector: View {
         .onChange(of: vm.pfIrreversibilityMode) { _, _ in vm.noteUserConfigEdit(); if vm.isPhaseField2DMode { vm.refreshPotentialPreview() } }
         .onChange(of: vm.pfPlaneKind) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
         .onChange(of: vm.pfSplit) { _, newSplit in
-            if newSplit == .miehe && vm.pfPoissonNu < 0.0 {
+            if !vm.isSuppressingPresetEdits && newSplit == .miehe && vm.pfPoissonNu < 0.0 {
                 vm.pfPoissonNu = 0.0
                 vm.pfIsotropicPreset = .custom
             }
@@ -84,7 +84,7 @@ public struct SidebarInspector: View {
             vm.refreshPotentialPreview()
         }
         .onChange(of: vm.pfNormalizeIsoE) { _, _ in
-            if let vals = vm.pfIsotropicPreset.constants {
+            if !vm.isSuppressingPresetEdits, let vals = vm.pfIsotropicPreset.constants {
                 vm.pfYoungE = vm.pfNormalizeIsoE ? 1.0 : vals.eGPa
             }
             vm.noteUserConfigEdit()
@@ -109,7 +109,7 @@ public struct SidebarInspector: View {
         .onChange(of: vm.pfSubstrateYieldStress) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfSubstrateHardeningH) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfUseBilayerSubstrate) { _, on in
-            if on { vm.pfSolverMode = .quasiStaticLBFGS }
+            if !vm.isSuppressingPresetEdits && on { vm.pfSolverMode = .quasiStaticLBFGS }
             vm.noteUserConfigEdit()
             if vm.isPhaseField2DMode { vm.refreshPotentialPreview() }
         }
@@ -134,7 +134,7 @@ public struct SidebarInspector: View {
         .onChange(of: vm.pfNx) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfNy) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfSolverMode) { _, newMode in
-            if newMode == .continuation {
+            if !vm.isSuppressingPresetEdits && newMode == .continuation {
                 if vm.pfNx > 64 { vm.pfNx = 64 }
                 if vm.pfNy > 64 { vm.pfNy = 64 }
             }
@@ -157,7 +157,7 @@ public struct SidebarInspector: View {
         .onChange(of: vm.lam1) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.lam2) { _, _ in vm.noteUserConfigEdit(); if vm.isPhaseField2DMode { vm.refreshPotentialPreview() } }
         .onChange(of: vm.useElasticFoundation) { _, enabled in
-            if enabled && vm.pfUseBilayerSubstrate {
+            if !vm.isSuppressingPresetEdits && enabled && vm.pfUseBilayerSubstrate {
                 vm.pfSolverMode = .quasiStaticLBFGS
             }
             vm.noteUserConfigEdit()
@@ -176,7 +176,7 @@ public struct SidebarInspector: View {
         .onChange(of: vm.pf1DSolverMode) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pf1DSweepDirection) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pf1DKind) { _, newKind in
-            if newKind == .at1 && !vm.pf1DIrreversible {
+            if !vm.isSuppressingPresetEdits && newKind == .at1 && !vm.pf1DIrreversible {
                 vm.pf1DIrreversible = true
             }
             vm.noteUserConfigEdit()
@@ -197,17 +197,17 @@ public struct SidebarInspector: View {
         .onChange(of: vm.pf1DGcCorrelationLength) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pf1DGcDisorderSeed) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pf1DSubstrateMode) { _, _ in
-            if vm.pf1DRequiresLBFGS { vm.pf1DSolverMode = .quasiStaticLBFGS }
+            if !vm.isSuppressingPresetEdits && vm.pf1DRequiresLBFGS { vm.pf1DSolverMode = .quasiStaticLBFGS }
             vm.noteUserConfigEdit()
         }
         .onChange(of: vm.pf1DInterfaceLaw) { _, _ in
-            if vm.pf1DRequiresLBFGS { vm.pf1DSolverMode = .quasiStaticLBFGS }
+            if !vm.isSuppressingPresetEdits && vm.pf1DRequiresLBFGS { vm.pf1DSolverMode = .quasiStaticLBFGS }
             vm.noteUserConfigEdit()
         }
         .onChange(of: vm.pf1DInterfaceYieldStress) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pf1DInterfaceHardeningH) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pf1DSubLaw) { _, _ in
-            if vm.pf1DRequiresLBFGS { vm.pf1DSolverMode = .quasiStaticLBFGS }
+            if !vm.isSuppressingPresetEdits && vm.pf1DRequiresLBFGS { vm.pf1DSolverMode = .quasiStaticLBFGS }
             vm.noteUserConfigEdit()
         }
         .onChange(of: vm.pf1DSubYoungE) { _, _ in vm.noteUserConfigEdit() }
@@ -1648,12 +1648,19 @@ public struct SidebarInspector: View {
 
                     LabeledNumberRow(label: "Precond grad tol", value: $vm.pfLBFGSGradTol)
 
-                    Toggle("Compute exact Morse n₋ (≤32²)", isOn: $vm.pfLBFGSComputeStability)
+                    let isBilayer2D = (vm.useElasticFoundation && vm.pfUseBilayerSubstrate)
+                    let estDOFs2D = vm.pfNx * vm.pfNy * (isBilayer2D ? 5 : 3)
+                    Toggle("Monitor stability n₋ & κ (Cholesky-shift)", isOn: $vm.pfLBFGSComputeStability)
                         .font(.caption)
-                        .disabled((vm.useElasticFoundation && vm.pfUseBilayerSubstrate) || vm.pfNx * vm.pfNy * 3 > 3600)
-                        .help((vm.useElasticFoundation && vm.pfUseBilayerSubstrate)
-                            ? "Morse inertia check applies to 3-DOF single-layer models"
-                            : (vm.pfNx * vm.pfNy * 3 > 3600 ? "Disabled automatically above 3,600 DOFs (~32×32)" : "Evaluate exact sparse Sylvester inertia n₋ at each load step"))
+                        .help(estDOFs2D <= 3600
+                            ? "Evaluate shifted-Cholesky stability (n₋ & κ) at every load step for 3-DOF single-layer or 5-DOF bilayer models"
+                            : "Evaluate MTM shifted-Cholesky stability (n₋ & κ) using adaptive stride + pre-jump retroactive checks (no DOF limit; cancel anytime with ⌘.)")
+                    if vm.pfLBFGSComputeStability && estDOFs2D > 3600 {
+                        let autoStride = estDOFs2D <= 16_000 ? 3 : (estDOFs2D <= 60_000 ? 5 : 8)
+                        Text("Adaptive monitor (~every \(autoStride) steps + saddle-node refinement + pre-jump retro)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
 
                     Divider().padding(.vertical, 2)
 

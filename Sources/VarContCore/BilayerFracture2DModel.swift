@@ -20,10 +20,25 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
     public let interfaceYieldStress: Double
     public let interfaceHardeningH: Double
 
+    private final class CoupledPatternCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cached: SparseSymmetricPattern? = nil
+
+        func getOrCreate(_ build: () -> SparseSymmetricPattern) -> SparseSymmetricPattern {
+            lock.lock()
+            defer { lock.unlock() }
+            if let existing = cached { return existing }
+            let created = build()
+            cached = created
+            return created
+        }
+    }
+
     public let nFilmDOFs: Int
     public let nSubDOFs: Int
 
     private let metricS: SparseSymmetricCSC
+    private let coupledPatternCache = CoupledPatternCache()
 
     // MARK: - PhaseField2DInspectable / VariationalModel Conformance
 
@@ -36,7 +51,9 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
     public let fieldLabel: String = "α"
     public let forceLabel: String = "σ"
     public let hasTrivialBranch: Bool = false
-    public let supportsGoldstoneTranslation: Bool = false
+    public var supportsGoldstoneTranslation: Bool {
+        !substrate.isPlastic && !usesPlasticSubstrateHistory && film.supportsGoldstoneTranslation
+    }
     public let hasPeriodicTransverseSymmetry: Bool = false
     public let periodicMultiplicityCap: Int = 1
     public let defaultGoldstonePinDOFs: [Int] = []
@@ -204,7 +221,133 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
         return film.mesh.modeNumberEstimate(Array(v[0..<nFilmDOFs]))
     }
 
-    public func translationModes(of wFree: [Double]) -> [[Double]] { [] }
+    public func translationModes(of wFree: [Double]) -> [[Double]] {
+        guard supportsGoldstoneTranslation, wFree.count == nFreeDOFs else { return [] }
+        let fMesh = film.mesh
+        let nf = nFilmDOFs
+        let nx = fMesh.nx, ny = fMesh.ny, nNodeY = fMesh.nNodeY
+        let hasOriginPin = subMesh.pinRigidModes && fMesh.bcX != .dirichlet && fMesh.bcY != .dirichlet
+        var modes: [[Double]] = []
+
+        if fMesh.bcX == .periodic {
+            var dx = [Double](repeating: 0.0, count: nFreeDOFs)
+            let nd0P = (1 % nx) * nNodeY
+            let nd0M = ((nx - 1) % nx) * nNodeY
+            let xSpan0 = (fMesh.nodeX[nd0P] + (nx == 1 ? fMesh.lx : 0.0)) - (fMesh.nodeX[nd0M] - fMesh.lx)
+            let invSpan0 = 1.0 / max(1e-12, xSpan0)
+            let gaugeS1: Double
+            let gaugeS2: Double
+            if hasOriginPin {
+                let s1P = subMesh.u1SubDOF[nd0P] >= 0 ? wFree[nf + subMesh.u1SubDOF[nd0P]] : 0.0
+                let s1M = subMesh.u1SubDOF[nd0M] >= 0 ? wFree[nf + subMesh.u1SubDOF[nd0M]] : 0.0
+                let s2P = subMesh.u2SubDOF[nd0P] >= 0 ? wFree[nf + subMesh.u2SubDOF[nd0P]] : 0.0
+                let s2M = subMesh.u2SubDOF[nd0M] >= 0 ? wFree[nf + subMesh.u2SubDOF[nd0M]] : 0.0
+                gaugeS1 = (s1P - s1M) * invSpan0
+                gaugeS2 = (s2P - s2M) * invSpan0
+            } else {
+                gaugeS1 = 0.0
+                gaugeS2 = 0.0
+            }
+
+            for ix in 0..<fMesh.nNodeX {
+                let ixP = (ix + 1) % nx
+                let ixM = (ix + nx - 1) % nx
+                let wrapP = (ix == nx - 1) ? fMesh.lx : 0.0
+                let wrapM = (ix == 0) ? fMesh.lx : 0.0
+                for iy in 0..<nNodeY {
+                    let nd = ix * nNodeY + iy
+                    let ndP = ixP * nNodeY + iy
+                    let ndM = ixM * nNodeY + iy
+                    let invSpan = 1.0 / max(1e-12, (fMesh.nodeX[ndP] + wrapP) - (fMesh.nodeX[ndM] - wrapM))
+
+                    if fMesh.u1DOF[nd] >= 0 {
+                        let vp = fMesh.u1DOF[ndP] >= 0 ? wFree[fMesh.u1DOF[ndP]] : 0.0
+                        let vm = fMesh.u1DOF[ndM] >= 0 ? wFree[fMesh.u1DOF[ndM]] : 0.0
+                        dx[fMesh.u1DOF[nd]] = (vp - vm) * invSpan - gaugeS1
+                    }
+                    if fMesh.u2DOF[nd] >= 0 {
+                        let vp = fMesh.u2DOF[ndP] >= 0 ? wFree[fMesh.u2DOF[ndP]] : 0.0
+                        let vm = fMesh.u2DOF[ndM] >= 0 ? wFree[fMesh.u2DOF[ndM]] : 0.0
+                        dx[fMesh.u2DOF[nd]] = (vp - vm) * invSpan - gaugeS2
+                    }
+                    let da = fMesh.alphaDOF[nd]
+                    dx[da] = (wFree[fMesh.alphaDOF[ndP]] - wFree[fMesh.alphaDOF[ndM]]) * invSpan
+
+                    if subMesh.u1SubDOF[nd] >= 0 {
+                        let vp = subMesh.u1SubDOF[ndP] >= 0 ? wFree[nf + subMesh.u1SubDOF[ndP]] : 0.0
+                        let vm = subMesh.u1SubDOF[ndM] >= 0 ? wFree[nf + subMesh.u1SubDOF[ndM]] : 0.0
+                        dx[nf + subMesh.u1SubDOF[nd]] = (vp - vm) * invSpan - gaugeS1
+                    }
+                    if subMesh.u2SubDOF[nd] >= 0 {
+                        let vp = subMesh.u2SubDOF[ndP] >= 0 ? wFree[nf + subMesh.u2SubDOF[ndP]] : 0.0
+                        let vm = subMesh.u2SubDOF[ndM] >= 0 ? wFree[nf + subMesh.u2SubDOF[ndM]] : 0.0
+                        dx[nf + subMesh.u2SubDOF[nd]] = (vp - vm) * invSpan - gaugeS2
+                    }
+                }
+            }
+            modes.append(dx)
+        }
+
+        if fMesh.bcY == .periodic {
+            var dy = [Double](repeating: 0.0, count: nFreeDOFs)
+            let nd0P = 1 % ny
+            let nd0M = (ny - 1) % ny
+            let ySpan0 = (fMesh.nodeY[nd0P] + (ny == 1 ? fMesh.ly : 0.0)) - (fMesh.nodeY[nd0M] - fMesh.ly)
+            let invSpan0 = 1.0 / max(1e-12, ySpan0)
+            let gaugeS1: Double
+            let gaugeS2: Double
+            if hasOriginPin {
+                let s1P = subMesh.u1SubDOF[nd0P] >= 0 ? wFree[nf + subMesh.u1SubDOF[nd0P]] : 0.0
+                let s1M = subMesh.u1SubDOF[nd0M] >= 0 ? wFree[nf + subMesh.u1SubDOF[nd0M]] : 0.0
+                let s2P = subMesh.u2SubDOF[nd0P] >= 0 ? wFree[nf + subMesh.u2SubDOF[nd0P]] : 0.0
+                let s2M = subMesh.u2SubDOF[nd0M] >= 0 ? wFree[nf + subMesh.u2SubDOF[nd0M]] : 0.0
+                gaugeS1 = (s1P - s1M) * invSpan0
+                gaugeS2 = (s2P - s2M) * invSpan0
+            } else {
+                gaugeS1 = 0.0
+                gaugeS2 = 0.0
+            }
+
+            for ix in 0..<fMesh.nNodeX {
+                for iy in 0..<nNodeY {
+                    let iyP = (iy + 1) % ny
+                    let iyM = (iy + ny - 1) % ny
+                    let wrapP = (iy == ny - 1) ? fMesh.ly : 0.0
+                    let wrapM = (iy == 0) ? fMesh.ly : 0.0
+                    let nd = ix * nNodeY + iy
+                    let ndP = ix * nNodeY + iyP
+                    let ndM = ix * nNodeY + iyM
+                    let invSpan = 1.0 / max(1e-12, (fMesh.nodeY[ndP] + wrapP) - (fMesh.nodeY[ndM] - wrapM))
+
+                    if fMesh.u1DOF[nd] >= 0 {
+                        let vp = fMesh.u1DOF[ndP] >= 0 ? wFree[fMesh.u1DOF[ndP]] : 0.0
+                        let vm = fMesh.u1DOF[ndM] >= 0 ? wFree[fMesh.u1DOF[ndM]] : 0.0
+                        dy[fMesh.u1DOF[nd]] = (vp - vm) * invSpan - gaugeS1
+                    }
+                    if fMesh.u2DOF[nd] >= 0 {
+                        let vp = fMesh.u2DOF[ndP] >= 0 ? wFree[fMesh.u2DOF[ndP]] : 0.0
+                        let vm = fMesh.u2DOF[ndM] >= 0 ? wFree[fMesh.u2DOF[ndM]] : 0.0
+                        dy[fMesh.u2DOF[nd]] = (vp - vm) * invSpan - gaugeS2
+                    }
+                    let da = fMesh.alphaDOF[nd]
+                    dy[da] = (wFree[fMesh.alphaDOF[ndP]] - wFree[fMesh.alphaDOF[ndM]]) * invSpan
+
+                    if subMesh.u1SubDOF[nd] >= 0 {
+                        let vp = subMesh.u1SubDOF[ndP] >= 0 ? wFree[nf + subMesh.u1SubDOF[ndP]] : 0.0
+                        let vm = subMesh.u1SubDOF[ndM] >= 0 ? wFree[nf + subMesh.u1SubDOF[ndM]] : 0.0
+                        dy[nf + subMesh.u1SubDOF[nd]] = (vp - vm) * invSpan - gaugeS1
+                    }
+                    if subMesh.u2SubDOF[nd] >= 0 {
+                        let vp = subMesh.u2SubDOF[ndP] >= 0 ? wFree[nf + subMesh.u2SubDOF[ndP]] : 0.0
+                        let vm = subMesh.u2SubDOF[ndM] >= 0 ? wFree[nf + subMesh.u2SubDOF[ndM]] : 0.0
+                        dy[nf + subMesh.u2SubDOF[nd]] = (vp - vm) * invSpan - gaugeS2
+                    }
+                }
+            }
+            modes.append(dy)
+        }
+        return modes
+    }
     public func reflect(_ wFree: [Double]) -> [Double]? { nil }
 
     // MARK: - Multi-Core Parallel Energy & Gradient Evaluation
@@ -765,6 +908,264 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
         let kFilmU = (nUf > 0) ? SparseSymmetricCSC(pattern: fMesh.patternU, values: kFilmVals) : SparseSymmetricCSC(pattern: fMesh.patternU)
         let kSubU = (nUs > 0) ? SparseSymmetricCSC(pattern: subMesh.patternU, values: kSubVals) : SparseSymmetricCSC(pattern: subMesh.patternU)
         return (kFilmU, kSubU, hAlpha)
+    }
+
+    /// Lazily construct and cache the full 5-DOF coupled sparse pattern `(w^f_1, w^f_2, alpha, w^s_1, w^s_2)`
+    /// on demand so standard L-BFGS runs with stability disabled pay zero overhead.
+    private func getOrBuildCoupledPattern() -> SparseSymmetricPattern {
+        coupledPatternCache.getOrCreate {
+            let fMesh = film.mesh
+            let nf = nFilmDOFs
+            let ns = nSubDOFs
+            let tot = nf + ns
+            var cols = Array(repeating: [Int](), count: tot)
+
+            let fPat = fMesh.patternCoupled
+            for j in 0..<nf {
+                for p in fPat.colStarts[j]..<fPat.colStarts[j + 1] {
+                    cols[j].append(Int(fPat.rowIndices[p]))
+                }
+            }
+            let sPat = subMesh.patternU
+            for j in 0..<ns {
+                for p in sPat.colStarts[j]..<sPat.colStarts[j + 1] {
+                    cols[nf + j].append(nf + Int(sPat.rowIndices[p]))
+                }
+            }
+            for ei in 0..<fMesh.elements.count {
+                let fe = fMesh.elements[ei]
+                let se = subMesh.elements[ei]
+                for a in 0..<fe.activeUDOFs.count {
+                    let slotA = fe.activeUSlots[a]
+                    let uDofF = fe.activeUDOFs[a]
+                    let df = fMesh.uSubToCoupled[uDofF]
+                    let compF = (slotA < 4) ? 0 : 1
+                    for b in 0..<se.activeUDOFs.count {
+                        let slotB = se.activeUSlots[b]
+                        let compS = (slotB < 4) ? 0 : 1
+                        // Interface tangent can cross-couple (u1, u2) components when yielding
+                        _ = (compF, compS)
+                        let ds = nf + se.activeUDOFs[b]
+                        cols[ds].append(df)
+                    }
+                }
+            }
+            return SparseSymmetricPattern(n: tot, upperColumnRows: cols)
+        }
+    }
+
+    /// On-demand assembly of the exact 5-DOF coupled tangent stiffness matrix (without preconditioner artificial floors)
+    /// for MTM-style shifted-Cholesky stability checks.
+    public func assembleCoupledTangent(
+        zFree: [Double],
+        mu: Double,
+        subPlasticHistory: J2PlasticHistory2D? = nil,
+        intSlipHistory: SubstratePlasticHistory? = nil
+    ) -> SparseSymmetricCSC? {
+        guard zFree.count == nFreeDOFs else { return nil }
+        let fMesh = film.mesh
+        let nf = nFilmDOFs
+        let zFilm = Array(zFree[0..<nf])
+        let filmSt = film.evalState(wFree: zFilm, mu: mu, needJac: true, substrateHistory: nil)
+        guard filmSt.valid, case .sparse(let kFilm) = filmSt.stiffness else { return nil }
+
+        let pat = getOrBuildCoupledPattern()
+        var kFull = SparseSymmetricCSC(pattern: pat)
+        let fPat = kFilm.pattern
+        for j in 0..<nf {
+            for p in fPat.colStarts[j]..<fPat.colStarts[j + 1] {
+                let r = Int(fPat.rowIndices[p])
+                kFull[r, j] = kFilm.values[p]
+            }
+        }
+
+        let eBar11 = mu * film.e0_11
+        let eBar22 = mu * film.e0_22
+        let eBarG12 = mu * film.e0_g12
+        let nElems = fMesh.elements.count
+        let nGP = 4 * nElems
+        let pHist = (substrate.isPlastic && subPlasticHistory?.count == nGP) ? subPlasticHistory : nil
+        let iHist = (usesPlasticSubstrateHistory && intSlipHistory?.count == nGP) ? intSlipHistory : nil
+        let etaH = substrate.thicknessRatio
+
+        var fShN = [Double](repeating: 0.0, count: 8)
+        var sB11 = [Double](repeating: 0.0, count: 8)
+        var sB22 = [Double](repeating: 0.0, count: 8)
+        var sBg12 = [Double](repeating: 0.0, count: 8)
+        var sShN = [Double](repeating: 0.0, count: 8)
+
+        let fu1DOF = fMesh.u1DOF
+        let fu2DOF = fMesh.u2DOF
+        let su1SubDOF = subMesh.u1SubDOF
+        let su2SubDOF = subMesh.u2SubDOF
+
+        for ei in 0..<nElems {
+            let fElem = fMesh.elements[ei]
+            let sElem = subMesh.elements[ei]
+            let n0 = fElem.nodes.0, n1 = fElem.nodes.1, n2 = fElem.nodes.2, n3 = fElem.nodes.3
+
+            let wf1 = (
+                fu1DOF[n0] >= 0 ? zFree[fu1DOF[n0]] : 0.0,
+                fu1DOF[n1] >= 0 ? zFree[fu1DOF[n1]] : 0.0,
+                fu1DOF[n2] >= 0 ? zFree[fu1DOF[n2]] : 0.0,
+                fu1DOF[n3] >= 0 ? zFree[fu1DOF[n3]] : 0.0
+            )
+            let wf2 = (
+                fu2DOF[n0] >= 0 ? zFree[fu2DOF[n0]] : 0.0,
+                fu2DOF[n1] >= 0 ? zFree[fu2DOF[n1]] : 0.0,
+                fu2DOF[n2] >= 0 ? zFree[fu2DOF[n2]] : 0.0,
+                fu2DOF[n3] >= 0 ? zFree[fu2DOF[n3]] : 0.0
+            )
+            let ws1 = (
+                su1SubDOF[n0] >= 0 ? zFree[nf + su1SubDOF[n0]] : 0.0,
+                su1SubDOF[n1] >= 0 ? zFree[nf + su1SubDOF[n1]] : 0.0,
+                su1SubDOF[n2] >= 0 ? zFree[nf + su1SubDOF[n2]] : 0.0,
+                su1SubDOF[n3] >= 0 ? zFree[nf + su1SubDOF[n3]] : 0.0
+            )
+            let ws2 = (
+                su2SubDOF[n0] >= 0 ? zFree[nf + su2SubDOF[n0]] : 0.0,
+                su2SubDOF[n1] >= 0 ? zFree[nf + su2SubDOF[n1]] : 0.0,
+                su2SubDOF[n2] >= 0 ? zFree[nf + su2SubDOF[n2]] : 0.0,
+                su2SubDOF[n3] >= 0 ? zFree[nf + su2SubDOF[n3]] : 0.0
+            )
+
+            let mF = fElem.activeUDOFs.count
+            let mS = sElem.activeUDOFs.count
+            let gpBase = ei * 4
+
+            for gIdx in 0..<fElem.gaussPoints.count {
+                let gp = fElem.gaussPoints[gIdx]
+                let wt = gp.weight
+                let flatGP = gpBase + gIdx
+
+                // Exact substrate algorithmic tangent (no artificial preconditioner floor)
+                let cEffS: Voigt3x3
+                if !substrate.isPlastic {
+                    cEffS = substrate.elasticVoigt
+                } else {
+                    let ws1x = gp.dNdx.0 * ws1.0 + gp.dNdx.1 * ws1.1 + gp.dNdx.2 * ws1.2 + gp.dNdx.3 * ws1.3
+                    let ws1y = gp.dNdy.0 * ws1.0 + gp.dNdy.1 * ws1.1 + gp.dNdy.2 * ws1.2 + gp.dNdy.3 * ws1.3
+                    let ws2x = gp.dNdx.0 * ws2.0 + gp.dNdx.1 * ws2.1 + gp.dNdx.2 * ws2.2 + gp.dNdx.3 * ws2.3
+                    let ws2y = gp.dNdy.0 * ws2.0 + gp.dNdy.1 * ws2.1 + gp.dNdy.2 * ws2.2 + gp.dNdy.3 * ws2.3
+                    cEffS = substrate.evaluate(
+                        e11: eBar11 + ws1x, e22: eBar22 + ws2y, g12: eBarG12 + ws1y + ws2x,
+                        ep11Old: pHist?.ep11[flatGP] ?? 0.0,
+                        ep22Old: pHist?.ep22[flatGP] ?? 0.0,
+                        gp12Old: pHist?.gp12[flatGP] ?? 0.0,
+                        pOld: pHist?.p[flatGP] ?? 0.0,
+                        preconditionerFloor: false
+                    ).cAlg
+                }
+
+                // Exact interface shear-lag tangent (no artificial preconditioner floor)
+                let d11: Double, d12: Double, d22: Double
+                if interfacePlasticity == .linearElastic {
+                    d11 = kInt; d12 = 0.0; d22 = kInt
+                } else {
+                    let wf1V = gp.n.0 * wf1.0 + gp.n.1 * wf1.1 + gp.n.2 * wf1.2 + gp.n.3 * wf1.3
+                    let wf2V = gp.n.0 * wf2.0 + gp.n.1 * wf2.1 + gp.n.2 * wf2.2 + gp.n.3 * wf2.3
+                    let ws1V = gp.n.0 * ws1.0 + gp.n.1 * ws1.1 + gp.n.2 * ws1.2 + gp.n.3 * ws1.3
+                    let ws2V = gp.n.0 * ws2.0 + gp.n.1 * ws2.1 + gp.n.2 * ws2.2 + gp.n.3 * ws2.3
+                    let iRes = PhaseFieldFracture2DModel.evalSubstratePoint(
+                        w1: wf1V - ws1V, w2: wf2V - ws2V,
+                        wp1: iHist?.wp1[flatGP] ?? 0.0,
+                        wp2: iHist?.wp2[flatGP] ?? 0.0,
+                        pOld: iHist?.p[flatGP] ?? 0.0,
+                        kFound: kInt, tauY: interfaceYieldStress, hardH: interfaceHardeningH,
+                        preconditionerFloor: false
+                    )
+                    d11 = iRes.d11; d12 = iRes.d12; d22 = iRes.d22
+                }
+
+                for a in 0..<mF {
+                    let corner = fElem.activeUSlots[a] % 4
+                    switch corner {
+                    case 0: fShN[a] = gp.n.0
+                    case 1: fShN[a] = gp.n.1
+                    case 2: fShN[a] = gp.n.2
+                    default: fShN[a] = gp.n.3
+                    }
+                }
+                for a in 0..<mS {
+                    let slot = sElem.activeUSlots[a]
+                    let corner = slot % 4
+                    let dnx: Double, dny: Double, nv: Double
+                    switch corner {
+                    case 0: dnx = gp.dNdx.0; dny = gp.dNdy.0; nv = gp.n.0
+                    case 1: dnx = gp.dNdx.1; dny = gp.dNdy.1; nv = gp.n.1
+                    case 2: dnx = gp.dNdx.2; dny = gp.dNdy.2; nv = gp.n.2
+                    default: dnx = gp.dNdx.3; dny = gp.dNdy.3; nv = gp.n.3
+                    }
+                    sShN[a] = nv
+                    if slot < 4 { sB11[a] = dnx; sB22[a] = 0.0; sBg12[a] = dny }
+                    else        { sB11[a] = 0.0; sB22[a] = dny; sBg12[a] = dnx }
+                }
+
+                // (w^f, w^f) interface contribution
+                for a in 0..<mF {
+                    let dfA = fMesh.uSubToCoupled[fElem.activeUDOFs[a]]
+                    let compA = (fElem.activeUSlots[a] < 4) ? 0 : 1
+                    let shA = fShN[a]
+                    for b in a..<mF {
+                        let dfB = fMesh.uSubToCoupled[fElem.activeUDOFs[b]]
+                        let compB = (fElem.activeUSlots[b] < 4) ? 0 : 1
+                        let dInt = (compA == 0 && compB == 0) ? d11 : ((compA == 1 && compB == 1) ? d22 : d12)
+                        kFull.add(dfA, dfB, wt * dInt * shA * fShN[b])
+                    }
+                }
+
+                // (w^s, w^s) substrate continuum + interface contribution
+                for a in 0..<mS {
+                    let dsA = nf + sElem.activeUDOFs[a]
+                    let compA = (sElem.activeUSlots[a] < 4) ? 0 : 1
+                    let cBa = cEffS.matVec(sB11[a], sB22[a], sBg12[a])
+                    let shA = sShN[a]
+                    for b in a..<mS {
+                        let dsB = nf + sElem.activeUDOFs[b]
+                        let compB = (sElem.activeUSlots[b] < 4) ? 0 : 1
+                        let dInt = (compA == 0 && compB == 0) ? d11 : ((compA == 1 && compB == 1) ? d22 : d12)
+                        kFull.add(dsA, dsB, wt * (etaH * (cBa.0 * sB11[b] + cBa.1 * sB22[b] + cBa.2 * sBg12[b]) + dInt * shA * sShN[b]))
+                    }
+                }
+
+                // -(w^f, w^s) cross-coupling (dfA < nf <= dsB strictly, so always upper triangle)
+                for a in 0..<mF {
+                    let dfA = fMesh.uSubToCoupled[fElem.activeUDOFs[a]]
+                    let compA = (fElem.activeUSlots[a] < 4) ? 0 : 1
+                    let shA = fShN[a]
+                    for b in 0..<mS {
+                        let dsB = nf + sElem.activeUDOFs[b]
+                        let compB = (sElem.activeUSlots[b] < 4) ? 0 : 1
+                        let dInt = (compA == 0 && compB == 0) ? d11 : ((compA == 1 && compB == 1) ? d22 : d12)
+                        kFull.add(dfA, dsB, -wt * dInt * shA * sShN[b])
+                    }
+                }
+            }
+        }
+        return kFull
+    }
+
+    /// PDAS complementarity active-set mask for 5-DOF bilayer (only film damage `alpha` DOFs can be bound-active).
+    public func computeCoupledActiveMask(
+        zFree: [Double],
+        residual: [Double],
+        stiffness: SparseSymmetricCSC,
+        alphaLower: [Double],
+        alphaUpper: Double = 1.0
+    ) -> [Bool] {
+        let nTot = nFreeDOFs
+        var fixedMask = [Bool](repeating: false, count: nTot)
+        for i in 0..<nFilmDOFs {
+            let nd = film.mesh.coupledToAlphaNode[i]
+            if nd >= 0 {
+                let cScale = 1.0 / max(1e-12, abs(stiffness.diagonal(i)))
+                let dual = zFree[i] - cScale * residual[i]
+                if dual <= alphaLower[nd] || dual >= alphaUpper {
+                    fixedMask[i] = true
+                }
+            }
+        }
+        return fixedMask
     }
 
     // MARK: - History Commit & Nodal Field Extraction

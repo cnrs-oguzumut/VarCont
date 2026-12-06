@@ -471,6 +471,8 @@ public struct HelpGuideSheetView: View {
                 .font(.title3.weight(.semibold))
 
             VStack(spacing: 6) {
+                shortcutRow("Open Project (.vc)", "⌘O")
+                shortcutRow("Save / Save Project As (.vc)", "⌘S / ⇧⌘S")
                 shortcutRow("Run Continuation", "⌘R")
                 shortcutRow("Cancel Running Solve", "⌘.")
                 shortcutRow("Single / Dual / Quad Panel Layout", "⌘1 / ⌘2 / ⌘4")

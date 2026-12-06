@@ -118,6 +118,7 @@ public struct Field2DInspectorView: View {
     @Binding var fftLogScale: Bool
     var stabilityMap: PhaseFieldGrowthRateMap2D? = nil
     var autoSelectConicToken: Int = 0
+    var suppressAutoDisplaySync: Bool = false
 
     @State private var boxZoomActive: Bool = false
     @State private var fitToken: Int = 0
@@ -137,7 +138,8 @@ public struct Field2DInspectorView: View {
         showFFT: Binding<Bool> = .constant(false),
         fftLogScale: Binding<Bool> = .constant(true),
         stabilityMap: PhaseFieldGrowthRateMap2D? = nil,
-        autoSelectConicToken: Int = 0
+        autoSelectConicToken: Int = 0,
+        suppressAutoDisplaySync: Bool = false
     ) {
         self.snapshot = snapshot
         self.snapshotKey = snapshotKey
@@ -150,6 +152,7 @@ public struct Field2DInspectorView: View {
         self._fftLogScale = fftLogScale
         self.stabilityMap = stabilityMap
         self.autoSelectConicToken = autoSelectConicToken
+        self.suppressAutoDisplaySync = suppressAutoDisplaySync
     }
 
     private var availableModes: [Field2DDisplayMode] {
@@ -325,9 +328,11 @@ public struct Field2DInspectorView: View {
             syncDefaultDisplayMode(forceReset: false)
         }
         .onChange(of: snapshot.isPhaseField) { _, _ in
+            guard !suppressAutoDisplaySync else { return }
             syncDefaultDisplayMode(forceReset: true)
         }
         .onChange(of: snapshot.nx * snapshot.ny) { oldCount, newCount in
+            guard !suppressAutoDisplaySync else { return }
             if newCount > 3600 {
                 showWireframe = false
             } else if oldCount > 3600 {

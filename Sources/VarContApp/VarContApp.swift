@@ -2,11 +2,42 @@ import SwiftUI
 import AppKit
 import VarContCore
 
+/// Coordinates opening `.vc` project files passed from Finder/Dock before or after the SwiftUI view attaches.
+@MainActor
+final class VarContProjectLaunchCoordinator {
+    static let shared = VarContProjectLaunchCoordinator()
+    private var pendingURL: URL? = nil
+    weak var activeViewModel: StudioViewModel? = nil
+
+    func enqueueOrOpen(_ url: URL) {
+        if let vm = activeViewModel {
+            VarContProjectIO.loadProject(vm: vm, from: url)
+        } else {
+            pendingURL = url
+        }
+    }
+
+    func attach(_ vm: StudioViewModel) {
+        activeViewModel = vm
+        if let url = pendingURL {
+            pendingURL = nil
+            VarContProjectIO.loadProject(vm: vm, from: url)
+        }
+    }
+}
+
 /// Ensures launching via SwiftPM (`swift run`) or `.app` bundle activates properly as a foreground macOS GUI app.
 final class VarContAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApplication.shared.setActivationPolicy(.regular)
         NSApplication.shared.activate(ignoringOtherApps: true)
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard let url = urls.first else { return }
+        Task { @MainActor in
+            VarContProjectLaunchCoordinator.shared.enqueueOrOpen(url)
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -26,6 +57,28 @@ struct VarContApp: App {
         }
         .defaultSize(width: 1440, height: 900)
         .commands {
+            CommandGroup(replacing: .newItem) {
+                Button("Open Project (.vc)…") {
+                    VarContProjectIO.openProjectPanel(vm: vm)
+                }
+                .keyboardShortcut("o", modifiers: .command)
+                .disabled(vm.isSolving || vm.isExporting)
+            }
+
+            CommandGroup(replacing: .saveItem) {
+                Button("Save Project") {
+                    VarContProjectIO.saveProject(vm: vm, forceSaveAs: false)
+                }
+                .keyboardShortcut("s", modifiers: .command)
+                .disabled(vm.isSolving || vm.isExporting)
+
+                Button("Save Project As…") {
+                    VarContProjectIO.saveProject(vm: vm, forceSaveAs: true)
+                }
+                .keyboardShortcut("s", modifiers: [.command, .shift])
+                .disabled(vm.isSolving || vm.isExporting)
+            }
+
             CommandMenu("Continuation") {
                 Button("Run Continuation") {
                     vm.runContinuation()
@@ -203,10 +256,15 @@ struct VarContRootView: View {
                     .frame(minWidth: 250, idealWidth: 290, maxWidth: 360)
             }
         }
+        .navigationTitle(vm.windowTitle)
         .onAppear {
+            VarContProjectLaunchCoordinator.shared.attach(vm)
             if !hasSeenOnboarding {
                 vm.presentSheet(.onboarding)
             }
+        }
+        .onOpenURL { url in
+            VarContProjectLaunchCoordinator.shared.enqueueOrOpen(url)
         }
         .onChange(of: vm.activeSheet) { _, newValue in
             if let newValue {

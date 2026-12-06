@@ -29,7 +29,7 @@ public final class HoverInspectionState {
     }
 }
 
-public enum PotentialSelection: String, CaseIterable, Identifiable, Sendable {
+public enum PotentialSelection: String, CaseIterable, Identifiable, Sendable, Codable {
     case st21 = "ST21 Softening"
     case buriedATWReduced = "Buried ATW (Reduced)"
     case buriedATWOriginal = "Buried ATW (Original)"
@@ -49,7 +49,7 @@ public enum PotentialSelection: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-public enum DiagramLayoutMode: String, CaseIterable, Identifiable, Sendable {
+public enum DiagramLayoutMode: String, CaseIterable, Identifiable, Sendable, Codable {
     case single = "1×1"
     case dual = "1×2"
     case quad = "2×2"
@@ -64,7 +64,7 @@ public enum DiagramLayoutMode: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-public struct NamedParameterItem: Identifiable, Equatable, Sendable {
+public struct NamedParameterItem: Identifiable, Equatable, Sendable, Codable {
     public let id: UUID
     public var name: String
     public var value: Double
@@ -76,12 +76,64 @@ public struct NamedParameterItem: Identifiable, Equatable, Sendable {
     }
 }
 
-public struct PanelConfig: Identifiable, Equatable, Sendable {
+public struct PanelConfig: Identifiable, Equatable, Sendable, Codable {
     public let id: Int
     public var xMeasure: BifurcationMeasure
     public var yMeasure: BifurcationMeasure
     public var xZoom: ClosedRange<Double>? = nil
     public var yZoom: ClosedRange<Double>? = nil
+
+    public init(
+        id: Int,
+        xMeasure: BifurcationMeasure,
+        yMeasure: BifurcationMeasure,
+        xZoom: ClosedRange<Double>? = nil,
+        yZoom: ClosedRange<Double>? = nil
+    ) {
+        self.id = id
+        self.xMeasure = xMeasure
+        self.yMeasure = yMeasure
+        self.xZoom = xZoom
+        self.yZoom = yZoom
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, xMeasure, yMeasure, xZoomMin, xZoomMax, yZoomMin, yZoomMax
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(Int.self, forKey: .id)
+        xMeasure = try c.decode(BifurcationMeasure.self, forKey: .xMeasure)
+        yMeasure = try c.decode(BifurcationMeasure.self, forKey: .yMeasure)
+        if let lo = try c.decodeIfPresent(Double.self, forKey: .xZoomMin),
+           let hi = try c.decodeIfPresent(Double.self, forKey: .xZoomMax), lo <= hi {
+            xZoom = lo...hi
+        } else {
+            xZoom = nil
+        }
+        if let lo = try c.decodeIfPresent(Double.self, forKey: .yZoomMin),
+           let hi = try c.decodeIfPresent(Double.self, forKey: .yZoomMax), lo <= hi {
+            yZoom = lo...hi
+        } else {
+            yZoom = nil
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(xMeasure, forKey: .xMeasure)
+        try c.encode(yMeasure, forKey: .yMeasure)
+        if let xZoom {
+            try c.encode(xZoom.lowerBound, forKey: .xZoomMin)
+            try c.encode(xZoom.upperBound, forKey: .xZoomMax)
+        }
+        if let yZoom {
+            try c.encode(yZoom.lowerBound, forKey: .yZoomMin)
+            try c.encode(yZoom.upperBound, forKey: .yZoomMax)
+        }
+    }
 }
 
 /// Top-level spatial dimension selector (Row 1 of the sidebar header).
@@ -110,7 +162,7 @@ public enum ModelFamilyMode: String, CaseIterable, Identifiable, Sendable {
 }
 
 /// Selectable 1D Phase-Field profile field overlay in the bottom inspector.
-public enum Profile1DDisplayMode: String, CaseIterable, Identifiable, Sendable {
+public enum Profile1DDisplayMode: String, CaseIterable, Identifiable, Sendable, Codable {
     case damageAndStrain = "α(X) & ε_f(X)"
     case damageAlpha = "α(X) (Damage)"
     case filmStrain = "ε_f(X) (Film Strain)"
@@ -122,7 +174,7 @@ public enum Profile1DDisplayMode: String, CaseIterable, Identifiable, Sendable {
     public var id: String { rawValue }
 }
 
-public enum Potential2DSelection: String, CaseIterable, Identifiable, Sendable {
+public enum Potential2DSelection: String, CaseIterable, Identifiable, Sendable, Codable {
     case st21Isotropic = "2D ST21 Isotropic"
     case squareFourWell = "Square 4-Well Crystal"
     case uniaxialDoubleWell = "Uniaxial Double-Well + Shear"
@@ -151,7 +203,7 @@ public struct PotentialPreviewData: Sendable {
 }
 
 /// Interactive bottom-inspector playback filter when both load steps and inner minimization frames exist.
-public enum PlaybackTimelineMode: String, CaseIterable, Identifiable, Sendable {
+public enum PlaybackTimelineMode: String, CaseIterable, Identifiable, Sendable, Codable {
     case combined = "All"
     case loadStepsOnly = "Steps"
     case innerOnly = "Inner"
@@ -438,21 +490,73 @@ public final class StudioViewModel {
     public var statusText: String = "Ready — press Run Continuation (⌘R)"
     public var tree: BifurcationTree = BifurcationTree()
     public var activeModel: (any VariationalModel)? = nil
+    public var lastSolvedConfig: SimulationModelConfig? = nil
     public var activeContinuationOptions: ContinuationOptions? = nil
     public var activeFormulation: FormulationKind = .lagrangian
     public var activeParamLabel: String = "ε̄"
     public var activeNe: Int = 140
+    public var currentProjectURL: URL? = nil
+    public var hasUnsavedProjectChanges: Bool = false
+    public var windowTitle: String {
+        let baseTitle: String
+        if let url = currentProjectURL {
+            baseTitle = "\(url.lastPathComponent) — VarCont"
+        } else {
+            baseTitle = "VarCont — Variational Continuation Studio"
+        }
+        return hasUnsavedProjectChanges ? "\(baseTitle) (Edited)" : baseTitle
+    }
     public private(set) var potentialPreview: PotentialPreviewData? = nil
     public private(set) var spinodalMap2D: SpinodalMap2DData? = nil
     public private(set) var pfStabilityMap: PhaseFieldGrowthRateMap2D? = nil
 
-    public struct ConicInspectionReadout: Equatable, Sendable {
+    public struct ConicInspectionReadout: Equatable, Sendable, Codable {
         public let pointID: UUID
         public let lambdaCone: Double
         public let nNegUnconstrained: Int
         public let isStable: Bool
         public let isPurelyBilateral: Bool
         public let gridMode: [Double]
+
+        private enum CodingKeys: String, CodingKey {
+            case pointID, lambdaCone, nNegUnconstrained, isStable, isPurelyBilateral, gridModeData
+        }
+
+        public init(
+            pointID: UUID,
+            lambdaCone: Double,
+            nNegUnconstrained: Int,
+            isStable: Bool,
+            isPurelyBilateral: Bool,
+            gridMode: [Double]
+        ) {
+            self.pointID = pointID
+            self.lambdaCone = lambdaCone
+            self.nNegUnconstrained = nNegUnconstrained
+            self.isStable = isStable
+            self.isPurelyBilateral = isPurelyBilateral
+            self.gridMode = gridMode
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            pointID = try c.decode(UUID.self, forKey: .pointID)
+            lambdaCone = try c.decode(Double.self, forKey: .lambdaCone)
+            nNegUnconstrained = try c.decode(Int.self, forKey: .nNegUnconstrained)
+            isStable = try c.decode(Bool.self, forKey: .isStable)
+            isPurelyBilateral = try c.decode(Bool.self, forKey: .isPurelyBilateral)
+            gridMode = try PackedVectorCodec.unpackDoubles(try c.decode(Data.self, forKey: .gridModeData))
+        }
+
+        public func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(pointID, forKey: .pointID)
+            try c.encode(lambdaCone, forKey: .lambdaCone)
+            try c.encode(nNegUnconstrained, forKey: .nNegUnconstrained)
+            try c.encode(isStable, forKey: .isStable)
+            try c.encode(isPurelyBilateral, forKey: .isPurelyBilateral)
+            try c.encode(PackedVectorCodec.packDoubles(gridMode), forKey: .gridModeData)
+        }
     }
     public var conicInspection: ConicInspectionReadout? = nil
     public var isCheckingConic: Bool = false
@@ -1113,9 +1217,536 @@ public final class StudioViewModel {
     }
 
     public func noteUserConfigEdit() {
-        if presetSuppressionCount == 0 && selectedPreset != nil {
-            selectedPreset = nil
+        if presetSuppressionCount == 0 {
+            if selectedPreset != nil {
+                selectedPreset = nil
+            }
+            hasUnsavedProjectChanges = true
         }
+    }
+
+    // MARK: - Project Save / Load Serialization
+
+    public func captureModelConfig() -> SimulationModelConfig {
+        SimulationModelConfig(
+            selectedPreset: selectedPreset,
+            formulation: formulation,
+            potentialSelection: potentialSelection,
+            customFormula: customFormula,
+            customParameters: customParameters,
+            lam1: lam1,
+            useElasticFoundation: useElasticFoundation,
+            lam2: lam2,
+            potential2DSelection: potential2DSelection,
+            customFormula2D: customFormula2D,
+            customParameters2D: customParameters2D,
+            muY2D: muY2D,
+            couplingC2D: couplingC2D,
+            lx2D: lx2D,
+            ly2D: ly2D,
+            nx2D: nx2D,
+            ny2D: ny2D,
+            transverseBC2D: transverseBC2D,
+            loadingThetaDeg2D: loadingThetaDeg2D,
+            pfKind: pfKind,
+            pfIrreversible: pfIrreversible,
+            pfIrreversibilityMode: pfIrreversibilityMode,
+            pfPlaneKind: pfPlaneKind,
+            pfSplit: pfSplit,
+            pfIsotropicPreset: pfIsotropicPreset,
+            pfNormalizeIsoE: pfNormalizeIsoE,
+            pfYoungE: pfYoungE,
+            pfPoissonNu: pfPoissonNu,
+            pfCubicPreset: pfCubicPreset,
+            pfCubicC11: pfCubicC11,
+            pfCubicC12: pfCubicC12,
+            pfCubicC44: pfCubicC44,
+            pfNormalizeCubicByE: pfNormalizeCubicByE,
+            pfCubicTextureF: pfCubicTextureF,
+            pfCubicAngleDeg: pfCubicAngleDeg,
+            pfGc: pfGc,
+            pfUseGcDisorder: pfUseGcDisorder,
+            pfGcDisorderSigma: pfGcDisorderSigma,
+            pfGcCorrelationLength: pfGcCorrelationLength,
+            pfGcDisorderSeed: pfGcDisorderSeed,
+            pfEll: pfEll,
+            pfKRes: pfKRes,
+            pfSubstratePlasticity: pfSubstratePlasticity,
+            pfSubstrateYieldStress: pfSubstrateYieldStress,
+            pfSubstrateHardeningH: pfSubstrateHardeningH,
+            pfUseBilayerSubstrate: pfUseBilayerSubstrate,
+            pfSubLaw: pfSubLaw,
+            pfSubYoungE: pfSubYoungE,
+            pfSubPoissonNu: pfSubPoissonNu,
+            pfSubThicknessRatio: pfSubThicknessRatio,
+            pfSubYieldStress: pfSubYieldStress,
+            pfSubHardeningH: pfSubHardeningH,
+            pfLoadingKind: pfLoadingKind,
+            pfCustomE11: pfCustomE11,
+            pfCustomE22: pfCustomE22,
+            pfCustomE12: pfCustomE12,
+            pfNotchKind: pfNotchKind,
+            pfPinholeCount: pfPinholeCount,
+            pfPinholeRadius: pfPinholeRadius,
+            pfPinholeSeed: pfPinholeSeed,
+            pfBCX: pfBCX,
+            pfBCY: pfBCY,
+            pfLx: pfLx,
+            pfLy: pfLy,
+            pfNx: pfNx,
+            pfNy: pfNy,
+            pfUseMeshJitter: pfUseMeshJitter,
+            pfMeshJitter: pfMeshJitter,
+            pfLastMeshJitter: pfLastMeshJitter,
+            pfSolverMode: pfSolverMode,
+            pfLBFGSBackend: pfLBFGSBackend,
+            pfLBFGSPreconditioner: pfLBFGSPreconditioner,
+            pfLBFGSLoadSteps: pfLBFGSLoadSteps,
+            pfLBFGSHistoryM: pfLBFGSHistoryM,
+            pfLBFGSGradTol: pfLBFGSGradTol,
+            pfLBFGSNoiseAmp: pfLBFGSNoiseAmp,
+            pfLBFGSNoiseSeed: pfLBFGSNoiseSeed,
+            pfLBFGSComputeStability: pfLBFGSComputeStability,
+            pfLiveInnerPreview: pfLiveInnerPreview,
+            pfRecordInnerSteps: pfRecordInnerSteps,
+            pfInnerFrameStride: pfInnerFrameStride,
+            oneDSolverMode: oneDSolverMode,
+            oneDSweepDirection: oneDSweepDirection,
+            oneDLBFGSLoadSteps: oneDLBFGSLoadSteps,
+            oneDLBFGSGradTol: oneDLBFGSGradTol,
+            oneDLBFGSNoiseAmp: oneDLBFGSNoiseAmp,
+            pf1DSolverMode: pf1DSolverMode,
+            pf1DKind: pf1DKind,
+            pf1DSplit: pf1DSplit,
+            pf1DIrreversible: pf1DIrreversible,
+            pf1DIrreversibilityMode: pf1DIrreversibilityMode,
+            pf1DYoungE: pf1DYoungE,
+            pf1DGc: pf1DGc,
+            pf1DEll: pf1DEll,
+            pf1DKRes: pf1DKRes,
+            pf1DLengthL: pf1DLengthL,
+            pf1DNe: pf1DNe,
+            pf1DBC: pf1DBC,
+            pf1DSubstrateMode: pf1DSubstrateMode,
+            pf1DInterfaceLaw: pf1DInterfaceLaw,
+            pf1DInterfaceYieldStress: pf1DInterfaceYieldStress,
+            pf1DInterfaceHardeningH: pf1DInterfaceHardeningH,
+            pf1DSubLaw: pf1DSubLaw,
+            pf1DSubYoungE: pf1DSubYoungE,
+            pf1DSubThicknessRatio: pf1DSubThicknessRatio,
+            pf1DSubYieldStress: pf1DSubYieldStress,
+            pf1DSubHardeningH: pf1DSubHardeningH,
+            pf1DNotchKind: pf1DNotchKind,
+            pf1DUseGcDisorder: pf1DUseGcDisorder,
+            pf1DGcDisorderSigma: pf1DGcDisorderSigma,
+            pf1DGcCorrelationLength: pf1DGcCorrelationLength,
+            pf1DGcDisorderSeed: pf1DGcDisorderSeed,
+            pf1DSweepDirection: pf1DSweepDirection,
+            alpha: alpha,
+            cSym: cSym,
+            eulerianParam: eulerianParam,
+            twoWellA: twoWellA,
+            initialMuUnfolded: initialMuUnfolded,
+            ne: ne,
+            meshBeta: meshBeta,
+            meshCenterGraded: meshCenterGraded,
+            muScanMin: muScanMin,
+            muScanMax: muScanMax,
+            muMin: muMin,
+            muMax: muMax,
+            maxPrimaryModes: maxPrimaryModes,
+            maxDepth: maxDepth,
+            maxTotalBranches: maxTotalBranches,
+            traceBothSignsEven: traceBothSignsEven,
+            traceBothSignsOdd: traceBothSignsOdd,
+            traceBothSignsSecondary: traceBothSignsSecondary,
+            deduplicateMirrorTwins: deduplicateMirrorTwins,
+            autoPinEvenInterior: autoPinEvenInterior,
+            computeH1: computeH1,
+            thetaMu: thetaMu,
+            dsInit: dsInit,
+            dsMax: dsMax,
+            maxSteps: maxSteps
+        )
+    }
+
+    public func applyModelConfig(_ c: SimulationModelConfig) {
+        selectedPreset = c.selectedPreset
+        formulation = c.formulation
+        potentialSelection = c.potentialSelection
+        customFormula = c.customFormula
+        customParameters = c.customParameters
+        lam1 = c.lam1
+        useElasticFoundation = c.useElasticFoundation
+        lam2 = c.lam2
+        potential2DSelection = c.potential2DSelection
+        customFormula2D = c.customFormula2D
+        customParameters2D = c.customParameters2D
+        muY2D = c.muY2D
+        couplingC2D = c.couplingC2D
+        lx2D = c.lx2D
+        ly2D = c.ly2D
+        nx2D = c.nx2D
+        ny2D = c.ny2D
+        transverseBC2D = c.transverseBC2D
+        loadingThetaDeg2D = c.loadingThetaDeg2D
+        pfKind = c.pfKind
+        pfIrreversible = c.pfIrreversible
+        pfIrreversibilityMode = c.pfIrreversibilityMode
+        pfPlaneKind = c.pfPlaneKind
+        pfSplit = c.pfSplit
+        pfIsotropicPreset = c.pfIsotropicPreset
+        pfNormalizeIsoE = c.pfNormalizeIsoE
+        pfYoungE = c.pfYoungE
+        pfPoissonNu = c.pfPoissonNu
+        pfCubicPreset = c.pfCubicPreset
+        pfCubicC11 = c.pfCubicC11
+        pfCubicC12 = c.pfCubicC12
+        pfCubicC44 = c.pfCubicC44
+        pfNormalizeCubicByE = c.pfNormalizeCubicByE
+        pfCubicTextureF = c.pfCubicTextureF
+        pfCubicAngleDeg = c.pfCubicAngleDeg
+        pfGc = c.pfGc
+        pfUseGcDisorder = c.pfUseGcDisorder
+        pfGcDisorderSigma = c.pfGcDisorderSigma
+        pfGcCorrelationLength = c.pfGcCorrelationLength
+        pfGcDisorderSeed = c.pfGcDisorderSeed
+        pfEll = c.pfEll
+        pfKRes = c.pfKRes
+        pfSubstratePlasticity = c.pfSubstratePlasticity
+        pfSubstrateYieldStress = c.pfSubstrateYieldStress
+        pfSubstrateHardeningH = c.pfSubstrateHardeningH
+        pfUseBilayerSubstrate = c.pfUseBilayerSubstrate
+        pfSubLaw = c.pfSubLaw
+        pfSubYoungE = c.pfSubYoungE
+        pfSubPoissonNu = c.pfSubPoissonNu
+        pfSubThicknessRatio = c.pfSubThicknessRatio
+        pfSubYieldStress = c.pfSubYieldStress
+        pfSubHardeningH = c.pfSubHardeningH
+        pfLoadingKind = c.pfLoadingKind
+        pfCustomE11 = c.pfCustomE11
+        pfCustomE22 = c.pfCustomE22
+        pfCustomE12 = c.pfCustomE12
+        pfNotchKind = c.pfNotchKind
+        pfPinholeCount = c.pfPinholeCount
+        pfPinholeRadius = c.pfPinholeRadius
+        pfPinholeSeed = c.pfPinholeSeed
+        pfBCX = c.pfBCX
+        pfBCY = c.pfBCY
+        pfLx = c.pfLx
+        pfLy = c.pfLy
+        pfNx = c.pfNx
+        pfNy = c.pfNy
+        pfUseMeshJitter = c.pfUseMeshJitter
+        pfMeshJitter = c.pfMeshJitter
+        pfLastMeshJitter = c.pfLastMeshJitter
+        pfSolverMode = c.pfSolverMode
+        pfLBFGSBackend = c.pfLBFGSBackend
+        pfLBFGSPreconditioner = c.pfLBFGSPreconditioner
+        pfLBFGSLoadSteps = c.pfLBFGSLoadSteps
+        pfLBFGSHistoryM = c.pfLBFGSHistoryM
+        pfLBFGSGradTol = c.pfLBFGSGradTol
+        pfLBFGSNoiseAmp = c.pfLBFGSNoiseAmp
+        pfLBFGSNoiseSeed = c.pfLBFGSNoiseSeed
+        pfLBFGSComputeStability = c.pfLBFGSComputeStability
+        pfLiveInnerPreview = c.pfLiveInnerPreview
+        pfRecordInnerSteps = c.pfRecordInnerSteps
+        pfInnerFrameStride = c.pfInnerFrameStride
+        oneDSolverMode = c.oneDSolverMode
+        oneDSweepDirection = c.oneDSweepDirection
+        oneDLBFGSLoadSteps = c.oneDLBFGSLoadSteps
+        oneDLBFGSGradTol = c.oneDLBFGSGradTol
+        oneDLBFGSNoiseAmp = c.oneDLBFGSNoiseAmp
+        pf1DSolverMode = c.pf1DSolverMode
+        pf1DKind = c.pf1DKind
+        pf1DSplit = c.pf1DSplit
+        pf1DIrreversible = c.pf1DIrreversible
+        pf1DIrreversibilityMode = c.pf1DIrreversibilityMode
+        pf1DYoungE = c.pf1DYoungE
+        pf1DGc = c.pf1DGc
+        pf1DEll = c.pf1DEll
+        pf1DKRes = c.pf1DKRes
+        pf1DLengthL = c.pf1DLengthL
+        pf1DNe = c.pf1DNe
+        pf1DBC = c.pf1DBC
+        pf1DSubstrateMode = c.pf1DSubstrateMode
+        pf1DInterfaceLaw = c.pf1DInterfaceLaw
+        pf1DInterfaceYieldStress = c.pf1DInterfaceYieldStress
+        pf1DInterfaceHardeningH = c.pf1DInterfaceHardeningH
+        pf1DSubLaw = c.pf1DSubLaw
+        pf1DSubYoungE = c.pf1DSubYoungE
+        pf1DSubThicknessRatio = c.pf1DSubThicknessRatio
+        pf1DSubYieldStress = c.pf1DSubYieldStress
+        pf1DSubHardeningH = c.pf1DSubHardeningH
+        pf1DNotchKind = c.pf1DNotchKind
+        pf1DUseGcDisorder = c.pf1DUseGcDisorder
+        pf1DGcDisorderSigma = c.pf1DGcDisorderSigma
+        pf1DGcCorrelationLength = c.pf1DGcCorrelationLength
+        pf1DGcDisorderSeed = c.pf1DGcDisorderSeed
+        pf1DSweepDirection = c.pf1DSweepDirection
+        alpha = c.alpha
+        cSym = c.cSym
+        eulerianParam = c.eulerianParam
+        twoWellA = c.twoWellA
+        initialMuUnfolded = c.initialMuUnfolded
+        ne = c.ne
+        meshBeta = c.meshBeta
+        meshCenterGraded = c.meshCenterGraded
+        muScanMin = c.muScanMin
+        muScanMax = c.muScanMax
+        muMin = c.muMin
+        muMax = c.muMax
+        maxPrimaryModes = c.maxPrimaryModes
+        maxDepth = c.maxDepth
+        maxTotalBranches = c.maxTotalBranches
+        traceBothSignsEven = c.traceBothSignsEven
+        traceBothSignsOdd = c.traceBothSignsOdd
+        traceBothSignsSecondary = c.traceBothSignsSecondary
+        deduplicateMirrorTwins = c.deduplicateMirrorTwins
+        autoPinEvenInterior = c.autoPinEvenInterior
+        computeH1 = c.computeH1
+        thetaMu = c.thetaMu
+        dsInit = c.dsInit
+        dsMax = c.dsMax
+        maxSteps = c.maxSteps
+    }
+
+    public func captureProjectDocument() -> VarContProjectDocument {
+        let iso = ISO8601DateFormatter()
+        let appVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
+        let editorCfg = captureModelConfig()
+
+        let pinnedState: PinnedInspectionState? = inspection.pinned.map { p in
+            PinnedInspectionState(
+                branchID: p.branchID,
+                pointID: p.point.id,
+                pointIndex: p.pointIndex,
+                isTrivial: p.branchID == nil
+            )
+        }
+
+        let display = WorkspaceDisplayState(
+            layoutMode: layoutMode,
+            panels: panels,
+            showTrivialBranch: showTrivialBranch,
+            showFolds: showFolds,
+            showMaxwells: showMaxwells,
+            showTrivialBPs: showTrivialBPs,
+            showSecondaryBPs: showSecondaryBPs,
+            showLegend: showLegend,
+            colorByDepth: colorByDepth,
+            hiddenBranchIDs: Array(hiddenBranchIDs).sorted { $0.uuidString < $1.uuidString },
+            showStretchFInProfile: showStretchFInProfile,
+            pf1DProfileDisplayMode: pf1DProfileDisplayMode,
+            field2DDeformScale: field2DDeformScale,
+            field2DDisplayMode: field2DDisplayMode,
+            field2DColormap: field2DColormap,
+            field2DShowWireframe: field2DShowWireframe,
+            field2DShowQuiver: field2DShowQuiver,
+            field2DShowFFT: field2DShowFFT,
+            field2DFFTLogScale: field2DFFTLogScale,
+            showLeftInspector: showLeftInspector,
+            showRightInspector: showRightInspector,
+            showAdvancedContinuation: showAdvancedContinuation,
+            rightInspectorTab: rightInspectorTab,
+            pinned: pinnedState,
+            inspectingInnerSteps: inspectingInnerSteps,
+            selectedInnerFrameIndex: selectedInnerFrameIndex,
+            playbackMode: playbackMode,
+            conicInspection: conicInspection
+        )
+
+        let solvedResults: SolvedSimulationResults?
+        if hasExportableData || !innerFrames.isEmpty || !innerRecords.isEmpty {
+            let cfgForSolved = lastSolvedConfig ?? editorCfg
+            solvedResults = SolvedSimulationResults(
+                solvedConfig: cfgForSolved,
+                activeContinuationOptions: activeContinuationOptions,
+                activeFormulation: activeFormulation,
+                activeParamLabel: activeParamLabel,
+                activeNe: activeNe,
+                statusText: statusText,
+                tree: tree,
+                innerRecords: innerRecords,
+                innerFrames: innerFrames
+            )
+        } else {
+            solvedResults = nil
+        }
+
+        return VarContProjectDocument(
+            savedAtISO8601: iso.string(from: Date()),
+            appVersion: appVer,
+            editorConfig: editorCfg,
+            display: display,
+            solved: solvedResults
+        )
+    }
+
+    public func applyProjectDocument(
+        _ doc: VarContProjectDocument,
+        rebuiltModel: (any VariationalModel)?,
+        from url: URL
+    ) {
+        cancelSolve()
+        presetSuppressionCount &+= 1
+        defer {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.hasUnsavedProjectChanges = false
+                self.presetSuppressionCount = max(0, self.presetSuppressionCount - 1)
+            }
+        }
+
+        applyModelConfig(doc.editorConfig)
+
+        let d = doc.display
+        layoutMode = d.layoutMode
+        if d.panels.count == 4 {
+            panels = d.panels
+        }
+        showTrivialBranch = d.showTrivialBranch
+        showFolds = d.showFolds
+        showMaxwells = d.showMaxwells
+        showTrivialBPs = d.showTrivialBPs
+        showSecondaryBPs = d.showSecondaryBPs
+        showLegend = d.showLegend
+        colorByDepth = d.colorByDepth
+        hiddenBranchIDs = Set(d.hiddenBranchIDs)
+        showStretchFInProfile = d.showStretchFInProfile
+        pf1DProfileDisplayMode = d.pf1DProfileDisplayMode
+        field2DDeformScale = d.field2DDeformScale
+        field2DDisplayMode = d.field2DDisplayMode
+        field2DColormap = d.field2DColormap
+        field2DShowWireframe = d.field2DShowWireframe
+        field2DShowQuiver = d.field2DShowQuiver
+        field2DShowFFT = d.field2DShowFFT
+        field2DFFTLogScale = d.field2DFFTLogScale
+        showLeftInspector = d.showLeftInspector
+        showRightInspector = d.showRightInspector
+        showAdvancedContinuation = d.showAdvancedContinuation
+        rightInspectorTab = d.rightInspectorTab
+
+        liveInnerSnapshot = nil
+        liveInnerRecord = nil
+        inspection.hovered = nil
+        inspection.pinned = nil
+
+        if let solved = doc.solved {
+            lastSolvedConfig = solved.solvedConfig
+            activeModel = rebuiltModel
+            activeContinuationOptions = solved.activeContinuationOptions
+            activeFormulation = solved.activeFormulation
+            activeParamLabel = solved.activeParamLabel
+            activeNe = solved.activeNe
+            tree = solved.tree
+            innerRecords = solved.innerRecords
+            innerFrames = solved.innerFrames
+            selectedInnerFrameIndex = solved.innerFrames.isEmpty
+                ? 0
+                : min(max(0, d.selectedInnerFrameIndex), solved.innerFrames.count - 1)
+            inspectingInnerSteps = !solved.innerFrames.isEmpty && d.inspectingInnerSteps
+            playbackMode = solved.innerFrames.isEmpty ? .loadStepsOnly : d.playbackMode
+            conicInspection = d.conicInspection
+            statusText = solved.statusText
+
+            // Re-attach pinned inspection point cleanly
+            if let pinnedInfo = d.pinned {
+                if pinnedInfo.isTrivial, !solved.tree.trivialSamples.isEmpty {
+                    let pt: BranchPoint? = solved.tree.trivialSamples.first { $0.id == pinnedInfo.pointID }
+                        ?? (pinnedInfo.pointIndex >= 0 && pinnedInfo.pointIndex < solved.tree.trivialSamples.count
+                            ? solved.tree.trivialSamples[pinnedInfo.pointIndex] : nil)
+                    if let pt {
+                        let idx = solved.tree.trivialSamples.firstIndex { $0.id == pt.id } ?? pinnedInfo.pointIndex
+                        inspection.pinned = HoverInspectionState.Target(
+                            branchID: nil,
+                            branchLabel: "Trivial",
+                            pointIndex: idx,
+                            point: pt,
+                            colorIndex: 0
+                        )
+                    }
+                } else if let bid = pinnedInfo.branchID,
+                          let bIdx = solved.tree.branches.firstIndex(where: { $0.id == bid }) {
+                    let br = solved.tree.branches[bIdx]
+                    if let ptID = pinnedInfo.pointID,
+                       let pIdx = br.points.firstIndex(where: { $0.id == ptID }) {
+                        inspection.pinned = HoverInspectionState.Target(
+                            branchID: br.id,
+                            branchLabel: br.label,
+                            pointIndex: pIdx,
+                            point: br.points[pIdx],
+                            colorIndex: bIdx
+                        )
+                    } else if let ptID = pinnedInfo.pointID,
+                              let foldPt = br.folds.first(where: { $0.id == ptID }) {
+                        inspection.pinned = HoverInspectionState.Target(
+                            branchID: br.id,
+                            branchLabel: br.label,
+                            pointIndex: min(max(0, pinnedInfo.pointIndex), max(0, br.points.count - 1)),
+                            point: foldPt,
+                            colorIndex: bIdx
+                        )
+                    } else if let ptID = pinnedInfo.pointID,
+                              let mwPt = br.maxwells.first(where: { $0.id == ptID }) {
+                        inspection.pinned = HoverInspectionState.Target(
+                            branchID: br.id,
+                            branchLabel: br.label,
+                            pointIndex: min(max(0, pinnedInfo.pointIndex), max(0, br.points.count - 1)),
+                            point: mwPt,
+                            colorIndex: bIdx
+                        )
+                    } else if let ptID = pinnedInfo.pointID,
+                              let sIdx = solved.tree.secondaryBifurcations.firstIndex(where: { $0.id == ptID }) {
+                        focusOnSecondaryBP(solved.tree.secondaryBifurcations[sIdx], index: sIdx)
+                    } else if pinnedInfo.pointIndex >= 0 && pinnedInfo.pointIndex < br.points.count {
+                        inspection.pinned = HoverInspectionState.Target(
+                            branchID: br.id,
+                            branchLabel: br.label,
+                            pointIndex: pinnedInfo.pointIndex,
+                            point: br.points[pinnedInfo.pointIndex],
+                            colorIndex: bIdx
+                        )
+                    }
+                }
+            }
+            if inspection.pinned == nil, let br = solved.tree.branches.first, !br.points.isEmpty {
+                let idx = br.points.count - 1
+                inspection.pinned = HoverInspectionState.Target(
+                    branchID: br.id,
+                    branchLabel: br.label,
+                    pointIndex: idx,
+                    point: br.points[idx],
+                    colorIndex: 0
+                )
+            }
+        } else {
+            lastSolvedConfig = nil
+            activeModel = nil
+            activeContinuationOptions = nil
+            activeFormulation = doc.editorConfig.formulation
+            switch doc.editorConfig.formulation {
+            case .eulerian:
+                activeParamLabel = doc.editorConfig.eulerianParam == .meanAntiStrainP ? "p" : "λ"
+            case .lagrangian2D:
+                activeParamLabel = "γ̄"
+            case .lagrangian, .phaseField1D, .phaseField2D:
+                activeParamLabel = "ε̄"
+            }
+            activeNe = doc.editorConfig.formulation == .phaseField1D ? doc.editorConfig.pf1DNe : doc.editorConfig.ne
+            tree = BifurcationTree()
+            innerRecords = []
+            innerFrames = []
+            selectedInnerFrameIndex = 0
+            inspectingInnerSteps = false
+            playbackMode = .loadStepsOnly
+            conicInspection = nil
+            statusText = "Loaded configuration from \(url.lastPathComponent) — press Run Continuation (⌘R)"
+        }
+
+        currentProjectURL = url
+        hasUnsavedProjectChanges = false
+        refreshPotentialPreview()
     }
 
     public func bindingForCustomParamName(id: UUID) -> Binding<String> {
@@ -1196,6 +1827,7 @@ public final class StudioViewModel {
 
     public init() {
         applyPreset(.st21Sec4, autoRun: false)
+        hasUnsavedProjectChanges = false
     }
 
     public func applyPreset(_ preset: BuiltinPreset, autoRun: Bool = false) {
@@ -1203,6 +1835,7 @@ public final class StudioViewModel {
         defer {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
+                self.hasUnsavedProjectChanges = false
                 self.presetSuppressionCount = max(0, self.presetSuppressionCount - 1)
             }
         }
@@ -1210,6 +1843,7 @@ public final class StudioViewModel {
         conicInspection = nil
 
         selectedPreset = preset
+        hasUnsavedProjectChanges = true
         formulaError = nil
         formulaWarnings = []
         // Reset shared flags so no stale settings leak from a prior preset
@@ -2157,39 +2791,7 @@ public final class StudioViewModel {
 
     /// Pure, non-mutating potential resolver safe to call anywhere without mutating UI state.
     public func resolvePotential() -> Result<any PotentialFunction, Error> {
-        switch potentialSelection {
-        case .st21:
-            return .success(ST21Potential())
-        case .buriedATWReduced:
-            return .success(BuriedATWPotential(reduced: true))
-        case .buriedATWOriginal:
-            return .success(BuriedATWPotential(reduced: false))
-        case .smooth2Well:
-            return .success(Smooth2WellPotential(a: twoWellA))
-        case .st21Eulerian:
-            return .success(ST21EulerianPotential())
-        case .custom:
-            var dict: [String: Double] = [:]
-            for item in customParameters {
-                let k = item.name.trimmingCharacters(in: .whitespaces)
-                if !k.isEmpty { dict[k] = item.value }
-            }
-            let lowerBound = (formulation == .eulerian) ? 0.0 : -Double.infinity
-            let varNames = (formulation == .eulerian) ? ["x", "eta", "u"] : ["x", "eps", "e"]
-            let scanMax = max(6.0, muMax)
-            do {
-                let pot = try CustomExpressionPotential(
-                    formula: customFormula,
-                    variableNames: varNames,
-                    parameters: dict,
-                    lowerDomainBound: lowerBound,
-                    scanRange: (formulation == .eulerian ? 0.05 : -2.0)...scanMax
-                )
-                return .success(pot)
-            } catch {
-                return .failure(error)
-            }
-        }
+        captureModelConfig().resolvePotential()
     }
 
     /// Called when the user switches 2D Local Potential manually in the sidebar.
@@ -2236,28 +2838,7 @@ public final class StudioViewModel {
 
     /// Pure, non-mutating 2D potential resolver safe to call anywhere.
     public func resolvePotential2D() -> Result<any Potential2DFunction, Error> {
-        switch potential2DSelection {
-        case .st21Isotropic:
-            return .success(ST21Isotropic2DPotential())
-        case .uniaxialDoubleWell:
-            return .success(UniaxialDoubleWell2DPotential(muY: muY2D.isFinite ? muY2D : 1.0))
-        case .squareFourWell:
-            return .success(SquareFourWell2DPotential(couplingC: couplingC2D.isFinite ? couplingC2D : 0.25))
-        case .periodicSlip:
-            return .success(PeriodicSlip2DPotential(muY: muY2D.isFinite ? muY2D : 1.0))
-        case .custom:
-            var dict: [String: Double] = [:]
-            for item in customParameters2D {
-                let k = item.name.trimmingCharacters(in: .whitespaces)
-                if !k.isEmpty { dict[k] = item.value }
-            }
-            do {
-                let pot = try CustomExpression2DPotential(formula: customFormula2D, parameters: dict)
-                return .success(pot)
-            } catch {
-                return .failure(error)
-            }
-        }
+        captureModelConfig().resolvePotential2D()
     }
 
     /// Recomputes `formulaError`, `formulaWarnings`, and cached preview data outside `View.body`.
@@ -2491,286 +3072,17 @@ public final class StudioViewModel {
 
     public func buildModel() -> (any VariationalModel)? {
         refreshPotentialPreview()
-        if formulation == .phaseField1D {
-            if pf1DRequiresLBFGS && pf1DSolverMode != .quasiStaticLBFGS {
-                pf1DSolverMode = .quasiStaticLBFGS
+        let before = captureModelConfig()
+        let built = before.buildModel()
+        if built.normalized != before {
+            presetSuppressionCount &+= 1
+            applyModelConfig(built.normalized)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.presetSuppressionCount = max(0, self.presetSuppressionCount - 1)
             }
-            let clampedNe = max(10, min(1000, pf1DNe))
-            if clampedNe != pf1DNe { pf1DNe = clampedNe }
-            let safeL = max(0.05, pf1DLengthL.isFinite ? pf1DLengthL : 1.0)
-            if safeL != pf1DLengthL { pf1DLengthL = safeL }
-            let safeE = max(1e-6, pf1DYoungE.isFinite ? pf1DYoungE : 1.0)
-            let safeGc = max(1e-7, pf1DGc.isFinite ? pf1DGc : 0.1)
-            let safeEll = max(1e-4, pf1DEll.isFinite ? pf1DEll : 0.04)
-            let safeKRes = max(1e-9, min(0.05, pf1DKRes.isFinite ? pf1DKRes : 1e-6))
-            if pf1DKind == .at1 && !pf1DIrreversible { pf1DIrreversible = true }
-            let effectiveIrrev = (pf1DKind == .at1) ? true : pf1DIrreversible
-            let safeLam2 = max(1e-4, lam2.isFinite ? lam2 : 0.1)
-            let subMat = SubstrateMaterial1D(
-                law: pf1DSubLaw,
-                youngE: max(1e-6, pf1DSubYoungE.isFinite ? pf1DSubYoungE : 0.25),
-                thicknessRatio: max(1e-4, pf1DSubThicknessRatio.isFinite ? pf1DSubThicknessRatio : 3.0),
-                yieldStress: max(1e-7, pf1DSubYieldStress.isFinite ? pf1DSubYieldStress : 0.08),
-                hardeningH: max(0.0, pf1DSubHardeningH.isFinite ? pf1DSubHardeningH : 0.02)
-            )
-            return PhaseField1DModel(
-                youngE: safeE,
-                pfKind: pf1DKind,
-                splitKind: pf1DSplit,
-                gc: safeGc,
-                ell: safeEll,
-                kRes: safeKRes,
-                substrateMode: pf1DSubstrateMode,
-                lam2: pf1DSubstrateMode == .none ? .infinity : safeLam2,
-                interfacePlasticity: pf1DSubstrateMode == .none ? .linearElastic : pf1DInterfaceLaw,
-                interfaceYieldStress: max(1e-6, pf1DInterfaceYieldStress),
-                interfaceHardeningH: max(0.0, pf1DInterfaceHardeningH),
-                substrate: subMat,
-                irreversible: effectiveIrrev,
-                irreversibilityMode: pf1DIrreversibilityMode,
-                notchKind: pf1DNotchKind,
-                gcDisorderSigma: pf1DUseGcDisorder ? min(1.0, max(0.0, pf1DGcDisorderSigma)) : 0.0,
-                gcCorrelationLength: max(1e-3, pf1DGcCorrelationLength),
-                gcDisorderSeed: UInt64(bitPattern: Int64(pf1DGcDisorderSeed)),
-                ne: clampedNe,
-                lengthL: safeL,
-                bc: pf1DBC,
-                meshBeta: 0.0,
-                meshCenterGraded: false
-            )
         }
-        if formulation == .phaseField2D {
-            if useElasticFoundation && pfUseBilayerSubstrate && pfSolverMode != .quasiStaticLBFGS {
-                pfSolverMode = .quasiStaticLBFGS
-            }
-            let minNx = (pfBCX == .periodic) ? 3 : 4
-            let minNy = (pfBCY == .periodic) ? 3 : 4
-            let maxMesh = (pfSolverMode == .quasiStaticLBFGS) ? 1024 : 64
-            let clampedNx = max(minNx, min(maxMesh, pfNx))
-            if clampedNx != pfNx { pfNx = clampedNx }
-            let clampedNy = max(minNy, min(maxMesh, pfNy))
-            if clampedNy != pfNy { pfNy = clampedNy }
-            let safeLx = max(0.05, pfLx.isFinite ? pfLx : 1.0)
-            if safeLx != pfLx { pfLx = safeLx }
-            let safeLy = max(0.05, pfLy.isFinite ? pfLy : 0.6)
-            if safeLy != pfLy { pfLy = safeLy }
-            if pfKind == .at1 && !pfIrreversible { pfIrreversible = true }
-            let effectiveIrrev = (pfKind == .at1) ? true : pfIrreversible
-            let safeE = max(1e-6, pfYoungE.isFinite ? pfYoungE : 1.0)
-            if safeE != pfYoungE { pfYoungE = safeE }
-            let minNu = (pfSplit == .miehe) ? 0.0 : -0.95
-            let safeNu = min(0.499, max(minNu, pfPoissonNu.isFinite ? pfPoissonNu : 0.25))
-            if safeNu != pfPoissonNu { pfPoissonNu = safeNu }
-            let safeGc = max(1e-6, pfGc.isFinite ? pfGc : 0.5)
-            if safeGc != pfGc { pfGc = safeGc }
-            let safeEll = max(1e-4, pfEll.isFinite ? pfEll : 0.08)
-            if safeEll != pfEll { pfEll = safeEll }
-            let safeKRes = max(0.0, min(0.1, pfKRes.isFinite ? pfKRes : 1e-6))
-            if safeKRes != pfKRes { pfKRes = safeKRes }
-            let safeLam2 = max(1e-4, lam2.isFinite ? lam2 : 0.35)
-            if useElasticFoundation && safeLam2 != lam2 { lam2 = safeLam2 }
-            let effectiveLam2 = useElasticFoundation ? safeLam2 : .infinity
-
-            let safeF = min(1.0, max(0.0, pfCubicTextureF.isFinite ? pfCubicTextureF : 0.0))
-            if safeF != pfCubicTextureF { pfCubicTextureF = safeF }
-            let safePhi = pfCubicAngleDeg.isFinite ? pfCubicAngleDeg : 0.0
-            if safePhi != pfCubicAngleDeg { pfCubicAngleDeg = safePhi }
-            let sc11 = max(1e-6, pfCubicC11.isFinite ? pfCubicC11 : 247.0)
-            if sc11 != pfCubicC11 { pfCubicC11 = sc11 }
-            let sc44 = max(1e-6, pfCubicC44.isFinite ? pfCubicC44 : 122.0)
-            if sc44 != pfCubicC44 { pfCubicC44 = sc44 }
-            let sc12 = min(0.995 * sc11, max(-0.495 * sc11, pfCubicC12.isFinite ? pfCubicC12 : 153.0))
-            if sc12 != pfCubicC12 { pfCubicC12 = sc12 }
-
-            if !pfUseMeshJitter && pfMeshJitter > 1e-4 {
-                pfUseMeshJitter = true
-            }
-            if pfUseMeshJitter && pfMeshJitter < 0.05 {
-                pfMeshJitter = max(0.05, min(0.25, pfLastMeshJitter))
-            }
-            let rawJitter = pfUseMeshJitter ? pfMeshJitter : 0.0
-            let safeJitter = min(0.25, max(0.0, rawJitter.isFinite ? rawJitter : 0.0))
-            if pfUseMeshJitter && safeJitter != pfMeshJitter { pfMeshJitter = safeJitter }
-
-            let mat = ElasticMaterial2D(
-                youngE: safeE,
-                poissonNu: safeNu,
-                planeKind: pfPlaneKind,
-                split: pfSplit,
-                cubicTextureF: safeF,
-                cubicAngleDeg: safePhi,
-                cubicSingleCrystal: (sc11, sc12, sc44),
-                normalizeCubicByYoungE: pfNormalizeCubicByE
-            )
-            let meshQ1 = QuadMesh2D(
-                nx: clampedNx,
-                ny: clampedNy,
-                lx: safeLx,
-                ly: safeLy,
-                bcX: pfBCX,
-                bcY: pfBCY,
-                pinRigidModes: !useElasticFoundation,
-                meshJitter: safeJitter
-            )
-            let safeSigmaG = pfUseGcDisorder ? min(1.0, max(0.0, pfGcDisorderSigma.isFinite ? pfGcDisorderSigma : 0.25)) : 0.0
-            if pfUseGcDisorder && safeSigmaG != pfGcDisorderSigma { pfGcDisorderSigma = safeSigmaG }
-            let safeXiG = max(1e-3, pfGcCorrelationLength.isFinite ? pfGcCorrelationLength : max(2.0 * safeEll, 0.20))
-            if pfUseGcDisorder && safeXiG != pfGcCorrelationLength { pfGcCorrelationLength = safeXiG }
-            let safePinCount = max(1, min(500, pfPinholeCount))
-            if safePinCount != pfPinholeCount { pfPinholeCount = safePinCount }
-            let safePinRad = max(0.0, pfPinholeRadius.isFinite ? pfPinholeRadius : safeEll)
-            if safePinRad != pfPinholeRadius { pfPinholeRadius = safePinRad }
-
-            let safeSubTauY = max(1e-5, pfSubstrateYieldStress.isFinite ? pfSubstrateYieldStress : 0.5)
-            if useElasticFoundation && pfSubstratePlasticity != .linearElastic && safeSubTauY != pfSubstrateYieldStress {
-                pfSubstrateYieldStress = safeSubTauY
-            }
-            let safeSubHardH = max(0.0, pfSubstrateHardeningH.isFinite ? pfSubstrateHardeningH : 0.0)
-            if useElasticFoundation && pfSubstratePlasticity != .linearElastic && safeSubHardH != pfSubstrateHardeningH {
-                pfSubstrateHardeningH = safeSubHardH
-            }
-
-            if useElasticFoundation && pfUseBilayerSubstrate {
-                let safeSubE = max(1e-6, pfSubYoungE.isFinite ? pfSubYoungE : 0.25)
-                if safeSubE != pfSubYoungE { pfSubYoungE = safeSubE }
-                let safeSubNu = min(0.495, max(-0.9, pfSubPoissonNu.isFinite ? pfSubPoissonNu : 0.35))
-                if safeSubNu != pfSubPoissonNu { pfSubPoissonNu = safeSubNu }
-                let safeSubEta = max(1e-4, pfSubThicknessRatio.isFinite ? pfSubThicknessRatio : 2.0)
-                if safeSubEta != pfSubThicknessRatio { pfSubThicknessRatio = safeSubEta }
-                let safeSubSigY = max(1e-6, pfSubYieldStress.isFinite ? pfSubYieldStress : 0.15)
-                if pfSubLaw == .elastoplasticJ2 && safeSubSigY != pfSubYieldStress { pfSubYieldStress = safeSubSigY }
-                let safeSubH = max(0.0, pfSubHardeningH.isFinite ? pfSubHardeningH : 0.0)
-                if pfSubLaw == .elastoplasticJ2 && safeSubH != pfSubHardeningH { pfSubHardeningH = safeSubH }
-
-                let subMat = J2SubstrateMaterial2D(
-                    law: pfSubLaw,
-                    youngE: safeSubE,
-                    poissonNu: safeSubNu,
-                    planeKind: pfPlaneKind,
-                    yieldStress: safeSubSigY,
-                    hardeningH: safeSubH,
-                    thicknessRatio: safeSubEta
-                )
-                return BilayerFracture2DModel(
-                    material: mat,
-                    pfKind: pfKind,
-                    gc: safeGc,
-                    ell: safeEll,
-                    kRes: safeKRes,
-                    lam2: effectiveLam2,
-                    interfacePlasticity: pfSubstratePlasticity,
-                    interfaceYieldStress: safeSubTauY,
-                    interfaceHardeningH: safeSubHardH,
-                    substrate: subMat,
-                    irreversible: effectiveIrrev,
-                    irreversibilityMode: pfIrreversibilityMode,
-                    loadingKind: pfLoadingKind,
-                    customE0: (pfCustomE11, pfCustomE22, pfCustomE12),
-                    notchKind: pfNotchKind,
-                    gcDisorderSigma: safeSigmaG,
-                    gcCorrelationLength: safeXiG,
-                    gcDisorderSeed: UInt64(bitPattern: Int64(pfGcDisorderSeed)),
-                    pinholeCount: safePinCount,
-                    pinholeRadius: safePinRad,
-                    pinholeSeed: UInt64(bitPattern: Int64(pfPinholeSeed)),
-                    nx: clampedNx,
-                    ny: clampedNy,
-                    lx: safeLx,
-                    ly: safeLy,
-                    bcX: pfBCX,
-                    bcY: pfBCY,
-                    meshJitter: safeJitter
-                )
-            }
-
-            return PhaseFieldFracture2DModel(
-                material: mat,
-                pfKind: pfKind,
-                gc: safeGc,
-                ell: safeEll,
-                kRes: safeKRes,
-                lam2: effectiveLam2,
-                substratePlasticity: useElasticFoundation ? pfSubstratePlasticity : .linearElastic,
-                substrateYieldStress: safeSubTauY,
-                substrateHardeningH: safeSubHardH,
-                irreversible: effectiveIrrev,
-                irreversibilityMode: pfIrreversibilityMode,
-                loadingKind: pfLoadingKind,
-                customE0: (pfCustomE11, pfCustomE22, pfCustomE12),
-                notchKind: pfNotchKind,
-                gcDisorderSigma: safeSigmaG,
-                gcCorrelationLength: safeXiG,
-                gcDisorderSeed: UInt64(bitPattern: Int64(pfGcDisorderSeed)),
-                pinholeCount: safePinCount,
-                pinholeRadius: safePinRad,
-                pinholeSeed: UInt64(bitPattern: Int64(pfPinholeSeed)),
-                mesh: meshQ1
-            )
-        }
-        if formulation == .lagrangian2D {
-            guard case .success(let pot2D) = resolvePotential2D() else { return nil }
-            let clampedNx = max(6, min(48, nx2D))
-            if clampedNx != nx2D { nx2D = clampedNx }
-            let minNy = (transverseBC2D == .periodic) ? 3 : 4
-            let clampedNy = max(minNy, min(48, ny2D))
-            if clampedNy != ny2D { ny2D = clampedNy }
-            let safeLx = max(0.1, lx2D.isFinite ? lx2D : 1.0)
-            if safeLx != lx2D { lx2D = safeLx }
-            let safeLy = max(0.1, ly2D.isFinite ? ly2D : 0.7)
-            if safeLy != ly2D { ly2D = safeLy }
-            let safeLam1 = max(1e-4, lam1.isFinite ? lam1 : 0.06)
-            if safeLam1 != lam1 { lam1 = safeLam1 }
-            let safeLam2 = max(1e-4, lam2.isFinite ? lam2 : 0.65)
-            if useElasticFoundation && safeLam2 != lam2 { lam2 = safeLam2 }
-            let effectiveLam2 = useElasticFoundation ? safeLam2 : .infinity
-            let safeThetaDeg = loadingThetaDeg2D.isFinite ? loadingThetaDeg2D : 0.0
-            let mesh2D = BSplineMesh2D(
-                nx: clampedNx,
-                ny: clampedNy,
-                lx: safeLx,
-                ly: safeLy,
-                transverseBC: transverseBC2D
-            )
-            return ScalarElasticity2DModel(
-                lam1: safeLam1,
-                lam2: effectiveLam2,
-                loadingTheta: safeThetaDeg * Double.pi / 180.0,
-                mesh: mesh2D,
-                potential2D: pot2D
-            )
-        }
-
-        guard case .success(let pot) = resolvePotential() else { return nil }
-        let clampedNe = max(20, min(400, ne))
-        if clampedNe != ne { ne = clampedNe }
-        let safeBeta = max(0.0, min(12.0, meshBeta.isFinite ? meshBeta : 0.0))
-        if safeBeta != meshBeta { meshBeta = safeBeta }
-        let mesh = HermiteMesh1D(ne: clampedNe, beta: safeBeta, center: meshCenterGraded)
-        switch formulation {
-        case .lagrangian, .lagrangian2D, .phaseField2D, .phaseField1D:
-            let safeLam1 = max(1e-5, lam1.isFinite ? lam1 : 0.0167)
-            if safeLam1 != lam1 { lam1 = safeLam1 }
-            let safeLam2 = max(1e-4, lam2.isFinite ? lam2 : 0.45)
-            if useElasticFoundation && safeLam2 != lam2 { lam2 = safeLam2 }
-            let effectiveLam2 = useElasticFoundation ? safeLam2 : .infinity
-            return LagrangianST21Model(lam1: safeLam1, lam2: effectiveLam2, mesh: mesh, potential: pot)
-        case .eulerian:
-            let safeAlpha = max(1e-8, alpha.isFinite ? alpha : 1.2e-3)
-            if safeAlpha != alpha { alpha = safeAlpha }
-            let safeCSym = max(0.0, cSym.isFinite ? cSym : 0.0)
-            if safeCSym != cSym { cSym = safeCSym }
-            let safeLam2 = max(1e-4, lam2.isFinite ? lam2 : 0.45)
-            if useElasticFoundation && safeLam2 != lam2 { lam2 = safeLam2 }
-            let effectiveLam2 = useElasticFoundation ? safeLam2 : .infinity
-            return EulerianAntiCrackModel(
-                alpha: safeAlpha,
-                cSym: safeCSym,
-                lam2: effectiveLam2,
-                paramKind: eulerianParam,
-                mesh: mesh,
-                potential: pot
-            )
-        }
+        return built.model
     }
 
     public func buildExplorerOptions() -> ExplorerOptions {
@@ -2849,6 +3161,7 @@ public final class StudioViewModel {
             statusText = formulaError ?? "Invalid model configuration."
             return
         }
+        let runConfig = captureModelConfig()
         #if VARCONT_DIRECT_LICENSING
         guard DirectLicenseManager.shared.consumeFreeRunIfNeeded() else {
             statusText = "Free trial limit reached (5 of 5 runs used) — activate a license to continue."
@@ -2917,6 +3230,7 @@ public final class StudioViewModel {
         if pfLiveInnerPreview {
             if let pfModel = model as? any PhaseField2DInspectable {
                 // Prepare live streaming workspace right away so curves & 2D fields animate live as steps solve
+                lastSolvedConfig = runConfig
                 activeModel = pfModel
                 activeContinuationOptions = expOpts.continuation
                 activeFormulation = pfModel.formulation
@@ -2930,6 +3244,7 @@ public final class StudioViewModel {
                     : (isLBFGSMode ? "Live Quasi-Static L-BFGS" : "Live Irreversible Evolution")
                 tree = BifurcationTree(branches: [Branch(label: liveLabel, depth: 1, modeN: 1, sign: 1, muStart: expOpts.continuation.muMin)])
             } else if model is PhaseField1DModel || model is any VariationalModel1D {
+                lastSolvedConfig = runConfig
                 activeModel = model
                 activeContinuationOptions = expOpts.continuation
                 activeFormulation = model.formulation
@@ -3003,6 +3318,7 @@ public final class StudioViewModel {
                 }
                 let rec = ev.record
                 let completedBP = ev.completedBranchPoint
+                let patchedIdx = ev.patchedPointIndex
                 Task { @MainActor [weak self] in
                     guard let self, self.solveGeneration == gen, self.isSolving else { return }
                     self.liveInnerRecord = rec
@@ -3010,17 +3326,30 @@ public final class StudioViewModel {
                         self.liveInnerSnapshot = .field2D(computedSnap)
                     }
                     if let completedBP {
-                        if self.tree.branches.isEmpty {
-                            self.tree.branches.append(Branch(label: "Live Evolution", depth: 1, modeN: 1, sign: 1, muStart: completedBP.mu))
+                        if let pIdx = patchedIdx, !self.tree.branches.isEmpty, pIdx >= 0, pIdx < self.tree.branches[0].points.count {
+                            self.tree.branches[0].points[pIdx] = completedBP
+                            if let curPin = self.inspection.pinned, curPin.pointIndex == pIdx {
+                                self.inspection.pinned = HoverInspectionState.Target(
+                                    branchID: curPin.branchID,
+                                    branchLabel: curPin.branchLabel,
+                                    pointIndex: pIdx,
+                                    point: completedBP,
+                                    colorIndex: curPin.colorIndex
+                                )
+                            }
+                        } else {
+                            if self.tree.branches.isEmpty {
+                                self.tree.branches.append(Branch(label: "Live Evolution", depth: 1, modeN: 1, sign: 1, muStart: completedBP.mu))
+                            }
+                            self.tree.branches[0].points.append(completedBP)
+                            self.inspection.pinned = HoverInspectionState.Target(
+                                branchID: self.tree.branches[0].id,
+                                branchLabel: self.tree.branches[0].label,
+                                pointIndex: max(0, self.tree.branches[0].points.count - 1),
+                                point: completedBP,
+                                colorIndex: 0
+                            )
                         }
-                        self.tree.branches[0].points.append(completedBP)
-                        self.inspection.pinned = HoverInspectionState.Target(
-                            branchID: self.tree.branches[0].id,
-                            branchLabel: self.tree.branches[0].label,
-                            pointIndex: max(0, self.tree.branches[0].points.count - 1),
-                            point: completedBP,
-                            colorIndex: 0
-                        )
                     }
                 }
             }
@@ -3184,6 +3513,7 @@ public final class StudioViewModel {
             await MainActor.run { [weak self] in
                 guard let self, self.solveGeneration == gen else { return }
                 // Commit model metadata, tree, and inspection state atomically so mesh DOFs always match!
+                self.lastSolvedConfig = runConfig
                 self.activeModel = model
                 self.activeContinuationOptions = expOpts.continuation
                 self.activeFormulation = model.formulation
@@ -3217,6 +3547,7 @@ public final class StudioViewModel {
                 self.liveInnerSnapshot = nil
                 self.liveInnerRecord = nil
                 self.isSolving = false
+                self.hasUnsavedProjectChanges = true
                 self.progressFraction = 1.0
                 if let summary = lbfgsSummary {
                     self.statusText = summary
@@ -3303,6 +3634,7 @@ public final class StudioViewModel {
                         if let idx = self.tree.secondaryBifurcations.firstIndex(where: { $0.id == bp.id }) {
                             self.tree.secondaryBifurcations[idx].tracedChildBranchIDs.append(child.id)
                         }
+                        self.hasUnsavedProjectChanges = true
                         self.statusText = "Added \(child.label) (\(child.points.count) pts, \(newSec.count) child BPs)"
                     }
                 } else {
@@ -3379,6 +3711,7 @@ public final class StudioViewModel {
                     } else {
                         self.tree.branches.append(traced)
                         self.tree.secondaryBifurcations.append(contentsOf: newSec)
+                        self.hasUnsavedProjectChanges = true
                         self.statusText = "Added \(traced.label) (\(traced.points.count) pts, \(newSec.count) secondary BPs)"
                     }
                 } else {

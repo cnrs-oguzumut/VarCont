@@ -544,40 +544,91 @@ public enum DiagramRenderer {
         guard points.count >= 2 else { return }
         cg.saveGState()
         cg.setStrokeColor(color)
+        cg.setFillColor(color)
         cg.setLineWidth(lineWidth)
         cg.setLineCap(.round)
         cg.setLineJoin(.round)
 
-        // Batch consecutive segments of the same stability class for ultra-fast drawing
-        var i = 0
-        while i < points.count - 1 {
-            let stable = (points[i].nNeg <= 0 && points[i + 1].nNeg <= 0)
-            cg.setLineDash(phase: 0, lengths: stable ? [] : dashPattern)
-            cg.beginPath()
-            var started = false
-            var hasSegments = false
-            while i < points.count - 1 {
-                let segStable = (points[i].nNeg <= 0 && points[i + 1].nNeg <= 0)
-                if segStable != stable { break }
-                let x0 = xm.value(for: points[i], ne: ne)
-                let y0 = ym.value(for: points[i], ne: ne)
-                let x1 = xm.value(for: points[i + 1], ne: ne)
-                let y1 = ym.value(for: points[i + 1], ne: ne)
-                if x0.isFinite && y0.isFinite && x1.isFinite && y1.isFinite {
-                    let p0 = bounds.toScreen(x: x0, y: y0)
-                    let p1 = bounds.toScreen(x: x1, y: y1)
-                    if !started {
-                        cg.move(to: p0)
-                        started = true
-                    }
-                    cg.addLine(to: p1)
-                    hasSegments = true
-                } else {
-                    started = false
-                }
-                i += 1
+        // Forward-fill / backfill last known checked stability so strided unchecked points (nNeg == -1)
+        // inherit surrounding checked stability instead of falsely flickering solid as if nNeg <= 0.
+        var resolved: [Bool?] = Array(repeating: nil, count: points.count)
+        var lastChecked: Bool? = nil
+        var firstChecked: Bool? = nil
+        for i in 0..<points.count {
+            let n = points[i].nNeg
+            if n >= 0 {
+                let s = (n == 0)
+                lastChecked = s
+                if firstChecked == nil { firstChecked = s }
+                resolved[i] = s
+            } else if let prev = lastChecked {
+                resolved[i] = prev
             }
-            if hasSegments { cg.strokePath() }
+        }
+        let fallbackStable = firstChecked ?? true
+        let effStable: [Bool] = resolved.map { $0 ?? fallbackStable }
+
+        // Collect finite (x, y) samples so stability curves (κ_raw, κ_H1, κ_ST21, n₋) connect across
+        // strided unchecked points (nNeg < 0), while still breaking on checked non-finite gaps.
+        var finiteSamples: [(idx: Int, p: CGPoint)] = []
+        finiteSamples.reserveCapacity(points.count)
+        for i in 0..<points.count {
+            let xv = xm.value(for: points[i], ne: ne)
+            let yv = ym.value(for: points[i], ne: ne)
+            if xv.isFinite && yv.isFinite {
+                finiteSamples.append((idx: i, p: bounds.toScreen(x: xv, y: yv)))
+            }
+        }
+
+        var bridgedAcrossUnchecked = false
+        if finiteSamples.count >= 2 {
+            var s = 0
+            while s < finiteSamples.count - 1 {
+                let idxStart = finiteSamples[s].idx
+                let idxNext = finiteSamples[s + 1].idx
+                let stable = effStable[idxStart] && effStable[idxNext]
+                cg.setLineDash(phase: 0, lengths: stable ? [] : dashPattern)
+                cg.beginPath()
+                var started = false
+                var hasSegments = false
+                while s < finiteSamples.count - 1 {
+                    let i0 = finiteSamples[s].idx
+                    let i1 = finiteSamples[s + 1].idx
+                    let segStable = effStable[i0] && effStable[i1]
+                    if segStable != stable { break }
+
+                    var canBridge = true
+                    if i1 - i0 > 1 {
+                        for k in (i0 + 1)..<i1 {
+                            if points[k].nNeg >= 0 {
+                                canBridge = false
+                                break
+                            }
+                        }
+                        if canBridge { bridgedAcrossUnchecked = true }
+                    }
+
+                    if canBridge {
+                        if !started {
+                            cg.move(to: finiteSamples[s].p)
+                            started = true
+                        }
+                        cg.addLine(to: finiteSamples[s + 1].p)
+                        hasSegments = true
+                    } else {
+                        started = false
+                    }
+                    s += 1
+                }
+                if hasSegments { cg.strokePath() }
+            }
+        }
+
+        if finiteSamples.count >= 1 && finiteSamples.count < points.count && (bridgedAcrossUnchecked || finiteSamples.count == 1 && points.contains(where: { $0.nNeg < 0 })) {
+            let r: CGFloat = 2.0
+            for sample in finiteSamples where points[sample.idx].nNeg >= 0 {
+                cg.fillEllipse(in: CGRect(x: sample.p.x - r, y: sample.p.y - r, width: 2 * r, height: 2 * r))
+            }
         }
         cg.restoreGState()
     }

@@ -1003,7 +1003,7 @@ public struct EulerianAntiCrackModel: VariationalModel1D {
 }
 
 /// Built-in benchmark presets with calibrated continuation settings matching the verified papers.
-public enum BuiltinPreset: String, CaseIterable, Identifiable, Sendable {
+public enum BuiltinPreset: String, CaseIterable, Identifiable, Sendable, Codable {
     case st21Sec3 = "ST21 §3 — Softening Bar (λ₂ = ∞)"
     case st21Sec4 = "ST21 §4 — Winkler Foundation (λ₂ = 0.45)"
     case eulerianBuriedATW = "Eulerian Anti-Crack — Buried ATW"

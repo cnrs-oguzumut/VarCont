@@ -358,7 +358,8 @@ public struct ProfileInspectorView: View {
                         showFFT: $vm.field2DShowFFT,
                         fftLogScale: $vm.field2DFFTLogScale,
                         stabilityMap: vm.pfStabilityMap,
-                        autoSelectConicToken: vm.conicAutoSwitchToken
+                        autoSelectConicToken: vm.conicAutoSwitchToken,
+                        suppressAutoDisplaySync: vm.isSuppressingPresetEdits
                     )
                 }
             } else {

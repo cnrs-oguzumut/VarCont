@@ -1,7 +1,7 @@
 import Foundation
 
 /// A verified secondary (or higher-order) bifurcation point detected along a non-trivial branch.
-public struct SecondaryBifurcation: Sendable, Identifiable {
+public struct SecondaryBifurcation: Sendable, Identifiable, Codable {
     public let id: UUID
     public let parentBranchID: UUID
     public let parentBranchLabel: String
@@ -22,6 +22,60 @@ public struct SecondaryBifurcation: Sendable, Identifiable {
     public let modeN: Int
     public let extra: StateExtra
     public var tracedChildBranchIDs: [UUID]
+
+    private enum CodingKeys: String, CodingKey {
+        case id, parentBranchID, parentBranchLabel, depth, mu, wData, energy, force, ampS
+        case kappaRaw, kappaH1, eigIndex, nullVectorData, parentTangentWData, parentTangentMu
+        case fredholmRatio, eigSlope, modeN, extra, tracedChildBranchIDs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        parentBranchID = try c.decode(UUID.self, forKey: .parentBranchID)
+        parentBranchLabel = try c.decode(String.self, forKey: .parentBranchLabel)
+        depth = try c.decode(Int.self, forKey: .depth)
+        mu = try c.decode(Double.self, forKey: .mu)
+        w = try PackedVectorCodec.unpackDoubles(try c.decode(Data.self, forKey: .wData))
+        energy = try c.decode(Double.self, forKey: .energy)
+        force = try c.decode(Double.self, forKey: .force)
+        ampS = try c.decode(Double.self, forKey: .ampS)
+        kappaRaw = try c.decode(Double.self, forKey: .kappaRaw)
+        kappaH1 = try c.decode(Double.self, forKey: .kappaH1)
+        eigIndex = try c.decode(Int.self, forKey: .eigIndex)
+        nullVector = try PackedVectorCodec.unpackDoubles(try c.decode(Data.self, forKey: .nullVectorData))
+        parentTangentW = try PackedVectorCodec.unpackDoubles(try c.decode(Data.self, forKey: .parentTangentWData))
+        parentTangentMu = try c.decode(Double.self, forKey: .parentTangentMu)
+        fredholmRatio = try c.decode(Double.self, forKey: .fredholmRatio)
+        eigSlope = try c.decode(Double.self, forKey: .eigSlope)
+        modeN = try c.decode(Int.self, forKey: .modeN)
+        extra = try c.decode(StateExtra.self, forKey: .extra)
+        tracedChildBranchIDs = try c.decode([UUID].self, forKey: .tracedChildBranchIDs)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(parentBranchID, forKey: .parentBranchID)
+        try c.encode(parentBranchLabel, forKey: .parentBranchLabel)
+        try c.encode(depth, forKey: .depth)
+        try c.encode(mu, forKey: .mu)
+        try c.encode(PackedVectorCodec.packDoubles(w), forKey: .wData)
+        try c.encode(energy, forKey: .energy)
+        try c.encode(force, forKey: .force)
+        try c.encode(ampS, forKey: .ampS)
+        try c.encode(kappaRaw, forKey: .kappaRaw)
+        try c.encode(kappaH1, forKey: .kappaH1)
+        try c.encode(eigIndex, forKey: .eigIndex)
+        try c.encode(PackedVectorCodec.packDoubles(nullVector), forKey: .nullVectorData)
+        try c.encode(PackedVectorCodec.packDoubles(parentTangentW), forKey: .parentTangentWData)
+        try c.encode(parentTangentMu, forKey: .parentTangentMu)
+        try c.encode(fredholmRatio, forKey: .fredholmRatio)
+        try c.encode(eigSlope, forKey: .eigSlope)
+        try c.encode(modeN, forKey: .modeN)
+        try c.encode(extra, forKey: .extra)
+        try c.encode(tracedChildBranchIDs, forKey: .tracedChildBranchIDs)
+    }
 
     public init(
         id: UUID = UUID(),
@@ -69,7 +123,7 @@ public struct SecondaryBifurcation: Sendable, Identifiable {
 }
 
 /// Complete bifurcation tree produced by `RecursiveExplorer`.
-public struct BifurcationTree: Sendable {
+public struct BifurcationTree: Sendable, Codable {
     public var trivialBifurcations: [BifurcationPoint]
     public var trivialSamples: [BranchPoint]
     public var branches: [Branch]

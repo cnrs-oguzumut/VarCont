@@ -445,6 +445,14 @@ public struct SparseSymmetricCSC: Sendable, Equatable {
     }
 
     @inlinable
+    public mutating func add(_ row: Int, _ col: Int, _ delta: Double) {
+        guard let idx = pattern.entryIndex(row: row, col: col) else {
+            preconditionFailure("Entry (\(row), \(col)) not present in SparseSymmetricPattern")
+        }
+        values[idx] += delta
+    }
+
+    @inlinable
     public func diagonal(_ i: Int) -> Double {
         values[pattern.diagOffsets[i]]
     }
@@ -699,6 +707,56 @@ extension AccelerateLA {
             if sorted[k] == sorted[k - 1] { return nil }
         }
         return sorted
+    }
+
+    /// Factor an upper-triangle symmetric sparse matrix with unpivoted `SparseFactorizationCholesky` (`LL^T`),
+    /// reusing the cached AMD-ordered symbolic factorization on `S.pattern`.
+    /// Succeeds if and only if `S` is strictly positive definite (`lambda_min(S) > 0`).
+    /// Caller MUST call `SparseCleanup(factors)` when done.
+    private static func factorSparseCholesky(
+        _ S: SparseSymmetricCSC
+    ) -> SparseOpaqueFactorization_Double? {
+        guard S.n > 0, S.pattern.nnz > 0, S.values.allSatisfy(\.isFinite) else { return nil }
+
+        var cs = S.pattern.colStarts
+        var ri = S.pattern.rowIndices
+        var vals = S.values
+        guard let factors = S.pattern.symbolicCache.withSymbolicCholesky({ sym -> SparseOpaqueFactorization_Double in
+            cs.withUnsafeMutableBufferPointer { csPtr in
+                ri.withUnsafeMutableBufferPointer { riPtr in
+                    vals.withUnsafeMutableBufferPointer { valPtr in
+                        var attrs = SparseAttributes_t()
+                        attrs.kind = SparseSymmetric
+                        attrs.triangle = SparseUpperTriangle
+                        let structure = SparseMatrixStructure(
+                            rowCount: Int32(S.n),
+                            columnCount: Int32(S.n),
+                            columnStarts: csPtr.baseAddress!,
+                            rowIndices: riPtr.baseAddress!,
+                            attributes: attrs,
+                            blockSize: 1
+                        )
+                        let mat = SparseMatrix_Double(structure: structure, data: valPtr.baseAddress!)
+                        let nfopts = SparseNumericFactorOptions(
+                            control: SparseDefaultControl,
+                            scalingMethod: SparseScalingDefault,
+                            scaling: nil,
+                            pivotTolerance: 0.0,
+                            zeroTolerance: 1e-15
+                        )
+                        return SparseFactor(sym, mat, nfopts)
+                    }
+                }
+            }
+        }) else {
+            return nil
+        }
+        if factors.status == SparseStatusOK {
+            return factors
+        } else {
+            SparseCleanup(factors)
+            return nil
+        }
     }
 
     /// Factor an upper-triangle symmetric sparse matrix with `SparseFactorizationLDLTTPP`,
@@ -1091,6 +1149,419 @@ extension AccelerateLA {
             }
         }
         return info == 0 ? d[0] : S.gershgorinLowerBound()
+    }
+
+    /// Result returned by MTM-style unpivoted shifted-Cholesky + shift-invert Lanczos eigensolver.
+    public struct CholeskyShiftSpectrumResult: Sendable {
+        public let converged: Bool
+        public let eigenvalues: [Double]
+        public let eigenvectors: [[Double]]
+        public let nNeg: Int
+        public let nNegIsLowerBound: Bool
+        public let sigma: Double
+        public let failedShifts: Int
+    }
+
+    /// Fast MTM-style lowest-eigenpairs & stability solver using unpivoted cached-symbolic Cholesky (`LL^T`)
+    /// on `K - sigma * I` + full-reorthogonalized shift-invert Lanczos (with optional deflation).
+    /// On stable states (`lambda_min(K) > -shiftRel * scale`), succeeds in 1 unpivoted Cholesky factorization.
+    ///
+    /// Preconditions when optional constraints are supplied:
+    /// - When `fixedMask` is non-nil, `K` should already have its fixed DOFs decoupled (e.g. via `K.withFixedDOFs`).
+    /// - Any `deflateModes` should span an invariant subspace of `K` (such as exact rigid-body kernel modes).
+    public static func lowestSparseEigenpairsCholeskyShift(
+        _ K: SparseSymmetricCSC,
+        k: Int = 6,
+        shiftRel: Double = 1e-4,
+        shiftFactor: Double = 10.0,
+        maxShiftAttempts: Int = 24,
+        fixedMask: [Bool]? = nil,
+        fixedDiagCutoff: Double = .infinity,
+        deflateModes: [[Double]] = [],
+        computeVectors: Bool = false
+    ) -> CholeskyShiftSpectrumResult {
+        let n = K.n
+        guard n > 0, k > 0, K.values.allSatisfy(\.isFinite) else {
+            return CholeskyShiftSpectrumResult(
+                converged: false, eigenvalues: [], eigenvectors: [], nNeg: -1,
+                nNegIsLowerBound: false, sigma: .nan, failedShifts: 0
+            )
+        }
+
+        // Compute mean diagonal scale strictly over unmasked free DOFs so lifted boundary/locked DOFs never pollute sigma.
+        var freeCount = 0
+        var freeDiagSum = 0.0
+        for j in 0..<n {
+            if let fm = fixedMask, j < fm.count, fm[j] { continue }
+            freeCount += 1
+            freeDiagSum += abs(K.diagonal(j))
+        }
+        if freeCount == 0 {
+            return CholeskyShiftSpectrumResult(
+                converged: true, eigenvalues: [], eigenvectors: [], nNeg: 0,
+                nNegIsLowerBound: false, sigma: 0.0, failedShifts: 0
+            )
+        }
+        let rawScale = freeDiagSum / Double(freeCount)
+        let scale = (rawScale.isFinite && rawScale > 1e-12) ? rawScale : 1.0
+
+        // Orthonormalize user-requested deflation modes on the free subspace.
+        var baseDeflate: [[Double]] = []
+        for raw in deflateModes where raw.count == n {
+            var v = raw
+            if let fm = fixedMask {
+                for i in 0..<n where i < fm.count && fm[i] { v[i] = 0.0 }
+            }
+            for u in baseDeflate {
+                let c = dot(u, v)
+                if c != 0.0 {
+                    for i in 0..<n { v[i] -= c * u[i] }
+                }
+            }
+            let vn = norm2(v)
+            if vn > 1e-12 {
+                var inv = 1.0 / vn
+                vDSP_vsmulD(v, 1, &inv, &v, 1, vDSP_Length(n))
+                baseDeflate.append(v)
+            }
+        }
+        let freeAvail = max(0, freeCount - baseDeflate.count)
+        let kUse = min(k, freeAvail)
+        guard kUse > 0 else {
+            return CholeskyShiftSpectrumResult(
+                converged: true, eigenvalues: [], eigenvectors: [], nNeg: 0,
+                nNegIsLowerBound: false, sigma: 0.0, failedShifts: 0
+            )
+        }
+
+        // 1. Shifted unpivoted Cholesky search: K - sigma * I is SPD <=> sigma < lambda_min(K).
+        var sigma = -max(1e-8, shiftRel) * scale
+        var failedShifts = 0
+        var lastFailedSigma: Double? = nil
+        var choleskyFactor: SparseOpaqueFactorization_Double? = nil
+        let mult = max(2.0, shiftFactor)
+
+        for _ in 0..<max(1, maxShiftAttempts) {
+            if Task.isCancelled { break }
+            if let f = factorSparseCholesky(K.withDiagonalShift(-sigma)) {
+                choleskyFactor = f
+                break
+            }
+            failedShifts += 1
+            lastFailedSigma = sigma
+            let nextSigma = sigma * mult
+            if !nextSigma.isFinite { break }
+            sigma = nextSigma
+        }
+
+        if choleskyFactor == nil && !Task.isCancelled {
+            let gBound = K.gershgorinLowerBound()
+            if gBound.isFinite {
+                let gSigma = min(sigma, gBound - max(1.0, 0.1 * abs(gBound)))
+                if let f = factorSparseCholesky(K.withDiagonalShift(-gSigma)) {
+                    choleskyFactor = f
+                    sigma = gSigma
+                }
+            }
+        }
+
+        guard var factors = choleskyFactor else {
+            return CholeskyShiftSpectrumResult(
+                converged: false, eigenvalues: [], eigenvectors: [], nNeg: -1,
+                nNegIsLowerBound: false, sigma: sigma, failedShifts: failedShifts
+            )
+        }
+
+        // Tighten sigma with up to 2 quick Cholesky bisections when backoff occurred so shift-invert ratios stay sharp.
+        if failedShifts > 0, var hiBad = lastFailedSigma {
+            for _ in 0..<2 {
+                if Task.isCancelled { break }
+                let mid = 0.5 * (sigma + hiBad)
+                if let fMid = factorSparseCholesky(K.withDiagonalShift(-mid)) {
+                    SparseCleanup(factors)
+                    factors = fMid
+                    sigma = mid
+                } else {
+                    hiBad = mid
+                }
+            }
+        }
+        let symCache = K.pattern.symbolicCache
+        defer { withExtendedLifetime(symCache) { SparseCleanup(factors) } }
+
+        // 2. Full-reorthogonalized shift-invert Lanczos on Q (K - sigma I)^{-1} Q restricted to the free subspace.
+        func runPass(
+            wantCount: Int,
+            lockedVecs: [[Double]],
+            seed: UInt64
+        ) -> (pairs: [(val: Double, vec: [Double])], converged: Bool) {
+            let allOrtho = baseDeflate + lockedVecs
+            let maxAvail = max(0, freeCount - allOrtho.count)
+            guard wantCount > 0, maxAvail > 0 else { return ([], true) }
+            let kPass = min(wantCount, maxAvail)
+            let maxSteps = min(maxAvail, max(6 * kPass + 28, 60))
+            let checkStart = min(maxSteps, max(3 * kPass + 12, 24))
+
+            func projectFreeOrtho(_ vec: inout [Double]) {
+                if let fm = fixedMask {
+                    for i in 0..<n where i < fm.count && fm[i] { vec[i] = 0.0 }
+                }
+                for lv in allOrtho {
+                    let c = dot(lv, vec)
+                    if c != 0.0 {
+                        for i in 0..<n { vec[i] -= c * lv[i] }
+                    }
+                }
+            }
+
+            var rng = SplitMix64(state: seed)
+            func makeStartVector() -> [Double]? {
+                for _ in 0..<6 {
+                    var v = makeDeterministicUnitVector(n: n, rng: &rng)
+                    for _ in 0..<2 { projectFreeOrtho(&v) }
+                    let vn = norm2(v)
+                    if vn > 1e-12 {
+                        var inv = 1.0 / vn
+                        vDSP_vsmulD(v, 1, &inv, &v, 1, vDSP_Length(n))
+                        return v
+                    }
+                }
+                return nil
+            }
+
+            guard var q = makeStartVector() else { return ([], false) }
+
+            var Q: [[Double]] = []
+            Q.reserveCapacity(maxSteps)
+            var alpha: [Double] = []
+            var beta: [Double] = []
+            alpha.reserveCapacity(maxSteps)
+            beta.reserveCapacity(maxSteps)
+
+            var bestPairs: [(val: Double, vec: [Double])] = []
+            var didConverge = false
+            var lastMaxRelRes = Double.infinity
+
+            for j in 0..<maxSteps {
+                if Task.isCancelled { break }
+                Q.append(q)
+                guard var w = solveWithFactors(factors, rhs: q) else { break }
+                projectFreeOrtho(&w)
+                if j > 0 {
+                    let bPrev = beta[j - 1]
+                    let qPrev = Q[j - 1]
+                    for i in 0..<n { w[i] -= bPrev * qPrev[i] }
+                }
+                let a = dot(q, w)
+                alpha.append(a)
+                for i in 0..<n { w[i] -= a * q[i] }
+
+                for _ in 0..<2 {
+                    projectFreeOrtho(&w)
+                    for r in 0...j {
+                        let c = dot(Q[r], w)
+                        if c != 0.0 {
+                            let qr = Q[r]
+                            for i in 0..<n { w[i] -= c * qr[i] }
+                        }
+                    }
+                }
+
+                let b = norm2(w)
+                let isLastStep = (j == maxSteps - 1)
+                let shouldCheck = isLastStep || b < 1e-13 || (j + 1 >= checkStart && ((j + 1 - checkStart) % 6 == 0))
+
+                if shouldCheck {
+                    let m = alpha.count
+                    var d = alpha
+                    var e = beta.prefix(max(0, m - 1)).map { $0 }
+                    if e.isEmpty { e = [0.0] }
+                    var z = [Double](repeating: 0.0, count: m * m)
+                    let info: Int32
+                    if m == 1 {
+                        z[0] = 1.0
+                        info = 0
+                    } else {
+                        info = d.withUnsafeMutableBufferPointer { dPtr in
+                            e.withUnsafeMutableBufferPointer { ePtr in
+                                z.withUnsafeMutableBufferPointer { zPtr in
+                                    vc_dstev(Int32(m), dPtr.baseAddress!, ePtr.baseAddress!, zPtr.baseAddress!)
+                                }
+                            }
+                        }
+                    }
+                    if info == 0 && m >= kPass {
+                        var pairs: [(val: Double, vec: [Double])] = []
+                        pairs.reserveCapacity(kPass)
+                        var maxRelRes = 0.0
+                        for idx in 0..<kPass {
+                            let col = m - 1 - idx
+                            let theta = d[col]
+                            guard theta > 0 else {
+                                maxRelRes = Double.infinity
+                                break
+                            }
+                            let lam = sigma + 1.0 / theta
+
+                            var v = [Double](repeating: 0.0, count: n)
+                            let colBase = col * m
+                            for r in 0..<m {
+                                let coeff = z[colBase + r]
+                                if coeff != 0.0 {
+                                    let qr = Q[r]
+                                    for i in 0..<n { v[i] += coeff * qr[i] }
+                                }
+                            }
+                            let vn = norm2(v)
+                            if vn > 0 {
+                                var inv = 1.0 / vn
+                                vDSP_vsmulD(v, 1, &inv, &v, 1, vDSP_Length(n))
+                            }
+                            pairs.append((val: lam, vec: v))
+
+                            var kv = K.matVec(v)
+                            if let fm = fixedMask {
+                                for i in 0..<n where i < fm.count && fm[i] { kv[i] = 0.0 }
+                            }
+                            var res2 = 0.0
+                            for i in 0..<n {
+                                let diff = kv[i] - lam * v[i]
+                                res2 += diff * diff
+                            }
+                            let relRes = sqrt(res2) / max(1e-12, abs(lam), 1e-3 * scale)
+                            if relRes > maxRelRes { maxRelRes = relRes }
+                        }
+                        if pairs.count == kPass {
+                            bestPairs = pairs
+                            lastMaxRelRes = maxRelRes
+                            if maxRelRes < 1e-8 {
+                                didConverge = true
+                                break
+                            }
+                            if isLastStep {
+                                didConverge = (maxRelRes < 1e-5)
+                            }
+                        }
+                    }
+                }
+
+                if isLastStep { break }
+
+                if b < 1e-13 {
+                    beta.append(0.0)
+                    var fresh = makeDeterministicUnitVector(n: n, rng: &rng)
+                    for _ in 0..<2 {
+                        projectFreeOrtho(&fresh)
+                        for r in 0...j {
+                            let c = dot(Q[r], fresh)
+                            let qr = Q[r]
+                            for i in 0..<n { fresh[i] -= c * qr[i] }
+                        }
+                    }
+                    let fn = norm2(fresh)
+                    if fn < 1e-12 {
+                        if !bestPairs.isEmpty && lastMaxRelRes < 1e-5 {
+                            didConverge = true
+                        }
+                        break
+                    }
+                    var inv = 1.0 / fn
+                    vDSP_vsmulD(fresh, 1, &inv, &fresh, 1, vDSP_Length(n))
+                    q = fresh
+                } else {
+                    beta.append(b)
+                    var inv = 1.0 / b
+                    q = [Double](repeating: 0.0, count: n)
+                    vDSP_vsmulD(w, 1, &inv, &q, 1, vDSP_Length(n))
+                }
+            }
+            return (bestPairs, didConverge)
+        }
+
+        if Task.isCancelled {
+            return CholeskyShiftSpectrumResult(
+                converged: false, eigenvalues: [], eigenvectors: [], nNeg: -1,
+                nNegIsLowerBound: false, sigma: sigma, failedShifts: failedShifts
+            )
+        }
+
+        let pass1 = runPass(wantCount: kUse, lockedVecs: [], seed: 0xC401_E5C4_2026_1001)
+        var found = pass1.pairs.filter { $0.val < 0.5 * fixedDiagCutoff }
+        let converged = pass1.converged
+        let negTol = 1e-10 * max(1.0, scale)
+
+        // Bounded deflated multiplicity checks when negative modes exist, backoff occurred, or lowest modes are clustered.
+        let needsMultiplicityCheck: Bool = {
+            guard !Task.isCancelled && kUse > 1 && !found.isEmpty else { return false }
+            if failedShifts > 0 { return true }
+            if found.contains(where: { $0.val < -negTol }) { return true }
+            let sorted = found.sorted { $0.val < $1.val }
+            for i in 0..<(sorted.count - 1) {
+                let tolClose = 5e-4 * max(1.0, abs(sorted[i].val))
+                if abs(sorted[i + 1].val - sorted[i].val) < tolClose { return true }
+            }
+            return false
+        }()
+        if needsMultiplicityCheck {
+            let maxRounds = min(4, kUse)
+            for round in 0..<maxRounds {
+                if Task.isCancelled { break }
+                let extra = runPass(
+                    wantCount: min(2, kUse),
+                    lockedVecs: found.map(\.vec),
+                    seed: 0xC401_E5C4_2026_1001 ^ (UInt64(round + 1) &* 0x9E37_79B9_7F4A_7C15)
+                )
+                let extraPhys = extra.pairs.filter { $0.val < 0.5 * fixedDiagCutoff }
+                guard extra.converged && !extraPhys.isEmpty else { break }
+                let sortedCur = found.sorted { $0.val < $1.val }
+                let cutoff = sortedCur.count >= kUse ? sortedCur[kUse - 1].val : Double.infinity
+                let bestNew = extraPhys.map(\.val).min() ?? Double.infinity
+                found.append(contentsOf: extraPhys)
+                if bestNew > cutoff + 1e-6 * max(1.0, abs(cutoff)) {
+                    break
+                }
+            }
+        }
+
+        if Task.isCancelled {
+            return CholeskyShiftSpectrumResult(
+                converged: false, eigenvalues: [], eigenvectors: [], nNeg: -1,
+                nNegIsLowerBound: false, sigma: sigma, failedShifts: failedShifts
+            )
+        }
+
+        found.sort { $0.val < $1.val }
+        let trimmed = Array(found.prefix(kUse))
+        let outVals = trimmed.map(\.val)
+        let outVecs = computeVectors ? trimmed.map(\.vec) : []
+
+        let negCount = outVals.filter { $0 < -negTol }.count
+
+        let nNeg: Int
+        let nNegIsLowerBound: Bool
+        if outVals.isEmpty {
+            nNeg = -1
+            nNegIsLowerBound = false
+        } else if outVals.last! > -negTol || outVals.count >= freeAvail {
+            nNeg = negCount
+            nNegIsLowerBound = false
+        } else if n <= 3600 && baseDeflate.isEmpty, let inertia = sparseInertia(K.withDiagonalShift(negTol)) {
+            nNeg = inertia.negative
+            nNegIsLowerBound = false
+        } else {
+            nNeg = negCount
+            nNegIsLowerBound = true
+        }
+
+        return CholeskyShiftSpectrumResult(
+            converged: converged && !outVals.isEmpty,
+            eigenvalues: outVals,
+            eigenvectors: outVecs,
+            nNeg: nNeg,
+            nNegIsLowerBound: nNegIsLowerBound,
+            sigma: sigma,
+            failedShifts: failedShifts
+        )
     }
 
     /// Certified lower-bound shift-and-invert Lanczos with automatic Sylvester-inertia multiplicity

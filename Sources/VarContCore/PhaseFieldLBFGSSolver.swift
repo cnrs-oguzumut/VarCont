@@ -86,7 +86,7 @@ public struct InnerIterationRecord: Sendable, Codable, Identifiable, Equatable {
 }
 
 /// Full spatial DOF snapshot captured during inner minimization for live playback & CSV/PNG frame export.
-public struct InnerMinimizationFrame: Sendable, Identifiable {
+public struct InnerMinimizationFrame: Sendable, Identifiable, Codable {
     public let id: Int
     public let loadStep: Int
     public let mu: Double
@@ -102,6 +102,68 @@ public struct InnerMinimizationFrame: Sendable, Identifiable {
     public let substrateSlip: [Float]?
     public let substratePlasticStrain: [Float]?
     public let substrateVonMises: [Float]?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, loadStep, mu, outerPass, innerIter, cumulIter
+        case energy, gradNorm, maxViolation, maxAlpha, meanAlpha
+        case zFreeData, substrateSlipData, substratePlasticStrainData, substrateVonMisesData
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(Int.self, forKey: .id)
+        loadStep = try c.decode(Int.self, forKey: .loadStep)
+        mu = try c.decode(Double.self, forKey: .mu)
+        outerPass = try c.decode(Int.self, forKey: .outerPass)
+        innerIter = try c.decode(Int.self, forKey: .innerIter)
+        cumulIter = try c.decode(Int.self, forKey: .cumulIter)
+        energy = try c.decode(Double.self, forKey: .energy)
+        gradNorm = try c.decode(Double.self, forKey: .gradNorm)
+        maxViolation = try c.decode(Double.self, forKey: .maxViolation)
+        maxAlpha = try c.decode(Double.self, forKey: .maxAlpha)
+        meanAlpha = try c.decode(Double.self, forKey: .meanAlpha)
+        zFree = try PackedVectorCodec.unpackDoubles(try c.decode(Data.self, forKey: .zFreeData))
+        if let d = try c.decodeIfPresent(Data.self, forKey: .substrateSlipData) {
+            substrateSlip = try PackedVectorCodec.unpackFloats(d)
+        } else {
+            substrateSlip = nil
+        }
+        if let d = try c.decodeIfPresent(Data.self, forKey: .substratePlasticStrainData) {
+            substratePlasticStrain = try PackedVectorCodec.unpackFloats(d)
+        } else {
+            substratePlasticStrain = nil
+        }
+        if let d = try c.decodeIfPresent(Data.self, forKey: .substrateVonMisesData) {
+            substrateVonMises = try PackedVectorCodec.unpackFloats(d)
+        } else {
+            substrateVonMises = nil
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(loadStep, forKey: .loadStep)
+        try c.encode(mu, forKey: .mu)
+        try c.encode(outerPass, forKey: .outerPass)
+        try c.encode(innerIter, forKey: .innerIter)
+        try c.encode(cumulIter, forKey: .cumulIter)
+        try c.encode(energy, forKey: .energy)
+        try c.encode(gradNorm, forKey: .gradNorm)
+        try c.encode(maxViolation, forKey: .maxViolation)
+        try c.encode(maxAlpha, forKey: .maxAlpha)
+        try c.encode(meanAlpha, forKey: .meanAlpha)
+        try c.encode(PackedVectorCodec.packDoubles(zFree), forKey: .zFreeData)
+        if let substrateSlip {
+            try c.encode(PackedVectorCodec.packFloats(substrateSlip), forKey: .substrateSlipData)
+        }
+        if let substratePlasticStrain {
+            try c.encode(PackedVectorCodec.packFloats(substratePlasticStrain), forKey: .substratePlasticStrainData)
+        }
+        if let substrateVonMises {
+            try c.encode(PackedVectorCodec.packFloats(substrateVonMises), forKey: .substrateVonMisesData)
+        }
+    }
 
     public init(
         id: Int,
@@ -138,7 +200,7 @@ public struct InnerMinimizationFrame: Sendable, Identifiable {
     }
 }
 
-/// Live progress event emitted from inner solver iterations or upon completion of a load step.
+/// Live progress event emitted from inner solver iterations or upon completion/patching of a load step.
 public struct InnerStepLiveEvent: Sendable {
     public let record: InnerIterationRecord
     public let zFree: [Double]?
@@ -146,6 +208,7 @@ public struct InnerStepLiveEvent: Sendable {
     public let substratePlasticStrain: [Float]?
     public let substrateVonMises: [Float]?
     public let completedBranchPoint: BranchPoint?
+    public let patchedPointIndex: Int?
 
     public init(
         record: InnerIterationRecord,
@@ -153,7 +216,8 @@ public struct InnerStepLiveEvent: Sendable {
         substrateSlip: [Float]? = nil,
         substratePlasticStrain: [Float]? = nil,
         substrateVonMises: [Float]? = nil,
-        completedBranchPoint: BranchPoint? = nil
+        completedBranchPoint: BranchPoint? = nil,
+        patchedPointIndex: Int? = nil
     ) {
         self.record = record
         self.zFree = zFree
@@ -161,6 +225,7 @@ public struct InnerStepLiveEvent: Sendable {
         self.substratePlasticStrain = substratePlasticStrain
         self.substrateVonMises = substrateVonMises
         self.completedBranchPoint = completedBranchPoint
+        self.patchedPointIndex = patchedPointIndex
     }
 }
 
@@ -446,6 +511,36 @@ package final class InnerTraceCollector: @unchecked Sendable {
             completedBranchPoint: bp
         ))
     }
+
+    func emitPatchedBranchPoint(_ bp: BranchPoint, at pointIndex: Int, loadStep: Int) {
+        guard emitLive, let onLive else { return }
+        let rec = InnerIterationRecord(
+            id: nextRecordID,
+            loadStep: loadStep,
+            mu: bp.mu,
+            outerPass: -1,
+            innerIter: 0,
+            cumulIter: cumulIter,
+            funcEvals: totalFEvalsCount,
+            energy: bp.energy,
+            alEnergy: bp.energy,
+            gradNorm: 0.0,
+            maxViolation: 0.0,
+            gammaAL: 0.0,
+            maxAlpha: bp.extra.maxDamage.isFinite ? bp.extra.maxDamage : bp.extra.maxField,
+            meanAlpha: bp.extra.phiL1
+        )
+        nextRecordID += 1
+        onLive(InnerStepLiveEvent(
+            record: rec,
+            zFree: nil,
+            substrateSlip: bp.substrateSlip,
+            substratePlasticStrain: bp.substratePlasticStrain,
+            substrateVonMises: bp.substrateVonMises,
+            completedBranchPoint: bp,
+            patchedPointIndex: pointIndex
+        ))
+    }
 }
 
 /// Configuration for the Quasi-Static Augmented-Lagrangian Hessian-Preconditioned L-BFGS solver.
@@ -463,8 +558,12 @@ public struct PhaseFieldLBFGSOptions: Sendable, Equatable {
     /// Amplitude of deterministic zero-mean damage perturbation used to break symmetry on defect-free T² meshes.
     public var noiseAmplitude: Double
     public var noiseSeed: UInt64
-    /// Optional exact Morse index check on small meshes (disabled by default for high-res large-scale runs).
+    /// Optional MTM-style shifted-Cholesky stability monitoring (disabled by default; no hard DOF cap).
     public var computeStability: Bool
+    /// Explicit load-step stride for stability evaluation (`nil` = automatic by DOF count: 1 / 3 / 5 / 8).
+    public var stabilityEvery: Int?
+    /// Number of pre-jump load steps retained in the retroactive ring buffer for pre-instability backfill.
+    public var stabilityRetroDepth: Int
     /// Record per-iteration convergence logs and selected DOF snapshots for playback/CSV export.
     public var recordInnerHistory: Bool
     /// Save one full `zFree` frame every `innerFrameStride` accepted inner iterations.
@@ -488,6 +587,8 @@ public struct PhaseFieldLBFGSOptions: Sendable, Equatable {
         noiseAmplitude: Double = 0.01,
         noiseSeed: UInt64 = 42,
         computeStability: Bool = false,
+        stabilityEvery: Int? = nil,
+        stabilityRetroDepth: Int = 3,
         recordInnerHistory: Bool = false,
         innerFrameStride: Int = 5,
         maxInnerFrameBytes: Int = 384 * 1024 * 1024,
@@ -506,6 +607,8 @@ public struct PhaseFieldLBFGSOptions: Sendable, Equatable {
         self.noiseAmplitude = noiseAmplitude
         self.noiseSeed = noiseSeed
         self.computeStability = computeStability
+        self.stabilityEvery = stabilityEvery.map { max(1, $0) }
+        self.stabilityRetroDepth = max(0, min(12, stabilityRetroDepth))
         self.recordInnerHistory = recordInnerHistory
         self.innerFrameStride = max(1, innerFrameStride)
         self.maxInnerFrameBytes = max(16 * 1024 * 1024, maxInnerFrameBytes)
@@ -1564,6 +1667,11 @@ public enum PhaseFieldLBFGSSolver {
         var worstViol = 0.0
         var lastPrecondAlpha = [Double](repeating: 0.0, count: mesh.nNodes)
         var subHistory: SubstratePlasticHistory? = model.usesPlasticSubstrateHistory ? model.makeZeroSubstrateHistory() : nil
+        var stabMonitor = options.computeStability
+            ? AdaptiveStabilityMonitor<MonitorSnapshot3DOF>(nFreeDOFs: mesh.nFree, options: options)
+            : nil
+        var prevAlphaNodes = [Double](repeating: 0.0, count: mesh.nNodes)
+        var hasPrevAlpha = false
         let trace = (options.recordInnerHistory || (options.emitLiveInnerStates && onInnerEvent != nil))
             ? InnerTraceCollector(
                 recordHistory: options.recordInnerHistory,
@@ -1768,46 +1876,121 @@ public enum PhaseFieldLBFGSSolver {
             }
 
             if stepRes.baseEval.valid {
-                var appendedPoint = false
-                if options.computeStability && mesh.nFree <= 3600 {
-                    let stFull = model.evalState(wFree: zCur, mu: muCur, needJac: true, substrateHistory: preStepSubHistory)
-                    if stFull.valid, case .sparse(let kFull) = stFull.stiffness {
-                        let fixed = PhaseFieldSolvers.computeCoupledActiveMask(
-                            model: model, zFree: zCur, residual: stFull.residual, stiffness: kFull, alphaLower: preStepAlphaLower
-                        ).fixedMask
-                        let bp = PhaseFieldSolvers.makeActiveSetBranchPoint(
-                            model: model, z: zCur, mu: muCur, state: stFull, fixedMask: fixed,
-                            alphaLower: preStepAlphaLower, substrateHistory: preStepSubHistory,
-                            substrateSlip: stepSlip,
-                            tMu: 1.0, computeH1: false, trackedEigsCount: 4
-                        )
-                        branch.points.append(bp)
-                        trace?.emitCompletedBranchPoint(bp, loadStep: stepIdx)
-                        appendedPoint = true
+                var maxDeltaAlpha = 0.0
+                if hasPrevAlpha {
+                    for nd in 0..<mesh.nNodes {
+                        let d = abs(zCur[mesh.alphaNodeToCoupled[nd]] - prevAlphaNodes[nd])
+                        if d > maxDeltaAlpha { maxDeltaAlpha = d }
                     }
                 }
-                if !appendedPoint {
-                    let extra = model.stateExtra(from: stepRes.baseEval, zFree: zCur, mu: muCur)
-                    let zHom = model.homogeneousState(mu: muCur)
-                    let ampEst = model.normS(zip(zCur, zHom).map(-))
-                    let bp = BranchPoint(
-                        mu: muCur,
-                        w: zCur,
-                        energy: stepRes.baseEval.energy,
-                        force: stepRes.baseEval.force,
-                        ampS: ampEst,
-                        kappaRaw: .nan,
-                        kappaH1: .nan,
-                        nNeg: -1,
-                        tMu: 1.0,
-                        isFold: false,
-                        lowestEigs: [],
-                        extra: extra,
-                        substrateSlip: stepSlip
-                    )
-                    branch.points.append(bp)
-                    trace?.emitCompletedBranchPoint(bp, loadStep: stepIdx)
+                for nd in 0..<mesh.nNodes {
+                    prevAlphaNodes[nd] = zCur[mesh.alphaNodeToCoupled[nd]]
                 }
+                hasPrevAlpha = true
+
+                var kappaRaw = Double.nan
+                var kappaH1 = Double.nan
+                var nNeg = -1
+                var lowestEigs: [Double] = []
+                var stabilityComputed = false
+
+                if var mon = stabMonitor, !Task.isCancelled {
+                    let jumped = mon.recordStepDeltaAndCheckJump(
+                        stepIdx: stepIdx, mu: muCur, stress: stepRes.baseEval.force, maxDeltaAlpha: maxDeltaAlpha
+                    )
+                    if jumped {
+                        let retroList = mon.uncomputedRetroEntries(beforeStep: stepIdx)
+                        for entry in retroList {
+                            if Task.isCancelled { break }
+                            let res = evaluateLBFGSStability3DOF(
+                                model: model,
+                                z: entry.payload.z,
+                                mu: entry.payload.mu,
+                                preStepAlphaLower: entry.payload.preStepAlphaLower,
+                                preStepSubHistory: entry.payload.preStepSubHistory
+                            )
+                            if Task.isCancelled { break }
+                            let oldPt = branch.points[entry.pointIndex]
+                            let patched = BranchPoint(
+                                id: oldPt.id,
+                                mu: oldPt.mu,
+                                w: oldPt.w,
+                                energy: oldPt.energy,
+                                force: oldPt.force,
+                                ampS: oldPt.ampS,
+                                kappaRaw: res.kappaRaw,
+                                kappaH1: res.kappaH1,
+                                nNeg: res.nNeg,
+                                tMu: oldPt.tMu,
+                                isFold: oldPt.isFold,
+                                lowestEigs: res.lowestEigs,
+                                extra: oldPt.extra,
+                                substrateSlip: oldPt.substrateSlip,
+                                substratePlasticStrain: oldPt.substratePlasticStrain,
+                                substrateVonMises: oldPt.substrateVonMises
+                            )
+                            branch.points[entry.pointIndex] = patched
+                            trace?.emitPatchedBranchPoint(patched, at: entry.pointIndex, loadStep: entry.stepIdx)
+                            mon.markRetroComputed(pointIndex: entry.pointIndex)
+                        }
+                        mon.startNewBranch(at: stepIdx)
+                    }
+
+                    let isFinal = (stepIdx == nSteps)
+                    if mon.shouldEvaluateCurrent(stepIdx: stepIdx, isFinalStep: isFinal, jumped: jumped) && !Task.isCancelled {
+                        let res = evaluateLBFGSStability3DOF(
+                            model: model,
+                            z: zCur,
+                            mu: muCur,
+                            preStepAlphaLower: preStepAlphaLower,
+                            preStepSubHistory: preStepSubHistory
+                        )
+                        if !Task.isCancelled {
+                            kappaRaw = res.kappaRaw
+                            kappaH1 = res.kappaH1
+                            nNeg = res.nNeg
+                            lowestEigs = res.lowestEigs
+                            stabilityComputed = true
+                            if kappaRaw.isFinite {
+                                mon.updateRefinement(stepIdx: stepIdx, lambdaMin: kappaRaw, freeCount: res.freeCount)
+                            }
+                        }
+                    }
+
+                    let ptIdx = branch.points.count
+                    mon.pushKept(
+                        stepIdx: stepIdx,
+                        pointIndex: ptIdx,
+                        payload: MonitorSnapshot3DOF(
+                            z: zCur, mu: muCur,
+                            preStepAlphaLower: preStepAlphaLower,
+                            preStepSubHistory: preStepSubHistory
+                        ),
+                        computed: stabilityComputed
+                    )
+                    stabMonitor = mon
+                }
+
+                let extra = model.stateExtra(from: stepRes.baseEval, zFree: zCur, mu: muCur)
+                let zHom = model.homogeneousState(mu: muCur)
+                let ampEst = model.normS(zip(zCur, zHom).map(-))
+                let bp = BranchPoint(
+                    mu: muCur,
+                    w: zCur,
+                    energy: stepRes.baseEval.energy,
+                    force: stepRes.baseEval.force,
+                    ampS: ampEst,
+                    kappaRaw: kappaRaw,
+                    kappaH1: kappaH1,
+                    nNeg: nNeg,
+                    tMu: 1.0,
+                    isFold: false,
+                    lowestEigs: lowestEigs,
+                    extra: extra,
+                    substrateSlip: stepSlip
+                )
+                branch.points.append(bp)
+                trace?.emitCompletedBranchPoint(bp, loadStep: stepIdx)
             }
         }
 
@@ -2660,6 +2843,11 @@ public enum PhaseFieldLBFGSSolver {
             : J2PlasticHistory2D.zero(nGaussPoints: 0)
         var intSlipHistory: SubstratePlasticHistory? = model.usesPlasticSubstrateHistory ? model.makeZeroInterfaceSlipHistory() : nil
         var hasYieldedSubstrate = false
+        var stabMonitor = options.computeStability
+            ? AdaptiveStabilityMonitor<MonitorSnapshotBilayer>(nFreeDOFs: model.nFreeDOFs, options: options)
+            : nil
+        var prevAlphaNodes = [Double](repeating: 0.0, count: fMesh.nNodes)
+        var hasPrevAlpha = false
 
         let trace = (options.recordInnerHistory || (options.emitLiveInnerStates && onInnerEvent != nil))
             ? InnerTraceCollector(
@@ -2795,7 +2983,6 @@ public enum PhaseFieldLBFGSSolver {
                     }
                 }
             }
-            _ = preStepAlphaLower
 
             let subFields = model.nodalSubstrateFields(
                 zFree: zCur, mu: muCur,
@@ -2816,6 +3003,104 @@ public enum PhaseFieldLBFGSSolver {
             }
 
             if stepRes.baseEval.valid {
+                var maxDeltaAlpha = 0.0
+                if hasPrevAlpha {
+                    for nd in 0..<fMesh.nNodes {
+                        let d = abs(zCur[fMesh.alphaNodeToCoupled[nd]] - prevAlphaNodes[nd])
+                        if d > maxDeltaAlpha { maxDeltaAlpha = d }
+                    }
+                }
+                for nd in 0..<fMesh.nNodes {
+                    prevAlphaNodes[nd] = zCur[fMesh.alphaNodeToCoupled[nd]]
+                }
+                hasPrevAlpha = true
+
+                var kappaRaw = Double.nan
+                var kappaH1 = Double.nan
+                var nNeg = -1
+                var lowestEigs: [Double] = []
+                var stabilityComputed = false
+
+                if var mon = stabMonitor, !Task.isCancelled {
+                    let jumped = mon.recordStepDeltaAndCheckJump(
+                        stepIdx: stepIdx, mu: muCur, stress: stepRes.baseEval.force, maxDeltaAlpha: maxDeltaAlpha
+                    )
+                    if jumped {
+                        let retroList = mon.uncomputedRetroEntries(beforeStep: stepIdx)
+                        for entry in retroList {
+                            if Task.isCancelled { break }
+                            let res = evaluateLBFGSStabilityBilayer(
+                                model: model,
+                                z: entry.payload.z,
+                                mu: entry.payload.mu,
+                                preStepAlphaLower: entry.payload.preStepAlphaLower,
+                                preStepSubHistory: entry.payload.preStepSubHistory,
+                                preStepIntHistory: entry.payload.preStepIntHistory
+                            )
+                            if Task.isCancelled { break }
+                            let oldPt = branch.points[entry.pointIndex]
+                            let patched = BranchPoint(
+                                id: oldPt.id,
+                                mu: oldPt.mu,
+                                w: oldPt.w,
+                                energy: oldPt.energy,
+                                force: oldPt.force,
+                                ampS: oldPt.ampS,
+                                kappaRaw: res.kappaRaw,
+                                kappaH1: res.kappaH1,
+                                nNeg: res.nNeg,
+                                tMu: oldPt.tMu,
+                                isFold: oldPt.isFold,
+                                lowestEigs: res.lowestEigs,
+                                extra: oldPt.extra,
+                                substrateSlip: oldPt.substrateSlip,
+                                substratePlasticStrain: oldPt.substratePlasticStrain,
+                                substrateVonMises: oldPt.substrateVonMises
+                            )
+                            branch.points[entry.pointIndex] = patched
+                            trace?.emitPatchedBranchPoint(patched, at: entry.pointIndex, loadStep: entry.stepIdx)
+                            mon.markRetroComputed(pointIndex: entry.pointIndex)
+                        }
+                        mon.startNewBranch(at: stepIdx)
+                    }
+
+                    let isFinal = (stepIdx == nSteps)
+                    if mon.shouldEvaluateCurrent(stepIdx: stepIdx, isFinalStep: isFinal, jumped: jumped) && !Task.isCancelled {
+                        let res = evaluateLBFGSStabilityBilayer(
+                            model: model,
+                            z: zCur,
+                            mu: muCur,
+                            preStepAlphaLower: preStepAlphaLower,
+                            preStepSubHistory: preStepSubHistory,
+                            preStepIntHistory: preStepIntHistory
+                        )
+                        if !Task.isCancelled {
+                            kappaRaw = res.kappaRaw
+                            kappaH1 = res.kappaH1
+                            nNeg = res.nNeg
+                            lowestEigs = res.lowestEigs
+                            stabilityComputed = true
+                            if kappaRaw.isFinite {
+                                mon.updateRefinement(stepIdx: stepIdx, lambdaMin: kappaRaw, freeCount: res.freeCount)
+                            }
+                        }
+                    }
+
+                    let ptIdx = branch.points.count
+                    mon.pushKept(
+                        stepIdx: stepIdx,
+                        pointIndex: ptIdx,
+                        payload: MonitorSnapshotBilayer(
+                            z: zCur, mu: muCur,
+                            preStepAlphaLower: preStepAlphaLower,
+                            preStepSubHistory: preStepSubHistory,
+                            preStepIntHistory: preStepIntHistory
+                        ),
+                        computed: stabilityComputed
+                    )
+                    stabMonitor = mon
+                }
+
                 let extra = model.stateExtra(from: stepRes.baseEval, zFree: zCur, mu: muCur)
                 let zHom = model.homogeneousState(mu: muCur)
                 let ampEst = model.normS(zip(zCur, zHom).map(-))
@@ -2825,12 +3110,12 @@ public enum PhaseFieldLBFGSSolver {
                     energy: stepRes.baseEval.energy,
                     force: stepRes.baseEval.force,
                     ampS: ampEst,
-                    kappaRaw: .nan,
-                    kappaH1: .nan,
-                    nNeg: -1,
+                    kappaRaw: kappaRaw,
+                    kappaH1: kappaH1,
+                    nNeg: nNeg,
                     tMu: 1.0,
                     isFold: false,
-                    lowestEigs: [],
+                    lowestEigs: lowestEigs,
                     extra: extra,
                     substrateSlip: subFields.slip,
                     substratePlasticStrain: subFields.plasticStrain,
@@ -2859,5 +3144,376 @@ public enum PhaseFieldLBFGSSolver {
             innerFrames: trace?.frames ?? []
         )
         return (tree, stats)
+    }
+
+    // MARK: - MTM-Style Shifted-Cholesky Adaptive & Retroactive Stability Monitor
+
+    private struct MonitorSnapshot3DOF {
+        let z: [Double]
+        let mu: Double
+        let preStepAlphaLower: [Double]
+        let preStepSubHistory: SubstratePlasticHistory?
+    }
+
+    private struct MonitorSnapshotBilayer {
+        let z: [Double]
+        let mu: Double
+        let preStepAlphaLower: [Double]
+        let preStepSubHistory: J2PlasticHistory2D
+        let preStepIntHistory: SubstratePlasticHistory?
+    }
+
+    /// Mirrors MTM `StabilityMonitor`: stride scheduling, saddle-node `lambda_min^2` adaptive refinement,
+    /// median-increment stress-drop detection, and bounded retroactive pre-jump evaluation.
+    private struct AdaptiveStabilityMonitor<Payload> {
+        struct KeptEntry {
+            let stepIdx: Int
+            let pointIndex: Int
+            let payload: Payload
+            var computed: Bool
+        }
+
+        let every: Int
+        let retroDepth: Int
+        private let refineFraction: Double = 0.2
+        private let refineAhead: Double = 2.0
+        private let jumpTol: Double = 2.0
+        private let deltaAlphaJumpThreshold: Double = 0.15
+
+        private var lambdaRef: Double? = nil
+        private var lastFreeCount: Int = -1
+        private var lastCheckedStep: Int = -1
+        private var lastLambda: Double = 0.0
+        private var refining: Bool = false
+        private var branchStartStep: Int = 0
+
+        private var havePrevStress: Bool = false
+        private var prevMu: Double = 0.0
+        private var prevStress: Double = 0.0
+        private var positiveIncrements: [Double] = []
+        private var incrementWritePos: Int = 0
+        private var kept: [KeptEntry] = []
+
+        init(nFreeDOFs: Int, options: PhaseFieldLBFGSOptions) {
+            if let explicitEvery = options.stabilityEvery {
+                self.every = max(1, explicitEvery)
+                self.retroDepth = max(0, options.stabilityRetroDepth)
+            } else if nFreeDOFs <= 3_600 {
+                self.every = 1
+                self.retroDepth = 0
+            } else if nFreeDOFs <= 16_000 {
+                self.every = 3
+                self.retroDepth = max(3, options.stabilityRetroDepth)
+            } else if nFreeDOFs <= 60_000 {
+                self.every = 5
+                self.retroDepth = max(4, options.stabilityRetroDepth)
+            } else {
+                self.every = 8
+                self.retroDepth = max(4, options.stabilityRetroDepth)
+            }
+        }
+
+        mutating func recordStepDeltaAndCheckJump(
+            stepIdx: Int,
+            mu: Double,
+            stress: Double,
+            maxDeltaAlpha: Double
+        ) -> Bool {
+            var stressJumpDetected = false
+            if havePrevStress && mu != prevMu && stress.isFinite && prevStress.isFinite {
+                let dir = (mu > prevMu) ? 1.0 : -1.0
+                let increment = dir * (stress - prevStress)
+                var median = 0.0
+                if !positiveIncrements.isEmpty {
+                    let sorted = positiveIncrements.sorted()
+                    median = sorted[sorted.count / 2]
+                }
+                if median > 0.0 && increment < -jumpTol * median {
+                    stressJumpDetected = true
+                } else if increment > 0.0 {
+                    if positiveIncrements.count < 256 {
+                        positiveIncrements.append(increment)
+                    } else {
+                        positiveIncrements[incrementWritePos % 256] = increment
+                        incrementWritePos += 1
+                    }
+                }
+            }
+            havePrevStress = true
+            prevMu = mu
+            prevStress = stress
+
+            guard stepIdx > 0 else { return false }
+            return maxDeltaAlpha > deltaAlphaJumpThreshold || stressJumpDetected
+        }
+
+        mutating func startNewBranch(at stepIdx: Int) {
+            lambdaRef = nil
+            lastFreeCount = -1
+            lastCheckedStep = -1
+            refining = false
+            branchStartStep = stepIdx
+            positiveIncrements.removeAll(keepingCapacity: true)
+            incrementWritePos = 0
+        }
+
+        func shouldEvaluateCurrent(stepIdx: Int, isFinalStep: Bool, jumped: Bool) -> Bool {
+            stepIdx == 0 || isFinalStep || jumped || (stepIdx % every == 0) || refining
+        }
+
+        func uncomputedRetroEntries(beforeStep stepIdx: Int) -> [KeptEntry] {
+            guard retroDepth > 0 else { return [] }
+            let cutoff = max(branchStartStep, stepIdx - retroDepth)
+            return kept.filter { !$0.computed && $0.stepIdx >= cutoff && $0.stepIdx < stepIdx }
+        }
+
+        mutating func markRetroComputed(pointIndex: Int) {
+            if let idx = kept.firstIndex(where: { $0.pointIndex == pointIndex }) {
+                kept[idx].computed = true
+            }
+        }
+
+        mutating func updateRefinement(stepIdx: Int, lambdaMin: Double, freeCount: Int) {
+            guard lambdaMin.isFinite else { return }
+            if lastFreeCount > 0 && freeCount > lastFreeCount {
+                lambdaRef = nil
+                lastCheckedStep = -1
+            }
+            lastFreeCount = freeCount
+            if lambdaRef == nil && lambdaMin > 0.0 {
+                lambdaRef = lambdaMin
+            }
+            let below = (lambdaRef.map { $0 > 0.0 && lambdaMin < refineFraction * $0 } ?? false)
+            var approaching = false
+            if lastCheckedStep >= 0 && stepIdx > lastCheckedStep && lambdaMin < lastLambda && lambdaMin > 0.0 {
+                let l2 = lambdaMin * lambdaMin
+                let dropPerStep = (lastLambda * lastLambda - l2) / Double(stepIdx - lastCheckedStep)
+                if dropPerStep > 1e-30 && (l2 / dropPerStep) < refineAhead * Double(every) {
+                    approaching = true
+                }
+            }
+            lastCheckedStep = stepIdx
+            lastLambda = lambdaMin
+            refining = (below || approaching || lambdaMin <= 0.0)
+        }
+
+        mutating func pushKept(stepIdx: Int, pointIndex: Int, payload: Payload, computed: Bool) {
+            guard retroDepth > 0 else { return }
+            kept.append(KeptEntry(stepIdx: stepIdx, pointIndex: pointIndex, payload: payload, computed: computed))
+            if kept.count > retroDepth {
+                kept.removeFirst(kept.count - retroDepth)
+            }
+        }
+    }
+
+    private static func neutralizePeriodicGoldstoneModes<M: VariationalModel>(
+        model: M,
+        z: [Double],
+        fixedMask: [Bool],
+        vals: [Double],
+        vecs: [[Double]],
+        nNeg: Int
+    ) -> (nNeg: Int, seedMode: [Double]?) {
+        var seedMode: [Double]? = nil
+        guard nNeg > 0, !vals.isEmpty, !vecs.isEmpty else {
+            return (nNeg, vecs.first)
+        }
+        let rawTrans = model.translationModes(of: z)
+        var qTrans: [[Double]] = []
+        for raw in rawTrans {
+            var g = raw
+            for i in 0..<g.count where i < fixedMask.count && fixedMask[i] { g[i] = 0.0 }
+            for q in qTrans {
+                let c = model.dotS(g, q)
+                for i in 0..<g.count { g[i] -= c * q[i] }
+            }
+            let ng = model.normS(g)
+            if ng > 1e-8 {
+                let inv = 1.0 / ng
+                for i in 0..<g.count { g[i] *= inv }
+                qTrans.append(g)
+            }
+        }
+        guard !qTrans.isEmpty else {
+            return (nNeg, vecs.first)
+        }
+        let refPos = vals.first(where: { $0 > 1e-10 }) ?? 0.0
+        let tinyTol = max(1e-5, 1e-3 * refPos)
+        let checkCount = min(nNeg, min(vals.count, vecs.count))
+        var neutralized = 0
+        for j in 0..<checkCount {
+            guard vals[j] < 0.0 else { continue }
+            if abs(vals[j]) < tinyTol, neutralized < qTrans.count {
+                var vj = vecs[j]
+                for i in 0..<vj.count where i < fixedMask.count && fixedMask[i] { vj[i] = 0.0 }
+                let normV = model.normS(vj)
+                if normV > 1e-12 {
+                    var projSq = 0.0
+                    for q in qTrans {
+                        let c = model.dotS(vj, q)
+                        projSq += c * c
+                    }
+                    if sqrt(max(0.0, projSq)) / normV > 0.85 {
+                        neutralized += 1
+                        continue
+                    }
+                }
+            }
+            if seedMode == nil { seedMode = vecs[j] }
+        }
+        return (max(0, nNeg - neutralized), seedMode ?? vecs.first)
+    }
+
+    private static func evaluateLBFGSStability3DOF(
+        model: PhaseFieldFracture2DModel,
+        z: [Double],
+        mu: Double,
+        preStepAlphaLower: [Double],
+        preStepSubHistory: SubstratePlasticHistory?
+    ) -> (kappaRaw: Double, kappaH1: Double, nNeg: Int, lowestEigs: [Double], freeCount: Int) {
+        let stFull = model.evalState(wFree: z, mu: mu, needJac: true, substrateHistory: preStepSubHistory)
+        guard stFull.valid, case .sparse(let kFull) = stFull.stiffness else {
+            return (.nan, .nan, -1, [], 0)
+        }
+        let fixedMask = PhaseFieldSolvers.computeCoupledActiveMask(
+            model: model, zFree: z, residual: stFull.residual, stiffness: kFull, alphaLower: preStepAlphaLower
+        ).fixedMask
+
+        var freeCount = 0
+        var maxFreeDiag = 1.0
+        for i in 0..<kFull.n where !fixedMask[i] {
+            freeCount += 1
+            let d = abs(kFull.diagonal(i))
+            if d.isFinite && d > maxFreeDiag { maxFreeDiag = d }
+        }
+        let fixedDiag = max(1e4, 1e2 * maxFreeDiag)
+        let kRed = kFull.withFixedDOFs(fixedMask, diagonal: fixedDiag)
+
+        // Exact rigid-translation deflation only if substrate-free periodic mesh was instantiated without origin pinning.
+        var deflateModes: [[Double]] = []
+        if !model.mesh.pinRigidModes && model.kFound == 0.0 && model.mesh.bcX == .periodic && model.mesh.bcY == .periodic {
+            var r1 = [Double](repeating: 0.0, count: kFull.n)
+            var r2 = [Double](repeating: 0.0, count: kFull.n)
+            for nd in 0..<model.mesh.nNodes {
+                let du1 = model.mesh.u1DOF[nd]
+                if du1 >= 0 && !fixedMask[du1] { r1[du1] = 1.0 }
+                let du2 = model.mesh.u2DOF[nd]
+                if du2 >= 0 && !fixedMask[du2] { r2[du2] = 1.0 }
+            }
+            deflateModes = [r1, r2]
+        }
+
+        let zHom = model.homogeneousState(mu: mu)
+        let fluct = zip(z, zHom).map(-)
+        let ampS = model.normS(fluct)
+        let needGoldstoneVecs = model.supportsGoldstoneTranslation && ampS > 1e-3
+        let needConic = model.irreversible && model.mesh.nFree <= 20_000
+        let spec = AccelerateLA.lowestSparseEigenpairsCholeskyShift(
+            kRed, k: 6, fixedMask: fixedMask, fixedDiagCutoff: fixedDiag,
+            deflateModes: deflateModes, computeVectors: needGoldstoneVecs || needConic
+        )
+        if Task.isCancelled || spec.nNeg < 0 || (!spec.converged && spec.eigenvalues.isEmpty) {
+            return (.nan, .nan, -1, [], freeCount)
+        }
+        let vals = spec.eigenvalues
+        var nNeg = spec.nNeg
+        var seedMode: [Double]? = spec.eigenvectors.first
+
+        if nNeg > 0, needGoldstoneVecs, !vals.isEmpty, !spec.eigenvectors.isEmpty {
+            let gold = neutralizePeriodicGoldstoneModes(
+                model: model, z: z, fixedMask: fixedMask,
+                vals: vals, vecs: spec.eigenvectors, nNeg: nNeg
+            )
+            nNeg = gold.nNeg
+            seedMode = gold.seedMode
+        }
+
+        var kappaRaw = vals.first ?? .nan
+        var kappaH1 = kappaRaw
+        if needConic && nNeg > 0 {
+            let conic = model.evalDiscreteConicStability(
+                zFree: z, mu: mu, state: stFull, alphaLower: preStepAlphaLower,
+                skipWhenUnconstrainedStable: false, substrateHistory: preStepSubHistory,
+                precomputedUnconstrainedNNeg: nNeg, precomputedSeedMode: seedMode
+            )
+            var conicKappaRaw = Double.nan
+            if conic.lambdaCone.isFinite, conic.modeCoupled.count == kFull.n {
+                let vC = conic.modeCoupled
+                let kv = kFull.matVec(vC)
+                var vKv = 0.0
+                var vNorm2Sq = 0.0
+                for i in 0..<vC.count {
+                    vKv += vC[i] * kv[i]
+                    vNorm2Sq += vC[i] * vC[i]
+                }
+                if vNorm2Sq > 1e-24 {
+                    conicKappaRaw = vKv / vNorm2Sq
+                }
+            }
+            if conic.isUnilaterallyStable {
+                nNeg = 0
+                if conicKappaRaw.isFinite {
+                    kappaRaw = max(0.0, conicKappaRaw)
+                } else if kappaRaw.isFinite && kappaRaw < 0.0 {
+                    kappaRaw = 0.0
+                }
+                kappaH1 = kappaRaw
+            } else if conicKappaRaw.isFinite {
+                kappaRaw = min(kappaRaw.isFinite ? kappaRaw : conicKappaRaw, conicKappaRaw)
+                kappaH1 = kappaRaw
+            }
+        }
+        return (kappaRaw, kappaH1, nNeg, Array(vals.prefix(4)), freeCount)
+    }
+
+    private static func evaluateLBFGSStabilityBilayer(
+        model: BilayerFracture2DModel,
+        z: [Double],
+        mu: Double,
+        preStepAlphaLower: [Double],
+        preStepSubHistory: J2PlasticHistory2D,
+        preStepIntHistory: SubstratePlasticHistory?
+    ) -> (kappaRaw: Double, kappaH1: Double, nNeg: Int, lowestEigs: [Double], freeCount: Int) {
+        let ge = model.evalEnergyAndGradient(
+            zFree: z, mu: mu, subPlasticHistory: preStepSubHistory, intSlipHistory: preStepIntHistory
+        )
+        guard ge.valid, let kFull = model.assembleCoupledTangent(
+            zFree: z, mu: mu, subPlasticHistory: preStepSubHistory, intSlipHistory: preStepIntHistory
+        ) else {
+            return (.nan, .nan, -1, [], 0)
+        }
+        let fixedMask = model.computeCoupledActiveMask(
+            zFree: z, residual: ge.gradient, stiffness: kFull, alphaLower: preStepAlphaLower
+        )
+        var freeCount = 0
+        var maxFreeDiag = 1.0
+        for i in 0..<kFull.n where !fixedMask[i] {
+            freeCount += 1
+            let d = abs(kFull.diagonal(i))
+            if d.isFinite && d > maxFreeDiag { maxFreeDiag = d }
+        }
+        let fixedDiag = max(1e4, 1e2 * maxFreeDiag)
+        let kRed = kFull.withFixedDOFs(fixedMask, diagonal: fixedDiag)
+
+        let zHom = model.homogeneousState(mu: mu)
+        let fluct = zip(z, zHom).map(-)
+        let ampS = model.normS(fluct)
+        let needGoldstoneVecs = model.supportsGoldstoneTranslation && ampS > 1e-3
+
+        let spec = AccelerateLA.lowestSparseEigenpairsCholeskyShift(
+            kRed, k: 6, fixedMask: fixedMask, fixedDiagCutoff: fixedDiag, computeVectors: needGoldstoneVecs
+        )
+        if Task.isCancelled || spec.nNeg < 0 || (!spec.converged && spec.eigenvalues.isEmpty) {
+            return (.nan, .nan, -1, [], freeCount)
+        }
+        var nNeg = spec.nNeg
+        if nNeg > 0, needGoldstoneVecs, !spec.eigenvalues.isEmpty, !spec.eigenvectors.isEmpty {
+            nNeg = neutralizePeriodicGoldstoneModes(
+                model: model, z: z, fixedMask: fixedMask,
+                vals: spec.eigenvalues, vecs: spec.eigenvectors, nNeg: nNeg
+            ).nNeg
+        }
+        let kappaRaw = spec.eigenvalues.first ?? .nan
+        return (kappaRaw, kappaRaw, nNeg, Array(spec.eigenvalues.prefix(4)), freeCount)
     }
 }

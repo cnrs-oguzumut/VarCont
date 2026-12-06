@@ -98,6 +98,35 @@ public struct BifurcationWorkspaceView: View {
             }
             .layoutPriority(-1)
 
+            Button {
+                VarContProjectIO.openProjectPanel(vm: vm)
+            } label: {
+                Label("Open", systemImage: "folder")
+                    .font(.caption.weight(.medium))
+            }
+            .buttonStyle(.borderless)
+            .fixedSize()
+            .disabled(vm.isSolving || vm.isExporting)
+            .help("Open Saved VarCont Project (.vc) (⌘O)")
+
+            Menu {
+                Button("Save Project (.vc)") {
+                    VarContProjectIO.saveProject(vm: vm, forceSaveAs: false)
+                }
+                Button("Save Project As (.vc)…") {
+                    VarContProjectIO.saveProject(vm: vm, forceSaveAs: true)
+                }
+            } label: {
+                Label("Save", systemImage: "square.and.arrow.down")
+                    .font(.caption.weight(.medium))
+            } primaryAction: {
+                VarContProjectIO.saveProject(vm: vm, forceSaveAs: false)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .disabled(vm.isSolving || vm.isExporting)
+            .help("Save Project (.vc) — all parameters, results & fields (⌘S)")
+
             Menu {
                 VarContExportMenuContent(vm: vm)
             } label: {
