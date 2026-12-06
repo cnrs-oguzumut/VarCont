@@ -6,16 +6,19 @@
 #   bash scripts/build_direct_dmg.sh                  # Build + Developer ID sign + Apple notarize + staple
 #   UPLOAD_R2=1 bash scripts/build_direct_dmg.sh      # Same + upload to Cloudflare R2 (varcont-releases)
 #   bash scripts/build_direct_dmg.sh --skip-notarize  # Local build + sign only (no Apple notarization)
+#   bash scripts/build_direct_dmg.sh --unlimited      # Developer-ID signed & notarized unlimited DMG (no trial/license gate)
 
 set -euo pipefail
 export COPYFILE_DISABLE=1
 
 SKIP_NOTARIZE=false
+UNLIMITED_BUILD=false
 for arg in "$@"; do
     case "$arg" in
         --skip-notarize) SKIP_NOTARIZE=true ;;
+        --unlimited) UNLIMITED_BUILD=true ;;
         --help|-h)
-            echo "Usage: [UPLOAD_R2=1] [APP_VERSION=1.0.0] $0 [--skip-notarize]"
+            echo "Usage: [UPLOAD_R2=1] [APP_VERSION=1.0.0] $0 [--skip-notarize] [--unlimited]"
             exit 0 ;;
         *) echo "ERROR: Unknown argument: $arg" >&2; exit 2 ;;
     esac
@@ -42,15 +45,21 @@ KEY_PATH="${ASC_API_KEY_PATH:-${ASC_KEY_PATH:-}}"
 KEY_ID="${ASC_API_KEY_ID:-${ASC_KEY_ID:-}}"
 ISSUER_ID="${ASC_API_ISSUER_ID:-${ASC_ISSUER_ID:-}}"
 
-SWIFT_BUILD_DIR="$ROOT_DIR/.build-direct"
-BUILD_DIR="$ROOT_DIR/build-direct"
+if [[ "$UNLIMITED_BUILD" == true ]]; then
+    SWIFT_BUILD_DIR="$ROOT_DIR/.build"
+    BUILD_DIR="$ROOT_DIR/build-unlimited"
+    DMG_NAME="$APP_NAME-$VERSION-Unlimited.dmg"
+else
+    SWIFT_BUILD_DIR="$ROOT_DIR/.build-direct"
+    BUILD_DIR="$ROOT_DIR/build-direct"
+    DMG_NAME="$APP_NAME-$VERSION.dmg"
+fi
 DIST_DIR="$ROOT_DIR/dist"
 APP_BUNDLE="$BUILD_DIR/$APP_NAME.app"
 CONTENTS="$APP_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS/MacOS"
 RES_DIR="$CONTENTS/Resources"
 DMG_STAGING="$BUILD_DIR/dmg-staging"
-DMG_NAME="$APP_NAME-$VERSION.dmg"
 DMG_PATH="$DIST_DIR/$DMG_NAME"
 
 if [[ ! -f "$ENTITLEMENTS" ]]; then
@@ -62,6 +71,11 @@ echo "==> Checking Developer ID signing identity..."
 if ! security find-identity -v -p codesigning | grep -Fq "$SIGNING_IDENTITY"; then
     echo "ERROR: Developer ID identity not found in Keychain: $SIGNING_IDENTITY" >&2
     exit 1
+fi
+
+if [[ "$UNLIMITED_BUILD" == true && "${UPLOAD_R2:-0}" == "1" ]]; then
+    echo "ERROR: Refusing to upload an unlimited DMG to R2 (UPLOAD_R2=1 cannot be combined with --unlimited)." >&2
+    exit 2
 fi
 
 if [[ "$SKIP_NOTARIZE" == true && "${UPLOAD_R2:-0}" == "1" ]]; then
@@ -77,11 +91,18 @@ if [[ "$SKIP_NOTARIZE" != true ]]; then
 fi
 
 SDK_VERSION="$(xcrun --sdk macosx --show-sdk-version)"
-echo "==> Building $EXECUTABLE_NAME with -DVARCONT_DIRECT_LICENSING (macOS SDK $SDK_VERSION)..."
-swift build -c release \
-    --build-path "$SWIFT_BUILD_DIR" \
-    --product "$EXECUTABLE_NAME" \
-    -Xswiftc -DVARCONT_DIRECT_LICENSING
+if [[ "$UNLIMITED_BUILD" == true ]]; then
+    echo "==> Building $EXECUTABLE_NAME UNLIMITED (no license/trial gate; macOS SDK $SDK_VERSION)..."
+    swift build -c release \
+        --build-path "$SWIFT_BUILD_DIR" \
+        --product "$EXECUTABLE_NAME"
+else
+    echo "==> Building $EXECUTABLE_NAME with -DVARCONT_DIRECT_LICENSING (macOS SDK $SDK_VERSION)..."
+    swift build -c release \
+        --build-path "$SWIFT_BUILD_DIR" \
+        --product "$EXECUTABLE_NAME" \
+        -Xswiftc -DVARCONT_DIRECT_LICENSING
+fi
 
 BIN_PATH="$(swift build -c release --build-path "$SWIFT_BUILD_DIR" --show-bin-path)/$EXECUTABLE_NAME"
 if [[ ! -f "$BIN_PATH" ]]; then

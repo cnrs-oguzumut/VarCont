@@ -839,32 +839,23 @@ public struct SidebarInspector: View {
                                 .font(.caption)
                             LabeledNumberRow(label: "Imperfection / h_f", value: $vm.pfOOPImperfection)
 
-                            let nu = vm.pfPoissonNu
-                            let dTilde: Double = {
-                                if let buck = vm.activeModel as? BucklingFracture2DModel {
-                                    return buck.bendingModulusD
-                                }
-                                if vm.pfSplit.isCubicAnisotropic {
-                                    let matC = ElasticMaterial2D(
-                                        youngE: max(1e-6, vm.pfYoungE),
-                                        poissonNu: nu,
-                                        planeKind: vm.pfPlaneKind,
-                                        split: vm.pfSplit,
-                                        cubicTextureF: vm.pfCubicTextureF,
-                                        cubicAngleDeg: vm.pfCubicAngleDeg,
-                                        cubicSingleCrystal: (vm.pfCubicC11, vm.pfCubicC12, vm.pfCubicC44),
-                                        normalizeCubicByYoungE: vm.pfNormalizeCubicByE
-                                    )
-                                    return matC.cubicVoigt.c00 * (vm.pfThicknessHf * vm.pfThicknessHf) / 12.0
-                                }
-                                return (vm.pfYoungE / max(1e-9, 1.0 - nu * nu)) * (vm.pfThicknessHf * vm.pfThicknessHf) / 12.0
-                            }()
-                            let hasFoundation = (vm.pfOOPFoundation != .none && vm.pfOOPKPerp > 0.0)
+                            let mat = vm.resolvedCurrentCubicMaterial
+                            let safeHf = max(1e-6, min(0.5, vm.pfThicknessHf.isFinite ? vm.pfThicknessHf : 0.06))
+                            let hf2Over12 = (safeHf * safeHf) / 12.0
+                            let dTilde: Double = mat.split.isCubicAnisotropic
+                                ? (mat.cubicPlaneStressVoigt.c00 * hf2Over12)
+                                : ((mat.youngE / max(1e-9, 1.0 - mat.poissonNu * mat.poissonNu)) * hf2Over12)
+                            let safeKPerp = max(0.0, vm.pfOOPKPerp.isFinite ? vm.pfOOPKPerp : 0.0)
+                            let hasFoundation = (vm.pfOOPFoundation != .none && safeKPerp > 0.0)
+                            let safeLx = max(0.05, vm.pfLx.isFinite ? vm.pfLx : 1.0)
+                            let safeLy = max(0.05, vm.pfLy.isFinite ? vm.pfLy : 0.6)
+                            let kxFree = (vm.pfBCX == .periodic ? 2.0 : 1.0) * Double.pi / safeLx
+                            let kyFree = (vm.pfBCY == .periodic ? 2.0 : 1.0) * Double.pi / safeLy
                             let sigC = hasFoundation
-                                ? (2.0 * sqrt(dTilde * vm.pfOOPKPerp))
-                                : (Double.pi * Double.pi * dTilde / max(1e-8, max(vm.pfLx, vm.pfLy) * max(vm.pfLx, vm.pfLy)))
+                                ? (2.0 * sqrt(dTilde * safeKPerp))
+                                : (min(kxFree * kxFree, kyFree * kyFree) * dTilde)
                             let lamWr = hasFoundation
-                                ? String(format: "%.3f", 2.0 * Double.pi * pow(dTilde / vm.pfOOPKPerp, 0.25))
+                                ? String(format: "%.3f", 2.0 * Double.pi * pow(dTilde / safeKPerp, 0.25))
                                 : "∞"
                             Text(String(format: "D̃=%.2e · |σ_c|=%.3g · λ_wr=%@", dTilde, sigC, lamWr))
                                 .font(.system(size: 9.5, design: .monospaced))
@@ -1748,12 +1739,19 @@ public struct SidebarInspector: View {
 
                     let isBilayer2D = (vm.useElasticFoundation && vm.pfUseBilayerSubstrate)
                     let estDOFs2D = vm.pfNx * vm.pfNy * ((isBilayer2D ? 5 : 3) + (vm.pfUseOutOfPlane ? 3 : 0))
-                    Toggle("Monitor stability n₋ & κ (Cholesky-shift)", isOn: $vm.pfLBFGSComputeStability)
+                    Toggle("Monitor stability n₋ & κ (Cholesky-shift)", isOn: vm.pfUseOutOfPlane ? .constant(false) : $vm.pfLBFGSComputeStability)
                         .font(.caption)
-                        .help(estDOFs2D <= 3600
-                            ? "Evaluate shifted-Cholesky stability (n₋ & κ) at every load step for 3-DOF single-layer or 5-DOF bilayer models"
-                            : "Evaluate MTM shifted-Cholesky stability (n₋ & κ) using adaptive stride + pre-jump retroactive checks (no DOF limit; cancel anytime with ⌘.)")
-                    if vm.pfLBFGSComputeStability && estDOFs2D > 3600 {
+                        .disabled(vm.pfUseOutOfPlane)
+                        .help(vm.pfUseOutOfPlane
+                            ? "Shifted-Cholesky stability monitoring is not yet implemented for 6/8-DOF FvK+MITC4 buckling models"
+                            : (estDOFs2D <= 3600
+                                ? "Evaluate shifted-Cholesky stability (n₋ & κ) at every load step for 3-DOF single-layer or 5-DOF bilayer models"
+                                : "Evaluate MTM shifted-Cholesky stability (n₋ & κ) using adaptive stride + pre-jump retroactive checks (no DOF limit; cancel anytime with ⌘.)"))
+                    if vm.pfUseOutOfPlane {
+                        Text("Stability monitor n₋/κ disabled for 6/8-DOF FvK+MITC4 buckling")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    } else if vm.pfLBFGSComputeStability && estDOFs2D > 3600 {
                         let autoStride = estDOFs2D <= 16_000 ? 3 : (estDOFs2D <= 60_000 ? 5 : 8)
                         Text("Adaptive monitor (~every \(autoStride) steps + saddle-node refinement + pre-jump retro)")
                             .font(.caption2)

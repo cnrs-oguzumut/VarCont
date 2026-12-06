@@ -249,6 +249,8 @@ public struct ElasticMaterial2D: Sendable, Equatable {
     public let cubicC44: Double
     /// Reduced 2D cubic stiffness matrix `C*(phi)` (plane stress Eq. 7 or plane strain), rotated by `cubicAngleDeg`.
     public let cubicVoigt: Voigt3x3
+    /// Plane-stress reduced 2D cubic stiffness matrix `C_PS(phi)` (used for thin-plate FvK bending regardless of `planeKind`).
+    public let cubicPlaneStressVoigt: Voigt3x3
     /// Exact 2D cubic compliance matrix `S*(phi) = C*(phi)^(-1)`.
     public let cubicCompliance: Voigt3x3
 
@@ -331,26 +333,25 @@ public struct ElasticMaterial2D: Sendable, Equatable {
         self.cubicC12 = c12
         self.cubicC44 = c44
 
-        // Plane-stress reduction for a cubic crystal with cube axes along x, y, z (Eq. 7):
-        //   c11* = c11 - c12^2 / c11,  c12* = c12 - c12^2 / c11,  c44* = c44
-        // Plane strain: (c11, c12, c44) directly.
-        let c11Red: Double
-        let c12Red: Double
-        let c44Red = c44
-        switch planeKind {
-        case .planeStress:
-            let corr = (c12 * c12) / max(1e-18, c11)
-            c11Red = c11 - corr
-            c12Red = c12 - corr
-        case .planeStrain:
-            c11Red = c11
-            c12Red = c12
-        }
-
-        let cMat = Self.rotateVoigt(
-            Voigt3x3(c00: c11Red, c01: c12Red, c02: 0.0, c11: c11Red, c12: 0.0, c22: c44Red),
+        let corr = (c12 * c12) / max(1e-18, c11)
+        let c11PS = c11 - corr
+        let c12PS = c12 - corr
+        let cPSMat = Self.rotateVoigt(
+            Voigt3x3(c00: c11PS, c01: c12PS, c02: 0.0, c11: c11PS, c12: 0.0, c22: c44),
             angleDeg: safePhi
         )
+        self.cubicPlaneStressVoigt = cPSMat
+
+        let cMat: Voigt3x3
+        switch planeKind {
+        case .planeStress:
+            cMat = cPSMat
+        case .planeStrain:
+            cMat = Self.rotateVoigt(
+                Voigt3x3(c00: c11, c01: c12, c02: 0.0, c11: c11, c12: 0.0, c22: c44),
+                angleDeg: safePhi
+            )
+        }
         self.cubicVoigt = cMat
         self.cubicCompliance = cMat.symmetricInverse()
     }

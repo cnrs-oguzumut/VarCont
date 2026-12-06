@@ -592,4 +592,137 @@ struct BucklingFracture2DTests {
         #expect(pt.extra.maxAbsWz < 5e-3 * hf,
                 "Expected no crack-band zigzags under subcritical compression with degradeBending=true, got maxAbsWz=\(pt.extra.maxAbsWz) (hf=\(hf))")
     }
+
+    // MARK: - 10. Cubic Plane-Stress Bending/Shear Moduli & Small Compressive Sweep
+
+    @Test("Cubic planeStrain matches planeStress bending modulus at f=0, shear is invariant, and small compressive sweep stays <= 0")
+    func testCubicPlaneStressBendingShearAndSmallCompressiveSweep() {
+        let qMesh = QuadMesh2D(nx: 12, ny: 8, lx: 1.2, ly: 0.8, bcX: .periodic, bcY: .periodic, pinRigidModes: false)
+        let oop = OutOfPlanePlateConfig2D(enabled: true, thicknessHf: 0.05, foundationKind: .bilateralWinkler, kPerp: 1.5, imperfectionAmp: 1e-4)
+
+        // Check planeStrain vs planeStress bending parity at f = 0 (exact isotropy)
+        let cu = CubicCrystalPreset.copper.singleCrystalConstantsGPa!
+        let matPS0 = ElasticMaterial2D(youngE: 1.0, poissonNu: 0.3, planeKind: .planeStress, split: .cubic, cubicTextureF: 0.0, cubicAngleDeg: 0.0, cubicSingleCrystal: cu, normalizeCubicByYoungE: true)
+        let matPE0 = ElasticMaterial2D(youngE: 1.0, poissonNu: 0.3, planeKind: .planeStrain, split: .cubic, cubicTextureF: 0.0, cubicAngleDeg: 0.0, cubicSingleCrystal: cu, normalizeCubicByYoungE: true)
+        let buckPS0 = BucklingFracture2DModel(base: .singleLayer(PhaseFieldFracture2DModel(material: matPS0, mesh: qMesh)), outOfPlane: oop)
+        let buckPE0 = BucklingFracture2DModel(base: .singleLayer(PhaseFieldFracture2DModel(material: matPE0, mesh: qMesh)), outOfPlane: oop)
+        #expect(abs(buckPE0.bendingModulusD - buckPS0.bendingModulusD) < 1e-12)
+
+        // Check planeStrain == planeStress cubic bending modulus for textured single crystal, and invariant effectiveShearModulus == (5/6)*cubicC44 across phi
+        let matPS1_0 = ElasticMaterial2D(youngE: 1.0, poissonNu: 0.3, planeKind: .planeStress, split: .cubic, cubicTextureF: 1.0, cubicAngleDeg: 0.0, cubicSingleCrystal: cu, normalizeCubicByYoungE: true)
+        let matPE1_0 = ElasticMaterial2D(youngE: 1.0, poissonNu: 0.3, planeKind: .planeStrain, split: .cubic, cubicTextureF: 1.0, cubicAngleDeg: 0.0, cubicSingleCrystal: cu, normalizeCubicByYoungE: true)
+        let matPE1_45 = ElasticMaterial2D(youngE: 1.0, poissonNu: 0.3, planeKind: .planeStrain, split: .cubic, cubicTextureF: 1.0, cubicAngleDeg: 45.0, cubicSingleCrystal: cu, normalizeCubicByYoungE: true)
+        let buckPS1_0 = BucklingFracture2DModel(base: .singleLayer(PhaseFieldFracture2DModel(material: matPS1_0, mesh: qMesh)), outOfPlane: oop)
+        let buckPE1_0 = BucklingFracture2DModel(base: .singleLayer(PhaseFieldFracture2DModel(material: matPE1_0, mesh: qMesh)), outOfPlane: oop)
+        let buckPE1_45 = BucklingFracture2DModel(base: .singleLayer(PhaseFieldFracture2DModel(material: matPE1_45, mesh: qMesh)), outOfPlane: oop)
+        #expect(abs(buckPE1_0.bendingModulusD - buckPS1_0.bendingModulusD) < 1e-12)
+        #expect(abs(buckPE1_0.effectiveShearModulus - (5.0 / 6.0) * matPE1_0.cubicC44) < 1e-12)
+        #expect(abs(buckPE1_45.effectiveShearModulus - (5.0 / 6.0) * matPE1_45.cubicC44) < 1e-12)
+        #expect(abs(buckPE1_0.effectiveShearModulus - buckPE1_45.effectiveShearModulus) < 1e-12)
+
+        // Small compressive sweep [-5e-5, 0] must stay strictly compressive (no sign inversion)
+        let smallOpts = PhaseFieldLBFGSOptions(
+            muMin: -5e-5, muMax: 0.0, nLoadSteps: 4,
+            backend: .nativeSwift, preconditioner: .adaptiveBlockSPD,
+            historyM: 10, maxLBFGSIters: 50, gradTol: 1e-6, computeStability: false
+        )
+        let (smallTree, _) = PhaseFieldLBFGSSolver.runBucklingQuasiStatic(model: buckPS1_0, options: smallOpts)
+        let pts = smallTree.branches.first?.points ?? []
+        #expect(pts.count == 5)
+        #expect(abs(pts.first!.mu) < 1e-12)
+        #expect(pts.last!.mu <= -5e-5 + 1e-12)
+        for p in pts { #expect(p.mu <= 1e-12) }
+    }
+
+    // MARK: - 11. Compressive Cohesive Delam + Wolfe Trace Integrity & Elastoplastic Bilayer Interface Slip
+
+    @Test("Compressive cohesive delamination under Wolfe MTM preserves trace integrity and 8-DOF bilayer commits plastic interface slip")
+    func testCohesiveDelamWolfeTraceIntegrityAndBilayerPlasticSlip() {
+        // 11a. Compressive unilateralCohesiveDelam + degradeBending: true + .wolfeMTM + inner trace
+        do {
+            let mat = ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: .planeStress, split: .miehe)
+            let qMesh = QuadMesh2D(nx: 18, ny: 10, lx: 1.8, ly: 1.0, bcX: .periodic, bcY: .periodic, pinRigidModes: false)
+            let film = PhaseFieldFracture2DModel(
+                material: mat, pfKind: .at2, gc: 2.0, ell: 0.08, kRes: 1e-6,
+                lam2: .infinity, irreversible: false, loadingKind: .uniaxialStrain, notchKind: .none, mesh: qMesh
+            )
+            let oop = OutOfPlanePlateConfig2D(
+                enabled: true, thicknessHf: 0.055, foundationKind: .unilateralCohesiveDelam,
+                kPerp: 2.0, cohesiveGamma: 0.015, contactPenaltyRatio: 50.0,
+                degradeBending: true, imperfectionAmp: 2e-3
+            )
+            let model = BucklingFracture2DModel(base: .singleLayer(film), outOfPlane: oop)
+            let opts = PhaseFieldLBFGSOptions(
+                muMin: -0.14, muMax: 0.0, nLoadSteps: 10,
+                backend: PhaseFieldLBFGSBackend.isWolfeBackendAvailable ? .wolfeMTM : .nativeSwift,
+                preconditioner: .adaptiveBlockSPD,
+                historyM: 15, maxLBFGSIters: 240, gradTol: 1e-5,
+                noiseAmplitude: 0.0, computeStability: false, recordInnerHistory: true, innerFrameStride: 4
+            )
+            let (tree, stats) = PhaseFieldLBFGSSolver.runBucklingQuasiStatic(model: model, options: opts)
+            let lastPt = tree.branches.first?.points.last
+            #expect(lastPt != nil && lastPt!.energy.isFinite)
+            let snap = model.fieldSnapshot2D(zFree: lastPt!.w, mu: lastPt!.mu)
+            let wz = snap.wz ?? []
+            let wPos = wz.max() ?? 0.0
+            let wNeg = abs(wz.min() ?? 0.0)
+            #expect(wPos > 0.05 * model.thicknessHf, "Expected upward cohesive delam blister, got max=\(wPos)")
+            #expect(wPos > 2.0 * wNeg, "Expected upward blister asymmetry, got pos=\(wPos) neg=\(wNeg)")
+
+            // Verify trace integrity: no duplicate (loadStep, outerPass, innerIter) pairs (outside forced summary when matching), monotonic funcEvals
+            var seenKeys = Set<String>()
+            var prevFEvals = -1
+            for rec in stats.innerRecords {
+                #expect(rec.energy.isFinite && rec.alEnergy.isFinite && rec.gradNorm.isFinite)
+                #expect(rec.funcEvals >= prevFEvals)
+                prevFEvals = rec.funcEvals
+                if rec.innerIter == 0 {
+                    let key = "\(rec.loadStep)_\(rec.outerPass)_\(rec.innerIter)"
+                    #expect(!seenKeys.contains(key), "Duplicate innerIter=0 trace record for \(key)")
+                    seenKeys.insert(key)
+                }
+            }
+            #expect(stats.totalFunctionEvals >= (stats.innerRecords.last?.funcEvals ?? 0))
+        }
+
+        // 11b. 8-DOF bilayer with elastoplastic interface commits nonzero substrateSlip while buckling
+        do {
+            let filmMat = ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: .planeStress, split: .miehe)
+            let subMat = J2SubstrateMaterial2D(
+                law: .elastoplasticJ2, youngE: 0.4, poissonNu: 0.40,
+                planeKind: .planeStress, yieldStress: 0.03, hardeningH: 0.005, thicknessRatio: 4.0
+            )
+            let bi = BilayerFracture2DModel(
+                material: filmMat, pfKind: .at2, gc: 0.025, ell: 0.06, kRes: 1e-6,
+                lam2: 0.4, interfacePlasticity: .elastoplastic,
+                interfaceYieldStress: 0.05, interfaceHardeningH: 0.002,
+                substrate: subMat, irreversible: true, irreversibilityMode: .crackSetThreshold,
+                loadingKind: .uniaxialStrain, notchKind: .edgeNotch,
+                nx: 16, ny: 10, lx: 1.4, ly: 0.8, bcX: .periodic, bcY: .natural
+            )
+            let oop = OutOfPlanePlateConfig2D(
+                enabled: true, thicknessHf: 0.016, foundationKind: .unilateralCohesiveDelam,
+                kPerp: 0.35, cohesiveGamma: 0.0015, contactPenaltyRatio: 50.0,
+                degradeBending: true, imperfectionAmp: 2e-3
+            )
+            let model = BucklingFracture2DModel(base: .bilayer(bi), outOfPlane: oop)
+            let opts = PhaseFieldLBFGSOptions(
+                muMin: 0.0, muMax: 0.32, nLoadSteps: 12,
+                backend: .nativeSwift, preconditioner: .adaptiveBlockSPD,
+                historyM: 12, maxLBFGSIters: 220, gradTol: 1e-5,
+                noiseAmplitude: 0.0, computeStability: false
+            )
+            let (tree, _) = PhaseFieldLBFGSSolver.runBucklingQuasiStatic(model: model, options: opts)
+            let lastPt = tree.branches.first?.points.last
+            #expect(lastPt != nil && lastPt!.energy.isFinite)
+            let maxSlip = lastPt?.substrateSlip?.max() ?? 0.0
+            let snapBi = model.fieldSnapshot2D(zFree: lastPt!.w, mu: lastPt!.mu)
+            let minSigBi = snapBi.minPrincipalStress?.min() ?? 0.0
+            print(String(format: "[11b Bilayer EP-Int] sigC=%.5f minSig=%.5f maxSlip=%.5f maxWz=%.5f (%.2f*hf)",
+                         model.criticalBucklingStress, minSigBi, maxSlip, lastPt?.extra.maxAbsWz ?? 0.0, (lastPt?.extra.maxAbsWz ?? 0.0) / model.thicknessHf))
+            #expect(maxSlip > 1e-5, "Expected nonzero committed plastic interface slip in 8-DOF bilayer, got \(maxSlip)")
+            #expect((lastPt?.extra.maxAbsWz ?? 0.0) > 0.01 * model.thicknessHf,
+                    "Expected nonzero buckling in elastoplastic-interface bilayer, got \(lastPt?.extra.maxAbsWz ?? 0.0)")
+        }
+    }
 }

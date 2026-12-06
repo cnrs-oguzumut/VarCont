@@ -53,10 +53,14 @@ public enum OutOfPlaneFoundationKind2D: String, CaseIterable, Identifiable, Send
                 let wc = max(1e-8, sqrt(gam / k))
                 let kEff = gam / (wc * wc)
                 let u = wz / wc
-                let expTerm = exp(-0.5 * u * u)
-                eVal += gam * (1.0 - expTerm)
-                d1Val += kEff * wz * expTerm
-                d2Val += kEff * (1.0 - u * u) * expTerm
+                if u > 40.0 {
+                    eVal += gam
+                } else {
+                    let expTerm = exp(-0.5 * u * u)
+                    eVal += gam * (1.0 - expTerm)
+                    d1Val += kEff * wz * expTerm
+                    d2Val += kEff * (1.0 - u * u) * expTerm
+                }
             }
         }
         return (eVal, d1Val, d2Val)
@@ -297,7 +301,7 @@ public struct PlateMesh2D: Sendable {
                     let j01 = dNdXi0 * cy[0] + dNdXi1 * cy[1] + dNdXi2 * cy[2] + dNdXi3 * cy[3]
                     let j10 = dNdEt0 * cx[0] + dNdEt1 * cx[1] + dNdEt2 * cx[2] + dNdEt3 * cx[3]
                     let j11 = dNdEt0 * cy[0] + dNdEt1 * cy[1] + dNdEt2 * cy[2] + dNdEt3 * cy[3]
-                    let detJ = j00 * j11 - j01 * j10
+                    let detJ = max(1e-18, j00 * j11 - j01 * j10)
                     let invDet = 1.0 / detJ
                     // J^{-1}
                     let inv00 =  j11 * invDet, inv01 = -j01 * invDet

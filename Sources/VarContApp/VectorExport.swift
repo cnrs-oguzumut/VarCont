@@ -74,6 +74,7 @@ public enum VectorExporter {
         let showSecondaryBPs: Bool
         let showLegend: Bool
         let colorByDepth: Bool
+        let isBuckling: Bool
 
         nonisolated init(
             tree: BifurcationTree,
@@ -89,7 +90,8 @@ public enum VectorExporter {
             showTrivialBPs: Bool,
             showSecondaryBPs: Bool,
             showLegend: Bool,
-            colorByDepth: Bool
+            colorByDepth: Bool,
+            isBuckling: Bool = false
         ) {
             self.tree = tree
             self.ne = ne
@@ -105,6 +107,7 @@ public enum VectorExporter {
             self.showSecondaryBPs = showSecondaryBPs
             self.showLegend = showLegend
             self.colorByDepth = colorByDepth
+            self.isBuckling = isBuckling
         }
 
         @MainActor
@@ -123,6 +126,7 @@ public enum VectorExporter {
             self.showSecondaryBPs = vm.showSecondaryBPs
             self.showLegend = vm.showLegend
             self.colorByDepth = vm.colorByDepth
+            self.isBuckling = (vm.activeModel is BucklingFracture2DModel)
         }
     }
 
@@ -1233,7 +1237,7 @@ public enum VectorExporter {
     public static func exportCSV(vm: StudioViewModel) {
         guard !vm.isSolving, vm.hasExportableData else { return }
         let snap = ExportSnapshot(vm: vm)
-        let csv = BranchExporter.exportCSV(tree: snap.tree, ne: snap.ne, includeTrivial: true)
+        let csv = BranchExporter.exportCSV(tree: snap.tree, ne: snap.ne, includeTrivial: true, includeBuckling: snap.isBuckling)
         saveTextWithPanel(text: csv, defaultName: "VarCont_Branches.csv", contentType: .commaSeparatedText, vm: vm, successLabel: "Autoplot CSV")
     }
 
@@ -2255,7 +2259,7 @@ public enum VectorExporter {
                     let encoder = JSONEncoder()
                     encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
                     try encoder.encode(paramsReceipt).write(to: rootDir.appendingPathComponent("simulation_parameters.json"), options: .atomic)
-                    try BranchExporter.exportCSV(tree: snap.tree, ne: snap.ne, includeTrivial: true)
+                    try BranchExporter.exportCSV(tree: snap.tree, ne: snap.ne, includeTrivial: true, includeBuckling: snap.isBuckling)
                         .write(to: rootDir.appendingPathComponent("branches.csv"), atomically: true, encoding: .utf8)
                     try BranchExporter.exportJSON(tree: snap.tree)
                         .write(to: rootDir.appendingPathComponent("summary.json"), options: .atomic)
@@ -2544,7 +2548,7 @@ public enum VectorExporter {
                             vmBox.value?.statusText = "Bundle [4/4]: exporting per-step CSV data..."
                         }
                         let subTree = BifurcationTree(branches: [branch])
-                        try BranchExporter.exportCSV(tree: subTree, ne: settings.activeNe, includeTrivial: false)
+                        try BranchExporter.exportCSV(tree: subTree, ne: settings.activeNe, includeTrivial: false, includeBuckling: model is BucklingFracture2DModel)
                             .write(to: stepsDir.appendingPathComponent("steps_summary.csv"), atomically: true, encoding: .utf8)
 
                         let estRowsPerStep: Int = {
@@ -2619,7 +2623,7 @@ public enum VectorExporter {
                 try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
 
                 let subTree = BifurcationTree(branches: [br])
-                try BranchExporter.exportCSV(tree: subTree, ne: activeNe, includeTrivial: false)
+                try BranchExporter.exportCSV(tree: subTree, ne: activeNe, includeTrivial: false, includeBuckling: model is BucklingFracture2DModel)
                     .write(to: outDir.appendingPathComponent("steps_summary.csv"), atomically: true, encoding: .utf8)
 
                 var preGeom: MeshGeometry? = nil

@@ -182,10 +182,11 @@ public enum BranchExporter {
         return out
     }
 
-    public static func exportCSV(tree: BifurcationTree, ne: Int, includeTrivial: Bool = false) -> String {
+    public static func exportCSV(tree: BifurcationTree, ne: Int, includeTrivial: Bool = false, includeBuckling: Bool = false) -> String {
         let hasFilmStress = tree.branches.contains { $0.points.contains { $0.extra.filmStress.isFinite } }
             || tree.trivialSamples.contains { $0.extra.filmStress.isFinite }
-        let hasBuckling = tree.branches.contains { $0.points.contains { $0.extra.maxAbsWz != 0.0 || $0.extra.bendingEnergy != 0.0 } }
+        let hasBuckling = includeBuckling
+            || tree.branches.contains { $0.points.contains { $0.extra.maxAbsWz != 0.0 || $0.extra.bendingEnergy != 0.0 } }
             || tree.trivialSamples.contains { $0.extra.maxAbsWz != 0.0 || $0.extra.bendingEnergy != 0.0 }
         var header = "branch_label,depth,mode_n,sign,mu,energy,dE,force,amp_S,phi_L1,norm_L2,kappa_raw,kappa_ST21,kappa_H1,n_neg,is_fold,max_field,min_field,field_left,field_right,field_mid,beta_S,nu_S,transverse_norm_L2,max_damage,crack_length,elastic_energy,fracture_energy"
         if hasFilmStress { header += ",film_stress" }

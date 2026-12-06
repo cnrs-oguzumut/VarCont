@@ -115,12 +115,12 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
         let cB: Voigt3x3
         let effG: Double
         if mat.split.isCubicAnisotropic {
-            let cv = mat.cubicVoigt
+            let cv = mat.cubicPlaneStressVoigt
             cB = Voigt3x3(
                 c00: cv.c00 * hf2Over12, c01: cv.c01 * hf2Over12, c02: cv.c02 * hf2Over12,
                 c11: cv.c11 * hf2Over12, c12: cv.c12 * hf2Over12, c22: cv.c22 * hf2Over12
             )
-            effG = (5.0 / 6.0) * mat.cubicVoigt.c22
+            effG = (5.0 / 6.0) * mat.cubicC44
         } else {
             let eMod = mat.youngE
             let nu = mat.poissonNu
@@ -135,7 +135,7 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
         self.bendingModulusD = cB.c00
         self.effectiveShearModulus = effG
         let hasZeroFoundation = (cfg.foundationKind == .none || safeKPerp <= 0.0)
-        self.kPerpGauge = (hasZeroFoundation && pMesh.hasRigidWzMode) ? 1e-8 : 0.0
+        self.kPerpGauge = ((hasZeroFoundation || cfg.foundationKind == .unilateralCohesiveDelam) && pMesh.hasRigidWzMode) ? 1e-8 : 0.0
 
         // Assemble constant uncracked linearized plate operator (K_bend + K_shear + max(k_perp, 1e-8) M_z)
         // for SPD preconditioning and H^1-equivalent metric normalization.
@@ -240,13 +240,14 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
     // MARK: - Analytic Buckling Diagnostics
 
     /// Linearized bilateral critical compressive stress `|sigma_c| = 2 * sqrt(D_tilde * k_perp)` (`< 0`),
-    /// or `-pi^2 * D_tilde / L^2` when freestanding (`k_perp == 0`).
+    /// or freestanding Euler critical stress accounting for periodic `2*pi/L` vs simply-supported/free `pi/L`.
     public var criticalBucklingStress: Double {
         if outOfPlane.foundationKind != .none && outOfPlane.kPerp > 0.0 {
             return -2.0 * sqrt(bendingModulusD * outOfPlane.kPerp)
         }
-        let maxSpan = max(film.mesh.lx, film.mesh.ly)
-        return -Double.pi * Double.pi * bendingModulusD / max(1e-8, maxSpan * maxSpan)
+        let kx = (plateMesh.bcX == .periodic ? 2.0 : 1.0) * Double.pi / max(1e-8, film.mesh.lx)
+        let ky = (plateMesh.bcY == .periodic ? 2.0 : 1.0) * Double.pi / max(1e-8, film.mesh.ly)
+        return -min(kx * kx, ky * ky) * bendingModulusD
     }
 
     /// Analytic Winkler wrinkling wavelength `2 * pi * (D_tilde / k_perp)^(1/4)` (or `.infinity` if freestanding).
@@ -280,25 +281,27 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
         let pm = plateMesh
         let lx = pm.lx
         let ly = pm.ly
-        let perX = (pm.bcX == .periodic)
-        let perY = (pm.bcY == .periodic)
         let dirX = (pm.bcX == .dirichlet)
         let dirY = (pm.bcY == .dirichlet)
 
         // Include resonant Winkler wavenumber so arbitrary wrinkling wavelengths lock cleanly
+        let maxMx = max(1, pm.nx / 4)
+        let maxMy = max(1, pm.ny / 4)
         let mxRes: Int
         let myRes: Int
-        if outOfPlane.foundationKind != .none, wrinkleWavelength.isFinite, wrinkleWavelength > 0.0 {
-            let mult = perX ? 1.0 : 2.0
-            mxRes = max(1, min(max(1, pm.nx / 4), Int((mult * lx / wrinkleWavelength).rounded())))
-            let multY = perY ? 1.0 : 2.0
-            myRes = max(1, min(max(1, pm.ny / 4), Int((multY * ly / wrinkleWavelength).rounded())))
+        if outOfPlane.foundationKind != .none, wrinkleWavelength.isFinite, wrinkleWavelength > 1e-12 {
+            let rawX = ((dirX ? 2.0 : 1.0) * lx / wrinkleWavelength).rounded()
+            mxRes = rawX.isFinite ? Int(min(Double(maxMx), max(1.0, rawX))) : maxMx
+            let rawY = ((dirY ? 2.0 : 1.0) * ly / wrinkleWavelength).rounded()
+            myRes = rawY.isFinite ? Int(min(Double(maxMy), max(1.0, rawY))) : maxMy
         } else {
-            mxRes = 2
-            myRes = 2
+            mxRes = min(2, maxMx)
+            myRes = min(2, maxMy)
         }
 
         let twoPi = 2.0 * Double.pi
+        let h2XWeight = (pm.nx >= 8) ? 1.0 : 0.0
+        let h2YWeight = (pm.ny >= 8) ? 1.0 : 0.0
         for nd in 0..<pm.nNodes {
             let x = pm.quadMesh.nodeX[nd]
             let y = pm.quadMesh.nodeY[nd]
@@ -309,29 +312,37 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
             let dfx: Double
             if dirX {
                 let mF = Double(max(1, mxRes))
-                fx = sin(Double.pi * sx) + 0.45 * sin(2.0 * Double.pi * sx) + 0.35 * sin(Double.pi * mF * sx)
-                dfx = (Double.pi / lx) * (cos(Double.pi * sx) + 0.90 * cos(2.0 * Double.pi * sx) + 0.35 * mF * cos(Double.pi * mF * sx))
+                fx = sin(Double.pi * sx) + 0.45 * h2XWeight * sin(2.0 * Double.pi * sx) + 0.35 * sin(Double.pi * mF * sx)
+                dfx = (Double.pi / lx) * (cos(Double.pi * sx) + 0.90 * h2XWeight * cos(2.0 * Double.pi * sx) + 0.35 * mF * cos(Double.pi * mF * sx))
             } else {
                 let mF = Double(max(1, mxRes))
-                fx = cos(twoPi * sx) + 0.55 * sin(twoPi * 2.0 * sx) + 0.45 * cos(twoPi * mF * sx)
-                dfx = (twoPi / lx) * (-sin(twoPi * sx) + 1.10 * cos(twoPi * 2.0 * sx) - 0.45 * mF * sin(twoPi * mF * sx))
+                fx = cos(twoPi * sx) + 0.55 * h2XWeight * sin(twoPi * 2.0 * sx) + 0.45 * cos(twoPi * mF * sx)
+                dfx = (twoPi / lx) * (-sin(twoPi * sx) + 1.10 * h2XWeight * cos(twoPi * 2.0 * sx) - 0.45 * mF * sin(twoPi * mF * sx))
             }
 
             let fy: Double
             let dfy: Double
+            let fyOsc: Double
+            let dfyOsc: Double
             if dirY {
                 let mF = Double(max(1, myRes))
-                fy = sin(Double.pi * sy) + 0.45 * sin(2.0 * Double.pi * sy) + 0.35 * sin(Double.pi * mF * sy)
-                dfy = (Double.pi / ly) * (cos(Double.pi * sy) + 0.90 * cos(2.0 * Double.pi * sy) + 0.35 * mF * cos(Double.pi * mF * sy))
+                fy = sin(Double.pi * sy) + 0.45 * h2YWeight * sin(2.0 * Double.pi * sy) + 0.35 * sin(Double.pi * mF * sy)
+                dfy = (Double.pi / ly) * (cos(Double.pi * sy) + 0.90 * h2YWeight * cos(2.0 * Double.pi * sy) + 0.35 * mF * cos(Double.pi * mF * sy))
+                fyOsc = 0.0
+                dfyOsc = 0.0
             } else {
                 let mF = Double(max(1, myRes))
-                fy = 0.65 + 0.45 * cos(twoPi * sy) + 0.30 * sin(twoPi * 2.0 * sy) + 0.40 * cos(twoPi * mF * sy)
-                dfy = (twoPi / ly) * (-0.45 * sin(twoPi * sy) + 0.60 * cos(twoPi * 2.0 * sy) - 0.40 * mF * sin(twoPi * mF * sy))
+                fyOsc = 0.45 * cos(twoPi * sy) + 0.30 * h2YWeight * sin(twoPi * 2.0 * sy) + 0.40 * cos(twoPi * mF * sy)
+                dfyOsc = (twoPi / ly) * (-0.45 * sin(twoPi * sy) + 0.60 * h2YWeight * cos(twoPi * 2.0 * sy) - 0.40 * mF * sin(twoPi * mF * sy))
+                fy = 0.65 + fyOsc
+                dfy = dfyOsc
             }
 
-            let wzVal = 0.5 * amp * fx * fy
+            // Include zero-mean pure-y term when !dirX && !dirY so pure y-compression has a direct 1D q_x=0 seed
+            let extraYWeight = (!dirX && !dirY) ? 0.65 : 0.0
+            let wzVal = 0.5 * amp * (fx * fy + extraYWeight * fyOsc)
             let txVal = 0.5 * amp * dfx * fy
-            let tyVal = 0.5 * amp * fx * dfy
+            let tyVal = 0.5 * amp * (fx * dfy + extraYWeight * dfyOsc)
 
             let dw = pm.wDOF[nd]
             if dw >= 0 { z[nPlanarDOFs + dw] += wzVal }
@@ -813,8 +824,8 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
             energy: ge.energy,
             force: ge.force,
             residual: ge.gradient,
-            stiffness: needJac ? metricMatrix : nil,
-            residualMu: needJac ? [Double](repeating: 0.0, count: nFreeDOFs) : nil,
+            stiffness: nil,
+            residualMu: nil,
             extra: stateExtra(from: ge, zFree: zFree, mu: mu)
         )
     }
@@ -854,7 +865,8 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
         let kSubU: SparseSymmetricCSC?
         var hAlpha: SparseSymmetricCSC
 
-        let zPlanar = zFree.count >= nPlanarDOFs ? Array(zFree[0..<nPlanarDOFs]) : homogeneousState(mu: mu)
+        let zUse = (zFree.count == nFreeDOFs) ? zFree : homogeneousState(mu: mu)
+        let zPlanar = Array(zUse[0..<nPlanarDOFs])
         if let bi = bilayer {
             let p3 = bi.assembleBlock3SPDPreconditioner(
                 zFree: zPlanar, mu: mu, undamaged: undamaged, alphaDiagExtra: alphaDiagExtra,
@@ -913,14 +925,14 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
         for pe in pMesh.elements {
             let nds = pe.nodes
             let aN = (
-                min(1.0, max(0.0, zFree[aDOF[nds.0]])),
-                min(1.0, max(0.0, zFree[aDOF[nds.1]])),
-                min(1.0, max(0.0, zFree[aDOF[nds.2]])),
-                min(1.0, max(0.0, zFree[aDOF[nds.3]]))
+                min(1.0, max(0.0, zUse[aDOF[nds.0]])),
+                min(1.0, max(0.0, zUse[aDOF[nds.1]])),
+                min(1.0, max(0.0, zUse[aDOF[nds.2]])),
+                min(1.0, max(0.0, zUse[aDOF[nds.3]]))
             )
             for s in 0..<12 {
                 let pd = pe.plateDOFs[s]
-                qPlate[s] = pd >= 0 ? zFree[nPlanar + pd] : 0.0
+                qPlate[s] = pd >= 0 ? zUse[nPlanar + pd] : 0.0
             }
             for c in 0..<4 {
                 dtx[c] = qPlate[4 + c]

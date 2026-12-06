@@ -331,6 +331,11 @@ public struct ProfileInspectorView: View {
                         if vm.isSolving, vm.pfLiveInnerPreview, let lr = vm.liveInnerRecord {
                             hasher.combine("live")
                             hasher.combine(lr.id)
+                        } else if vm.isSolving, vm.pfLiveInnerPreview {
+                            hasher.combine("live_init")
+                            hasher.combine(vm.tree.branches.first?.id)
+                            hasher.combine(snap.maxAbsWz.bitPattern)
+                            hasher.combine(snap.alpha?.first?.bitPattern ?? 0)
                         } else if vm.inspectingInnerSteps, (vm.isPlayingTimeline || vm.inspection.hovered == nil), !vm.innerFrames.isEmpty {
                             let idx = min(max(0, vm.selectedInnerFrameIndex), vm.innerFrames.count - 1)
                             hasher.combine("inner")

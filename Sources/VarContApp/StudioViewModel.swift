@@ -839,6 +839,12 @@ public final class StudioViewModel {
                 params["thicknessHf"] = String(format: "%.6g", pfThicknessHf)
                 params["oopFoundation"] = pfOOPFoundation.rawValue
                 params["oopKPerp"] = String(format: "%.6g", pfOOPKPerp)
+                if pfOOPFoundation == .unilateralCohesiveDelam {
+                    params["oopCohesiveGamma"] = String(format: "%.6g", pfOOPCohesiveGamma)
+                }
+                if pfOOPFoundation == .unilateralContact || pfOOPFoundation == .unilateralCohesiveDelam {
+                    params["oopContactPenaltyRatio"] = String(format: "%.6g", pfOOPContactPenaltyRatio)
+                }
                 params["oopDegradeBending"] = "\(pfOOPDegradeBending)"
                 params["oopImperfection"] = String(format: "%.6g", pfOOPImperfection)
             }
@@ -1459,7 +1465,15 @@ public final class StudioViewModel {
             pfOOPDegradeBending = oop.degradeBending
             pfOOPImperfection = oop.imperfectionAmp
         } else {
+            let d = OutOfPlanePlateConfig2D()
             pfUseOutOfPlane = false
+            pfThicknessHf = d.thicknessHf
+            pfOOPFoundation = d.foundationKind
+            pfOOPKPerp = d.kPerp
+            pfOOPCohesiveGamma = d.cohesiveGamma
+            pfOOPContactPenaltyRatio = d.contactPenaltyRatio
+            pfOOPDegradeBending = d.degradeBending
+            pfOOPImperfection = d.imperfectionAmp
         }
         pfLoadingKind = c.pfLoadingKind
         pfCustomE11 = c.pfCustomE11
@@ -1667,6 +1681,8 @@ public final class StudioViewModel {
 
         liveInnerSnapshot = nil
         liveInnerRecord = nil
+        inspection.hovered = nil
+        inspection.pinned = nil
         inspection.hovered = nil
         inspection.pinned = nil
 
@@ -3453,6 +3469,8 @@ public final class StudioViewModel {
         playbackMode = .loadStepsOnly
         liveInnerSnapshot = nil
         liveInnerRecord = nil
+        inspection.hovered = nil
+        inspection.pinned = nil
 
         if pfLiveInnerPreview {
             if let pfModel = model as? any PhaseField2DInspectable {
@@ -3826,6 +3844,8 @@ public final class StudioViewModel {
         cancelConicCheck()
         liveInnerSnapshot = nil
         liveInnerRecord = nil
+        inspection.hovered = nil
+        inspection.pinned = nil
         if isSolving {
             isSolving = false
             statusText = "Cancelled"
