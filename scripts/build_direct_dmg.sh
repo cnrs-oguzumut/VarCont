@@ -38,7 +38,6 @@ BUNDLE_ID="app.siliconsuite.varcont"
 VERSION="${APP_VERSION:-1.0.0}"
 BUILD_NUMBER="${BUILD_NUMBER:-1}"
 SIGNING_IDENTITY="${DEV_ID_SIGNING_IDENTITY:-Developer ID Application: Lale Taneri (UM63FN2P72)}"
-ENTITLEMENTS="$ROOT_DIR/VarCont-DevID.entitlements"
 
 # Support both ASC_API_* (VarCont deploy.env) and ASC_* (GhostTeX style)
 KEY_PATH="${ASC_API_KEY_PATH:-${ASC_KEY_PATH:-}}"
@@ -61,11 +60,6 @@ MACOS_DIR="$CONTENTS/MacOS"
 RES_DIR="$CONTENTS/Resources"
 DMG_STAGING="$BUILD_DIR/dmg-staging"
 DMG_PATH="$DIST_DIR/$DMG_NAME"
-
-if [[ ! -f "$ENTITLEMENTS" ]]; then
-    echo "ERROR: Entitlements file not found at $ENTITLEMENTS" >&2
-    exit 1
-fi
 
 echo "==> Checking Developer ID signing identity..."
 if ! security find-identity -v -p codesigning | grep -Fq "$SIGNING_IDENTITY"; then
@@ -114,7 +108,7 @@ echo "==> Assembling direct distribution bundle $APP_BUNDLE (v$VERSION build $BU
 rm -rf "$BUILD_DIR"
 mkdir -p "$MACOS_DIR" "$RES_DIR" "$DIST_DIR" "$DMG_STAGING"
 
-vtool -set-build-version macos 14.0 "$SDK_VERSION" -replace -output "$MACOS_DIR/$EXECUTABLE_NAME" "$BIN_PATH"
+cp "$BIN_PATH" "$MACOS_DIR/$EXECUTABLE_NAME"
 chmod +x "$MACOS_DIR/$EXECUTABLE_NAME"
 
 if [[ -f "$ROOT_DIR/build/VarCont.app/Contents/Resources/AppIcon.icns" ]]; then
@@ -203,25 +197,41 @@ xattr -cr "$APP_BUNDLE"
 
 echo "==> Signing $APP_BUNDLE with Developer ID + Hardened Runtime..."
 codesign --force --options runtime --timestamp \
-    --entitlements "$ENTITLEMENTS" \
     --sign "$SIGNING_IDENTITY" \
     "$MACOS_DIR/$EXECUTABLE_NAME"
 
 codesign --force --options runtime --timestamp \
-    --entitlements "$ENTITLEMENTS" \
     --sign "$SIGNING_IDENTITY" \
     "$APP_BUNDLE"
 
 echo "==> Verifying app signature..."
 codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
 
+if [[ "$SKIP_NOTARIZE" != true ]]; then
+    APP_ZIP="$BUILD_DIR/$APP_NAME-notarize.zip"
+    echo "==> Archiving and notarizing $APP_NAME.app directly..."
+    rm -f "$APP_ZIP"
+    ditto -c -k --keepParent "$APP_BUNDLE" "$APP_ZIP"
+    xcrun notarytool submit "$APP_ZIP" \
+        --key "$KEY_PATH" \
+        --key-id "$KEY_ID" \
+        --issuer "$ISSUER_ID" \
+        --wait
+    rm -f "$APP_ZIP"
+
+    echo "==> Stapling and validating $APP_NAME.app..."
+    xcrun stapler staple "$APP_BUNDLE"
+    xcrun stapler validate "$APP_BUNDLE"
+fi
+
 echo "==> Creating DMG $DMG_PATH..."
 rm -f "$DMG_PATH"
-cp -R "$APP_BUNDLE" "$DMG_STAGING/$APP_NAME.app"
+ditto "$APP_BUNDLE" "$DMG_STAGING/$APP_NAME.app"
 ln -s /Applications "$DMG_STAGING/Applications"
 xattr -cr "$DMG_STAGING"
 
 hdiutil create \
+    -fs HFS+ \
     -volname "$APP_NAME" \
     -srcfolder "$DMG_STAGING" \
     -ov -format UDZO \
