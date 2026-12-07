@@ -115,7 +115,7 @@ Then \textbf{divide the total physical energy $\Psi_{\text{phys}}$ $[\mathrm{J}]
 Every \texttt{VarCont} parameter drops out directly from~\eqref{eq:norm_rule}, one term at a time, as shown in Section~\ref{sec:derivations}.
 
 \paragraph{Notation conventions.}
-Throughout this guide, tildes ($\tilde{\cdot}$) denote dimensionless \texttt{VarCont} quantities, subscripts $f$, $s$, $\text{int}$, and $\text{phys}$ identify film, substrate, interface, and physical SI quantities, and shear moduli are always written $G_f, G_s$. Furthermore, $\mu \equiv \ebar_{\text{sim}}$ denotes \texttt{VarCont}'s continuation load-control parameter, and $s_\varepsilon > 0$ denotes an optional strain-rescaling multiplier ($\mu = s_\varepsilon\,\ebar_{\text{phys}}$); \textbf{leaving $s_\varepsilon = 1$ (raw physical strain) works directly} (Sec.~\ref{sec:rescaling}).
+Throughout this guide, tildes ($\tilde{\cdot}$) denote dimensionless \texttt{VarCont} quantities, subscripts $f$, $s$, $\text{int}$, and $\text{phys}$ identify film, substrate, interface, and physical SI quantities, and shear moduli are always written $G_f, G_s$. Furthermore, $\mu \equiv \ebar$ denotes \texttt{VarCont}'s continuation load-control parameter, entered directly as physical engineering strain (e.g.\ $\mu = 0.015$ for $1.5\%$ strain).
 
 %======================================================================
 \section{Step-by-Step Derivation of Every Dimensionless Input}
@@ -437,6 +437,7 @@ Pre-crack elasticity & Strictly linear ($\alpha_0 = 0$) for $\ebar \le \ebar_e$ 
   \item \textbf{AT1 vs.\ AT2 choice:} \textbf{Prefer AT1} for brittle films (ITO, Cr, SiO$_x$, ceramics). AT1 has zero artificial softening below COS ($\alpha = 0$ until $\ebar = \varepsilon_f$), matches both $E_f$ and $\sigma_c = E_f\varepsilon_f$ simultaneously, and yields a $3.56\times$ larger $\ell$ than AT2 at equal $\sigma_c$---making it much easier to resolve on practical meshes. Use \textbf{AT2} when matching classical AT2 literature or running reversible bifurcation continuation. Under AT2 calibrated to peak stress $\sigma_c$, the peak occurs at $\ebar_{\text{peak}} = \frac{16}{9}\frac{\sigma_c}{M} \approx 1.78\,\varepsilon_f$.
   \item \textbf{Mesh resolution ($\tilde{\ell}/h_e \ge 2.5\text{--}4$):} Ensure the element size $h_e = \max(\tilde{L}_x/N_x, \tilde{L}_y/N_y)$ resolves $\tilde{\ell}$ (check the live \texttt{$\ell$/h} indicator in \texttt{VarCont}). Coarser meshes inflate effective toughness roughly by $(1 + h_e / (c_\omega \tilde{\ell}))$.
   \item \textbf{Avoiding substrate over-stabilization ($\tilde{\ell}/\tilde{\lambda}_2$):} A stiff elastic substrate ($\tilde{\lambda}_2$ comparable to $\tilde{\ell}$) suppresses localization; verify that $\tilde{\ell}/\tilde{\lambda}_2 \ll 0.1$ and confirm via the live \textbf{Stability Minimap} that the crack-localization / bifurcation onset strain $\ebar_b$ sits well inside your sweep range.
+  \item \textbf{Solver tolerance at physical strains ($\mu \sim 0.005\text{–}0.10$):} Because real thin films crack at small strains ($1\text{–}3\%$), enter physical strain directly ($\mu = 0.01 \equiv 1\%$), use a fine load step ($\Delta\mu \approx 5\times 10^{-4}\text{–}10^{-3}$), and lower \UI{Precond grad tol} from $10^{-5}$ to $10^{-7}$ so small forces are tightly resolved.
 \end{enumerate}
 
 %======================================================================
@@ -486,13 +487,13 @@ OOP imperfection & $\mathrm{m}$ & $\delta_0 / h_f$ & \UI{Imperfection / h\_f} & 
 
 \begin{table}[t]
 \centering
-\caption{Converting \texttt{VarCont} dimensionless outputs back to physical SI units (raw strain $s_\varepsilon = 1$ unless Sec.~\ref{sec:rescaling} is used).}
+\caption{Converting \texttt{VarCont} dimensionless outputs back to physical SI units.}
 \label{tab:outputs}
 \footnotesize
 \renewcommand{\arraystretch}{1.18}
 \begin{tabularx}{\textwidth}{@{}llXl@{}}
 \toprule
-\textbf{\texttt{VarCont} output} & \textbf{Code / UI meaning} & \textbf{Physical quantity} & \textbf{SI conversion (raw $s_\varepsilon = 1$)} \\
+\textbf{\texttt{VarCont} output} & \textbf{Code / UI meaning} & \textbf{Physical quantity} & \textbf{SI conversion} \\
 \midrule
 Control $\mu = \ebar$ & Macroscopic strain & Applied strain $\ebar_{\text{phys}}$ $[-]$ & $\ebar_{\text{phys}} = \ebar$ ($\ebar = 0.015 \equiv 1.5\%$) \\
 Conjugate force $\sigma$ & $\dd\mathcal{E}/\dd\ebar = \frac{1}{|\tilde{\Omega}|}\int \tilde{\vsig}\cdot\mat{E}_0$ & Work-conjugate film stress & $\sigma_{\text{phys}} = E_{\text{ref}}\,\sigma$ $[\mathrm{Pa}]$ \\
@@ -506,42 +507,6 @@ Wrinkling $\tilde{\lambda}_{\text{wr}}$ & $2\pi(\tilde{D}/\tilde{k}_\perp)^{1/4}
 \bottomrule
 \end{tabularx}
 \end{table}
-
-%======================================================================
-\section{Optional Exact Strain-Rescaling (\texorpdfstring{$s_\varepsilon$}{s\_eps}-Scaling Trick)}
-\label{sec:rescaling}
-%======================================================================
-
-Physical thin films crack at small strains $\ebar_{\text{phys}} \sim 0.005\text{–}0.03$ ($0.5\text{–}3\%$), where $\tilde{G}_c \sim 10^{-6}\text{–}10^{-4}$. Define the optional, purely numerical \textbf{strain-rescaling multiplier} $s_\varepsilon > 0$ relating \texttt{VarCont}'s load-control parameter $\mu = \ebar_{\text{sim}}$ to physical applied strain via $\mu = \ebar_{\text{sim}} \equiv s_\varepsilon\,\ebar_{\text{phys}}$ ($s_\varepsilon$ is solely a strain/input scaling factor and is completely distinct from the damage field $\alpha$ and homogeneous damage $\alpha_0(\ebar)$). You can either:
-\begin{itemize}[leftmargin=1.5em]
-  \item \textbf{Leave $s_\varepsilon = 1$ (raw physical strain):} \textbf{this works directly} ($\mu = \ebar_{\text{phys}} \in [0, 0.05]$), with no parameter rescaling needed; simply lower \UI{Precond grad tol} from $10^{-5}$ to $10^{-7}$ so small forces at $\sim 1\%$ strain are tightly resolved; \textbf{or}
-  \item \textbf{Choose $s_\varepsilon > 1$} (for example $s_\varepsilon = 100$ so $\mu = \ebar_{\text{sim}} = 1.0 \equiv 1\%$ physical strain) to bring $\tilde{G}_c^{\text{sim}}$ and $\mu$ to $\mathcal{O}(0.1\text{–}1)$, keeping default solver tolerances optimal.
-\end{itemize}
-
-Setting $\ebar_{\text{sim}} = s_\varepsilon\ebar$, $\tilde{\vect{w}}_{\text{sim}} = s_\varepsilon\tilde{\vect{w}}$, $\tilde{w}_{z,\text{sim}} = \sqrt{s_\varepsilon}\tilde{w}_z$, and $\tilde{\boldsymbol{\theta}}_{\text{sim}} = \sqrt{s_\varepsilon}\tilde{\boldsymbol{\theta}}$ scales the FvK strain~\eqref{eq:fvk_strain} uniformly as $\veps^f_{\text{sim}} = s_\varepsilon\veps^f$. Thus $\mathcal{E}_{\text{sim}} = s_\varepsilon^2\,\mathcal{E}$ is \textbf{exact} when transforming:
-\begin{equation}
-  \boxed{
-  \begin{aligned}
-    \tilde{G}_c^{\text{sim}} &= s_\varepsilon^2\,\tilde{G}_c, &
-    \tilde{\tau}_y^{\text{sim}} &= s_\varepsilon\,\tilde{\tau}_y, &
-    \tilde{\sigma}_{y,s}^{\text{sim}} &= s_\varepsilon\,\tilde{\sigma}_{y,s} &
-    &\text{(all 2D models)}, \\[4pt]
-    \tilde{h}_f^{\text{sim}} &= \sqrt{s_\varepsilon}\,\tilde{h}_f \;\;(\le 0.5), &
-    \tilde{k}_\perp^{\text{sim}} &= s_\varepsilon\,\tilde{k}_\perp, &
-    \tilde{\Gamma}_{\text{int}}^{\text{sim}} &= s_\varepsilon^2\,\tilde{\Gamma}_{\text{int}} &
-    &\text{(if buckling is ON)},
-  \end{aligned}
-  }
-  \label{eq:seps_scaling}
-\end{equation}
-leaving $\tilde{E}_f$, $\nu_f$, $\tilde{\ell}$, $\tilde{\lambda}_2$, $\tilde{H}_{\text{int}}$, $\tilde{E}_s$, $\nu_s$, $\eta_h$, $\tilde{H}_s$, $\tilde{L}_x$, $\tilde{L}_y$, $k_{\text{res}}$, and $k_-/k_+$ unchanged. Note that $\tilde{w}_c^{\text{sim}} = \sqrt{s_\varepsilon}\tilde{w}_c$, $w_{z,\max}^{\text{sim}}/\tilde{h}_f^{\text{sim}} = w_{z,\max}^{\text{phys}}/h_f$, and wrinkling wavelength $\tilde{\lambda}_{\text{wr}}^{\text{sim}} = \tilde{\lambda}_{\text{wr}}$ are exact invariants, while physical outputs are recovered via:
-\begin{equation}
-  \ebar_{\text{phys}} = \frac{\mu_{\text{sim}}}{s_\varepsilon}, \qquad
-  \sigma_{\text{phys}} = \frac{E_{\text{ref}}\,\sigma_{\text{sim}}}{s_\varepsilon}, \qquad
-  w_z^{\text{phys}} = \frac{L_0\,\tilde{w}_z^{\text{sim}}}{\sqrt{s_\varepsilon}}, \qquad
-  \lambda_{\text{phys}} = L_0\,\tilde{\lambda}_{\text{sim}}.
-\end{equation}
-With buckling ON, pick $s_\varepsilon$ small enough that $\tilde{h}_f^{\text{sim}} = \sqrt{s_\varepsilon}(h_f/L_0) \le 0.5$ (the UI upper limit on \UI{Film thickness h\_f}).
 
 %======================================================================
 \section{Worked Experimental Examples and 6-Step Checklist}
@@ -564,23 +529,24 @@ This reproduces $\ebar_e^{\text{AT1}} = \sqrt{3\tilde{G}_c/(8\tilde{\ell}_{\text
 
 \begin{table}[t]
 \centering
-\caption{Exact \texttt{VarCont} sidebar inputs for Example 1 (100\,nm ITO on PET, $L_0 = 2\,\mu\mathrm{m}$, $E_{\text{ref}} = 120\,\mathrm{GPa}$).}
+\caption{Exact \texttt{VarCont} sidebar inputs for Example 1 (100\,nm ITO on PET, $L_0 = 2\,\mu\mathrm{m}$, $E_{\text{ref}} = 120\,\mathrm{GPa}$). Enter small values as plain decimals in the UI (e.g.\ \texttt{0.00002083} for $2.083\times 10^{-5}$).}
 \label{tab:ex1}
 \footnotesize
 \renewcommand{\arraystretch}{1.18}
-\begin{tabularx}{\textwidth}{@{}Xlll@{}}
+\begin{tabularx}{\textwidth}{@{}Xll@{}}
 \toprule
-\textbf{\texttt{VarCont} sidebar parameter} & \textbf{AT1 (raw $s_\varepsilon=1$)} & \textbf{AT1 ($s_\varepsilon=100$, $\mu=1 \equiv 1\%$)} & \textbf{AT2 ($s_\varepsilon=100$, $\mu=1 \equiv 1\%$)} \\
+\textbf{\texttt{VarCont} sidebar parameter} & \textbf{AT1} & \textbf{AT2} \\
 \midrule
-\UI{Damage Law / Split / Mode} & AT1 / Miehe / Plane Stress & AT1 / Miehe / Plane Stress & AT2 / Miehe / Plane Stress \\
-\UI{Loading} & Uniaxial Stress & Uniaxial Stress & Uniaxial Stress \\
-\UI{Young's E} / \UI{Poisson $\nu$} & $1.0$ / $0.25$ & $1.0$ / $0.25$ & $1.0$ / $0.25$ \\
-\UI{Toughness G\_c} & $2.083\times 10^{-5}$ & $0.2083$ & $0.2083$ \\
-\UI{Length scale $\ell$} & $0.0646$ & $0.0646$ & $0.0182$ \\
-\UI{Substrate scale $\lambda_2$} & $1.50$ & $1.50$ & $1.50$ \\
-\UI{Interface Law} / \UI{Yield $\tau_y$} & Huber or $J_2$ / $2.50\times 10^{-3}$ & Huber or $J_2$ / $0.250$ & Huber or $J_2$ / $0.250$ \\
-\UI{Disorder $\sigma_G$} / \UI{Corr.\ $\xi$} & $0.08$ / $0.20$ & $0.08$ / $0.20$ & $0.08$ / $0.20$ \\
-\UI{Sweep $\mu$ bounds} & $0 \to 0.10$ ($0\text{–}10\%$) & $0 \to 10.0$ ($0\text{–}10\%$) & $0 \to 10.0$ ($0\text{–}10\%$) \\
+\UI{Damage Law / Split / Mode} & AT1 / Miehe / Plane Stress & AT2 / Miehe / Plane Stress \\
+\UI{Loading} & Uniaxial Stress & Uniaxial Stress \\
+\UI{Young's E} / \UI{Poisson $\nu$} & $1.0$ / $0.25$ & $1.0$ / $0.25$ \\
+\UI{Toughness G\_c} & $2.083\times 10^{-5}$ & $2.083\times 10^{-5}$ \\
+\UI{Length scale $\ell$} & $0.0646$ & $0.0182$ \\
+\UI{Substrate scale $\lambda_2$} & $1.50$ & $1.50$ \\
+\UI{Interface Law} / \UI{Yield $\tau_y$} & Huber or $J_2$ / $2.50\times 10^{-3}$ & Huber or $J_2$ / $2.50\times 10^{-3}$ \\
+\UI{Disorder $\sigma_G$} / \UI{Corr.\ $\xi$} & $0.08$ / $0.20$ & $0.08$ / $0.20$ \\
+\UI{Sweep $\mu$ bounds} & $0 \to 0.10$ ($0\text{–}10\%$) & $0 \to 0.10$ ($0\text{–}10\%$) \\
+\UI{Precond grad tol} & $10^{-7}$ & $10^{-7}$ \\
 \bottomrule
 \end{tabularx}
 \end{table}
@@ -605,31 +571,32 @@ With $E_{\text{ref}} = E_f = 155\,\mathrm{GPa}$ and $L_0 = 10\,\mu\mathrm{m}$:
   \tilde{\Gamma}_{\text{int}} &= \frac{1.9}{(155\times 10^9)(5\times 10^{-7})} = 2.452\times 10^{-5}, &
   \tilde{w}_c &= \sqrt{\frac{\tilde{\Gamma}_{\text{int}}}{\tilde{k}_\perp}} = 0.00500 = \frac{50\,\mathrm{nm}}{L_0}.
 \end{align*}
-In the 6-DOF single-layer approximation, set \UI{Loading = Custom Tensor $E_0$} to $(E_{11}=1, E_{22}=-\nu_s=-0.35, E_{12}=0)$ so transverse Poisson compression comes from the PI substrate ($\nu_s = 0.35 > \nu_f = 0.30$); in the 8-DOF bilayer, use \UI{Uniaxial Stress} (with $\eta_h = 100$ or reduced effective $\eta_h \approx 10\text{–}20$). For $s_\varepsilon$-rescaling, $\sqrt{s_\varepsilon}\,\tilde{h}_f \le 0.5$ restricts $s_\varepsilon \le 100$; using $s_\varepsilon = 25$ ($\mu_{\text{sim}} = 1 \equiv 4\%$ strain) gives Table~\ref{tab:ex2}. On practical meshes, either simulate a $6\,\mu\mathrm{m}\times 4\,\mu\mathrm{m}$ window ($192\times 128$ resolves $\ell_{\text{AT1}}$) or increase numerical $\ell_{\text{num}}$ proportionally with $\tilde{G}_c$.
+In the 6-DOF single-layer approximation, set \UI{Loading = Custom Tensor $E_0$} to $(E_{11}=1, E_{22}=-\nu_s=-0.35, E_{12}=0)$ so transverse Poisson compression comes from the PI substrate ($\nu_s = 0.35 > \nu_f = 0.30$); in the 8-DOF bilayer, use \UI{Uniaxial Stress} (with $\eta_h = 100$ or reduced effective $\eta_h \approx 10\text{–}20$). Exact sidebar inputs are listed in Table~\ref{tab:ex2}. On practical meshes, either simulate a $6\,\mu\mathrm{m}\times 4\,\mu\mathrm{m}$ window ($192\times 128$ resolves $\ell_{\text{AT1}}$) or increase numerical $\ell_{\text{num}}$ proportionally with $\tilde{G}_c$.
 
 \begin{table}[t]
 \centering
-\caption{Exact \texttt{VarCont} sidebar inputs for Example 2 (500\,nm Cr/Au on PI with FvK buckle delamination, $L_0 = 10\,\mu\mathrm{m}$, $E_{\text{ref}} = 155\,\mathrm{GPa}$). Physical strain $\ebar_{\text{phys}} = \mu_{\text{sim}}/25$; physical buckle height $w_z^{\text{phys}} = (10\,\mu\mathrm{m})\,\tilde{w}_z^{\text{sim}}/5 = 2\,\mu\mathrm{m}\cdot\tilde{w}_z^{\text{sim}}$.}
+\caption{Exact \texttt{VarCont} sidebar inputs for Example 2 (500\,nm Cr/Au on PI with FvK buckle delamination, $L_0 = 10\,\mu\mathrm{m}$, $E_{\text{ref}} = 155\,\mathrm{GPa}$). Physical strain $\ebar = \mu$; physical buckle height $w_z^{\text{phys}} = L_0\,\tilde{w}_z = (10\,\mu\mathrm{m})\,\tilde{w}_z$. Enter small values as plain decimals in the UI (e.g.\ \texttt{0.000006452} for $6.452\times 10^{-6}$).}
 \label{tab:ex2}
 \footnotesize
 \renewcommand{\arraystretch}{1.18}
-\begin{tabularx}{\textwidth}{@{}Xlll@{}}
+\begin{tabularx}{\textwidth}{@{}Xll@{}}
 \toprule
-\textbf{\texttt{VarCont} sidebar parameter} & \textbf{AT1 (raw $s_\varepsilon=1$)} & \textbf{AT1 ($s_\varepsilon=25$, $\mu=2.5 \equiv 10\%$)} & \textbf{AT2 ($s_\varepsilon=25$, $\mu=2.5 \equiv 10\%$)} \\
+\textbf{\texttt{VarCont} sidebar parameter} & \textbf{AT1} & \textbf{AT2} \\
 \midrule
-\UI{Young's E} / \UI{Poisson $\nu$} & $1.0$ / $0.30$ & $1.0$ / $0.30$ & $1.0$ / $0.30$ \\
-\UI{Toughness G\_c} & $6.452\times 10^{-6}$ & $4.032\times 10^{-3}$ & $4.032\times 10^{-3}$ \\
-\UI{Length scale $\ell$} & $0.01075$ & $0.01075$ & $0.00302$ \\
-\UI{Substrate $\lambda_2$} / \UI{Yield $\tau_y$} & $0.80$ / $3.226\times 10^{-3}$ & $0.80$ / $0.08065$ & $0.80$ / $0.08065$ \\
-\UI{Sub.\ E\_s} / \UI{$\nu_s$} / \UI{$h_s/h_f$} & $0.02065$ / $0.35$ / $100$ & $0.02065$ / $0.35$ / $100$ & $0.02065$ / $0.35$ / $100$ \\
-\UI{Sub.\ $\sigma_{y,s}$} / \UI{Hardening H\_s} & $4.516\times 10^{-4}$ / $3.226\times 10^{-3}$ & $0.01129$ / $3.226\times 10^{-3}$ & $0.01129$ / $3.226\times 10^{-3}$ \\
-\UI{Film thickness h\_f} & $0.0500$ & $0.2500$ & $0.2500$ \\
-\UI{Transverse $\Phi_\perp$} & Cohesive Delamination & Cohesive Delamination & Cohesive Delamination \\
-\UI{Transverse k\_$\perp$} & $0.9806$ & $24.52$ & $24.52$ \\
-\UI{Delam.\ Energy $\Gamma_{\text{int}}$} & $2.452\times 10^{-5}$ & $0.01532$ & $0.01532$ \\
-\UI{Contact penalty k\_-/k\_+} & $50$ & $50$ & $50$ \\
-\UI{Degrade bending g($\alpha$)} & ON (apex cracking) & ON (apex cracking) & ON (apex cracking) \\
-\UI{Sweep $\mu$ bounds} & $0 \to 0.10$ ($0\text{–}10\%$) & $0 \to 2.50$ ($0\text{–}10\%$) & $0 \to 2.50$ ($0\text{–}10\%$) \\
+\UI{Young's E} / \UI{Poisson $\nu$} & $1.0$ / $0.30$ & $1.0$ / $0.30$ \\
+\UI{Toughness G\_c} & $6.452\times 10^{-6}$ & $6.452\times 10^{-6}$ \\
+\UI{Length scale $\ell$} & $0.01075$ & $0.00302$ \\
+\UI{Substrate $\lambda_2$} / \UI{Yield $\tau_y$} & $0.80$ / $3.226\times 10^{-3}$ & $0.80$ / $3.226\times 10^{-3}$ \\
+\UI{Sub.\ E\_s} / \UI{$\nu_s$} / \UI{$h_s/h_f$} & $0.02065$ / $0.35$ / $100$ & $0.02065$ / $0.35$ / $100$ \\
+\UI{Sub.\ $\sigma_{y,s}$} / \UI{Hardening H\_s} & $4.516\times 10^{-4}$ / $3.226\times 10^{-3}$ & $4.516\times 10^{-4}$ / $3.226\times 10^{-3}$ \\
+\UI{Film thickness h\_f} & $0.0500$ & $0.0500$ \\
+\UI{Transverse $\Phi_\perp$} & Cohesive Delamination & Cohesive Delamination \\
+\UI{Transverse k\_$\perp$} & $0.9806$ & $0.9806$ \\
+\UI{Delam.\ Energy $\Gamma_{\text{int}}$} & $2.452\times 10^{-5}$ & $2.452\times 10^{-5}$ \\
+\UI{Contact penalty k\_-/k\_+} & $50$ & $50$ \\
+\UI{Degrade bending g($\alpha$)} & ON (apex cracking) & ON (apex cracking) \\
+\UI{Sweep $\mu$ bounds} & $0 \to 0.10$ ($0\text{–}10\%$) & $0 \to 0.10$ ($0\text{–}10\%$) \\
+\UI{Precond grad tol} & $10^{-7}$ & $10^{-7}$ \\
 \bottomrule
 \end{tabularx}
 \end{table}
@@ -645,8 +612,8 @@ In the 6-DOF single-layer approximation, set \UI{Loading = Custom Tensor $E_0$} 
   \]
   \item \textbf{Set in-plane Winkler \& substrate:} Estimate $\lambda_2^{\text{phys}}$ via Sec.~\ref{sec:winkler_inplane}, set $\tilde{\lambda}_2 = \frac{1}{L_0}\sqrt{E_{\text{ref}} h_f / k_\parallel^{\text{phys}}}$, $\tilde{\tau}_y = \tau_{\text{IFSS}} L_0 / (E_{\text{ref}} h_f)$, and (for 5-DOF/8-DOF bilayers) $\tilde{E}_s = E_s/E_{\text{ref}}$, $\eta_h = h_s/h_f$, $\tilde{\sigma}_{y,s} = \sigma_{y,s}/E_{\text{ref}}$.
   \item \textbf{If buckling is ON:} Set \UI{Plane Stress}, $\tilde{h}_f = h_f / L_0$, $\tilde{\Gamma}_{\text{int}} = \Gamma_{\text{int}}^{\text{phys}} / (E_{\text{ref}} h_f)$, $\tilde{k}_\perp = k_\perp^{\text{phys}} L_0^2 / (E_{\text{ref}} h_f)$ (Sec.~\ref{sec:winkler_perp}), \UI{Transverse $\Phi_\perp$ = Cohesive Delamination}, and \UI{Degrade bending g($\alpha$) = ON} for buckle apex cracking.
-  \item \textbf{Optional $s_\varepsilon$-rescaling, disorder, \& mesh check:} Add small $G_c$ disorder ($\sigma_G \approx 0.05\text{–}0.10$) on periodic meshes; either leave $s_\varepsilon = 1$ (raw physical strain works directly with \UI{Precond grad tol} $= 10^{-7}$) or apply~\eqref{eq:seps_scaling} (keeping $\tilde{h}_f^{\text{sim}} \le 0.5$). Verify $\tilde{\ell}/h_e \ge 2.5$ and check the live \textbf{Stability Minimap} ($\ebar_e, \ebar_b$).
-  \item \textbf{Convert outputs back to SI:} $\ebar_{\text{phys}} = \mu/s_\varepsilon$, $\sigma_{\text{phys}} = E_{\text{ref}}\sigma/s_\varepsilon$, $\lambda_{\text{phys}} = L_0\tilde{\lambda}$, and $w_z^{\text{phys}} = L_0\tilde{w}_z/\sqrt{s_\varepsilon}$.
+  \item \textbf{Disorder, solver tolerance, \& mesh check:} Add small $G_c$ disorder ($\sigma_G \approx 0.05\text{–}0.10$) on periodic meshes, lower \UI{Precond grad tol} to $10^{-7}$ for physical strains ($\mu \sim 0.01\text{–}0.10$), verify $\tilde{\ell}/h_e \ge 2.5$, and check the live \textbf{Stability Minimap} ($\ebar_e, \ebar_b$). (Type small numbers as plain decimals in the UI, e.g.\ \texttt{0.00002083} for $2.083\times 10^{-5}$.)
+  \item \textbf{Convert outputs back to SI:} $\ebar_{\text{phys}} = \mu$, $\sigma_{\text{phys}} = E_{\text{ref}}\,\sigma$, $\lambda_{\text{phys}} = L_0\,\tilde{\lambda}$, and $w_z^{\text{phys}} = L_0\,\tilde{w}_z$.
 \end{enumerate}
 
 \end{document}
