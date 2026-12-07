@@ -81,10 +81,10 @@ Consider a thin brittle film of uniform thickness $h_f$ $[\mathrm{m}]$ occupying
   \]
   Likewise, a through-thickness channel crack of midplane length $L_{\text{cr}}$ creates a fracture surface area $h_f L_{\text{cr}}$, so its fracture energy is $G_c\,h_f\,L_{\text{cr}}$ and the phase-field fracture density carries $h_f$.
 
-  \item \textbf{Interface / substrate Winkler terms do NOT carry $h_f$:} Shear transfer lives \emph{outside} the film in the substrate or bonding interlayer. For example, shearing a compliant interlayer of thickness $h_{\text{int}}$ and shear modulus $G_s$ by bottom slip $\vect{w}$ (shear strain $\gamma = |\vect{w}|/h_{\text{int}}$) gives
+  \item \textbf{Interface / substrate Winkler terms do NOT carry $h_f$:} Shear transfer lives \emph{outside} the film in the substrate or bonding interlayer. For example, shearing a compliant interlayer of thickness $h_{\text{int}}$ and shear modulus $G_s$ by bottom slip $\vect{w}$ (shear strain $\gamma_{\text{int}} = |\vect{w}|/h_{\text{int}}$) gives
   \[
     \Psi_{\text{Winkler}} = \int_{\Omega}\!\left(\int_{-h_{\text{int}}}^0 \frac{1}{2}\,G_s\!\left(\frac{|\vect{w}|}{h_{\text{int}}}\right)^2\!\dd z\right)\!\dd X_1\dd X_2
-    = \int_{\Omega} \frac{1}{2}\,\underbrace{\frac{G_s}{h_{\text{int}}}}_{\displaystyle \kappa_\parallel}\,|\vect{w}|^2\dd X_1\dd X_2.
+    = \int_{\Omega} \frac{1}{2}\,\underbrace{\frac{G_s}{h_{\text{int}}}}_{\displaystyle k_\parallel^{\text{phys}}}\,|\vect{w}|^2\dd X_1\dd X_2.
   \]
   Making the film twice as thick ($2h_f$) at the same bottom slip $\vect{w}$ does not deform the substrate any further. The exact same reasoning applies to the transverse foundation energy $\Phi_\perp^{\text{phys}}(w_z)$ and interfacial delamination energy $\Gamma_{\text{int}}^{\text{phys}}$: they live on the 2D interface and have no $h_f$ factor in front.
 \end{enumerate}
@@ -114,6 +114,9 @@ Then \textbf{divide the total physical energy $\Psi_{\text{phys}}$ $[\mathrm{J}]
 \end{equation}
 Every \texttt{VarCont} parameter drops out directly from~\eqref{eq:norm_rule}, one term at a time, as shown in Section~\ref{sec:derivations}.
 
+\paragraph{Notation conventions.}
+Throughout this guide, tildes ($\tilde{\cdot}$) denote dimensionless \texttt{VarCont} quantities, subscripts $f$, $s$, $\text{int}$, and $\text{phys}$ identify film, substrate, interface, and physical SI quantities, and shear moduli are always written $G_f, G_s$. Furthermore, $\mu \equiv \ebar_{\text{sim}}$ denotes \texttt{VarCont}'s continuation load-control parameter, and $s_\varepsilon > 0$ denotes an optional strain-rescaling multiplier ($\mu = s_\varepsilon\,\ebar_{\text{phys}}$); \textbf{leaving $s_\varepsilon = 1$ (raw physical strain) works directly} (Sec.~\ref{sec:rescaling}).
+
 %======================================================================
 \section{Step-by-Step Derivation of Every Dimensionless Input}
 \label{sec:derivations}
@@ -127,7 +130,7 @@ Under macroscopic engineering strain $\ebar\,\mat{E}_0$ ($\ebar \in \R$ dimensio
   \veps^f = \ebar\,\mat{E}_0 + \half\bigl(\nabla\vect{w}^f + \nabla^\top\vect{w}^f\bigr) + \half\,g_{\text{bend}}(\alpha)\,\nabla w_z \otimes \nabla w_z,
   \label{eq:fvk_strain}
 \end{equation}
-where $w_z \equiv 0$ in planar 3-DOF/5-DOF runs, and $g(\alpha) = (1 - \alpha)^2 + k_{\text{res}}$ with $g_{\text{bend}}(\alpha) = g(\alpha)$ when \UI{Degrade bending g($\alpha$)} is ON (or $1$ if OFF). Applying~\eqref{eq:norm_rule} to the film elastic energy gives
+where $w_z \equiv 0$ in planar 3-DOF/5-DOF runs, $g(\alpha) = (1 - \alpha)^2 + k_{\text{res}}$ (with small residual stiffness $k_{\text{res}} \ll 1$, typically $10^{-6}$, keeping damaged elements invertible), and $g_{\text{bend}}(\alpha) = g(\alpha)$ when \UI{Degrade bending g($\alpha$)} is ON (or $1$ if OFF). Applying~\eqref{eq:norm_rule} to the film elastic energy gives
 \begin{equation}
   \mathcal{E}_{\text{el}} \equiv \frac{\Psi_{\text{el}}}{h_f E_{\text{ref}} |\Omega|}
   = \frac{1}{|\tilde{\Omega}|} \int_{\tilde{\Omega}} \left[
@@ -141,21 +144,21 @@ where the factor $h_f$ cancels cleanly, leaving dimensionless modulus $\tilde{E}
 
 In physical Joules, the phase-field regularization of fracture over the film cross-section of thickness $h_f$ is
 \begin{equation}
-  \Psi_{\text{frac}} = \int_{\Omega} h_f\,\frac{G_c(\vect{X})}{c_w}\!\left(\frac{w(\alpha)}{\ell} + \ell\,|\nabla\alpha|^2\right) \dd X_1\dd X_2,
+  \Psi_{\text{frac}} = \int_{\Omega} h_f\,\frac{G_c(\vect{X})}{c_\omega}\!\left(\frac{\omega(\alpha)}{\ell} + \ell\,|\nabla\alpha|^2\right) \dd X_1\dd X_2,
 \end{equation}
 where $G_c$ $[\mathrm{J\,m^{-2}}]$ is the physical mode-I fracture toughness and $\ell$ $[\mathrm{m}]$ is the phase-field length scale. Since $\nabla = L_0^{-1}\tilde{\nabla}$, dividing by $h_f E_{\text{ref}} |\Omega|$ cancels $h_f$ and yields
 \begin{equation}
   \mathcal{E}_{\text{frac}} \equiv \frac{\Psi_{\text{frac}}}{h_f E_{\text{ref}} |\Omega|}
   = \frac{1}{|\tilde{\Omega}|} \int_{\tilde{\Omega}}
   \underbrace{\frac{G_c(\tilde{\vect{X}})}{E_{\text{ref}}\,L_0}}_{\displaystyle \tilde{G}_c(\tilde{\vect{X}})}
-  \,\frac{1}{c_w}\!\left(\frac{w(\alpha)}{\underbrace{\ell / L_0}_{\displaystyle \tilde{\ell}}} + \underbrace{\frac{\ell}{L_0}}_{\displaystyle \tilde{\ell}}\,|\tilde{\nabla}\alpha|^2\right) \dd\tilde{\Omega}.
+  \,\frac{1}{c_\omega}\!\left(\frac{\omega(\alpha)}{\underbrace{\ell / L_0}_{\displaystyle \tilde{\ell}}} + \underbrace{\frac{\ell}{L_0}}_{\displaystyle \tilde{\ell}}\,|\tilde{\nabla}\alpha|^2\right) \dd\tilde{\Omega}.
 \end{equation}
 Both models implemented in \texttt{VarCont} share this exact scaling:
 \begin{equation}
   \boxed{
   \begin{aligned}
-    \textbf{AT1 (Elastic Threshold):} &\quad w(\alpha) = \alpha, \qquad c_w = \frac{8}{3}, \qquad \alpha \in [0, 1], \quad \dot{\alpha} \ge 0 \text{ (irreversible)}, \\
-    \textbf{AT2 (Smooth):} &\quad w(\alpha) = \alpha^2, \qquad c_w = 2, \qquad \alpha \in [0, 1], \\[4pt]
+    \textbf{AT1 (Elastic Threshold):} &\quad \omega(\alpha) = \alpha, \qquad c_\omega = \frac{8}{3}, \qquad \alpha \in [0, 1], \quad \dot{\alpha} \ge 0 \text{ (irreversible)}, \\
+    \textbf{AT2 (Smooth):} &\quad \omega(\alpha) = \alpha^2, \qquad c_\omega = 2, \qquad \alpha \in [0, 1], \\[4pt]
     \text{Dimensionless inputs:} &\quad \tilde{G}_c = \frac{G_c}{E_{\text{ref}}\,L_0}, \qquad \tilde{\ell} = \frac{\ell}{L_0}.
   \end{aligned}
   }
@@ -163,7 +166,7 @@ Both models implemented in \texttt{VarCont} share this exact scaling:
 
 \begin{remark}[AT2 length-scale convention vs.\ Miehe et al.]
 \label{rem:miehe_ell}
-\texttt{VarCont} uses the Bourdin--Marigo normalization $\frac{G_c}{2}\!\left(\frac{\alpha^2}{\ell_{\mathrm{VC}}} + \ell_{\mathrm{VC}}|\nabla\alpha|^2\right)$ (1D profile $\alpha(s) = \mathrm{e}^{-|s|/\ell_{\mathrm{VC}}}$). Papers using Miehe's convention $\frac{G_c}{4\ell_{\mathrm{M}}}\bigl(\alpha^2 + 4\ell_{\mathrm{M}}^2|\nabla\alpha|^2\bigr)$ (profile $\mathrm{e}^{-|s|/(2\ell_{\mathrm{M}})}$) convert identically via $\ell_{\mathrm{VC}} = 2\,\ell_{\mathrm{M}}$.
+\texttt{VarCont} uses the Bourdin--Marigo normalization $\frac{G_c}{2}\!\left(\frac{\alpha^2}{\ell_{\mathrm{VC}}} + \ell_{\mathrm{VC}}|\nabla\alpha|^2\right)$ (1D profile $\alpha(x) = \mathrm{e}^{-|x|/\ell_{\mathrm{VC}}}$). Papers using Miehe's convention $\frac{G_c}{4\ell_{\mathrm{M}}}\bigl(\alpha^2 + 4\ell_{\mathrm{M}}^2|\nabla\alpha|^2\bigr)$ (profile $\mathrm{e}^{-|x|/(2\ell_{\mathrm{M}})}$) convert identically via $\ell_{\mathrm{VC}} = 2\,\ell_{\mathrm{M}}$.
 \end{remark}
 
 \subsection{In-Plane Winkler Shear-Lag and Interfacial Yielding (\texorpdfstring{$\tilde{\lambda}_2, \tilde{\tau}_y$}{lambda2, tauy})}
@@ -171,47 +174,47 @@ Both models implemented in \texttt{VarCont} share this exact scaling:
 
 Start with the physical elastic + linear Winkler shear-lag energy of the film on a rigid substrate ($\vect{d} = \vect{w}$ in the 3-DOF model; in the 5-DOF bilayer, replace $\vect{w}$ by the slip $\vect{d} = \vect{w}^f - \vect{w}^s$):
 \begin{equation}
-  \Psi_{\text{el+W}} = \int_{\Omega} \left[ h_f\,\psi^{\text{phys}}(\veps) + \frac{1}{2}\,\kappa_\parallel\,|\vect{w}|^2 \right] \dd X_1\dd X_2,
+  \Psi_{\text{el+W}} = \int_{\Omega} \left[ h_f\,\psi^{\text{phys}}(\veps) + \frac{1}{2}\,k_\parallel^{\text{phys}}\,|\vect{w}|^2 \right] \dd X_1\dd X_2,
 \end{equation}
-where $\kappa_\parallel$ $[\mathrm{Pa\,m^{-1}}]$ is the interfacial shear stiffness (shear traction $\vect{t}_s = \kappa_\parallel\vect{w}$ $[\mathrm{Pa}]$). Now substitute $\vect{w} = L_0\tilde{\vect{w}}$ and divide by $h_f E_{\text{ref}} |\Omega|$: because $\kappa_\parallel |\vect{w}|^2$ carries no $h_f$ in front, $h_f$ stays in the denominator of the second term:
+where $k_\parallel^{\text{phys}}$ $[\mathrm{Pa\,m^{-1}}]$ is the interfacial shear stiffness (shear traction $\vect{t}_s = k_\parallel^{\text{phys}}\vect{w}$ $[\mathrm{Pa}]$). Now substitute $\vect{w} = L_0\tilde{\vect{w}}$ and divide by $h_f E_{\text{ref}} |\Omega|$: because $k_\parallel^{\text{phys}} |\vect{w}|^2$ carries no $h_f$ in front, $h_f$ stays in the denominator of the second term:
 \begin{equation}
   \mathcal{E}_{\text{el+W}} \equiv \frac{\Psi_{\text{el+W}}}{h_f E_{\text{ref}} |\Omega|}
   = \frac{1}{|\tilde{\Omega}|} \int_{\tilde{\Omega}} \left[
     \underbrace{\frac{\psi^{\text{phys}}(\veps)}{E_{\text{ref}}}}_{\displaystyle \tilde{\psi}(\veps)}
-    + \frac{1}{2}\,\underbrace{\frac{\kappa_\parallel\,L_0^2}{E_{\text{ref}}\,h_f}}_{\displaystyle \tilde{k}_s}\,|\tilde{\vect{w}}|^2
+    + \frac{1}{2}\,\underbrace{\frac{k_\parallel^{\text{phys}}\,L_0^2}{E_{\text{ref}}\,h_f}}_{\displaystyle \tilde{k}_s}\,|\tilde{\vect{w}}|^2
   \right] \dd\tilde{\Omega}.
 \end{equation}
 In \texttt{VarCont}, the dimensionless Winkler stiffness is parameterized through $\tilde{k}_s \equiv \tilde{\lambda}_2^{-2}$, giving:
 \begin{equation}
   \boxed{
-    \tilde{k}_s = \frac{1}{\tilde{\lambda}_2^2} = \frac{\kappa_\parallel\,L_0^2}{E_{\text{ref}}\,h_f}
+    \tilde{k}_s = \frac{1}{\tilde{\lambda}_2^2} = \frac{k_\parallel^{\text{phys}}\,L_0^2}{E_{\text{ref}}\,h_f}
     \quad\Longleftrightarrow\quad
-    \tilde{\lambda}_2 = \frac{1}{L_0}\sqrt{\frac{E_{\text{ref}}\,h_f}{\kappa_\parallel}}.
+    \tilde{\lambda}_2 = \frac{1}{L_0}\sqrt{\frac{E_{\text{ref}}\,h_f}{k_\parallel^{\text{phys}}}}.
   }
 \end{equation}
 
 \paragraph{Physical meaning from the 1D equilibrium PDE.}
 Taking $\delta\Psi_{\text{el+W}} / \delta w_1 = 0$ in uniaxial stress ($\sigma_{11} = E_f(\ebar + w_{1,x})$) gives the Cox shear-lag ODE:
 \begin{equation}
-  -\frac{\dd}{\dd x}(h_f\,\sigma_{11}) + \kappa_\parallel\,w_1 = 0
+  -\frac{\dd}{\dd x}(h_f\,\sigma_{11}) + k_\parallel^{\text{phys}}\,w_1 = 0
   \;\;\Longrightarrow\;\;
   \frac{\dd^2 w_1}{\dd x^2} - \frac{1}{(\lambda_2^{\text{phys}})^2}\,w_1 = 0,
-  \qquad \lambda_2^{\text{phys}} \equiv \sqrt{\frac{E_f\,h_f}{\kappa_\parallel}}.
+  \qquad \lambda_2^{\text{phys}} \equiv \sqrt{\frac{E_f\,h_f}{k_\parallel^{\text{phys}}}}.
 \end{equation}
 Next to a free crack face at $x = 0$ ($\sigma_{11}(0) = 0$), film stress recovers exponentially as $\sigma_{11}(x) = E_f\ebar\bigl(1 - \mathrm{e}^{-x/\lambda_2^{\text{phys}}}\bigr)$. When $E_{\text{ref}} = E_f$, $\tilde{\lambda}_2 = \lambda_2^{\text{phys}} / L_0$ directly; even if $E_{\text{ref}} \neq E_f$, the effective decay length in \texttt{VarCont} is $\sqrt{\tilde{E}_f}\,\tilde{\lambda}_2 = \lambda_2^{\text{phys}}/L_0$ identically.
 
 \keybox{
-\textbf{How an experimentalist obtains $\kappa_\parallel$ and $\lambda_2^{\text{phys}}$ from real materials:}
+\textbf{How an experimentalist obtains $k_\parallel^{\text{phys}}$ and $\lambda_2^{\text{phys}}$ from real materials:}
 \begin{enumerate}[leftmargin=1.5em, itemsep=3pt]
   \item \textbf{Thin compliant interlayer ($h_{\text{int}}, G_s$):}
-  $\kappa_\parallel = \dfrac{G_s}{h_{\text{int}}}$, so $\lambda_2^{\text{phys}} = \sqrt{\dfrac{E_f}{G_s}\,h_f\,h_{\text{int}}}$ \quad ($G_s = \tfrac{E_s}{2(1+\nu_s)}$).
-  \item \textbf{Thick polymer substrate ($h_s \gg h_f$, e.g., $50\,\mu\mathrm{m}$ PET or PI):} Shear penetrates only a finite depth set by the plane-strain Dundurs modulus ratio $\bar{E}_f/\bar{E}_s$ ($\bar{E} = E/(1-\nu^2)$). By Xia--Hutchinson / Beuth shear-lag theory,
+  $k_\parallel^{\text{phys}} = \dfrac{G_s}{h_{\text{int}}}$, so $\lambda_2^{\text{phys}} = \sqrt{\dfrac{E_f}{G_s}\,h_f\,h_{\text{int}}}$ \quad ($G_s = \tfrac{E_s}{2(1+\nu_s)}$).
+  \item \textbf{Thick polymer substrate ($h_s \gg h_f$, e.g., $50\,\mu\mathrm{m}$ PET or PI):} Shear penetrates only a finite depth set by the plane-strain Dundurs modulus ratio $\bar{E}_f/\bar{E}_s$ ($\bar{E} = E/(1-\nu^2)$). By Xia--Hutchinson / Beuth shear-lag theory, with Dundurs parameters $(\alpha_D, \beta_D)$ and Beuth's function $g_{\text{B}}(\alpha_D, \beta_D)$,
   \[
-    \lambda_2^{\text{phys}} \approx l_{\text{XH}} = \frac{\pi}{2}\,g(\alpha_D,\beta_D)\,h_f \;\approx\; (0.3\text{–}0.5)\,\frac{\bar{E}_f}{\bar{E}_s}\,h_f
+    \lambda_2^{\text{phys}} \approx l_{\text{XH}} = \frac{\pi}{2}\,g_{\text{B}}(\alpha_D,\beta_D)\,h_f \;\approx\; (0.3\text{–}0.5)\,\frac{\bar{E}_f}{\bar{E}_s}\,h_f
     \qquad (\bar{E}_f \gg \bar{E}_s),
   \]
-  giving $\kappa_\parallel^{\text{eff}} = E_f h_f / (\lambda_2^{\text{phys}})^2$ (typically $\lambda_2^{\text{phys}} \sim 1.5\text{–}3\,\mu\mathrm{m}$ for $100\,\mathrm{nm}$ ITO/PET and $\sim 8\text{–}10\,\mu\mathrm{m}$ for $500\,\mathrm{nm}$ Cr/Au on PI).
-  \item \textbf{Direct fit to measured saturation crack spacing $\lambda_{\text{sat}}$:} For an elastic interface, $\lambda_{\text{sat}} \approx (2\text{–}3)\,\lambda_2^{\text{phys}}$, so $\lambda_2^{\text{phys}} \approx \lambda_{\text{sat}}/2.5$. If the interface yields plastically (\UI{Huber} or \UI{$J_2$ Slip}), $\lambda_{\text{sat}}$ is controlled by $\tau_{\text{IFSS}}$ below while $\tilde{\lambda}_2$ controls the initial elastic slope ($w_y^{\text{phys}} = \tau_{\text{IFSS}}/\kappa_\parallel$).
+  giving $k_\parallel^{\text{eff}} = E_f h_f / (\lambda_2^{\text{phys}})^2$ (typically $\lambda_2^{\text{phys}} \sim 1.5\text{–}3\,\mu\mathrm{m}$ for $100\,\mathrm{nm}$ ITO/PET and $\sim 8\text{–}10\,\mu\mathrm{m}$ for $500\,\mathrm{nm}$ Cr/Au on PI).
+  \item \textbf{Direct fit to measured saturation crack spacing $\lambda_{\text{sat}}$:} For an elastic interface, $\lambda_{\text{sat}} \approx (2\text{–}3)\,\lambda_2^{\text{phys}}$, so $\lambda_2^{\text{phys}} \approx \lambda_{\text{sat}}/2.5$. If the interface yields plastically (\UI{Huber} or \UI{$J_2$ Slip}), $\lambda_{\text{sat}}$ is controlled by $\tau_{\text{IFSS}}$ below while $\tilde{\lambda}_2$ controls the initial elastic slope ($w_y^{\text{phys}} = \tau_{\text{IFSS}}/k_\parallel^{\text{phys}}$).
 \end{enumerate}
 }
 
@@ -229,18 +232,18 @@ Thus the UI inputs for \UI{Huber} and \UI{Elastoplastic ($J_2$ Slip)} interfaces
   \boxed{
     \tilde{\tau}_y = \frac{\tau_{\text{IFSS}}\,L_0}{E_{\text{ref}}\,h_f}, \qquad
     \tilde{H}_{\text{int}} = \frac{H_{\text{int}}^{\text{phys}}\,L_0^2}{E_{\text{ref}}\,h_f}, \qquad
-    \tilde{w}_y = \frac{\tilde{\tau}_y}{\tilde{k}_s} = \frac{\tau_{\text{IFSS}}}{\kappa_\parallel\,L_0}.
+    \tilde{w}_y = \frac{\tilde{\tau}_y}{\tilde{k}_s} = \frac{\tau_{\text{IFSS}}}{k_\parallel^{\text{phys}}\,L_0}.
   }
 \end{equation}
-Notice the factor $L_0 / h_f$: under Kelly--Tyson shear lag, saturation crack spacing $\lambda_{\text{sat}} \sim K\,\sigma_f h_f / \tau_{\text{IFSS}}$ becomes $\tilde{\lambda}_{\text{sat}} \sim K\,\tilde{\sigma}_f / \tilde{\tau}_y$, cleanly independent of $L_0$.
+Notice the factor $L_0 / h_f$: under Kelly--Tyson shear lag, saturation crack spacing $\lambda_{\text{sat}} \sim C_{\text{KT}}\,\sigma_c h_f / \tau_{\text{IFSS}}$ (with geometric factor $C_{\text{KT}} \approx 1.3\text{–}2$) becomes $\tilde{\lambda}_{\text{sat}} \sim C_{\text{KT}}\,\tilde{\sigma}_c / \tilde{\tau}_y$, cleanly independent of $L_0$.
 
 \subsection{Deformable Elastoplastic \texorpdfstring{$J_2$}{J2} Bilayer Substrate (5-DOF / 8-DOF)}
 
-When \UI{Coupled 2D Elastoplastic Substrate} is enabled, the substrate is modeled as a second 2D continuum layer of thickness $h_s$ $[\mathrm{m}]$, strain $\veps^s = \ebar\mat{E}_0 + \veps(\vect{w}^s)$, Young's modulus $E_s$ $[\mathrm{Pa}]$, Poisson's ratio $\nu_s$, yield stress $\sigma_{y,s}$ $[\mathrm{Pa}]$, and linear hardening $H_s$ $[\mathrm{Pa}]$. Dividing its bulk energy by $h_f E_{\text{ref}} |\Omega|$ gives
+When \UI{Coupled 2D Elastoplastic Substrate} is enabled, the substrate is modeled as a second 2D continuum layer of thickness $h_s$ $[\mathrm{m}]$, total strain $\veps^s = \ebar\mat{E}_0 + \veps(\vect{w}^s)$, substrate plastic strain tensor $\veps_s^p$ and accumulated equivalent plastic strain $p_s$, Young's modulus $E_s$ $[\mathrm{Pa}]$, Poisson's ratio $\nu_s$, yield stress $\sigma_{y,s}$ $[\mathrm{Pa}]$, and linear hardening $H_s$ $[\mathrm{Pa}]$. Dividing its bulk energy by $h_f E_{\text{ref}} |\Omega|$ gives
 \begin{equation}
-  \mathcal{E}_{\text{sub}} \equiv \frac{1}{h_f E_{\text{ref}} |\Omega|} \int_{\Omega} h_s\,\psi_s^{\text{phys}}(\veps^s; \veps^p, p)\dd\Omega
+  \mathcal{E}_{\text{sub}} \equiv \frac{1}{h_f E_{\text{ref}} |\Omega|} \int_{\Omega} h_s\,\psi_s^{\text{phys}}(\veps^s; \veps_s^p, p_s)\dd\Omega
   = \frac{1}{|\tilde{\Omega}|} \int_{\tilde{\Omega}} \underbrace{\frac{h_s}{h_f}}_{\displaystyle \eta_h}\,
-  \underbrace{\frac{\psi_s^{\text{phys}}(\veps^s; \veps^p, p)}{E_{\text{ref}}}}_{\displaystyle \tilde{\psi}_s(\veps^s; \veps^p, p)} \dd\tilde{\Omega},
+  \underbrace{\frac{\psi_s^{\text{phys}}(\veps^s; \veps_s^p, p_s)}{E_{\text{ref}}}}_{\displaystyle \tilde{\psi}_s(\veps^s; \veps_s^p, p_s)} \dd\tilde{\Omega},
 \end{equation}
 which immediately yields the five bilayer inputs:
 \begin{equation}
@@ -256,38 +259,38 @@ which immediately yields the five bilayer inputs:
 \subsection{Out-of-Plane Buckling and Cohesive Delamination (6-DOF / 8-DOF)}
 \label{sec:winkler_perp}
 
-With transverse deflection $w_z = L_0 \tilde{w}_z$, section rotations $\boldsymbol{\theta} = \tilde{\boldsymbol{\theta}}$, curvature $\bm{\kappa} = L_0^{-1}\tilde{\bm{\kappa}}$, and shear strain $\bm{\gamma} = \nabla w_z - \boldsymbol{\theta} = \tilde{\nabla}\tilde{w}_z - \tilde{\boldsymbol{\theta}}$, the physical plate + out-of-plane foundation energy is
+With transverse deflection $w_z = L_0 \tilde{w}_z$, section rotations $\boldsymbol{\theta} = \tilde{\boldsymbol{\theta}}$, plate curvature $\bm{\kappa} = L_0^{-1}\tilde{\bm{\kappa}}$, and transverse shear strain $\bm{\gamma}_{\text{sh}} = \nabla w_z - \boldsymbol{\theta} = \tilde{\nabla}\tilde{w}_z - \tilde{\boldsymbol{\theta}} = \tilde{\bm{\gamma}}_{\text{sh}}$, the physical plate + out-of-plane foundation energy is
 \begin{equation}
   \begin{aligned}
     \Psi_{\text{OOP}} = \int_{\Omega} \Bigl[
       &g_{\text{bend}}(\alpha)\!\left(
         \frac{D_{\text{phys}}}{2}\!\left(\kappa_{11}^2 + \kappa_{22}^2 + 2\nu_f\kappa_{11}\kappa_{22} + 2(1-\nu_f)\kappa_{12}^2\right)
-        + \frac{1}{2}\,h_f\,\kappa_s G_f\,|\bm{\gamma}|^2
+        + \frac{1}{2}\,h_f\,\chi_{\text{sh}} G_f\,|\bm{\gamma}_{\text{sh}}|^2
       \right) \\
       &+ \Phi_\perp^{\text{phys}}(w_z)
     \Bigr]\dd\Omega,
   \end{aligned}
 \end{equation}
-where $D_{\text{phys}} = \frac{E_f h_f^3}{12(1 - \nu_f^2)}$ $[\mathrm{J}]$ and $\kappa_s = \frac{5}{6}$. Dividing by $h_f E_{\text{ref}} |\Omega|$ yields
+where $D_{\text{phys}} = \frac{E_f h_f^3}{12(1 - \nu_f^2)}$ $[\mathrm{J}]$ and $\chi_{\text{sh}} = \frac{5}{6}$ is the Mindlin--Reissner shear correction factor. Dividing by $h_f E_{\text{ref}} |\Omega|$ yields
 \begin{equation}
   \mathcal{E}_{\text{OOP}} = \frac{1}{|\tilde{\Omega}|}\int_{\tilde{\Omega}} \left[
     g_{\text{bend}}(\alpha)\!\left(
       \frac{1}{2}\,\underbrace{\frac{E_f}{E_{\text{ref}}(1-\nu_f^2)}\,\frac{(h_f/L_0)^2}{12}}_{\displaystyle \tilde{D}}\,|\tilde{\bm{\kappa}}|_{\nu_f}^2
-      + \frac{1}{2}\,\kappa_s\underbrace{\frac{G_f}{E_{\text{ref}}}}_{\displaystyle \tilde{G}_f}\,|\tilde{\bm{\gamma}}|^2
+      + \frac{1}{2}\,\chi_{\text{sh}}\underbrace{\frac{G_f}{E_{\text{ref}}}}_{\displaystyle \tilde{G}_f}\,|\tilde{\bm{\gamma}}_{\text{sh}}|^2
     \right)
     + \underbrace{\frac{\Phi_\perp^{\text{phys}}(L_0\tilde{w}_z)}{E_{\text{ref}}\,h_f}}_{\displaystyle \tilde{\Phi}_\perp(\tilde{w}_z)}
-  \right] \dd\tilde{\Omega}.
+  \right] \dd\tilde{\Omega},
 \end{equation}
-Because $\Phi_\perp^{\text{phys}}$ is an interfacial energy per unit area (no $h_f$ in front), dividing by $h_f E_{\text{ref}}$ puts $h_f$ in the denominator of both $\tilde{k}_\perp$ and $\tilde{\Gamma}_{\text{int}}$:
+with $|\tilde{\bm{\kappa}}|_{\nu_f}^2 \equiv \tilde{\kappa}_{11}^2 + \tilde{\kappa}_{22}^2 + 2\nu_f\tilde{\kappa}_{11}\tilde{\kappa}_{22} + 2(1-\nu_f)\tilde{\kappa}_{12}^2$. Because $\Phi_\perp^{\text{phys}}$ is an interfacial energy per unit area (no $h_f$ in front), dividing by $h_f E_{\text{ref}}$ puts $h_f$ in the denominator of both $\tilde{k}_\perp$ and $\tilde{\Gamma}_{\text{int}}$:
 \begin{equation}
   \boxed{
     \tilde{h}_f = \frac{h_f}{L_0}, \qquad
-    \tilde{k}_\perp = \frac{\kappa_\perp\,L_0^2}{E_{\text{ref}}\,h_f}, \qquad
+    \tilde{k}_\perp = \frac{k_\perp^{\text{phys}}\,L_0^2}{E_{\text{ref}}\,h_f}, \qquad
     \tilde{\Gamma}_{\text{int}} = \frac{\Gamma_{\text{int}}^{\text{phys}}}{E_{\text{ref}}\,h_f}, \qquad
     \tilde{w}_c = \sqrt{\frac{\tilde{\Gamma}_{\text{int}}}{\tilde{k}_\perp}} = \frac{w_c^{\text{phys}}}{L_0},
   }
 \end{equation}
-where \texttt{VarCont}'s four \UI{Transverse $\Phi_\perp$} laws map as:
+where \texttt{VarCont}'s four \UI{Transverse $\Phi_\perp$} laws (with compressive-to-tensile contact penalty ratio $k_-/k_+$) map as:
 \begin{itemize}[leftmargin=1.5em, itemsep=2pt]
   \item \UI{None (Freestanding)}: $\tilde{\Phi}_\perp = 0$.
   \item \UI{Bilateral Winkler}: $\tilde{\Phi}_\perp = \half\tilde{k}_\perp\tilde{w}_z^2$ (both $w_z \ge 0$ and $w_z < 0$).
@@ -296,21 +299,21 @@ where \texttt{VarCont}'s four \UI{Transverse $\Phi_\perp$} laws map as:
 \end{itemize}
 
 \keybox{
-\textbf{How an experimentalist obtains the transverse stiffness $\kappa_\perp$:}
+\textbf{How an experimentalist obtains the transverse stiffness $k_\perp^{\text{phys}}$:}
 \begin{enumerate}[leftmargin=1.5em, itemsep=3pt]
-  \item \textbf{Thin elastic foundation ($h_s \ll \lambda_{\text{wr}}$):} $\kappa_\perp = \dfrac{\bar{E}_s}{h_s}$ \quad ($\bar{E}_s = E_s/(1-\nu_s^2)$).
-  \item \textbf{Thick polymer substrate ($h_s \gg \lambda_{\text{wr}}$, Biot wrinkling):} Matching \texttt{VarCont}'s Winkler wavelength $\lambda_{\text{wr}} = 2\pi(D_{\text{phys}}/\kappa_\perp)^{1/4}$ to the exact 3D Biot wrinkling wavelength $\lambda_{\text{wr}}^{\text{Biot}} = 2\pi h_f\bigl(\frac{\bar{E}_f}{3\bar{E}_s}\bigr)^{1/3}$ gives
+  \item \textbf{Thin elastic foundation ($h_s \ll \lambda_{\text{wr}}$):} $k_\perp^{\text{phys}} = \dfrac{\bar{E}_s}{h_s}$ \quad ($\bar{E}_s = E_s/(1-\nu_s^2)$).
+  \item \textbf{Thick polymer substrate ($h_s \gg \lambda_{\text{wr}}$, Biot wrinkling):} Matching \texttt{VarCont}'s Winkler wavelength $\lambda_{\text{wr}} = 2\pi(D_{\text{phys}}/k_\perp^{\text{phys}})^{1/4}$ to the exact 3D Biot wrinkling wavelength $\lambda_{\text{wr}}^{\text{Biot}} = 2\pi h_f\bigl(\frac{\bar{E}_f}{3\bar{E}_s}\bigr)^{1/3}$ gives
   \[
-    \kappa_\perp^{\text{Biot}} = \frac{\bar{E}_f}{12\,h_f}\!\left(\frac{3\bar{E}_s}{\bar{E}_f}\right)^{4/3}
+    k_\perp^{\text{Biot}} = \frac{\bar{E}_f}{12\,h_f}\!\left(\frac{3\bar{E}_s}{\bar{E}_f}\right)^{4/3}
     \;\;\Longrightarrow\;\;
     \tilde{k}_\perp^{\text{Biot}} = \frac{1}{12(1-\nu_f^2)}\!\left(\frac{L_0}{h_f}\right)^2\!\left(\frac{3\bar{E}_s}{\bar{E}_f}\right)^{4/3}.
   \]
-  (This reproduces $\lambda_{\text{wr}}^{\text{Biot}}$ identically and gives $\tfrac{2}{3}|\sigma_c^{\text{Biot}}|$; multiplying $\kappa_\perp^{\text{Biot}}$ by $\frac{9}{4}$ matches $|\sigma_c^{\text{Biot}}|$ identically while shifting $\lambda_{\text{wr}}$ by only $18\%$.)
+  (This reproduces $\lambda_{\text{wr}}^{\text{Biot}}$ identically and gives $\tfrac{2}{3}|\sigma_{\text{buck}}^{\text{Biot}}|$; multiplying $k_\perp^{\text{Biot}}$ by $\frac{9}{4}$ matches the critical Biot wrinkling stress $|\sigma_{\text{buck}}^{\text{Biot}}|$ identically while shifting $\lambda_{\text{wr}}$ by only $18\%$.)
   \item \textbf{Cohesive buckle delamination (\UI{Cohesive Delamination}):} Under the exponential cohesive potential $\Phi_\perp^{\text{phys}}(w_z) = \Gamma_{\text{int}}^{\text{phys}}\bigl[1 - \mathrm{e}^{-\frac{1}{2}(w_z/w_c^{\text{phys}})^2}\bigr]$, the peak normal cohesive strength $\sigma_{\perp,\max} = \max \partial\Phi_\perp^{\text{phys}}/\partial w_z$ occurs at $w_z = w_c^{\text{phys}}$ and equals
   \[
-    \sigma_{\perp,\max} = \frac{\Gamma_{\text{int}}^{\text{phys}}}{\sqrt{\mathrm{e}}\,w_c^{\text{phys}}} = \sqrt{\frac{\kappa_\perp\,\Gamma_{\text{int}}^{\text{phys}}}{\mathrm{e}}}
+    \sigma_{\perp,\max} = \frac{\Gamma_{\text{int}}^{\text{phys}}}{\sqrt{\mathrm{e}}\,w_c^{\text{phys}}} = \sqrt{\frac{k_\perp^{\text{phys}}\,\Gamma_{\text{int}}^{\text{phys}}}{\mathrm{e}}}
     \;\;\Longleftrightarrow\;\;
-    \kappa_\perp = \frac{\Gamma_{\text{int}}^{\text{phys}}}{(w_c^{\text{phys}})^2} = \frac{\mathrm{e}\,\sigma_{\perp,\max}^2}{\Gamma_{\text{int}}^{\text{phys}}}.
+    k_\perp^{\text{phys}} = \frac{\Gamma_{\text{int}}^{\text{phys}}}{(w_c^{\text{phys}})^2} = \frac{\mathrm{e}\,\sigma_{\perp,\max}^2}{\Gamma_{\text{int}}^{\text{phys}}}.
   \]
   Therefore, given interfacial toughness $\Gamma_{\text{int}}^{\text{phys}}$ (e.g., from Cordill buckle tests) and either separation range $w_c^{\text{phys}}$ or peak pull-off stress $\sigma_{\perp,\max}$, both $\tilde{\Gamma}_{\text{int}}$ and $\tilde{k}_\perp$ are uniquely fixed.
 \end{enumerate}
@@ -326,13 +329,13 @@ Two setup choices strongly govern \emph{where} cracks and buckles appear in a 2D
 \subsection{Loading Tensors \texorpdfstring{$\mat{E}_0$}{E0} and Film--Substrate Poisson Mismatch (\texorpdfstring{$\nu_s > \nu_f$}{nus > nuf})}
 \label{sec:poisson_mismatch}
 
-\texttt{VarCont} imposes affine macroscopic strain $\ebar\,\mat{E}_0$, where $\mat{E}_0$ has Voigt components $(E_{0,11},\allowbreak\; E_{0,22},\allowbreak\; \Gamma_{0,12} = 2E_{0,12})$:
+\texttt{VarCont} imposes affine macroscopic strain $\ebar\,\mat{E}_0$, where $\mat{E}_0$ has Voigt components $(E_{0,11},\; E_{0,22},\; 2E_{0,12})$:
 \begin{itemize}[leftmargin=1.5em, itemsep=2pt]
-  \item \UI{Uniaxial Stress (Poisson-Adjusted)}: $E_{0,11} = 1$, with $(E_{0,22}, \Gamma_{0,12})$ solved from the \emph{film's own} traction-free condition $\sigma_{22}(\mat{E}_0) = \sigma_{12}(\mat{E}_0) = 0$. For an isotropic film in plane stress, $\mat{E}_0 = (1,\; -\nu_f,\; 0)$ (or $(1,\; -\nu_f/(1-\nu_f),\; 0)$ in plane strain).
+  \item \UI{Uniaxial Stress (Poisson-Adjusted)}: $E_{0,11} = 1$, with $(E_{0,22}, 2E_{0,12})$ solved from the \emph{film's own} traction-free condition $\sigma_{22}(\mat{E}_0) = \sigma_{12}(\mat{E}_0) = 0$. For an isotropic film in plane stress, $\mat{E}_0 = (1,\; -\nu_f,\; 0)$ (or $(1,\; -\nu_f/(1-\nu_f),\; 0)$ in plane strain).
   \item \UI{Uniaxial Strain ($E_{11} = 1$)}: $\mat{E}_0 = (1,\; 0,\; 0)$ (zero macroscopic transverse contraction).
   \item \UI{Equibiaxial Tension}: $\mat{E}_0 = (1,\; 1,\; 0)$.
   \item \UI{Pure Shear}: $\mat{E}_0 = (0,\; 0,\; 2)$ (i.e.\ $E_{0,12} = 1$).
-  \item \UI{Custom Tensor $E_0$}: user-prescribed $(E_{11},\; E_{22},\; E_{12})$, giving $\Gamma_{0,12} = 2E_{12}$.
+  \item \UI{Custom Tensor $E_0$}: user-prescribed $(E_{11},\; E_{22},\; E_{12})$, giving engineering shear component $2E_{12}$.
 \end{itemize}
 
 \keybox{
@@ -352,7 +355,7 @@ Two setup choices strongly govern \emph{where} cracks and buckles appear in a 2D
   \[
     \sigma_{22}^{\text{intact}} = -0.146\,E_f\ebar \qquad\text{vs.}\qquad \sigma_{22}^{\text{cracked}} = -0.350\,E_f\ebar \quad (2.4\times\text{ stronger!}).
   \]
-  Whenever $|\sigma_{22}^{\text{intact}}| < |\sigma_c^{\text{buck}}| < |\sigma_{22}^{\text{cracked}}|$, the uncracked film remains completely flat while buckle delaminations nucleate \textbf{only} around and between channel cracks! (If instead $|\sigma_{22}^{\text{intact}}| > |\sigma_c^{\text{buck}}|$, the intact film wrinkles globally before cracking.)
+  Whenever $|\sigma_{22}^{\text{intact}}| < |\sigma_{\text{buck}}| < |\sigma_{22}^{\text{cracked}}|$ (where $\sigma_{\text{buck}}$ is the compressive buckling/wrinkling threshold), the uncracked film remains completely flat while buckle delaminations nucleate \textbf{only} around and between channel cracks! (If instead $|\sigma_{22}^{\text{intact}}| > |\sigma_{\text{buck}}|$, the intact film wrinkles globally before cracking.)
   \item \textbf{In the 8-DOF coupled bilayer:} Use \UI{Uniaxial Stress} directly (matching the composite bilayer) or \UI{Custom Tensor $E_0$} with $-\nu_s$. Note that once a $J_2$ elastoplastic polymer substrate yields (typically above $2\text{–}3\%$ strain), plastic flow is volume-preserving ($\nu_s^{\text{eff}} \to 0.5$), naturally increasing transverse compression even further.
 \end{enumerate}
 }
@@ -370,7 +373,7 @@ Two setup choices strongly govern \emph{where} cracks and buckles appear in a 2D
 \paragraph{Why \UI{Natural} BCs on the tension axis $X_1$ cause premature edge buckling.}
 If tension is applied along $X_1$ ($\mat{E}_0 \approx (1, -\nu_s, 0)$) with \UI{Natural} boundaries at $x = 0$ and $x = L_x$, the boundary condition enforces $\sigma_{11} = 0$ on both vertical edges. Those two free edges therefore behave mathematically like pre-existing through-thickness cracks: near $x = 0$ and $x = L_x$, transverse compression immediately jumps to $\sigma_{22} \approx -E_f\nu_s\ebar$, triggering \emph{edge buckles} before any interior cracks form.
 
-Table~\ref{tab:bcs} summarizes which $(X_1, X_2)$ combination to pick under $X_1$-tension. Note that when periodic boundary conditions are used on both axes with uniform $G_c$, translational symmetry holds; always enable a small spatial $G_c(\vect{X})$ disorder (e.g.\ $\sigma_G \approx 0.05\text{–}0.10$) or pinholes so sequential cracking and buckle clustering nucleate realistically rather than jumping uniformly.
+Table~\ref{tab:bcs} summarizes which $(X_1, X_2)$ combination to pick under $X_1$-tension. Note that when periodic boundary conditions are used on both axes with uniform $G_c$, translational symmetry holds; always enable a small spatial $G_c(\vect{X})$ disorder (log-normal toughness standard deviation $\sigma_G \approx 0.05\text{–}0.10$) or pinholes so sequential cracking and buckle clustering nucleate realistically rather than jumping uniformly.
 
 \begin{table}[t]
 \centering
@@ -404,9 +407,9 @@ In phase-field fracture, $G_c$ governs crack propagation energy while $\ell$ act
   \end{cases}
 \end{equation}
 \begin{remark}[Effect of the \UI{Miehe (Spectral)} tension--compression split on $M$]
-When the \UI{Miehe (Spectral)} split is selected in plane stress, any negative principal strain ($\eps_2 = -E_{0,22}\ebar < 0$) stays in $\psi_-^{\text{phys}}$ rather than $\psi_+^{\text{phys}}$, so $\psi_+^{\text{phys}}(\mat{E}_0)$ depends slightly on $\nu_f$ and $\nu_s$. Specifically, $M_{\text{Miehe}} = \bigl(1 - \frac{\nu_f^2}{1+\nu_f}\bigr)E_f$ under \UI{Uniaxial Stress} ($0.95\,E_f$ at $\nu_f=0.25$), and $M_{\text{Miehe}} = \frac{E_f}{1-\nu_f^2}\bigl[\nu_f(1-\nu_s)^2 + (1-\nu_f)\bigr]$ under \UI{Custom Tensor} $(1, -\nu_s, 0)$ with $0 \le \nu_s \le 1$. Always compare against \texttt{VarCont}'s live \texttt{$\ebar_e$} readout under the Stability Minimap.
+When the \UI{Miehe (Spectral)} split is selected in plane stress, any negative principal strain ($\eps_2 = E_{0,22}\ebar < 0$, e.g.\ $-\nu_f\ebar$ or $-\nu_s\ebar$) stays in $\psi_-^{\text{phys}}$ rather than $\psi_+^{\text{phys}}$, so $\psi_+^{\text{phys}}(\mat{E}_0)$ depends slightly on $\nu_f$ and $\nu_s$. Specifically, $M_{\text{Miehe}} = \bigl(1 - \frac{\nu_f^2}{1+\nu_f}\bigr)E_f$ under \UI{Uniaxial Stress} ($0.95\,E_f$ at $\nu_f=0.25$), and $M_{\text{Miehe}} = \frac{E_f}{1-\nu_f^2}\bigl[\nu_f(1-\nu_s)^2 + (1-\nu_f)\bigr]$ under \UI{Custom Tensor} $(1, -\nu_s, 0)$ with $0 \le \nu_s \le 1$. Always compare against \texttt{VarCont}'s live crack-initiation readout $\ebar_e$ under the Stability Minimap.
 \end{remark}
-Homogeneous stationarity $\partial\mathcal{E}/\partial\alpha_0 = 0$ gives $-2(1-\alpha_0)\frac{1}{2}M\ebar^2 + \frac{G_c}{c_w\ell}w'(\alpha_0) = 0$ with stress $\sigma_{\text{phys}}(\ebar) = (1-\alpha_0)^2 M\ebar$. Solving this explicitly for AT1 and AT2 gives Table~\ref{tab:at1_at2}.
+Homogeneous stationarity $\partial\mathcal{E}/\partial\alpha_0 = 0$ gives $-2(1-\alpha_0)\frac{1}{2}M\ebar^2 + \frac{G_c}{c_\omega\ell}\omega'(\alpha_0) = 0$ with stress $\sigma_{\text{phys}}(\ebar) = (1-\alpha_0)^2 M\ebar$. Solving this explicitly for AT1 and AT2 gives Table~\ref{tab:at1_at2}.
 
 \begin{table}[t]
 \centering
@@ -418,7 +421,7 @@ Homogeneous stationarity $\partial\mathcal{E}/\partial\alpha_0 = 0$ gives $-2(1-
 \toprule
 \textbf{Property} & \textbf{AT1 (\UI{AT1 (Elastic Threshold)})} & \textbf{AT2 (\UI{AT2 (Smooth)})} \\
 \midrule
-Dissipation $w(\alpha)$, $c_w$ & $w(\alpha) = \alpha$,\quad $c_w = \tfrac{8}{3}$ & $w(\alpha) = \alpha^2$,\quad $c_w = 2$ \\
+Dissipation $\omega(\alpha)$, $c_\omega$ & $\omega(\alpha) = \alpha$,\quad $c_\omega = \tfrac{8}{3}$ & $\omega(\alpha) = \alpha^2$,\quad $c_\omega = 2$ \\
 Homogeneous $\alpha_0(\ebar)$ & $\max\!\left(0,\; 1 - \dfrac{3 G_c}{8 M \ell \ebar^2}\right)$ & $\dfrac{\ebar^2}{\ebar^2 + G_c / (M \ell)}$ \\
 Critical / peak strain & $\ebar_e = \sqrt{\dfrac{3 G_c}{8 M \ell}}$ \quad (exact elastic threshold) & $\ebar_{\text{peak}} = \sqrt{\dfrac{G_c}{3 M \ell}}$ \quad (attained at $\alpha_0 = \frac{1}{4}$) \\
 Peak axial stress $\sigma_c$ & $\sigma_c = \sqrt{\dfrac{3 M G_c}{8 \ell}} = M\ebar_e$ & $\sigma_{\text{peak}} = \dfrac{3\sqrt{3}}{16}\sqrt{\dfrac{M G_c}{\ell}} = \sqrt{\dfrac{27 M G_c}{256 \ell}} \approx 0.3248\sqrt{\dfrac{M G_c}{\ell}}$ \\
@@ -432,8 +435,8 @@ Pre-crack elasticity & Strictly linear ($\alpha_0 = 0$) for $\ebar \le \ebar_e$ 
 \subsection{Practical Guidelines for Experimentalists}
 \begin{enumerate}[leftmargin=1.5em]
   \item \textbf{AT1 vs.\ AT2 choice:} \textbf{Prefer AT1} for brittle films (ITO, Cr, SiO$_x$, ceramics). AT1 has zero artificial softening below COS ($\alpha = 0$ until $\ebar = \varepsilon_f$), matches both $E_f$ and $\sigma_c = E_f\varepsilon_f$ simultaneously, and yields a $3.56\times$ larger $\ell$ than AT2 at equal $\sigma_c$---making it much easier to resolve on practical meshes. Use \textbf{AT2} when matching classical AT2 literature or running reversible bifurcation continuation. Under AT2 calibrated to peak stress $\sigma_c$, the peak occurs at $\ebar_{\text{peak}} = \frac{16}{9}\frac{\sigma_c}{M} \approx 1.78\,\varepsilon_f$.
-  \item \textbf{Mesh resolution ($\tilde{\ell}/h_e \ge 2.5\text{--}4$):} Ensure the element size $h_e = \max(\tilde{L}_x/N_x, \tilde{L}_y/N_y)$ resolves $\tilde{\ell}$ (check the live \texttt{$\ell$/h} indicator in \texttt{VarCont}). Coarser meshes inflate effective toughness roughly by $(1 + h_e / (c_w \ell))$.
-  \item \textbf{Avoiding substrate over-stabilization ($\tilde{\ell}/\tilde{\lambda}_2$):} A stiff elastic substrate ($\tilde{\lambda}_2$ comparable to $\tilde{\ell}$) suppresses localization; verify that $\tilde{\ell}/\tilde{\lambda}_2 \ll 0.1$ and confirm via the live \textbf{Stability Minimap} that $\ebar_b$ sits well inside your sweep range.
+  \item \textbf{Mesh resolution ($\tilde{\ell}/h_e \ge 2.5\text{--}4$):} Ensure the element size $h_e = \max(\tilde{L}_x/N_x, \tilde{L}_y/N_y)$ resolves $\tilde{\ell}$ (check the live \texttt{$\ell$/h} indicator in \texttt{VarCont}). Coarser meshes inflate effective toughness roughly by $(1 + h_e / (c_\omega \tilde{\ell}))$.
+  \item \textbf{Avoiding substrate over-stabilization ($\tilde{\ell}/\tilde{\lambda}_2$):} A stiff elastic substrate ($\tilde{\lambda}_2$ comparable to $\tilde{\ell}$) suppresses localization; verify that $\tilde{\ell}/\tilde{\lambda}_2 \ll 0.1$ and confirm via the live \textbf{Stability Minimap} that the crack-localization / bifurcation onset strain $\ebar_b$ sits well inside your sweep range.
 \end{enumerate}
 
 %======================================================================
@@ -462,7 +465,7 @@ Domain $L_x, L_y$ & $\mathrm{m}$ & $\tilde{L}_x = L_x / L_0,\;\tilde{L}_y = L_y 
 Disorder $\sigma_G$ & $-$ & $\sigma_G$ & \UI{Disorder $\sigma_G$} & Log-normal std ($\in [0, 1.5]$) \\
 Corr.\ length $\xi$ & $\mathrm{m}$ & $\tilde{\xi} = \xi / L_0$ & \UI{Correlation $\xi$} & Choose $\tilde{\xi} \ge 2\tilde{\ell}$ \\
 \midrule
-Shear-lag $\lambda_2^{\text{phys}}$ & $\mathrm{m}$ & $\tilde{\lambda}_2 = \tfrac{1}{L_0}\sqrt{E_{\text{ref}} h_f / \kappa_\parallel}$ & \UI{Substrate scale $\lambda_2$} & $\tilde{k}_s = \tilde{\lambda}_2^{-2}$ (Sec.~\ref{sec:winkler_inplane}) \\
+Shear-lag $\lambda_2^{\text{phys}}$ & $\mathrm{m}$ & $\tilde{\lambda}_2 = \tfrac{1}{L_0}\sqrt{E_{\text{ref}} h_f / k_\parallel^{\text{phys}}}$ & \UI{Substrate scale $\lambda_2$} & $\tilde{k}_s = \tilde{\lambda}_2^{-2}$ (Sec.~\ref{sec:winkler_inplane}) \\
 Yield shear $\tau_{\text{IFSS}}$ & $\mathrm{Pa}$ & $\tilde{\tau}_y = \tau_{\text{IFSS}}\,L_0 / (E_{\text{ref}}\,h_f)$ & \UI{Yield shear $\tau_y$} & Note $L_0 / h_f$ factor \\
 Hardening $H_{\text{int}}^{\text{phys}}$ & $\mathrm{Pa\,m^{-1}}$ & $\tilde{H}_{\text{int}} = H_{\text{int}}^{\text{phys}}\,L_0^2 / (E_{\text{ref}}\,h_f)$ & \UI{Hardening H\_int} & $0$ = perfectly plastic \\
 \midrule
@@ -473,9 +476,9 @@ Sub.\ yield $\sigma_{y,s}$ & $\mathrm{Pa}$ & $\tilde{\sigma}_{y,s} = \sigma_{y,s
 Sub.\ hard.\ $H_s$ & $\mathrm{Pa}$ & $\tilde{H}_s = H_s / E_{\text{ref}}$ & \UI{Sub.\ Hardening H\_s} & $J_2$ substrate only \\
 \midrule
 Film thickness $h_f$ & $\mathrm{m}$ & $\tilde{h}_f = h_f / L_0$ & \UI{Film thickness h\_f} & Clamped to $[10^{-6}, 0.5]$ in UI \\
-Transverse $\kappa_\perp$ & $\mathrm{Pa\,m^{-1}}$ & $\tilde{k}_\perp = \kappa_\perp\,L_0^2 / (E_{\text{ref}}\,h_f)$ & \UI{Transverse k\_$\perp$} & Sec.~\ref{sec:winkler_perp}; $\tilde{w}_c = \sqrt{\tilde{\Gamma}_{\text{int}}/\tilde{k}_\perp}$ \\
+Transverse $k_\perp^{\text{phys}}$ & $\mathrm{Pa\,m^{-1}}$ & $\tilde{k}_\perp = k_\perp^{\text{phys}}\,L_0^2 / (E_{\text{ref}}\,h_f)$ & \UI{Transverse k\_$\perp$} & Sec.~\ref{sec:winkler_perp}; $\tilde{w}_c = \sqrt{\tilde{\Gamma}_{\text{int}}/\tilde{k}_\perp}$ \\
 Adhesion $\Gamma_{\text{int}}^{\text{phys}}$ & $\mathrm{J\,m^{-2}}$ & $\tilde{\Gamma}_{\text{int}} = \Gamma_{\text{int}}^{\text{phys}} / (E_{\text{ref}}\,h_f)$ & \UI{Delam.\ Energy $\Gamma_{\text{int}}$} & Note $h_f$ (not $L_0$) in denom. \\
-Penalty ratio & $-$ & $k_- / k_+$ & \UI{Contact penalty k\_-/k\_+} & Typically $50$ (for $w_z < 0$) \\
+Penalty ratio $k_-/k_+$ & $-$ & $k_- / k_+$ & \UI{Contact penalty k\_-/k\_+} & Typically $50$ (for $w_z < 0$) \\
 OOP imperfection & $\mathrm{m}$ & $\delta_0 / h_f$ & \UI{Imperfection / h\_f} & Dimensionless ratio (e.g., $10^{-3}$) \\
 \bottomrule
 \end{tabularx}
@@ -483,22 +486,22 @@ OOP imperfection & $\mathrm{m}$ & $\delta_0 / h_f$ & \UI{Imperfection / h\_f} & 
 
 \begin{table}[t]
 \centering
-\caption{Converting \texttt{VarCont} dimensionless outputs back to physical SI units ($s_\varepsilon = 1$ unless Sec.~\ref{sec:rescaling} is used).}
+\caption{Converting \texttt{VarCont} dimensionless outputs back to physical SI units (raw strain $s_\varepsilon = 1$ unless Sec.~\ref{sec:rescaling} is used).}
 \label{tab:outputs}
 \footnotesize
 \renewcommand{\arraystretch}{1.18}
 \begin{tabularx}{\textwidth}{@{}llXl@{}}
 \toprule
-\textbf{\texttt{VarCont} output} & \textbf{Code / UI meaning} & \textbf{Physical quantity} & \textbf{SI conversion ($s_\varepsilon = 1$)} \\
+\textbf{\texttt{VarCont} output} & \textbf{Code / UI meaning} & \textbf{Physical quantity} & \textbf{SI conversion (raw $s_\varepsilon = 1$)} \\
 \midrule
 Control $\mu = \ebar$ & Macroscopic strain & Applied strain $\ebar_{\text{phys}}$ $[-]$ & $\ebar_{\text{phys}} = \ebar$ ($\ebar = 0.015 \equiv 1.5\%$) \\
 Conjugate force $\sigma$ & $\dd\mathcal{E}/\dd\ebar = \frac{1}{|\tilde{\Omega}|}\int \tilde{\vsig}\cdot\mat{E}_0$ & Work-conjugate film stress & $\sigma_{\text{phys}} = E_{\text{ref}}\,\sigma$ $[\mathrm{Pa}]$ \\
 Total energy $\mathcal{E}$ & Area-normalized energy & Total stored + fracture energy & $\Psi_{\text{phys}} = h_f E_{\text{ref}} L_0^2 \tilde{L}_x\tilde{L}_y\,\mathcal{E}$ $[\mathrm{J}]$ \\
-Crack density $\Gamma$ & Normalized crack measure & Total crack length in $\Omega$ & $L_{\text{crack}}^{\text{phys}} = L_0\,\Gamma$ $[\mathrm{m}]$ \\
-Wavelength $\tilde{\lambda}$ & $\lambda_g$ or crack spacing & Crack spacing $\lambda_{\text{phys}}$ $[\mathrm{m}]$ & $\lambda_{\text{phys}} = L_0\,\tilde{\lambda}$ \\
+Crack measure $\Gamma_{\text{cr}}$ (UI: $\Gamma$) & Normalized crack measure & Total crack length in $\Omega$ & $L_{\text{crack}}^{\text{phys}} = L_0\,\Gamma_{\text{cr}}$ $[\mathrm{m}]$ \\
+Wavelength $\tilde{\lambda}$ & $\lambda_g$ (bif.\ mode) or spacing & Crack spacing $\lambda_{\text{phys}}$ $[\mathrm{m}]$ & $\lambda_{\text{phys}} = L_0\,\tilde{\lambda}$ \\
 In-plane $\tilde{\vect{w}}^f, \tilde{\vect{w}}^s$ & Fluctuation field & Physical displacement $[\mathrm{m}]$ & $\vect{w}_{\text{phys}} = L_0\,\tilde{\vect{w}}$ \\
-Deflection $\tilde{w}_z$ & Out-of-plane height & Buckle height $\delta_{\text{phys}}$ $[\mathrm{m}]$ & $w_z^{\text{phys}} = L_0\,\tilde{w}_z$ \\
-Critical stress $|\tilde{\sigma}_c|$ & $2\sqrt{\tilde{D}\,\tilde{k}_\perp}$ (sidebar) & Euler/Winkler critical stress & $|\sigma_c^{\text{phys}}| = E_{\text{ref}}\,|\tilde{\sigma}_c|$ $[\mathrm{Pa}]$ \\
+Deflection $\tilde{w}_z$ & Out-of-plane height & Buckle height $w_{z,\max}^{\text{phys}}$ $[\mathrm{m}]$ & $w_z^{\text{phys}} = L_0\,\tilde{w}_z$ \\
+Buckling $|\tilde{\sigma}_{\text{buck}}|$ (UI: $|\tilde{\sigma}_c|$) & $2\sqrt{\tilde{D}\,\tilde{k}_\perp}$ (sidebar) & Euler/Winkler buckling stress & $|\sigma_{\text{buck}}^{\text{phys}}| = E_{\text{ref}}\,|\tilde{\sigma}_{\text{buck}}|$ $[\mathrm{Pa}]$ \\
 Wrinkling $\tilde{\lambda}_{\text{wr}}$ & $2\pi(\tilde{D}/\tilde{k}_\perp)^{1/4}$ (sidebar) & Wrinkling wavelength & $\lambda_{\text{wr}}^{\text{phys}} = L_0\,\tilde{\lambda}_{\text{wr}}$ $[\mathrm{m}]$ \\
 \bottomrule
 \end{tabularx}
@@ -509,10 +512,10 @@ Wrinkling $\tilde{\lambda}_{\text{wr}}$ & $2\pi(\tilde{D}/\tilde{k}_\perp)^{1/4}
 \label{sec:rescaling}
 %======================================================================
 
-Physical thin films crack at small strains $\ebar \sim 0.005\text{–}0.03$ ($0.5\text{–}3\%$), where $\tilde{G}_c \sim 10^{-6}\text{–}10^{-4}$. You can either:
+Physical thin films crack at small strains $\ebar_{\text{phys}} \sim 0.005\text{–}0.03$ ($0.5\text{–}3\%$), where $\tilde{G}_c \sim 10^{-6}\text{–}10^{-4}$. Define the optional, purely numerical \textbf{strain-rescaling multiplier} $s_\varepsilon > 0$ relating \texttt{VarCont}'s load-control parameter $\mu = \ebar_{\text{sim}}$ to physical applied strain via $\mu = \ebar_{\text{sim}} \equiv s_\varepsilon\,\ebar_{\text{phys}}$ ($s_\varepsilon$ is solely a strain/input scaling factor and is completely distinct from the damage field $\alpha$ and homogeneous damage $\alpha_0(\ebar)$). You can either:
 \begin{itemize}[leftmargin=1.5em]
-  \item \textbf{Run directly in raw physical strain} ($s_\varepsilon = 1$, $\mu \in [0, 0.05]$), lowering \UI{Precond grad tol} from $10^{-5}$ to $10^{-7}$; \textbf{or}
-  \item \textbf{Rescale strain by a strain scale factor $s_\varepsilon > 0$} (for example $s_\varepsilon = 100$ so $\ebar_{\text{sim}} = 1.0 \equiv 1\%$ strain), keeping default solver tolerances optimal.
+  \item \textbf{Leave $s_\varepsilon = 1$ (raw physical strain):} \textbf{this works directly} ($\mu = \ebar_{\text{phys}} \in [0, 0.05]$), with no parameter rescaling needed; simply lower \UI{Precond grad tol} from $10^{-5}$ to $10^{-7}$ so small forces at $\sim 1\%$ strain are tightly resolved; \textbf{or}
+  \item \textbf{Choose $s_\varepsilon > 1$} (for example $s_\varepsilon = 100$ so $\mu = \ebar_{\text{sim}} = 1.0 \equiv 1\%$ physical strain) to bring $\tilde{G}_c^{\text{sim}}$ and $\mu$ to $\mathcal{O}(0.1\text{–}1)$, keeping default solver tolerances optimal.
 \end{itemize}
 
 Setting $\ebar_{\text{sim}} = s_\varepsilon\ebar$, $\tilde{\vect{w}}_{\text{sim}} = s_\varepsilon\tilde{\vect{w}}$, $\tilde{w}_{z,\text{sim}} = \sqrt{s_\varepsilon}\tilde{w}_z$, and $\tilde{\boldsymbol{\theta}}_{\text{sim}} = \sqrt{s_\varepsilon}\tilde{\boldsymbol{\theta}}$ scales the FvK strain~\eqref{eq:fvk_strain} uniformly as $\veps^f_{\text{sim}} = s_\varepsilon\veps^f$. Thus $\mathcal{E}_{\text{sim}} = s_\varepsilon^2\,\mathcal{E}$ is \textbf{exact} when transforming:
@@ -531,7 +534,7 @@ Setting $\ebar_{\text{sim}} = s_\varepsilon\ebar$, $\tilde{\vect{w}}_{\text{sim}
   }
   \label{eq:seps_scaling}
 \end{equation}
-leaving $\tilde{E}_f$, $\nu_f$, $\tilde{\ell}$, $\tilde{\lambda}_2$, $\tilde{H}_{\text{int}}$, $\tilde{E}_s$, $\nu_s$, $\eta_h$, $\tilde{H}_s$, $\tilde{L}_x$, $\tilde{L}_y$, $k_{\text{res}}$, and $k_-/k_+$ unchanged. Note that $\tilde{w}_c^{\text{sim}} = \sqrt{s_\varepsilon}\tilde{w}_c$, $\delta_{\text{sim}}/\tilde{h}_f^{\text{sim}} = \delta/h_f$, and wrinkling wavelength $\tilde{\lambda}_{\text{wr}}^{\text{sim}} = \tilde{\lambda}_{\text{wr}}$ are exact invariants, while physical outputs are recovered via:
+leaving $\tilde{E}_f$, $\nu_f$, $\tilde{\ell}$, $\tilde{\lambda}_2$, $\tilde{H}_{\text{int}}$, $\tilde{E}_s$, $\nu_s$, $\eta_h$, $\tilde{H}_s$, $\tilde{L}_x$, $\tilde{L}_y$, $k_{\text{res}}$, and $k_-/k_+$ unchanged. Note that $\tilde{w}_c^{\text{sim}} = \sqrt{s_\varepsilon}\tilde{w}_c$, $w_{z,\max}^{\text{sim}}/\tilde{h}_f^{\text{sim}} = w_{z,\max}^{\text{phys}}/h_f$, and wrinkling wavelength $\tilde{\lambda}_{\text{wr}}^{\text{sim}} = \tilde{\lambda}_{\text{wr}}$ are exact invariants, while physical outputs are recovered via:
 \begin{equation}
   \ebar_{\text{phys}} = \frac{\mu_{\text{sim}}}{s_\varepsilon}, \qquad
   \sigma_{\text{phys}} = \frac{E_{\text{ref}}\,\sigma_{\text{sim}}}{s_\varepsilon}, \qquad
@@ -586,7 +589,7 @@ This reproduces $\ebar_e^{\text{AT1}} = \sqrt{3\tilde{G}_c/(8\tilde{\ell}_{\text
 Consider a $200\,\mathrm{nm}$ Cr / $300\,\mathrm{nm}$ Au bilayer (effective $h_f = 500\,\mathrm{nm}$, $E_f = 155\,\mathrm{GPa}$, $\nu_f = 0.30$, $G_c = 10\,\mathrm{J\,m^{-2}}$, COS $\varepsilon_f = 1.5\% \implies \sigma_c = 2.325\,\mathrm{GPa}$) on $50\,\mu\mathrm{m}$ polyimide (PI: $E_s = 3.2\,\mathrm{GPa}$, $\nu_s = 0.35$, $\sigma_{y,s} = 70\,\mathrm{MPa}$, $H_s = 0.5\,\mathrm{GPa}$, $\eta_h = 100$) with measured buckle-delamination toughness $\Gamma_{\text{int}}^{\text{phys}} = 1.9\,\mathrm{J\,m^{-2}}$ (Cordill et al., 2016, Fig.~8) and cohesive separation scale $w_c^{\text{phys}} = 50\,\mathrm{nm}$. From Sec.~\ref{sec:winkler_inplane}--\ref{sec:winkler_perp}:
 \begin{itemize}[leftmargin=1.5em, itemsep=2pt]
   \item \textbf{In-plane shear-lag:} $\bar{E}_f/\bar{E}_s = 46.7 \implies \lambda_2^{\text{phys}} \approx 0.4(\bar{E}_f/\bar{E}_s)h_f \approx 9.3\,\mu\mathrm{m}$ (take $\lambda_2^{\text{phys}} = 8.0\,\mu\mathrm{m}$, $\tau_{\text{IFSS}} = 25\,\mathrm{MPa}$).
-  \item \textbf{Transverse cohesive vs.\ Biot stiffness:} $\kappa_\perp = \Gamma_{\text{int}}^{\text{phys}}/(w_c^{\text{phys}})^2 = 7.60\times 10^{14}\,\mathrm{Pa\,m^{-1}}$ (corresponding to normal pull-off strength $\sigma_{\perp,\max} = \Gamma_{\text{int}}^{\text{phys}}/(\sqrt{\mathrm{e}}\,w_c^{\text{phys}}) = 23.0\,\mathrm{MPa}$), closely matching Biot substrate stiffness $\kappa_\perp^{\text{Biot}} = 7.30\times 10^{14}\,\mathrm{Pa\,m^{-1}}$ ($\lambda_{\text{wr}}^{\text{Biot}} = 7.84\,\mu\mathrm{m}$).
+  \item \textbf{Transverse cohesive vs.\ Biot stiffness:} $k_\perp^{\text{phys}} = \Gamma_{\text{int}}^{\text{phys}}/(w_c^{\text{phys}})^2 = 7.60\times 10^{14}\,\mathrm{Pa\,m^{-1}}$ (corresponding to normal pull-off strength $\sigma_{\perp,\max} = \Gamma_{\text{int}}^{\text{phys}}/(\sqrt{\mathrm{e}}\,w_c^{\text{phys}}) = 23.0\,\mathrm{MPa}$), closely matching Biot substrate stiffness $k_\perp^{\text{Biot}} = 7.30\times 10^{14}\,\mathrm{Pa\,m^{-1}}$ ($\lambda_{\text{wr}}^{\text{Biot}} = 7.84\,\mu\mathrm{m}$).
 \end{itemize}
 
 With $E_{\text{ref}} = E_f = 155\,\mathrm{GPa}$ and $L_0 = 10\,\mu\mathrm{m}$:
@@ -640,9 +643,9 @@ In the 6-DOF single-layer approximation, set \UI{Loading = Custom Tensor $E_0$} 
     \tilde{\ell}_{\text{AT1}} = \frac{3 E_f G_c}{8 L_0 \sigma_c^2}, \qquad
     \tilde{\ell}_{\text{AT2}} = \frac{27 E_f G_c}{256 L_0 \sigma_c^2} \qquad (\sigma_c = E_f \varepsilon_f).
   \]
-  \item \textbf{Set in-plane Winkler \& substrate:} Estimate $\lambda_2^{\text{phys}}$ via Sec.~\ref{sec:winkler_inplane}, set $\tilde{\lambda}_2 = \frac{1}{L_0}\sqrt{E_{\text{ref}} h_f / \kappa_\parallel}$, $\tilde{\tau}_y = \tau_{\text{IFSS}} L_0 / (E_{\text{ref}} h_f)$, and (for 5-DOF/8-DOF bilayers) $\tilde{E}_s = E_s/E_{\text{ref}}$, $\eta_h = h_s/h_f$, $\tilde{\sigma}_{y,s} = \sigma_{y,s}/E_{\text{ref}}$.
-  \item \textbf{If buckling is ON:} Set \UI{Plane Stress}, $\tilde{h}_f = h_f / L_0$, $\tilde{\Gamma}_{\text{int}} = \Gamma_{\text{int}}^{\text{phys}} / (E_{\text{ref}} h_f)$, $\tilde{k}_\perp = \kappa_\perp L_0^2 / (E_{\text{ref}} h_f)$ (Sec.~\ref{sec:winkler_perp}), \UI{Transverse $\Phi_\perp$ = Cohesive Delamination}, and \UI{Degrade bending g($\alpha$) = ON} for buckle apex cracking.
-  \item \textbf{Optional $s_\varepsilon$-rescaling, disorder, \& mesh check:} Add small $G_c$ disorder ($\sigma_G \approx 0.05\text{–}0.10$) on periodic meshes; either run raw ($s_\varepsilon = 1$, \UI{Precond grad tol} $= 10^{-7}$) or apply~\eqref{eq:seps_scaling} (keeping $\tilde{h}_f^{\text{sim}} \le 0.5$). Verify $\tilde{\ell}/h_e \ge 2.5$ and check the live \textbf{Stability Minimap} ($\ebar_e, \ebar_b$).
+  \item \textbf{Set in-plane Winkler \& substrate:} Estimate $\lambda_2^{\text{phys}}$ via Sec.~\ref{sec:winkler_inplane}, set $\tilde{\lambda}_2 = \frac{1}{L_0}\sqrt{E_{\text{ref}} h_f / k_\parallel^{\text{phys}}}$, $\tilde{\tau}_y = \tau_{\text{IFSS}} L_0 / (E_{\text{ref}} h_f)$, and (for 5-DOF/8-DOF bilayers) $\tilde{E}_s = E_s/E_{\text{ref}}$, $\eta_h = h_s/h_f$, $\tilde{\sigma}_{y,s} = \sigma_{y,s}/E_{\text{ref}}$.
+  \item \textbf{If buckling is ON:} Set \UI{Plane Stress}, $\tilde{h}_f = h_f / L_0$, $\tilde{\Gamma}_{\text{int}} = \Gamma_{\text{int}}^{\text{phys}} / (E_{\text{ref}} h_f)$, $\tilde{k}_\perp = k_\perp^{\text{phys}} L_0^2 / (E_{\text{ref}} h_f)$ (Sec.~\ref{sec:winkler_perp}), \UI{Transverse $\Phi_\perp$ = Cohesive Delamination}, and \UI{Degrade bending g($\alpha$) = ON} for buckle apex cracking.
+  \item \textbf{Optional $s_\varepsilon$-rescaling, disorder, \& mesh check:} Add small $G_c$ disorder ($\sigma_G \approx 0.05\text{–}0.10$) on periodic meshes; either leave $s_\varepsilon = 1$ (raw physical strain works directly with \UI{Precond grad tol} $= 10^{-7}$) or apply~\eqref{eq:seps_scaling} (keeping $\tilde{h}_f^{\text{sim}} \le 0.5$). Verify $\tilde{\ell}/h_e \ge 2.5$ and check the live \textbf{Stability Minimap} ($\ebar_e, \ebar_b$).
   \item \textbf{Convert outputs back to SI:} $\ebar_{\text{phys}} = \mu/s_\varepsilon$, $\sigma_{\text{phys}} = E_{\text{ref}}\sigma/s_\varepsilon$, $\lambda_{\text{phys}} = L_0\tilde{\lambda}$, and $w_z^{\text{phys}} = L_0\tilde{w}_z/\sqrt{s_\varepsilon}$.
 \end{enumerate}
 
