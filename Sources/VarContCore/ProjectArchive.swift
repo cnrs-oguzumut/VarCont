@@ -165,6 +165,55 @@ public enum VarContArchiveCodec {
         }
     }
 
+    /// Validates that all stored state vectors in a decoded `BifurcationTree` and `[InnerMinimizationFrame]`
+    /// match `expectedDOFs` of the reconstructed variational model.
+    ///
+    /// Empty `w` vectors on `tree.trivialSamples` and empty `vC`/`nullVector` eigenmodes are permitted
+    /// as lightweight sentinels resolved analytically on demand via `model.homogeneousState(mu:)`.
+    public static func validateDOFCounts(
+        tree: BifurcationTree,
+        innerFrames: [InnerMinimizationFrame],
+        expectedDOFs: Int
+    ) throws {
+        for br in tree.branches {
+            if let pt = br.points.first(where: { $0.w.count != expectedDOFs }) {
+                throw VarContProjectError.modelReconstructionFailed(
+                    "DOF count mismatch on branch '\(br.label)' (\(pt.w.count) vs rebuilt mesh \(expectedDOFs))."
+                )
+            }
+            if let pt = br.folds.first(where: { $0.w.count != expectedDOFs }) {
+                throw VarContProjectError.modelReconstructionFailed(
+                    "DOF count mismatch on fold of branch '\(br.label)' (\(pt.w.count) vs rebuilt mesh \(expectedDOFs))."
+                )
+            }
+            if let pt = br.maxwells.first(where: { $0.w.count != expectedDOFs }) {
+                throw VarContProjectError.modelReconstructionFailed(
+                    "DOF count mismatch on Maxwell point of branch '\(br.label)' (\(pt.w.count) vs rebuilt mesh \(expectedDOFs))."
+                )
+            }
+        }
+        if let pt = tree.trivialSamples.first(where: { !$0.w.isEmpty && $0.w.count != expectedDOFs }) {
+            throw VarContProjectError.modelReconstructionFailed(
+                "DOF count mismatch in trivial branch samples (\(pt.w.count) vs rebuilt mesh \(expectedDOFs))."
+            )
+        }
+        if let bp = tree.trivialBifurcations.first(where: { !$0.vC.isEmpty && $0.vC.count != expectedDOFs }) {
+            throw VarContProjectError.modelReconstructionFailed(
+                "DOF count mismatch in trivial bifurcation mode (\(bp.vC.count) vs rebuilt mesh \(expectedDOFs))."
+            )
+        }
+        if let sbp = tree.secondaryBifurcations.first(where: { $0.w.count != expectedDOFs || (!$0.nullVector.isEmpty && $0.nullVector.count != expectedDOFs) }) {
+            throw VarContProjectError.modelReconstructionFailed(
+                "DOF count mismatch in secondary bifurcation '\(sbp.parentBranchLabel)' vs rebuilt mesh \(expectedDOFs)."
+            )
+        }
+        if let fr = innerFrames.first(where: { $0.zFree.count != expectedDOFs }) {
+            throw VarContProjectError.modelReconstructionFailed(
+                "DOF count mismatch in saved inner frame (\(fr.zFree.count) vs rebuilt mesh \(expectedDOFs))."
+            )
+        }
+    }
+
     private static func readUInt32LE(_ data: Data, offset: Int) -> UInt32 {
         data.withUnsafeBytes { raw in
             var bitsLE: UInt32 = 0

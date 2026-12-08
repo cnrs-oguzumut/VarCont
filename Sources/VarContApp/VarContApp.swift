@@ -7,9 +7,19 @@ import VarContCore
 final class VarContProjectLaunchCoordinator {
     static let shared = VarContProjectLaunchCoordinator()
     private var pendingURL: URL? = nil
+    private var lastDeliveredURL: URL? = nil
+    private var lastDeliveredAt: Date = .distantPast
     weak var activeViewModel: StudioViewModel? = nil
 
     func enqueueOrOpen(_ url: URL) {
+        let stdURL = url.standardizedFileURL
+        let now = Date()
+        if stdURL == lastDeliveredURL && now.timeIntervalSince(lastDeliveredAt) < 1.0 {
+            return
+        }
+        lastDeliveredURL = stdURL
+        lastDeliveredAt = now
+
         if let vm = activeViewModel {
             VarContProjectIO.loadProject(vm: vm, from: url)
         } else {

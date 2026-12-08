@@ -160,6 +160,10 @@ public struct SidebarInspector: View {
         .onChange(of: vm.pfLBFGSNoiseAmp) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfLBFGSNoiseSeed) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfLBFGSGradTol) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pfLBFGSComputeStability) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pfLiveInnerPreview) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pfRecordInnerSteps) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pfInnerFrameStride) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.twoWellA) { _, _ in
             if !vm.isSuppressingPresetEdits {
                 vm.noteUserConfigEdit()

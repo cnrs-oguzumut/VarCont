@@ -775,24 +775,11 @@ public enum VarContProjectIO {
                             built.formulaError ?? "Invalid saved model specification."
                         )
                     }
-                    let expected = model.nFreeDOFs
-                    for br in solved.tree.branches {
-                        if let pt = br.points.first(where: { $0.w.count != expected }) {
-                            throw VarContProjectError.modelReconstructionFailed(
-                                "DOF count mismatch on branch '\(br.label)' (\(pt.w.count) vs rebuilt mesh \(expected))."
-                            )
-                        }
-                    }
-                    if let pt = solved.tree.trivialSamples.first(where: { $0.w.count != expected }) {
-                        throw VarContProjectError.modelReconstructionFailed(
-                            "DOF count mismatch in trivial branch samples (\(pt.w.count) vs rebuilt mesh \(expected))."
-                        )
-                    }
-                    if let fr = solved.innerFrames.first(where: { $0.zFree.count != expected }) {
-                        throw VarContProjectError.modelReconstructionFailed(
-                            "DOF count mismatch in saved inner frame (\(fr.zFree.count) vs rebuilt mesh \(expected))."
-                        )
-                    }
+                    try VarContArchiveCodec.validateDOFCounts(
+                        tree: solved.tree,
+                        innerFrames: solved.innerFrames,
+                        expectedDOFs: model.nFreeDOFs
+                    )
                     rebuiltModel = model
                 }
 

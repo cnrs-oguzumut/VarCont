@@ -280,4 +280,244 @@ struct ProjectArchiveTests {
         #expect(unpacked.substratePlasticStrain == pt.substratePlasticStrain)
         #expect(unpacked.substrateVonMises == pt.substrateVonMises)
     }
+
+    @Test("2D 3-DOF L-BFGS trivialSamples (w: []), validateDOFCounts, XRD stresses & NaN diagnostics .vc round-trip")
+    func testPhaseField2DLBFGSTrivialSamplesAndDiagnosticsRoundTrip() throws {
+        let mesh = QuadMesh2D(
+            nx: 6, ny: 4, lx: 1.0, ly: 0.7,
+            bcX: .periodic, bcY: .periodic, pinRigidModes: false
+        )
+        let model = PhaseFieldFracture2DModel(
+            material: ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: .planeStress, split: .isotropic),
+            pfKind: .at2,
+            gc: 0.25,
+            ell: 0.08,
+            kRes: 1e-6,
+            intactAlphaThreshold: 0.12,
+            lam2: 0.45,
+            irreversible: false,
+            loadingKind: .uniaxialStress,
+            notchKind: .none,
+            mesh: mesh
+        )
+        #expect(model.hasTrivialBranch)
+
+        let opts = PhaseFieldLBFGSOptions(
+            muMin: 0.0,
+            muMax: 1.4,
+            nLoadSteps: 4,
+            backend: .nativeSwift,
+            preconditioner: .adaptiveBlockSPD,
+            historyM: 10,
+            maxLBFGSIters: 80,
+            gradTol: 1e-5,
+            noiseAmplitude: 0.01,
+            computeStability: false,
+            recordInnerHistory: true,
+            innerFrameStride: 2
+        )
+        let (tree, stats) = PhaseFieldLBFGSSolver.runQuasiStatic(model: model, options: opts)
+        #expect(!tree.trivialSamples.isEmpty)
+        #expect(tree.trivialSamples.allSatisfy { $0.w.isEmpty })
+        #expect(!tree.branches.isEmpty)
+        #expect(!stats.innerRecords.isEmpty)
+
+        // Previously threw "DOF count mismatch in trivial branch samples (0 vs rebuilt mesh N)"
+        try VarContArchiveCodec.validateDOFCounts(
+            tree: tree,
+            innerFrames: stats.innerFrames,
+            expectedDOFs: model.nFreeDOFs
+        )
+
+        // Genuine DOF mismatch must still be rejected cleanly
+        #expect(throws: VarContProjectError.self) {
+            try VarContArchiveCodec.validateDOFCounts(
+                tree: tree,
+                innerFrames: stats.innerFrames,
+                expectedDOFs: model.nFreeDOFs + 1
+            )
+        }
+        var badTrivTree = tree
+        let sample = badTrivTree.trivialSamples[0]
+        badTrivTree.trivialSamples[0] = BranchPoint(
+            id: sample.id, mu: sample.mu, w: [1.0, 2.0], energy: sample.energy, force: sample.force,
+            ampS: sample.ampS, kappaRaw: sample.kappaRaw, kappaH1: sample.kappaH1, nNeg: sample.nNeg,
+            tMu: sample.tMu, isFold: sample.isFold, lowestEigs: sample.lowestEigs, extra: sample.extra
+        )
+        #expect(throws: VarContProjectError.self) {
+            try VarContArchiveCodec.validateDOFCounts(
+                tree: badTrivTree,
+                innerFrames: stats.innerFrames,
+                expectedDOFs: model.nFreeDOFs
+            )
+        }
+
+        // Round-trip via .vc binary plist including NaN + finite XRD & L-BFGS diagnostics
+        var recordsWithNaN = stats.innerRecords
+        recordsWithNaN.append(InnerIterationRecord(
+            id: 999_999, loadStep: 4, mu: .nan, outerPass: 0, innerIter: 1, cumulIter: 10, funcEvals: 12,
+            energy: .nan, alEnergy: .infinity, gradNorm: .nan, maxViolation: 0.0, gammaAL: 1.0,
+            maxAlpha: 0.1, meanAlpha: 0.05, intactStress11: 0.42, intactStress22: .nan, intactAreaFraction: 0.95
+        ))
+        struct Bundle2D: Codable {
+            let tree: BifurcationTree
+            let records: [InnerIterationRecord]
+            let frames: [InnerMinimizationFrame]
+        }
+        let data = try VarContArchiveCodec.encode(
+            Bundle2D(tree: tree, records: recordsWithNaN, frames: stats.innerFrames), compress: true
+        )
+        let decoded = try VarContArchiveCodec.decode(Bundle2D.self, from: data)
+        try VarContArchiveCodec.validateDOFCounts(
+            tree: decoded.tree,
+            innerFrames: decoded.frames,
+            expectedDOFs: model.nFreeDOFs
+        )
+
+        let lastOrig = tree.branches[0].points.last!
+        let lastDec = decoded.tree.branches[0].points.last!
+        #expect(lastOrig.extra.intactStress11.bitPattern == lastDec.extra.intactStress11.bitPattern)
+        #expect(lastOrig.extra.intactAreaFraction.bitPattern == lastDec.extra.intactAreaFraction.bitPattern)
+        #expect(lastOrig.extra.solverGradNorm.bitPattern == lastDec.extra.solverGradNorm.bitPattern)
+        #expect(lastOrig.extra.solverKKTGradNorm.bitPattern == lastDec.extra.solverKKTGradNorm.bitPattern)
+        #expect(lastOrig.extra.solverIters.bitPattern == lastDec.extra.solverIters.bitPattern)
+        #expect(lastOrig.extra.solverConverged.bitPattern == lastDec.extra.solverConverged.bitPattern)
+        #expect(decoded.records.count == recordsWithNaN.count)
+        #expect(Array(decoded.records.dropLast()) == Array(recordsWithNaN.dropLast()))
+        let nanRec = decoded.records.last!
+        #expect(nanRec.mu.isNaN)
+        #expect(nanRec.energy.isNaN)
+        #expect(nanRec.alEnergy.isNaN)
+        #expect(nanRec.gradNorm.isNaN)
+        #expect(nanRec.intactStress11 == 0.42)
+        #expect(nanRec.intactStress22.isNaN)
+        #expect(nanRec.intactAreaFraction == 0.95)
+    }
+
+    @Test("6-DOF and 8-DOF BucklingFracture2DModel + OutOfPlanePlateConfig2D .vc round-trip")
+    func testBuckling6DOFAnd8DOFArchiveRoundTrip() throws {
+        let filmMesh = QuadMesh2D(nx: 4, ny: 4, lx: 1.0, ly: 1.0, bcX: .dirichlet, bcY: .natural, pinRigidModes: false)
+        let filmModel = PhaseFieldFracture2DModel(
+            material: ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: .planeStress, split: .isotropic),
+            pfKind: .at1, gc: 0.1, ell: 0.08, lam2: .infinity, loadingKind: .uniaxialStress, mesh: filmMesh
+        )
+        let oopEnabled = OutOfPlanePlateConfig2D(
+            enabled: true, thicknessHf: 0.04, foundationKind: .unilateralCohesiveDelam,
+            kPerp: 3.5, cohesiveGamma: 0.02, contactPenaltyRatio: 40.0, degradeBending: false, imperfectionAmp: 2e-3
+        )
+        let oopDisabled = OutOfPlanePlateConfig2D(
+            enabled: false, thicknessHf: 0.04, foundationKind: .unilateralCohesiveDelam,
+            kPerp: 3.5, cohesiveGamma: 0.02, contactPenaltyRatio: 40.0, degradeBending: false, imperfectionAmp: 2e-3
+        )
+        let buck6 = BucklingFracture2DModel(base: .singleLayer(filmModel), outOfPlane: oopEnabled)
+
+        let bilayerModel = BilayerFracture2DModel(
+            material: ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: .planeStress, split: .isotropic),
+            pfKind: .at2, gc: 0.2, ell: 0.08, lam2: 0.5,
+            substrate: J2SubstrateMaterial2D(law: .elastoplasticJ2, youngE: 0.25, poissonNu: 0.35, yieldStress: 0.15, hardeningH: 0.02, thicknessRatio: 4.0),
+            nx: 4, ny: 4, lx: 1.0, ly: 1.0, bcX: .periodic, bcY: .periodic
+        )
+        let buck8 = BucklingFracture2DModel(base: .bilayer(bilayerModel), outOfPlane: oopEnabled)
+
+        func makeBuckPoint(model: BucklingFracture2DModel, withSub: Bool) -> BranchPoint {
+            let extra = StateExtra(
+                eHom: 0.5, dE: -0.05, maxField: 0.8, minField: 0.01, phiL1: 0.12, normL2: 0.04,
+                fieldLeft: 0.0, fieldRight: 0.0, fieldMid: 0.3, lam: 1.0, p: 1.2,
+                deviceForceP: 0.45, betaS: .nan, nuS: .nan,
+                intactStress11: 0.55, intactStress22: 0.12, intactAreaFraction: 0.88,
+                solverGradNorm: 3.4e-7, solverKKTGradNorm: 1.2e-7, solverMaxViol: 0.0, solverIters: 28, solverConverged: 1.0,
+                maxAbsWz: 0.075, bendingEnergy: 0.0042
+            )
+            return BranchPoint(
+                mu: 1.2,
+                w: (0..<model.nFreeDOFs).map { Double($0 % 7) * 1e-3 },
+                energy: 0.45, force: 0.45, ampS: 0.11, kappaRaw: 0.02, kappaH1: .nan, nNeg: 0, tMu: 1.0,
+                isFold: false, lowestEigs: [0.02], extra: extra,
+                substrateSlip: withSub ? [Float](repeating: 0.01, count: model.mesh.nNodes) : nil,
+                substratePlasticStrain: withSub ? [Float](repeating: 0.03, count: model.mesh.nNodes) : nil,
+                substrateVonMises: withSub ? [Float](repeating: 0.18, count: model.mesh.nNodes) : nil
+            )
+        }
+
+        struct BuckArchive: Codable {
+            let cfgEnabled: OutOfPlanePlateConfig2D
+            let cfgDisabled: OutOfPlanePlateConfig2D
+            let tree6: BifurcationTree
+            let tree8: BifurcationTree
+        }
+        let t6 = BifurcationTree(branches: [Branch(label: "6-DOF", depth: 1, modeN: 1, sign: 1, muStart: 0.0, points: [makeBuckPoint(model: buck6, withSub: false)])])
+        let t8 = BifurcationTree(branches: [Branch(label: "8-DOF", depth: 1, modeN: 1, sign: 1, muStart: 0.0, points: [makeBuckPoint(model: buck8, withSub: true)])])
+
+        let packed = try VarContArchiveCodec.encode(
+            BuckArchive(cfgEnabled: oopEnabled, cfgDisabled: oopDisabled, tree6: t6, tree8: t8), compress: true
+        )
+        let unpacked = try VarContArchiveCodec.decode(BuckArchive.self, from: packed)
+
+        #expect(unpacked.cfgEnabled == oopEnabled)
+        #expect(unpacked.cfgDisabled == oopDisabled)
+        try VarContArchiveCodec.validateDOFCounts(tree: unpacked.tree6, innerFrames: [], expectedDOFs: buck6.nFreeDOFs)
+        try VarContArchiveCodec.validateDOFCounts(tree: unpacked.tree8, innerFrames: [], expectedDOFs: buck8.nFreeDOFs)
+
+        let p8 = unpacked.tree8.branches[0].points[0]
+        #expect(p8.extra.maxAbsWz == 0.075)
+        #expect(p8.extra.bendingEnergy == 0.0042)
+        #expect(p8.substratePlasticStrain?.count == buck8.mesh.nNodes)
+        #expect(p8.substrateVonMises?.count == buck8.mesh.nNodes)
+    }
+
+    @Test("Legacy binary plists missing XRD, L-BFGS diagnostic, and OOP keys decode with safe defaults")
+    func testLegacyBinaryPlistBackwardCompatibility() throws {
+        // Legacy StateExtra without intactStress*, solver*, maxAbsWz, bendingEnergy
+        let legacyExtraDict: [String: Any] = [
+            "eHom": 1.0, "dE": -0.1, "maxField": 0.9, "minField": 0.0, "phiL1": 0.2, "normL2": 0.05,
+            "fieldLeft": 0.0, "fieldRight": 0.0, "fieldMid": 0.5, "lam": 1.0, "p": 0.7,
+            "deviceForceP": 0.7, "transverseNormL2": 0.0, "maxDamage": 0.9, "crackLength": 1.0,
+            "elasticEnergy": 0.4, "fractureEnergy": 0.5
+        ]
+        let extraData = try PropertyListSerialization.data(fromPropertyList: legacyExtraDict, format: .binary, options: 0)
+        let extraDec = try PropertyListDecoder().decode(StateExtra.self, from: extraData)
+        #expect(extraDec.eHom == 1.0)
+        #expect(extraDec.intactStress11.isNaN)
+        #expect(extraDec.intactStress22.isNaN)
+        #expect(extraDec.intactAreaFraction.isNaN)
+        #expect(extraDec.solverGradNorm.isNaN)
+        #expect(extraDec.solverKKTGradNorm.isNaN)
+        #expect(extraDec.solverMaxViol.isNaN)
+        #expect(extraDec.solverIters.isNaN)
+        #expect(extraDec.solverConverged.isNaN)
+        #expect(extraDec.maxAbsWz == 0.0)
+        #expect(extraDec.bendingEnergy == 0.0)
+
+        // Legacy InnerIterationRecord without intactStress*, intactAreaFraction
+        let legacyRecDict: [String: Any] = [
+            "id": 1, "loadStep": 2, "mu": 1.1, "outerPass": 0, "innerIter": 5, "cumulIter": 15, "funcEvals": 20,
+            "energy": 0.3, "alEnergy": 0.31, "gradNorm": 1e-6, "maxViolation": 0.0, "gammaAL": 1.0,
+            "maxAlpha": 0.4, "meanAlpha": 0.1
+        ]
+        let recData = try PropertyListSerialization.data(fromPropertyList: legacyRecDict, format: .binary, options: 0)
+        let recDec = try PropertyListDecoder().decode(InnerIterationRecord.self, from: recData)
+        #expect(recDec.mu == 1.1)
+        #expect(recDec.intactStress11.isNaN)
+        #expect(recDec.intactStress22.isNaN)
+        #expect(recDec.intactAreaFraction.isNaN)
+
+        // Empty OutOfPlanePlateConfig2D dict decodes to safe defaults
+        let emptyOOPData = try PropertyListSerialization.data(fromPropertyList: [String: Any](), format: .binary, options: 0)
+        let oopDec = try PropertyListDecoder().decode(OutOfPlanePlateConfig2D.self, from: emptyOOPData)
+        #expect(oopDec == OutOfPlanePlateConfig2D())
+    }
+
+    @Test("All BifurcationMeasure cases round-trip through VarContArchiveCodec")
+    func testAllBifurcationMeasuresArchiveRoundTrip() throws {
+        let all = BifurcationMeasure.allCases
+        let packed = try VarContArchiveCodec.encode(all, compress: true)
+        let unpacked = try VarContArchiveCodec.decode([BifurcationMeasure].self, from: packed)
+        #expect(unpacked == all)
+        #expect(unpacked.contains(.intactStress11))
+        #expect(unpacked.contains(.intactStress22))
+        #expect(unpacked.contains(.intactAreaFraction))
+        #expect(unpacked.contains(.solverGradNorm))
+        #expect(unpacked.contains(.maxAbsWz))
+        #expect(unpacked.contains(.bendingEnergy))
+    }
 }

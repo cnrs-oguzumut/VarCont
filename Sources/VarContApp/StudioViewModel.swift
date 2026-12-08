@@ -107,13 +107,15 @@ public struct PanelConfig: Identifiable, Equatable, Sendable, Codable {
         xMeasure = try c.decode(BifurcationMeasure.self, forKey: .xMeasure)
         yMeasure = try c.decode(BifurcationMeasure.self, forKey: .yMeasure)
         if let lo = try c.decodeIfPresent(Double.self, forKey: .xZoomMin),
-           let hi = try c.decodeIfPresent(Double.self, forKey: .xZoomMax), lo <= hi {
+           let hi = try c.decodeIfPresent(Double.self, forKey: .xZoomMax),
+           lo.isFinite, hi.isFinite, lo <= hi {
             xZoom = lo...hi
         } else {
             xZoom = nil
         }
         if let lo = try c.decodeIfPresent(Double.self, forKey: .yZoomMin),
-           let hi = try c.decodeIfPresent(Double.self, forKey: .yZoomMax), lo <= hi {
+           let hi = try c.decodeIfPresent(Double.self, forKey: .yZoomMax),
+           lo.isFinite, hi.isFinite, lo <= hi {
             yZoom = lo...hi
         } else {
             yZoom = nil
@@ -1322,8 +1324,8 @@ public final class StudioViewModel {
             pfSubThicknessRatio: pfSubThicknessRatio,
             pfSubYieldStress: pfSubYieldStress,
             pfSubHardeningH: pfSubHardeningH,
-            pfOutOfPlane: pfUseOutOfPlane ? OutOfPlanePlateConfig2D(
-                enabled: true,
+            pfOutOfPlane: OutOfPlanePlateConfig2D(
+                enabled: pfUseOutOfPlane,
                 thicknessHf: pfThicknessHf,
                 foundationKind: pfOOPFoundation,
                 kPerp: pfOOPKPerp,
@@ -1331,7 +1333,7 @@ public final class StudioViewModel {
                 contactPenaltyRatio: pfOOPContactPenaltyRatio,
                 degradeBending: pfOOPDegradeBending,
                 imperfectionAmp: pfOOPImperfection
-            ) : nil,
+            ),
             pfLoadingKind: pfLoadingKind,
             pfCustomE11: pfCustomE11,
             pfCustomE22: pfCustomE22,
@@ -1663,7 +1665,7 @@ public final class StudioViewModel {
         cancelSolve()
         presetSuppressionCount &+= 1
         defer {
-            DispatchQueue.main.async { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
                 guard let self else { return }
                 self.hasUnsavedProjectChanges = false
                 self.presetSuppressionCount = max(0, self.presetSuppressionCount - 1)
@@ -1701,8 +1703,8 @@ public final class StudioViewModel {
 
         liveInnerSnapshot = nil
         liveInnerRecord = nil
-        inspection.hovered = nil
-        inspection.pinned = nil
+        conicAutoSwitchToken = 0
+        progressFraction = 0.0
         inspection.hovered = nil
         inspection.pinned = nil
 
@@ -1900,16 +1902,17 @@ public final class StudioViewModel {
     }
 
     public init() {
-        applyPreset(.st21Sec4, autoRun: false)
-        hasUnsavedProjectChanges = false
+        applyPreset(.st21Sec4, autoRun: false, markDirty: false)
     }
 
-    public func applyPreset(_ preset: BuiltinPreset, autoRun: Bool = false) {
+    public func applyPreset(_ preset: BuiltinPreset, autoRun: Bool = false, markDirty: Bool = true) {
         presetSuppressionCount &+= 1
         defer {
-            DispatchQueue.main.async { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
                 guard let self else { return }
-                self.hasUnsavedProjectChanges = false
+                if !markDirty {
+                    self.hasUnsavedProjectChanges = false
+                }
                 self.presetSuppressionCount = max(0, self.presetSuppressionCount - 1)
             }
         }
@@ -1917,7 +1920,7 @@ public final class StudioViewModel {
         conicInspection = nil
 
         selectedPreset = preset
-        hasUnsavedProjectChanges = true
+        hasUnsavedProjectChanges = markDirty
         formulaError = nil
         formulaWarnings = []
         // Reset shared flags so no stale settings leak from a prior preset
