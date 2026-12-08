@@ -315,7 +315,7 @@ public struct J2SubstrateMaterial2D: Sendable, Equatable {
         if dg <= dgLo || dg >= dgHi { dg = 0.5 * (dgLo + dgHi) }
 
         var res = evalG(dg)
-        let tolG = 1e-14 * max(1.0, yieldCur)
+        let tolG = 1e-14 * max(1e-30, yieldCur)
         for _ in 0..<24 {
             if abs(res.g) <= tolG { break }
             if res.g > 0.0 { dgLo = dg } else { dgHi = dg }
@@ -385,6 +385,103 @@ public struct J2SubstrateMaterial2D: Sendable, Equatable {
             cAlg: cAlg,
             ep11New: ep11New, ep22New: ep22New, gp12New: gp12New, pNew: pNew
         )
+    }
+
+    /// Evaluate the exact **Prandtl–Reuss / Hill continuum elastoplastic tangent** `C_ep` (`Delta mu -> 0` limit
+    /// matching incremental multi-step L-BFGS) along proportional strain `(e11, e22, g12)` starting from `pOld = 0`.
+    public func continuumTangent(
+        e11: Double,
+        e22: Double,
+        g12: Double
+    ) -> (tangent: Voigt3x3, yielded: Bool) {
+        if law == .linearElastic {
+            return (elasticVoigt, false)
+        }
+
+        switch planeKind {
+        case .planeStrain:
+            let res = evaluate(
+                e11: e11, e22: e22, g12: g12,
+                ep11Old: 0.0, ep22Old: 0.0, gp12Old: 0.0, pOld: 0.0,
+                preconditionerFloor: false
+            )
+            guard res.pNew > 0.0, res.vonMises > 1e-18 else {
+                return (elasticVoigt, false)
+            }
+            let ee11 = e11 - res.ep11New
+            let ee22 = e22 - res.ep22New
+            let ee33 = res.ep11New + res.ep22New
+            let ge12 = g12 - res.gp12New
+            let thirdTr = (e11 + e22) / 3.0
+            let twoMu = 2.0 * shearMu
+            let s11 = twoMu * (ee11 - thirdTr)
+            let s22 = twoMu * (ee22 - thirdTr)
+            let s33 = twoMu * (ee33 - thirdTr)
+            let s12 = shearMu * ge12
+            let qCheck = sqrt(max(0.0, 1.5 * (s11 * s11 + s22 * s22 + s33 * s33 + 2.0 * s12 * s12)))
+            guard qCheck > 1e-18 else { return (elasticVoigt, false) }
+            let invQ = 1.0 / qCheck
+            let m0 = s11 * invQ
+            let m1 = s22 * invQ
+            let m2 = s12 * invQ
+            let threeMu = 3.0 * shearMu
+            let cN = (threeMu * threeMu) / max(1e-30, threeMu + hardeningH)
+            let cEp = Voigt3x3(
+                c00: elasticVoigt.c00 - cN * m0 * m0,
+                c01: elasticVoigt.c01 - cN * m0 * m1,
+                c02:                 -cN * m0 * m2,
+                c11: elasticVoigt.c11 - cN * m1 * m1,
+                c12:                 -cN * m1 * m2,
+                c22: elasticVoigt.c22 - cN * m2 * m2
+            )
+            return (cEp, true)
+
+        case .planeStress:
+            // In plane stress (a1 != a2 when nu != 0.5), the stress ratio rotates along proportional straining.
+            // Integrate in 24 proportional substeps from yield onset so C_ep matches the true Delta mu -> 0 limit.
+            let (s00, s11, s12) = elasticVoigt.matVec(e11, e22, g12)
+            let qEl = sqrt(max(0.0, s00 * s00 - s00 * s11 + s11 * s11 + 3.0 * s12 * s12))
+            guard qEl > yieldStress, qEl > 1e-18 else {
+                return (elasticVoigt, false)
+            }
+            let tYield = yieldStress / qEl
+            let nSub = 24
+            var ep11 = 0.0, ep22 = 0.0, gp12 = 0.0, p = 0.0
+            var lastRes = evaluateLinearElastic(e11: tYield * e11, e22: tYield * e22, g12: tYield * g12)
+            for k in 1...nSub {
+                let t = tYield + (1.0 - tYield) * Double(k) / Double(nSub)
+                lastRes = evaluate(
+                    e11: t * e11, e22: t * e22, g12: t * g12,
+                    ep11Old: ep11, ep22Old: ep22, gp12Old: gp12, pOld: p,
+                    preconditionerFloor: false
+                )
+                ep11 = lastRes.ep11New
+                ep22 = lastRes.ep22New
+                gp12 = lastRes.gp12New
+                p = lastRes.pNew
+            }
+            guard lastRes.pNew > 0.0, lastRes.vonMises > 1e-18 else {
+                return (elasticVoigt, false)
+            }
+            let ps0 = (2.0 * lastRes.sig11 - lastRes.sig22) / 3.0
+            let ps1 = (2.0 * lastRes.sig22 - lastRes.sig11) / 3.0
+            let ps2 = 2.0 * lastRes.sig12
+            let v0 = elasticVoigt.c00 * ps0 + elasticVoigt.c01 * ps1
+            let v1 = elasticVoigt.c01 * ps0 + elasticVoigt.c00 * ps1
+            let v2 = elasticVoigt.c22 * ps2
+            let pSCps = ps0 * v0 + ps1 * v1 + ps2 * v2
+            let hardTerm = (4.0 / 9.0) * hardeningH * lastRes.vonMises * lastRes.vonMises
+            let invDen = 1.0 / max(1e-30, pSCps + hardTerm)
+            let cEp = Voigt3x3(
+                c00: elasticVoigt.c00 - v0 * v0 * invDen,
+                c01: elasticVoigt.c01 - v0 * v1 * invDen,
+                c02:                 -v0 * v2 * invDen,
+                c11: elasticVoigt.c11 - v1 * v1 * invDen,
+                c12:                 -v1 * v2 * invDen,
+                c22: elasticVoigt.c22 - v2 * v2 * invDen
+            )
+            return (cEp, true)
+        }
     }
 }
 

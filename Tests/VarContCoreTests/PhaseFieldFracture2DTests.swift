@@ -2742,6 +2742,273 @@ struct PhaseFieldFracture2DTests {
         #expect(failLines.count == 2)
         #expect(failLines[1].contains("350,0"))
     }
+
+    @Test("5-DOF bilayer Fourier stability matches discrete FEM Hessian (elastic & yielded J2) and asymptotic limits")
+    func testBilayerFourierStabilityMatchesFEMAndLimits() throws {
+        let matIso = ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: .planeStress, split: .isotropic)
+        let nx = 16, ny = 8
+        let lx = 1.0, ly = 0.5
+        let gc = 0.25, ell = 0.08, lam2 = 0.5
+        let kInt = 1.0 / (lam2 * lam2)
+        let muProbe = 0.60
+
+        func discreteSchurFEM(
+            model: BilayerFracture2DModel,
+            mu: Double,
+            subHistory: J2PlasticHistory2D?,
+            qx: Double,
+            qy: Double
+        ) throws -> Double {
+            let zHom = model.homogeneousState(mu: mu)
+            let kFull = try #require(model.assembleCoupledTangent(zFree: zHom, mu: mu, subPlasticHistory: subHistory))
+            let fMesh = model.film.mesh
+            var daCoupled = [Double](repeating: 0.0, count: kFull.n)
+            var fixAlpha = [Bool](repeating: false, count: kFull.n)
+            var daNormSq = 0.0
+            for nd in 0..<fMesh.nNodes {
+                let da = cos(qx * fMesh.nodeX[nd] + qy * fMesh.nodeY[nd])
+                let idx = fMesh.alphaNodeToCoupled[nd]
+                daCoupled[idx] = da
+                fixAlpha[idx] = true
+                daNormSq += fMesh.nodalAreaWeights[nd] * da * da
+            }
+            let kDa = kFull.matVec(daCoupled)
+            var rhs = [Double](repeating: 0.0, count: kFull.n)
+            for i in 0..<kFull.n { rhs[i] = -kDa[i] }
+            let uSol = try #require(AccelerateLA.solveSparseFixed(kFull, rhs: rhs, fixedMask: fixAlpha))
+            var v = [Double](repeating: 0.0, count: kFull.n)
+            for i in 0..<kFull.n { v[i] = daCoupled[i] + uSol[i] }
+            let kv = kFull.matVec(v)
+            var num = 0.0
+            for i in 0..<kFull.n { num += daCoupled[i] * kv[i] }
+            return num / daNormSq
+        }
+
+        // 1A. Discrete 5-DOF FEM Hessian parity — Linear Elastic substrate
+        let subEl = J2SubstrateMaterial2D(
+            law: .linearElastic, youngE: 0.25, poissonNu: 0.30, planeKind: .planeStress, thicknessRatio: 4.0
+        )
+        let biEl = BilayerFracture2DModel(
+            material: matIso, pfKind: .at2, gc: gc, ell: ell, kRes: 1e-6, lam2: lam2,
+            substrate: subEl, irreversible: false, loadingKind: .uniaxialStress,
+            nx: nx, ny: ny, lx: lx, ly: ly, bcX: .periodic, bcY: .periodic
+        )
+        let e0 = (biEl.film.e0_11, biEl.film.e0_22, biEl.film.e0_g12)
+        let qxTest = 2.0 * Double.pi / lx
+        let qyTest = 0.0
+        let femSEl = try discreteSchurFEM(model: biEl, mu: muProbe, subHistory: nil, qx: qxTest, qy: qyTest)
+        let stEl = PhaseFieldStabilityAnalyzer.HomogeneousPointState(
+            mu: muProbe, material: matIso, pfKind: .at2, gc: gc, ell: ell, kRes: 1e-6,
+            kFound: kInt, e0: e0, bilayerSubstrate: subEl
+        )
+        let anaSEl = stEl.evalSchurAndDetA(qx: qxTest, qy: qyTest).schur
+        #expect(abs(femSEl - anaSEl) <= 0.04 * max(1.0, abs(anaSEl)), "Elastic FEM S=\(femSEl) vs Ana S=\(anaSEl)")
+
+        // Oblique (qx != 0, qy != 0) parity testing kEffXY off-diagonal coupling on square 24x24 Q1 mesh
+        let biObl = BilayerFracture2DModel(
+            material: matIso, pfKind: .at2, gc: gc, ell: ell, kRes: 1e-6, lam2: lam2,
+            substrate: subEl, irreversible: false, loadingKind: .uniaxialStress,
+            nx: 24, ny: 24, lx: 1.0, ly: 1.0, bcX: .periodic, bcY: .periodic
+        )
+        let qxObl = 2.0 * Double.pi
+        let qyObl = 2.0 * Double.pi
+        let femSObl = try discreteSchurFEM(model: biObl, mu: muProbe, subHistory: nil, qx: qxObl, qy: qyObl)
+        let anaSObl = stEl.evalSchurAndDetA(qx: qxObl, qy: qyObl).schur
+        #expect(abs(femSObl - anaSObl) <= 0.04 * max(1.0, abs(anaSObl)), "Oblique FEM S=\(femSObl) vs Ana S=\(anaSObl)")
+
+        // 1B. Discrete 5-DOF FEM Hessian parity — Yielded J2 Elastoplastic substrate (Prandtl-Reuss / Hill tangent)
+        let subJ2 = J2SubstrateMaterial2D(
+            law: .elastoplasticJ2, youngE: 0.25, poissonNu: 0.30, planeKind: .planeStress,
+            yieldStress: 0.02, hardeningH: 0.005, thicknessRatio: 4.0
+        )
+        let biJ2 = BilayerFracture2DModel(
+            material: matIso, pfKind: .at2, gc: gc, ell: ell, kRes: 1e-6, lam2: lam2,
+            substrate: subJ2, irreversible: false, loadingKind: .uniaxialStress,
+            nx: nx, ny: ny, lx: lx, ly: ly, bcX: .periodic, bcY: .periodic
+        )
+        var gpPrev = subJ2.evaluate(e11: 0, e22: 0, g12: 0, ep11Old: 0, ep22Old: 0, gp12Old: 0, pOld: 0)
+        let nSubInc = 40
+        for step in 1..<nSubInc {
+            let mStep = muProbe * Double(step) / Double(nSubInc)
+            gpPrev = subJ2.evaluate(
+                e11: mStep * e0.0, e22: mStep * e0.1, g12: mStep * e0.2,
+                ep11Old: gpPrev.ep11New, ep22Old: gpPrev.ep22New, gp12Old: gpPrev.gp12New, pOld: gpPrev.pNew
+            )
+        }
+        let nGP = 4 * biJ2.film.mesh.elements.count
+        let pHist = J2PlasticHistory2D(
+            ep11: [Double](repeating: gpPrev.ep11New, count: nGP),
+            ep22: [Double](repeating: gpPrev.ep22New, count: nGP),
+            gp12: [Double](repeating: gpPrev.gp12New, count: nGP),
+            p: [Double](repeating: gpPrev.pNew, count: nGP)
+        )
+        let femSJ2 = try discreteSchurFEM(model: biJ2, mu: muProbe, subHistory: pHist, qx: qxTest, qy: qyTest)
+        let stJ2 = PhaseFieldStabilityAnalyzer.HomogeneousPointState(
+            mu: muProbe, material: matIso, pfKind: .at2, gc: gc, ell: ell, kRes: 1e-6,
+            kFound: kInt, e0: e0, bilayerSubstrate: subJ2
+        )
+        #expect(stJ2.substrateYielded)
+        let anaSJ2 = stJ2.evalSchurAndDetA(qx: qxTest, qy: qyTest).schur
+        #expect(abs(femSJ2 - anaSJ2) <= 0.04 * max(1.0, abs(anaSJ2)), "J2 FEM S=\(femSJ2) vs Ana S=\(anaSJ2)")
+        #expect(femSJ2 < femSEl && anaSJ2 < anaSEl)
+
+        // 1C. Direct Prandtl-Reuss continuumTangent parity (planeStrain + planeStress, shear != 0, H=0, small sy=1e-5)
+        for pk in [PlaneElasticityKind.planeStrain, .planeStress] {
+            for (sy, hVal, scaleE) in [(0.02, 0.005, 0.5), (0.02, 0.0, 0.5), (1e-5, 0.002, 3e-4)] {
+                let subT = J2SubstrateMaterial2D(
+                    law: .elastoplasticJ2, youngE: 0.25, poissonNu: 0.33, planeKind: pk,
+                    yieldStress: sy, hardeningH: hVal, thicknessRatio: 2.0
+                )
+                let strain = (scaleE * 0.8, scaleE * -0.2, scaleE * 0.35)
+                let (ct, yielded) = subT.continuumTangent(e11: strain.0, e22: strain.1, g12: strain.2)
+                #expect(yielded)
+                let nInc = 240
+                var ep11 = 0.0, ep22 = 0.0, gp12 = 0.0, p = 0.0
+                for k in 1...nInc {
+                    let frac = (k < nInc) ? ((1.0 - 1e-7) * Double(k) / Double(nInc - 1)) : 1.0
+                    let ev = subT.evaluate(
+                        e11: frac * strain.0, e22: frac * strain.1, g12: frac * strain.2,
+                        ep11Old: ep11, ep22Old: ep22, gp12Old: gp12, pOld: p, preconditionerFloor: false
+                    )
+                    if k < nInc {
+                        ep11 = ev.ep11New; ep22 = ev.ep22New; gp12 = ev.gp12New; p = ev.pNew
+                    } else {
+                        let ref = ev.cAlg
+                        let err = max(
+                            max(abs(ct.c00 - ref.c00), abs(ct.c01 - ref.c01)),
+                            max(abs(ct.c02 - ref.c02), max(abs(ct.c11 - ref.c11), max(abs(ct.c12 - ref.c12), abs(ct.c22 - ref.c22))))
+                        )
+                        #expect(err <= 2e-3 * subT.youngE, "\(pk) sy=\(sy) H=\(hVal) cEp err=\(err)")
+                    }
+                }
+            }
+        }
+
+        // 2. Asymptotic limits & H=0 overflow/negativity immunity
+        let subRigid = J2SubstrateMaterial2D(law: .linearElastic, youngE: 1.0, poissonNu: 0.3, planeKind: .planeStress, thicknessRatio: 1e10)
+        let stBiRigid = PhaseFieldStabilityAnalyzer.HomogeneousPointState(
+            mu: muProbe, material: matIso, pfKind: .at2, gc: gc, ell: ell, kRes: 1e-6, kFound: kInt, e0: e0, bilayerSubstrate: subRigid
+        )
+        let stWinkler = PhaseFieldStabilityAnalyzer.HomogeneousPointState(
+            mu: muProbe, material: matIso, pfKind: .at2, gc: gc, ell: ell, kRes: 1e-6, kFound: kInt, e0: e0, bilayerSubstrate: nil
+        )
+        let sBiR = stBiRigid.evalSchurAndDetA(qx: 4.5, qy: 2.2).schur
+        let sWin = stWinkler.evalSchurAndDetA(qx: 4.5, qy: 2.2).schur
+        #expect(abs(sBiR - sWin) <= 1e-8 * max(1.0, abs(sWin)))
+
+        let subSoft = J2SubstrateMaterial2D(law: .linearElastic, youngE: 1e-6, poissonNu: 0.3, planeKind: .planeStress, thicknessRatio: 1e-4)
+        let stBiSoft = PhaseFieldStabilityAnalyzer.HomogeneousPointState(
+            mu: muProbe, material: matIso, pfKind: .at2, gc: gc, ell: ell, kRes: 1e-6, kFound: kInt, e0: e0, bilayerSubstrate: subSoft
+        )
+        let stFree = PhaseFieldStabilityAnalyzer.HomogeneousPointState(
+            mu: muProbe, material: matIso, pfKind: .at2, gc: gc, ell: ell, kRes: 1e-6, kFound: 0.0, e0: e0, bilayerSubstrate: nil
+        )
+        let sBiS = stBiSoft.evalSchurAndDetA(qx: 4.5, qy: 2.2).schur
+        let sFree = stFree.evalSchurAndDetA(qx: 4.5, qy: 2.2).schur
+        #expect(abs(sBiS - sFree) <= 1e-8 * max(1.0, abs(sFree)))
+
+        // Cancellation-free q -> 0+ limit
+        let thZP = 0.43
+        let sTinyQ = stEl.evalSchurAndDetA(qx: 1e-6 * cos(thZP), qy: 1e-6 * sin(thZP)).schur
+        let sExactZP = stEl.evalZeroPlusSchur(theta: thZP)
+        #expect(abs(sTinyQ - sExactZP) <= 1e-8 * max(1.0, abs(sExactZP)))
+
+        // H = 0 perfect plasticity stress angles (pure shear 0°, uniaxial ~35.2644° including nu=0.35 PSD check)
+        let subH0 = J2SubstrateMaterial2D(
+            law: .elastoplasticJ2, youngE: 0.25, poissonNu: 0.30, planeKind: .planeStress,
+            yieldStress: 0.02, hardeningH: 0.0, thicknessRatio: 4.0
+        )
+        for (eShear, ang) in [((0.0, 0.0, 2.0), 0.0), ((1.0, -0.25, 0.0), atan(1.0 / sqrt(2.0)))] {
+            let stH0 = PhaseFieldStabilityAnalyzer.HomogeneousPointState(
+                mu: 0.5, material: matIso, pfKind: .at2, gc: gc, ell: ell, kRes: 1e-6,
+                kFound: 1e8, e0: eShear, bilayerSubstrate: subH0
+            )
+            let outH0 = stH0.evalSchurAndDetA(qx: 1e4 * cos(ang), qy: 1e4 * sin(ang))
+            #expect(outH0.schur.isFinite && outH0.detA.isFinite && outH0.detA >= 0.0)
+        }
+        let subKapH0 = J2SubstrateMaterial2D(
+            law: .elastoplasticJ2, youngE: 0.014, poissonNu: 0.35, planeKind: .planeStress,
+            yieldStress: 0.0005, hardeningH: 0.0, thicknessRatio: 250.0
+        )
+        let stKapH0 = PhaseFieldStabilityAnalyzer.HomogeneousPointState(
+            mu: 0.9, material: matIso, pfKind: .at2, gc: 1.2e-5, ell: 0.045, kRes: 1e-6,
+            kFound: 100.0, e0: e0, bilayerSubstrate: subKapH0
+        )
+        let hillAng = atan(1.0 / sqrt(2.0))
+        let outKapH0 = stKapH0.evalSchurAndDetA(qx: 10.0 * cos(hillAng), qy: 10.0 * sin(hillAng))
+        #expect(outKapH0.schur.isFinite && outKapH0.detA.isFinite && outKapH0.detA >= 0.0)
+
+        // 3. Type-I vs Type-II bilayer classification, J2 yielding, and regime flips (Type-I<->Type-II)
+        let matNi = ElasticMaterial2D(
+            youngE: 1.0, poissonNu: 0.31, planeKind: .planeStress, split: .cubicNoTension,
+            cubicTextureF: 1.0, cubicAngleDeg: 20.0,
+            cubicSingleCrystal: (247.0, 153.0, 122.0), normalizeCubicByYoungE: true
+        )
+        let subKapton = J2SubstrateMaterial2D(
+            law: .linearElastic, youngE: 0.014, poissonNu: 0.35, planeKind: .planeStress, thicknessRatio: 250.0
+        )
+        let biKapton = BilayerFracture2DModel(
+            material: matNi, pfKind: .at1, gc: 1.2e-5, ell: 0.045, kRes: 1e-6, lam2: 0.15,
+            substrate: subKapton, irreversible: true, loadingKind: .uniaxialStress,
+            nx: 12, ny: 12, lx: 1.0, ly: 1.0, bcX: .periodic, bcY: .periodic
+        )
+        let mapKapton = biKapton.stabilityMap(overdrive: 0.03, gridN: 45)
+        let mapWinklerKap = PhaseFieldStabilityAnalyzer.computeStabilityMap(
+            material: matNi, pfKind: .at1, gc: 1.2e-5, ell: 0.045, kRes: 1e-6,
+            kFound: 1.0 / (0.15 * 0.15), e0: (biKapton.film.e0_11, biKapton.film.e0_22, biKapton.film.e0_g12),
+            overdrive: 0.03, gridN: 45, irreversible: true
+        )
+        #expect(mapKapton.isValid && mapKapton.isBilayer && mapKapton.hasFiniteWavelength)
+        #expect(mapKapton.muUnilateral.isFinite && mapKapton.muUnilateral >= mapKapton.muThreshold)
+        #expect(abs(mapKapton.lambdaGrowth - mapWinklerKap.lambdaGrowth) > 1e-4)
+
+        let subThin = J2SubstrateMaterial2D(
+            law: .linearElastic, youngE: 1e-3, poissonNu: 0.3, planeKind: .planeStress, thicknessRatio: 0.05
+        )
+        let biThin = BilayerFracture2DModel(
+            material: matIso, pfKind: .at2, gc: 0.25, ell: 0.06, kRes: 1e-6, lam2: 0.35,
+            substrate: subThin, irreversible: false, loadingKind: .uniaxialStress,
+            nx: 12, ny: 8, lx: 1.0, ly: 0.6, bcX: .periodic, bcY: .periodic
+        )
+        let mapThin = biThin.stabilityMap(overdrive: 0.03, gridN: 41)
+        #expect(mapThin.isValid && mapThin.isBilayer && !mapThin.hasFiniteWavelength)
+
+        let mapEl2 = biEl.stabilityMap(overdrive: 0.03, gridN: 41)
+        let mapJ2_2 = biJ2.stabilityMap(overdrive: 0.03, gridN: 41)
+        #expect(mapEl2.isValid && mapJ2_2.isValid && mapJ2_2.substrateYielded && !mapEl2.substrateYielded)
+        #expect(mapJ2_2.muThreshold < mapEl2.muThreshold)
+
+        // Regime flip Type-I -> Type-II when J2 substrate yields between muThreshold and muUnilateral/muEval
+        let subFlip12 = J2SubstrateMaterial2D(
+            law: .elastoplasticJ2, youngE: 0.25, poissonNu: 0.30, planeKind: .planeStress,
+            yieldStress: 0.38, hardeningH: 0.0, thicknessRatio: 4.0
+        )
+        let biFlip12 = BilayerFracture2DModel(
+            material: matIso, pfKind: .at2, gc: gc, ell: ell, kRes: 1e-6, lam2: lam2,
+            substrate: subFlip12, irreversible: true, loadingKind: .uniaxialStress,
+            nx: 12, ny: 12, lx: 1.0, ly: 1.0, bcX: .periodic, bcY: .periodic
+        )
+        let mapFlip12 = biFlip12.stabilityMap(overdrive: 0.03, gridN: 41)
+        #expect(mapFlip12.isValid && mapFlip12.isBilayer)
+        #expect(mapFlip12.muUnilateral.isFinite && mapFlip12.muUnilateral >= mapFlip12.muThreshold)
+        #expect(!mapFlip12.lambdaUnilateral.isFinite || mapFlip12.lambdaUnilateral < 10.0)
+
+        // Regime flip Type-II (at muThreshold) -> Type-I (at higher muEval due to film softening) on finite domain
+        let subFlip21 = J2SubstrateMaterial2D(
+            law: .linearElastic, youngE: 0.0245, poissonNu: 0.30, planeKind: .planeStress, thicknessRatio: 4.0
+        )
+        let biFlip21 = BilayerFracture2DModel(
+            material: matIso, pfKind: .at2, gc: gc, ell: ell, kRes: 1e-6, lam2: 0.5,
+            substrate: subFlip21, irreversible: false, loadingKind: .uniaxialStress,
+            nx: 12, ny: 12, lx: 4.0, ly: 4.0, bcX: .periodic, bcY: .periodic
+        )
+        let mapFlip21AtThresh = biFlip21.stabilityMap(overdrive: 1e-4, gridN: 31)
+        let mapFlip21 = biFlip21.stabilityMap(overdrive: 0.20, gridN: 41)
+        #expect(mapFlip21AtThresh.isValid && !mapFlip21AtThresh.hasFiniteWavelength,
+                "Expected Type-II at threshold: muB=\(mapFlip21AtThresh.muThreshold) finite=\(mapFlip21AtThresh.hasFiniteWavelength)")
+        #expect(mapFlip21.isValid && mapFlip21.isBilayer && mapFlip21.hasFiniteWavelength,
+                "flip21: muB=\(mapFlip21.muThreshold) muE=\(mapFlip21.muEval) qG=\(mapFlip21.qGrowth) finite=\(mapFlip21.hasFiniteWavelength)")
+    }
 }
 
 private final class SendableRecordsBox: @unchecked Sendable {

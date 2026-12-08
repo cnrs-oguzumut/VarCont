@@ -889,6 +889,9 @@ public final class StudioViewModel {
                 params["muThreshold_rate"] = String(format: "%.6g", map.muThreshold)
                 params["muUnilateral_conic"] = map.muUnilateral.isFinite ? String(format: "%.6g", map.muUnilateral) : "inf"
                 params["lambdaGrowth"] = map.hasFiniteWavelength ? String(format: "%.6g", map.lambdaGrowth) : "inf"
+                if map.isBilayer {
+                    params["stabilityModel"] = map.substrateYielded ? "bilayer5DOF_J2yielded" : "bilayer5DOF"
+                }
             }
         case .lagrangian2D:
             meshInfo = [
@@ -3237,11 +3240,22 @@ public final class StudioViewModel {
         let sc11 = max(1e-6, pfCubicC11.isFinite ? pfCubicC11 : 247.0)
         let sc44 = max(1e-6, pfCubicC44.isFinite ? pfCubicC44 : 122.0)
         let sc12 = min(0.995 * sc11, max(-0.495 * sc11, pfCubicC12.isFinite ? pfCubicC12 : 153.0))
-        let safeGc = max(1e-6, pfGc.isFinite ? pfGc : 0.5)
+        let safeGc = max(1e-8, pfGc.isFinite ? pfGc : 0.5)
         let safeEll = max(1e-4, pfEll.isFinite ? pfEll : 0.08)
         let safeKRes = max(0.0, min(0.1, pfKRes.isFinite ? pfKRes : 1e-6))
         let safeLam2 = max(1e-4, lam2.isFinite ? lam2 : 0.35)
         let kFound = useElasticFoundation ? (1.0 / (safeLam2 * safeLam2)) : 0.0
+        let bilayerSub: J2SubstrateMaterial2D? = (useElasticFoundation && pfUseBilayerSubstrate)
+            ? J2SubstrateMaterial2D(
+                law: pfSubLaw,
+                youngE: max(1e-6, pfSubYoungE.isFinite ? pfSubYoungE : 0.25),
+                poissonNu: min(0.495, max(-0.9, pfSubPoissonNu.isFinite ? pfSubPoissonNu : 0.35)),
+                planeKind: pfPlaneKind,
+                yieldStress: max(1e-7, pfSubYieldStress.isFinite ? pfSubYieldStress : 0.15),
+                hardeningH: max(0.0, pfSubHardeningH.isFinite ? pfSubHardeningH : 0.0),
+                thicknessRatio: max(1e-4, pfSubThicknessRatio.isFinite ? pfSubThicknessRatio : 2.0)
+            )
+            : nil
 
         let mat = ElasticMaterial2D(
             youngE: safeE,
@@ -3301,7 +3315,8 @@ public final class StudioViewModel {
             gridN: 57,
             irreversible: effectiveIrrev,
             irreversibilityMode: pfIrreversibilityMode,
-            finiteDomain: useElasticFoundation ? nil : (safeLx, safeLy, pfBCX, pfBCY)
+            finiteDomain: (!useElasticFoundation || pfUseBilayerSubstrate) ? (safeLx, safeLy, pfBCX, pfBCY) : nil,
+            bilayerSubstrate: bilayerSub
         )
     }
 
@@ -3319,14 +3334,19 @@ public final class StudioViewModel {
         let geomFactor = isDiagonalSpot ? sqrt(2.0) : 1.0
         let targetL = Double(max(1, periods)) * geomFactor * map.lambdaGrowth
         let rounded = (targetL * 1000.0).rounded() / 1000.0
-        pfLx = max(0.1, rounded)
-        pfLy = max(0.1, rounded)
+        pfLx = max(0.05, rounded)
+        pfLy = max(0.05, rounded)
         if map.muThreshold.isFinite {
             let topCrit = (map.irreversible && map.muUnilateral.isFinite) ? max(map.muThreshold, map.muUnilateral) : map.muThreshold
-            muMin = min(muMin, max(0.0, ((map.muThreshold * 0.25) * 100.0).rounded() / 100.0))
-            muScanMin = max(0.05, ((map.muThreshold * 0.65) * 100.0).rounded() / 100.0)
-            muScanMax = ((topCrit * 1.35) * 100.0).rounded() / 100.0
-            muMax = max(muMax, ((topCrit * 1.85) * 100.0).rounded() / 100.0)
+            let q = pow(10.0, floor(log10(max(1e-12, map.muThreshold))) - 2.0)
+            func rQ(_ v: Double) -> Double { (v / q).rounded() * q }
+            let loFloor = min(0.05, max(0.0, rQ(0.2 * map.muThreshold)))
+            muMin = min(muMin, max(0.0, rQ(map.muThreshold * 0.25)))
+            muScanMin = max(loFloor, rQ(map.muThreshold * 0.65))
+            var scanHi = rQ(topCrit * 1.35)
+            if scanHi <= muScanMin { scanHi = max(muScanMin + q, topCrit * 1.35) }
+            muScanMax = scanHi
+            muMax = max(muMax, rQ(topCrit * 1.85))
         }
         noteUserConfigEdit()
     }

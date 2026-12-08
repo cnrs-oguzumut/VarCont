@@ -48,6 +48,60 @@ public struct PhaseFieldGrowthRateMap2D: Sendable {
     public let zenerRatio: Double
     /// Locations of the primary fastest-growing peaks in `(qx, qy)` (2 spots uniaxial, 4 spots cubic equibiaxial).
     public let peakSpots: [WavevectorSpot]
+    /// True when evaluated with a deformable 5-DOF continuum bilayer substrate.
+    public let isBilayer: Bool
+    /// True when the homogeneous J₂ continuum substrate yields at or below `muEval`.
+    public let substrateYielded: Bool
+
+    public init(
+        gridN: Int,
+        qMax: Double,
+        sigmaGrid: [Double],
+        muElasticThreshold: Double,
+        muThreshold: Double,
+        muUnilateral: Double,
+        lambdaUnilateral: Double,
+        widthUnilateral: Double,
+        irreversible: Bool,
+        muEval: Double,
+        qThreshold: Double,
+        lambdaThreshold: Double,
+        angleThresholdDeg: Double,
+        qGrowth: Double,
+        lambdaGrowth: Double,
+        angleGrowthDeg: Double,
+        maxGrowthRate: Double,
+        hasFiniteWavelength: Bool,
+        isOriented: Bool,
+        zenerRatio: Double,
+        peakSpots: [WavevectorSpot],
+        isBilayer: Bool = false,
+        substrateYielded: Bool = false
+    ) {
+        self.gridN = gridN
+        self.qMax = qMax
+        self.sigmaGrid = sigmaGrid
+        self.muElasticThreshold = muElasticThreshold
+        self.muThreshold = muThreshold
+        self.muUnilateral = muUnilateral
+        self.lambdaUnilateral = lambdaUnilateral
+        self.widthUnilateral = widthUnilateral
+        self.irreversible = irreversible
+        self.muEval = muEval
+        self.qThreshold = qThreshold
+        self.lambdaThreshold = lambdaThreshold
+        self.angleThresholdDeg = angleThresholdDeg
+        self.qGrowth = qGrowth
+        self.lambdaGrowth = lambdaGrowth
+        self.angleGrowthDeg = angleGrowthDeg
+        self.maxGrowthRate = maxGrowthRate
+        self.hasFiniteWavelength = hasFiniteWavelength
+        self.isOriented = isOriented
+        self.zenerRatio = zenerRatio
+        self.peakSpots = peakSpots
+        self.isBilayer = isBilayer
+        self.substrateYielded = substrateYielded
+    }
 
     public var isValid: Bool {
         muThreshold.isFinite && qThreshold.isFinite && qMax.isFinite && sigmaGrid.count == gridN * gridN
@@ -109,6 +163,8 @@ public enum PhaseFieldStabilityAnalyzer {
         public let tau12: Double       // g'(a0) * sig+_12
         public let cEff: Voigt3x3      // g(a0) * C+ + C-
         public let kFound: Double
+        public let subVoigtWeighted: Voigt3x3?
+        public let substrateYielded: Bool
         public let isBelowAT1Threshold: Bool
 
         public init(
@@ -119,7 +175,8 @@ public enum PhaseFieldStabilityAnalyzer {
             ell: Double,
             kRes: Double,
             kFound: Double,
-            e0: (Double, Double, Double)
+            e0: (Double, Double, Double),
+            bilayerSubstrate: J2SubstrateMaterial2D? = nil
         ) {
             self.mu = mu
             self.kFound = max(0.0, kFound)
@@ -156,25 +213,87 @@ public enum PhaseFieldStabilityAnalyzer {
             self.tau22 = dg0 * ev.sigPlus.1
             self.tau12 = dg0 * ev.sigPlus.2
             self.cEff = ev.cPlus.combined(scaleA: g0, with: ev.cMinus, scaleB: 1.0)
+
+            if let sub = bilayerSubstrate {
+                let subT = sub.continuumTangent(e11: mu * e0.0, e22: mu * e0.1, g12: mu * e0.2)
+                let eta = sub.thicknessRatio
+                let c = subT.tangent
+                self.subVoigtWeighted = Voigt3x3(
+                    c00: eta * c.c00, c01: eta * c.c01, c02: eta * c.c02,
+                    c11: eta * c.c11, c12: eta * c.c12, c22: eta * c.c22
+                )
+                self.substrateYielded = subT.yielded
+            } else {
+                self.subVoigtWeighted = nil
+                self.substrateYielded = false
+            }
         }
 
-        /// Exact Schur complement `S(qx, qy) = H_aa - b^T A^(-1) b` (and `det(A)`).
+        /// Exact Schur complement `S(qx, qy) = H_aa - b^T A^(-1) b` and reduced displacement-block determinant `det(A(q))`.
+        /// For the 5-DOF bilayer, `A(q) = Q_f(q) + K_eff(q)` where `K_eff(q) = k I - k^2 (k I + eta_h Q_s(q))^(-1)` is computed
+        /// in factored unit-wavevector form without `q -> 0+` or `q -> inf` cancellation.
         @inlinable
         public func evalSchurAndDetA(qx: Double, qy: Double) -> (schur: Double, detA: Double) {
             let q2 = qx * qx + qy * qy
             let hAA = hAA0 + hAAGrad * q2
+            if q2 <= 1e-30 {
+                return (isBelowAT1Threshold ? max(1e-30, hAA) : hAA, 0.0)
+            }
+
+            if let cs = subVoigtWeighted, kFound > 1e-12 {
+                let invQ = 1.0 / sqrt(q2)
+                let nx = qx * invQ
+                let ny = qy * invQ
+
+                let qfXX = cEff.c00 * nx * nx + 2.0 * cEff.c02 * nx * ny + cEff.c22 * ny * ny
+                let qfYY = cEff.c22 * nx * nx + 2.0 * cEff.c12 * nx * ny + cEff.c11 * ny * ny
+                let qfXY = cEff.c02 * nx * nx + (cEff.c01 + cEff.c22) * nx * ny + cEff.c12 * ny * ny
+
+                let sXX = max(0.0, cs.c00 * nx * nx + 2.0 * cs.c02 * nx * ny + cs.c22 * ny * ny)
+                let sYY = max(0.0, cs.c22 * nx * nx + 2.0 * cs.c12 * nx * ny + cs.c11 * ny * ny)
+                let rawSXY = cs.c02 * nx * nx + (cs.c01 + cs.c22) * nx * ny + cs.c12 * ny * ny
+                let maxSXY = sqrt(sXX * sYY)
+                let sXY = min(maxSXY, max(-maxSXY, rawSXY))
+                let dS = max(0.0, sXX * sYY - sXY * sXY)
+
+                // Homogeneous scaling immune to overflow/underflow for arbitrary (kFound, q2)
+                let u = 1.0 / max(kFound, q2 * max(sXX, max(sYY, 1e-30)))
+                let a = kFound * u
+                let b = q2 * u
+                let detBScaled = a * a + a * b * (sXX + sYY) + b * b * dS
+                let invDetB = 1.0 / max(1e-300, detBScaled)
+                let kEffXX = a * (a * sXX + b * dS) * invDetB
+                let kEffYY = a * (a * sYY + b * dS) * invDetB
+                let kEffXY = (a * a * sXY) * invDetB
+
+                let aHatXX = qfXX + kEffXX
+                let aHatYY = qfYY + kEffYY
+                let aHatXY = qfXY + kEffXY
+                let detAHat = aHatXX * aHatYY - aHatXY * aHatXY
+                if isBelowAT1Threshold {
+                    return (max(1e-30, hAA), max(0.0, q2 * q2 * detAHat))
+                }
+                if detAHat <= 1e-30 {
+                    return (hAA, 0.0)
+                }
+                let bHatX = tau11 * nx + tau12 * ny
+                let bHatY = tau12 * nx + tau22 * ny
+                let relax = (aHatYY * bHatX * bHatX - 2.0 * aHatXY * bHatX * bHatY + aHatXX * bHatY * bHatY) / detAHat
+                return (hAA - relax, q2 * q2 * detAHat)
+            }
+
             if isBelowAT1Threshold {
                 // Below AT1 threshold, alpha = 0 is unilaterally locked (no linear instability).
                 let aXX = kFound + cEff.c00 * qx * qx + 2.0 * cEff.c02 * qx * qy + cEff.c22 * qy * qy
                 let aYY = kFound + cEff.c22 * qx * qx + 2.0 * cEff.c12 * qx * qy + cEff.c11 * qy * qy
                 let aXY = cEff.c02 * qx * qx + (cEff.c01 + cEff.c22) * qx * qy + cEff.c12 * qy * qy
-                return (max(1e-6, hAA), max(0.0, aXX * aYY - aXY * aXY))
+                return (max(1e-30, hAA), max(0.0, aXX * aYY - aXY * aXY))
             }
             let aXX = kFound + cEff.c00 * qx * qx + 2.0 * cEff.c02 * qx * qy + cEff.c22 * qy * qy
             let aYY = kFound + cEff.c22 * qx * qx + 2.0 * cEff.c12 * qx * qy + cEff.c11 * qy * qy
             let aXY = cEff.c02 * qx * qx + (cEff.c01 + cEff.c22) * qx * qy + cEff.c12 * qy * qy
             let detA = aXX * aYY - aXY * aXY
-            if detA <= 1e-30 || q2 <= 1e-30 {
+            if detA <= 1e-30 {
                 return (hAA, max(0.0, detA))
             }
             let bx = tau11 * qx + tau12 * qy
@@ -183,13 +302,67 @@ public enum PhaseFieldStabilityAnalyzer {
             return (hAA - relax, detA)
         }
 
+        /// Exact analytical `q -> 0+` composite Schur limit along direction `theta`:
+        /// for a 5-DOF bilayer, film and substrate lock (`w^f = w^s`), yielding `A_hat = Q_f_hat + eta_h * Q_s_hat`.
+        @inlinable
+        public func evalZeroPlusSchur(theta: Double) -> Double {
+            if isBelowAT1Threshold { return max(1e-30, hAA0) }
+            if subVoigtWeighted == nil && kFound > 1e-12 {
+                return hAA0
+            }
+            let nx = cos(theta)
+            let ny = sin(theta)
+            var aHatXX = cEff.c00 * nx * nx + 2.0 * cEff.c02 * nx * ny + cEff.c22 * ny * ny
+            var aHatYY = cEff.c22 * nx * nx + 2.0 * cEff.c12 * nx * ny + cEff.c11 * ny * ny
+            var aHatXY = cEff.c02 * nx * nx + (cEff.c01 + cEff.c22) * nx * ny + cEff.c12 * ny * ny
+            if kFound > 1e-12, let cs = subVoigtWeighted {
+                let sXX = max(0.0, cs.c00 * nx * nx + 2.0 * cs.c02 * nx * ny + cs.c22 * ny * ny)
+                let sYY = max(0.0, cs.c22 * nx * nx + 2.0 * cs.c12 * nx * ny + cs.c11 * ny * ny)
+                let rawSXY = cs.c02 * nx * nx + (cs.c01 + cs.c22) * nx * ny + cs.c12 * ny * ny
+                let maxSXY = sqrt(sXX * sYY)
+                let sXY = min(maxSXY, max(-maxSXY, rawSXY))
+                aHatXX += sXX
+                aHatYY += sYY
+                aHatXY += sXY
+            }
+            let detA = aHatXX * aHatYY - aHatXY * aHatXY
+            if detA <= 1e-30 { return hAA0 }
+            let bx = tau11 * nx + tau12 * ny
+            let by = tau12 * nx + tau22 * ny
+            let relax = (aHatYY * bx * bx - 2.0 * aHatXY * bx * by + aHatXX * by * by) / detA
+            return hAA0 - relax
+        }
+
+        /// Minimize `evalZeroPlusSchur(theta)` over `theta in [0, pi)`.
+        public func minZeroPlusSchur(nAngles: Int = 180) -> (schurMin: Double, theta: Double) {
+            if isBelowAT1Threshold { return (max(1e-30, hAA0), 0.0) }
+            var bestS = Double.infinity
+            var bestT = 0.0
+            for ia in 0..<nAngles {
+                let th = Double(ia) * Double.pi / Double(nAngles)
+                let s = evalZeroPlusSchur(theta: th)
+                if s < bestS { bestS = s; bestT = th }
+            }
+            var dT = Double.pi / Double(nAngles)
+            for _ in 0..<10 {
+                let sL = evalZeroPlusSchur(theta: bestT - dT)
+                let sR = evalZeroPlusSchur(theta: bestT + dT)
+                if sL < bestS && sL <= sR { bestS = sL; bestT -= dT }
+                else if sR < bestS { bestS = sR; bestT += dT }
+                dT *= 0.52
+            }
+            var canon = bestT.truncatingRemainder(dividingBy: Double.pi)
+            if canon < 0.0 { canon += Double.pi }
+            return (bestS, canon)
+        }
+
         /// Exact damage mode growth rate `sigma(q) = -S(q)`.
         @inlinable
         public func growthRate(qx: Double, qy: Double) -> Double {
             -evalSchurAndDetA(qx: qx, qy: qy).schur
         }
 
-        /// Exact `3 x 3` Hessian determinant `det H(q) = det(A(q)) * S(q)`.
+        /// Reduced `3 x 3` / film-effective Hessian determinant `det(A(q)) * S(q)` (shares zeros and sign with the full coupled Hessian).
         @inlinable
         public func hessianDeterminant(qx: Double, qy: Double) -> Double {
             let (s, dA) = evalSchurAndDetA(qx: qx, qy: qy)
@@ -490,13 +663,15 @@ public enum PhaseFieldStabilityAnalyzer {
             var prevEta = 0.0
 
             for _ in 0..<maxIters {
-                let eta0 = 1.0 / max(1e-6, sMax - r)
+                let sScale = max(1e-30, abs(sMax), abs(r))
+                let eta0 = 1.0 / max(1e-6 * sScale, sMax - r)
+                let etaKKT = min(eta0, 1.0 / sScale)
                 for i in 0..<n { grad[i] = sv[i] - r * v[i] }
 
                 // Projected-gradient KKT optimality residual
                 var sqW0 = 0.0
                 for i in 0..<n {
-                    let wi = max(0.0, v[i] - eta0 * grad[i])
+                    let wi = max(0.0, v[i] - etaKKT * grad[i])
                     cand[i] = wi
                     sqW0 += wi * wi
                 }
@@ -507,7 +682,7 @@ public enum PhaseFieldStabilityAnalyzer {
                         let d = v[i] - cand[i] * invW
                         diffSq += d * d
                     }
-                    if sqrt(diffSq) / eta0 <= kktTol * max(1.0, abs(r)) {
+                    if sqrt(diffSq) / etaKKT <= kktTol * sScale {
                         break
                     }
                 }
@@ -525,7 +700,7 @@ public enum PhaseFieldStabilityAnalyzer {
                     let svn = applyS(vn)
                     var rn = 0.0
                     for i in 0..<n { rn += vn[i] * svn[i] }
-                    if rn <= r - 1e-13 * max(1.0, abs(r)) || attempt == 4 {
+                    if rn <= r - 1e-13 * sScale || attempt == 4 {
                         vNext = vn
                         svNext = svn
                         rNext = rn
@@ -544,9 +719,9 @@ public enum PhaseFieldStabilityAnalyzer {
                     num += dv * dv
                     den += dv * dg
                 }
-                prevEta = (den > 1e-20) ? (num / den) : eta0
+                prevEta = (den > 1e-30 * max(1e-30, num) && (num / den).isFinite) ? (num / den) : eta0
 
-                let improved = (r - rNext) > 1e-12 * max(1.0, abs(r))
+                let improved = (r - rNext) > 1e-12 * sScale
                 v = vNext
                 sv = svNext
                 r = rNext
@@ -615,13 +790,15 @@ public enum PhaseFieldStabilityAnalyzer {
             var prevEta = 0.0
 
             for _ in 0..<iters {
-                let eta0 = 1.0 / max(1e-6, sMax - r)
+                let sScale = max(1e-30, abs(sMax), abs(r))
+                let eta0 = 1.0 / max(1e-6 * sScale, sMax - r)
+                let etaKKT = min(eta0, 1.0 / sScale)
                 for i in 0..<n { grad[i] = sv[i] - r * v[i] }
 
                 // Projected-gradient KKT optimality residual
                 var sqW0 = 0.0
                 for i in 0..<n {
-                    let raw = v[i] - eta0 * grad[i]
+                    let raw = v[i] - etaKKT * grad[i]
                     let wi: Double
                     switch coneKind[i] {
                     case 0: wi = 0.0
@@ -638,7 +815,7 @@ public enum PhaseFieldStabilityAnalyzer {
                         let d = v[i] - cand[i] * invW
                         diffSq += d * d
                     }
-                    if sqrt(diffSq) / eta0 <= kktTol * max(1.0, abs(r)) {
+                    if sqrt(diffSq) / etaKKT <= kktTol * sScale {
                         break
                     }
                 }
@@ -656,7 +833,7 @@ public enum PhaseFieldStabilityAnalyzer {
                     let svn = applyS(vn)
                     var rn = 0.0
                     for i in 0..<n { rn += vn[i] * svn[i] }
-                    if rn <= r - 1e-13 * max(1.0, abs(r)) || attempt == 4 {
+                    if rn <= r - 1e-13 * sScale || attempt == 4 {
                         vNext = vn
                         svNext = svn
                         rNext = rn
@@ -675,9 +852,9 @@ public enum PhaseFieldStabilityAnalyzer {
                     num += dv * dv
                     den += dv * dg
                 }
-                prevEta = (den > 1e-20) ? (num / den) : eta0
+                prevEta = (den > 1e-30 * max(1e-30, num) && (num / den).isFinite) ? (num / den) : eta0
 
-                let improved = (r - rNext) > 1e-12 * max(1.0, abs(r))
+                let improved = (r - rNext) > 1e-12 * sScale
                 v = vNext
                 sv = svNext
                 r = rNext
@@ -730,6 +907,9 @@ public enum PhaseFieldStabilityAnalyzer {
             return (state.hAA0, .nan)
         }
         if !hasFinite && domainSize == nil {
+            if state.subVoigtWeighted != nil {
+                return (state.evalZeroPlusSchur(theta: thetaRef), .infinity)
+            }
             let qSearch = findMinSchurAlongRay(state: state, theta: thetaRef, qMin: 1e-4 / safeEll, qMax: 25.0 / safeEll)
             return (qSearch.schurMin, .infinity)
         }
@@ -771,7 +951,7 @@ public enum PhaseFieldStabilityAnalyzer {
         }
 
         if runBlock1 {
-            let n1 = (grid2DSize <= 16) ? 64 : 128
+            let n1 = (hasFinite && 2.5 * validLam > 36.0 * safeEll) ? 256 : ((grid2DSize <= 16) ? 64 : 128)
             let l1 = l1Box
             let ratio1D = ratio1DBox
             var s1D = [Double](repeating: 0.0, count: n1)
@@ -788,7 +968,8 @@ public enum PhaseFieldStabilityAnalyzer {
                 sMax1 = max(sMax1, s1D[0])
             }
 
-            let w0 = (!hasFinite && domainSize != nil) ? min(safeEll * 1.1, 0.18 * l1) : min(safeEll, 0.18 * validLam)
+            let dx1 = l1 / Double(n1)
+            let w0 = max(1.5 * dx1, (!hasFinite && domainSize != nil) ? min(safeEll * 1.1, 0.18 * l1) : min(safeEll, 0.18 * validLam))
             let qW = (!hasFinite && domainSize != nil) ? ((2.0 * Double.pi) / max(1e-4, l1)) : ((2.0 * Double.pi) / validLam)
             var seedG = [Double](repeating: 0.0, count: n1)
             var seedC = [Double](repeating: 0.0, count: n1)
@@ -844,12 +1025,15 @@ public enum PhaseFieldStabilityAnalyzer {
         }
         if !hasFinite, let domBox = domainSize, (lx < domBox.0 - 1e-9 || ly < domBox.1 - 1e-9) {
             let subRatio = (lx * ly) / max(1e-9, domBox.0 * domBox.1)
-            let qZeroLim = findMinSchurAlongRay(state: state, theta: thetaRef, qMin: 1e-4 / safeEll, qMax: 25.0 / safeEll).schurMin
+            let qZeroLim = (state.subVoigtWeighted != nil)
+                ? state.evalZeroPlusSchur(theta: thetaRef)
+                : findMinSchurAlongRay(state: state, theta: thetaRef, qMin: 1e-4 / safeEll, qMax: 25.0 / safeEll).schurMin
             s2D[0] = subRatio * state.hAA0 + (1.0 - subRatio) * min(state.hAA0, qZeroLim)
             sMax2 = s2D.max() ?? max(sMax2, s2D[0])
         }
 
-        let w2 = min(safeEll, 0.18 * min(lx, ly))
+        let h2Max = max(lx, ly) / Double(m)
+        let w2 = max(1.5 * h2Max, min(safeEll, 0.18 * min(lx, ly)))
         let lam2Seed = (!hasFinite && domainSize != nil) ? min(lx, ly) : min(validLam, min(lx, ly))
         let qC2 = (2.0 * Double.pi) / max(1e-4, lam2Seed)
         var s2Spot = [Double](repeating: 0.0, count: n2)
@@ -938,6 +1122,7 @@ public enum PhaseFieldStabilityAnalyzer {
 
     /// Compute the complete instability threshold, optional unilateral (`delta_alpha >= 0`) limit, fastest-growing mode,
     /// and `(qx, qy)` growth-rate map. AT1 is always treated as irreversible (`alpha_dot >= 0`).
+    /// Pass `bilayerSubstrate` to use the exact 5-DOF deformable film-interface-substrate Schur complement (`K_eff(q)`).
     public static func computeStabilityMap(
         material: ElasticMaterial2D,
         pfKind: PhaseFieldModelKind,
@@ -952,33 +1137,46 @@ public enum PhaseFieldStabilityAnalyzer {
         irreversibilityMode: PhaseFieldIrreversibilityMode = .monotoneEverywhere,
         crackLockThreshold: Double = 0.95,
         domainSize: (Double, Double)? = nil,
-        finiteDomain: (lx: Double, ly: Double, bcX: EdgeBC2D, bcY: EdgeBC2D)? = nil
+        finiteDomain: (lx: Double, ly: Double, bcX: EdgeBC2D, bcY: EdgeBC2D)? = nil,
+        bilayerSubstrate: J2SubstrateMaterial2D? = nil
     ) -> PhaseFieldGrowthRateMap2D {
         let safeGridN = max(17, min(129, gridN))
         let safeEll = max(1e-5, ell)
         let safeGc = max(1e-8, gc)
-        let hasFinite = kFound > 1e-12
+        let hasFoundation = kFound > 1e-12
+        let isBilayer = (bilayerSubstrate != nil && hasFoundation)
         let effectiveIrreversible = (pfKind == .at1) ? true : irreversible
 
-        // Characteristic wavenumber scale: q_char ~ (k_found / (C * ell^2))^(1/4) when kFound > 0
+        // Characteristic wavenumber scale: q_char ~ (k_found / (C * ell^2))^(1/4), plus bilayer shear-lag scale q_lag
         let psiUnit = max(1e-14, material.evaluate(e11: e0.0, e22: e0.1, g12: e0.2).psiPlus)
         let cScale = max(1e-8, material.youngE)
         let qChar: Double
-        if hasFinite {
+        let qLag: Double
+        if hasFoundation {
             qChar = pow(kFound / (cScale * safeEll * safeEll), 0.25)
+            if let sub = bilayerSubstrate {
+                qLag = sqrt(kFound / max(1e-12, sub.thicknessRatio * sub.youngE) + kFound / cScale)
+            } else {
+                qLag = 0.0
+            }
         } else {
             qChar = 1.0 / max(0.05, safeEll * 4.0)
+            qLag = 0.0
         }
-        let qSearchMin = hasFinite ? max(1e-4, 0.02 * qChar) : max(1e-4, 0.01 / safeEll)
-        let qSearchMax = max(qSearchMin * 50.0, 25.0 * max(qChar, 1.0 / safeEll))
+        let qSearchMin = isBilayer
+            ? max(1e-5, min(0.01 * min(qChar, max(1e-6, qLag)), 1e-3 / safeEll))
+            : (hasFoundation ? max(1e-4, 0.02 * qChar) : max(1e-4, 0.01 / safeEll))
+        let qLagMax = hasFoundation ? sqrt(kFound / cScale) : 0.0
+        let qSearchMax = max(qSearchMin * 50.0, 25.0 * max(qChar, qLagMax, 1.0 / safeEll))
 
-        let effectiveConicDomain: (Double, Double)? = {
+        func domainBox() -> (Double, Double)? {
             if let ds = domainSize { return ds }
-            guard !hasFinite, let fd = finiteDomain else { return nil }
+            guard let fd = finiteDomain else { return nil }
             let lxEff = (fd.bcX == .periodic) ? max(1e-4, fd.lx) : (2.0 * max(1e-4, fd.lx))
             let lyEff = (fd.bcY == .periodic) ? max(1e-4, fd.ly) : (2.0 * max(1e-4, fd.ly))
             return (lxEff, lyEff)
-        }()
+        }
+        let fixedConicDomainNoFoundation: (Double, Double)? = (!hasFoundation) ? domainBox() : nil
 
         // Characteristic homogeneous strain scale & AT1 elastic nucleation threshold mu_e
         let muScale = sqrt(safeGc / max(1e-18, 2.0 * safeEll * psiUnit))
@@ -990,35 +1188,49 @@ public enum PhaseFieldStabilityAnalyzer {
             muStart = 1e-3 * muScale
         }
 
-        func minSchurAt(_ mu: Double) -> (schurMin: Double, qMag: Double, theta: Double) {
+        func effectiveCScale(for st: HomogeneousPointState) -> Double {
+            let oneMinusA = max(1e-3, 1.0 - st.alpha0)
+            return hasFoundation ? max(qSearchMax, 12.0 * sqrt(kFound / (oneMinusA * oneMinusA * cScale))) : qSearchMax
+        }
+
+        func minContinuumSchurAt(_ mu: Double, nAngles: Int = 90, nRadii: Int = 64) -> (st: HomogeneousPointState, res: (schurMin: Double, qMag: Double, theta: Double), isTypeI: Bool) {
             let st = HomogeneousPointState(
                 mu: mu, material: material, pfKind: pfKind, gc: safeGc, ell: safeEll,
-                kRes: kRes, kFound: kFound, e0: e0
+                kRes: kRes, kFound: kFound, e0: e0, bilayerSubstrate: bilayerSubstrate
             )
-            if !hasFinite, let dom = effectiveConicDomain {
-                return minDiscreteLatticeSchur(state: st, lxEff: dom.0, lyEff: dom.1)
+            if !hasFoundation, let dom = fixedConicDomainNoFoundation {
+                let disc = minDiscreteLatticeSchur(state: st, lxEff: dom.0, lyEff: dom.1)
+                return (st, disc, false)
             }
-            // Adapt upper q bound as (1 - a0) shrinks
-            let oneMinusA = max(1e-3, 1.0 - st.alpha0)
-            let qHi = hasFinite ? max(qSearchMax, 12.0 * sqrt(kFound / cScale) / oneMinusA) : qSearchMax
-            return findMinSchur(state: st, qMin: qSearchMin, qMax: qHi, nAngles: 90, nRadii: 64)
+            let qHi = effectiveCScale(for: st)
+            var r = findMinSchur(state: st, qMin: qSearchMin, qMax: qHi, nAngles: nAngles, nRadii: nRadii)
+            var typeI = hasFoundation
+            if isBilayer {
+                let zp = st.minZeroPlusSchur(nAngles: nAngles)
+                let tolRel = 1e-10 * max(1e-18, abs(st.hAA0))
+                typeI = (r.qMag > 1.05 * qSearchMin) && (r.schurMin < zp.schurMin - tolRel)
+                if zp.schurMin < r.schurMin {
+                    r = (zp.schurMin, 0.0, zp.theta)
+                }
+            }
+            return (st, r, typeI)
         }
 
         // Bracket first crossing S_min(mu) = 0 using logarithmic/geometric sweep
         var muLo = muStart
-        let rLo = minSchurAt(muLo)
+        let rLo = minContinuumSchurAt(muLo)
         var muHi = muLo
         var bracketFound = false
 
-        if rLo.schurMin <= 0.0 {
-            // Already unstable right at muStart (typical for AT1 immediately at mu_e when kFound is small)
+        if rLo.res.schurMin <= 0.0 {
+            // Already unstable right at muStart (typical for AT1 immediately at mu_e)
             muHi = muLo
             bracketFound = true
         } else {
             var probe = max(muStart * 1.05, 0.05 * muScale)
             for _ in 0..<80 {
-                let r = minSchurAt(probe)
-                if r.schurMin <= 0.0 {
+                let r = minContinuumSchurAt(probe)
+                if r.res.schurMin <= 0.0 {
                     muHi = probe
                     bracketFound = true
                     break
@@ -1031,7 +1243,7 @@ public enum PhaseFieldStabilityAnalyzer {
 
         guard bracketFound else {
             return PhaseFieldGrowthRateMap2D(
-                gridN: safeGridN, qMax: qChar * 2.0,
+                gridN: safeGridN, qMax: max(1e-3, max(qChar, qLag) * 2.0),
                 sigmaGrid: [Double](repeating: -1.0, count: safeGridN * safeGridN),
                 muElasticThreshold: muElastic,
                 muThreshold: .nan,
@@ -1039,25 +1251,26 @@ public enum PhaseFieldStabilityAnalyzer {
                 muEval: .nan,
                 qThreshold: .nan, lambdaThreshold: .nan, angleThresholdDeg: 0.0,
                 qGrowth: .nan, lambdaGrowth: .nan, angleGrowthDeg: 0.0,
-                maxGrowthRate: .nan, hasFiniteWavelength: hasFinite,
-                isOriented: false, zenerRatio: material.zenerRatio, peakSpots: []
+                maxGrowthRate: .nan, hasFiniteWavelength: hasFoundation,
+                isOriented: false, zenerRatio: material.zenerRatio, peakSpots: [],
+                isBilayer: isBilayer, substrateYielded: rLo.st.substrateYielded
             )
         }
 
         // Bisect to high accuracy for muThreshold (rate bifurcation epsilon_b)
-        let muThreshold: Double
+        var muThreshold: Double
         if muHi > muLo {
             var a = muLo
             var b = muHi
             for _ in 0..<42 {
                 let mid = 0.5 * (a + b)
-                let rm = minSchurAt(mid)
-                if rm.schurMin <= 0.0 {
+                let rm = minContinuumSchurAt(mid)
+                if rm.res.schurMin <= 0.0 {
                     b = mid
                 } else {
                     a = mid
                 }
-                if (b - a) <= 1e-10 * max(1.0, b) { break }
+                if (b - a) <= 1e-10 * max(1e-12, abs(b)) { break }
             }
             muThreshold = b
         } else {
@@ -1065,18 +1278,57 @@ public enum PhaseFieldStabilityAnalyzer {
         }
 
         let safeOverdrive = max(1e-4, min(0.5, overdrive))
-        let stThresh = HomogeneousPointState(
-            mu: muThreshold, material: material, pfKind: pfKind, gc: safeGc, ell: safeEll,
-            kRes: kRes, kFound: kFound, e0: e0
-        )
-        let oneMinusAThresh = max(1e-3, 1.0 - stThresh.alpha0)
-        let qHiThresh = hasFinite ? max(qSearchMax, 12.0 * sqrt(kFound / cScale) / oneMinusAThresh) : qSearchMax
-        let resThresh: (schurMin: Double, qMag: Double, theta: Double)
-        if !hasFinite, let dom = effectiveConicDomain {
-            resThresh = minDiscreteLatticeSchur(state: stThresh, lxEff: dom.0, lyEff: dom.1)
-        } else {
-            resThresh = findMinSchur(state: stThresh, qMin: qSearchMin, qMax: qHiThresh, nAngles: 180, nRadii: 96)
+        let stThreshCont = minContinuumSchurAt(muThreshold, nAngles: 180, nRadii: 96)
+        var stThresh = stThreshCont.st
+        var resThresh = stThreshCont.res
+        let hasFinite: Bool = isBilayer ? stThreshCont.isTypeI : hasFoundation
+        let effectiveConicDomain: (Double, Double)? = (!hasFinite) ? domainBox() : nil
+
+        // If a deformable bilayer is Type-II (q -> 0+ wins) on a finite domain, recompute muThreshold on the discrete reciprocal lattice
+        if isBilayer && !hasFinite, let dom = effectiveConicDomain {
+            func discSchurAt(_ mu: Double) -> (st: HomogeneousPointState, res: (schurMin: Double, qMag: Double, theta: Double)) {
+                let st = HomogeneousPointState(
+                    mu: mu, material: material, pfKind: pfKind, gc: safeGc, ell: safeEll,
+                    kRes: kRes, kFound: kFound, e0: e0, bilayerSubstrate: bilayerSubstrate
+                )
+                return (st, minDiscreteLatticeSchur(state: st, lxEff: dom.0, lyEff: dom.1))
+            }
+            var dLo = muThreshold * (1.0 - 1e-6)
+            var dHi = muThreshold
+            let rD0 = discSchurAt(dHi)
+            var foundDisc = rD0.res.schurMin <= 0.0
+            if !foundDisc {
+                dLo = dHi
+                var probe = max(dHi * 1.05, muStart * 1.05)
+                for _ in 0..<60 {
+                    if discSchurAt(probe).res.schurMin <= 0.0 {
+                        dHi = probe
+                        foundDisc = true
+                        break
+                    }
+                    dLo = probe
+                    probe *= 1.15
+                    if probe > 500.0 * muScale { break }
+                }
+            }
+            if foundDisc {
+                if dHi > dLo {
+                    var a = dLo, b = dHi
+                    for _ in 0..<36 {
+                        let mid = 0.5 * (a + b)
+                        if discSchurAt(mid).res.schurMin <= 0.0 { b = mid } else { a = mid }
+                        if (b - a) <= 1e-10 * max(1e-12, abs(b)) { break }
+                    }
+                    muThreshold = b
+                } else {
+                    muThreshold = dHi
+                }
+                let fin = discSchurAt(muThreshold)
+                stThresh = fin.st
+                resThresh = fin.res
+            }
         }
+
         let qThresh = hasFinite ? resThresh.qMag : 0.0
         let lambdaThresh = (hasFinite && qThresh > 1e-9) ? (2.0 * Double.pi / qThresh) : .infinity
 
@@ -1100,29 +1352,59 @@ public enum PhaseFieldStabilityAnalyzer {
                 let latticePeriod: Double? = (!hasFinite && effectiveConicDomain != nil && resThresh.qMag > 1e-9)
                     ? (2.0 * Double.pi / resThresh.qMag)
                     : nil
-                func evalConeAt(_ mu: Double, fine: Bool) -> (lambdaCone: Double, fwhmWidth: Double, qDominant: Double) {
+                func classifyState(_ st: HomogeneousPointState) -> (hasFinite: Bool, theta: Double, qDom: Double, domain: (Double, Double)?, latticePeriod: Double?) {
+                    let qHi = effectiveCScale(for: st)
+                    if isBilayer {
+                        let rCont = findMinSchur(state: st, qMin: qSearchMin, qMax: qHi, nAngles: 72, nRadii: 32)
+                        let zp = st.minZeroPlusSchur(nAngles: 72)
+                        let tolRel = 1e-10 * max(1e-18, abs(st.hAA0))
+                        let stIsTypeI = (rCont.qMag > 1.05 * qSearchMin) && (rCont.schurMin < zp.schurMin - tolRel)
+                        if stIsTypeI {
+                            let ray = findMinSchurAlongRay(state: st, theta: rCont.theta, qMin: qSearchMin, qMax: qHi)
+                            return (true, rCont.theta, ray.qMag, nil, nil)
+                        } else {
+                            let domBox = domainBox()
+                            if let domBox {
+                                let disc = minDiscreteLatticeSchur(state: st, lxEff: domBox.0, lyEff: domBox.1)
+                                let lp = (disc.qMag > 1e-9) ? (2.0 * Double.pi / disc.qMag) : nil
+                                return (false, disc.theta, disc.qMag, domBox, lp)
+                            }
+                            return (false, zp.theta, 0.0, nil, nil)
+                        }
+                    } else {
+                        var thetaUse = resThresh.theta
+                        if !hasFinite, let dom = effectiveConicDomain {
+                            let disc = minDiscreteLatticeSchur(state: st, lxEff: dom.0, lyEff: dom.1)
+                            thetaUse = disc.theta
+                            let lp = (disc.qMag > 1e-9) ? (2.0 * Double.pi / disc.qMag) : nil
+                            return (false, thetaUse, disc.qMag, dom, lp)
+                        }
+                        let domRay = findMinSchurAlongRay(state: st, theta: thetaUse, qMin: qSearchMin, qMax: qHi)
+                        return (hasFinite, thetaUse, domRay.qMag, effectiveConicDomain, latticePeriod)
+                    }
+                }
+
+                func evalConeAt(_ mu: Double, fine: Bool) -> (lambdaCone: Double, fwhmWidth: Double, qDominant: Double, hasFinite: Bool) {
                     let st = HomogeneousPointState(
                         mu: mu, material: material, pfKind: pfKind, gc: safeGc, ell: safeEll,
-                        kRes: kRes, kFound: kFound, e0: e0
+                        kRes: kRes, kFound: kFound, e0: e0, bilayerSubstrate: bilayerSubstrate
                     )
-                    let oneMinusA = max(1e-3, 1.0 - st.alpha0)
-                    let qHi = hasFinite ? max(qSearchMax, 12.0 * sqrt(kFound / cScale) / oneMinusA) : qSearchMax
-                    let dom = findMinSchurAlongRay(state: st, theta: resThresh.theta, qMin: qSearchMin, qMax: qHi)
-                    let lamDom = (dom.qMag > 1e-9 && hasFinite) ? (2.0 * Double.pi / dom.qMag) : lamRef
+                    let cls = classifyState(st)
+                    let lamDom = (cls.qDom > 1e-9 && cls.hasFinite) ? (2.0 * Double.pi / cls.qDom) : lamRef
                     let cone = evalUnilateralConicMin(
-                        state: st, hasFinite: hasFinite, safeEll: safeEll,
-                        lambdaRef: lamDom, thetaRef: resThresh.theta, domainSize: effectiveConicDomain,
-                        latticeRayPeriod: latticePeriod,
+                        state: st, hasFinite: cls.hasFinite, safeEll: safeEll,
+                        lambdaRef: lamDom, thetaRef: cls.theta, domainSize: cls.domain,
+                        latticeRayPeriod: cls.latticePeriod,
                         grid2DSize: fine ? 32 : 16, maxIters: fine ? 42 : 28
                     )
-                    return (cone.lambdaCone, cone.fwhmWidth, dom.qMag)
+                    return (cone.lambdaCone, cone.fwhmWidth, cls.qDom, cls.hasFinite)
                 }
 
                 let useFine = (effectiveConicDomain != nil)
                 let cThresh = evalConeAt(muThreshold, fine: useFine)
                 if cThresh.lambdaCone <= 0.0 {
                     muUnilateral = muThreshold
-                    lambdaUnilateral = (hasFinite && cThresh.qDominant > 1e-9) ? (2.0 * Double.pi / cThresh.qDominant) : .infinity
+                    lambdaUnilateral = (cThresh.hasFinite && cThresh.qDominant > 1e-9) ? (2.0 * Double.pi / cThresh.qDominant) : .infinity
                     widthUnilateral = cThresh.fwhmWidth
                 } else {
                     var a = muThreshold
@@ -1150,7 +1432,7 @@ public enum PhaseFieldStabilityAnalyzer {
                             } else {
                                 a = mid
                             }
-                            if (b - a) <= 1e-5 * max(1.0, b) { break }
+                            if (b - a) <= 1e-5 * max(1e-12, abs(b)) { break }
                         }
                         if !useFine {
                             var aF = max(muThreshold, a * 0.985)
@@ -1173,7 +1455,7 @@ public enum PhaseFieldStabilityAnalyzer {
                                     } else {
                                         aF = mid
                                     }
-                                    if (b - aF) <= 1e-5 * max(1.0, b) { break }
+                                    if (b - aF) <= 1e-5 * max(1e-12, abs(b)) { break }
                                 }
                             }
                         }
@@ -1181,12 +1463,10 @@ public enum PhaseFieldStabilityAnalyzer {
                         widthUnilateral = fwhmB
                         let stUni = HomogeneousPointState(
                             mu: b, material: material, pfKind: pfKind, gc: safeGc, ell: safeEll,
-                            kRes: kRes, kFound: kFound, e0: e0
+                            kRes: kRes, kFound: kFound, e0: e0, bilayerSubstrate: bilayerSubstrate
                         )
-                        let oneMinusAU = max(1e-3, 1.0 - stUni.alpha0)
-                        let qHiU = hasFinite ? max(qSearchMax, 12.0 * sqrt(kFound / cScale) / oneMinusAU) : qSearchMax
-                        let resUni = findMinSchurAlongRay(state: stUni, theta: resThresh.theta, qMin: qSearchMin, qMax: qHiU)
-                        lambdaUnilateral = (hasFinite && resUni.qMag > 1e-9) ? (2.0 * Double.pi / resUni.qMag) : .infinity
+                        let clsUni = classifyState(stUni)
+                        lambdaUnilateral = (clsUni.hasFinite && clsUni.qDom > 1e-9) ? (2.0 * Double.pi / clsUni.qDom) : .infinity
                     } else {
                         muUnilateral = .infinity
                         lambdaUnilateral = .infinity
@@ -1202,26 +1482,41 @@ public enum PhaseFieldStabilityAnalyzer {
         func evalStateAndMinSchur(_ muVal: Double) -> (
             st: HomogeneousPointState,
             qHi: Double,
-            res: (schurMin: Double, qMag: Double, theta: Double)
+            res: (schurMin: Double, qMag: Double, theta: Double),
+            isTypeI: Bool
         ) {
             let st = HomogeneousPointState(
                 mu: muVal, material: material, pfKind: pfKind, gc: safeGc, ell: safeEll,
-                kRes: kRes, kFound: kFound, e0: e0
+                kRes: kRes, kFound: kFound, e0: e0, bilayerSubstrate: bilayerSubstrate
             )
-            let oneMinusA = max(1e-3, 1.0 - st.alpha0)
-            let qHi = hasFinite ? max(qSearchMax, 12.0 * sqrt(kFound / cScale) / oneMinusA) : qSearchMax
-            let res: (schurMin: Double, qMag: Double, theta: Double)
-            if !hasFinite, let dom = effectiveConicDomain {
-                res = minDiscreteLatticeSchur(state: st, lxEff: dom.0, lyEff: dom.1)
-            } else {
-                res = findMinSchur(state: st, qMin: qSearchMin, qMax: qHi, nAngles: 180, nRadii: 96)
+            let qHi = effectiveCScale(for: st)
+            if !hasFoundation, let dom = fixedConicDomainNoFoundation {
+                let res = minDiscreteLatticeSchur(state: st, lxEff: dom.0, lyEff: dom.1)
+                return (st, qHi, res, false)
             }
-            return (st, qHi, res)
+            var res = findMinSchur(state: st, qMin: qSearchMin, qMax: qHi, nAngles: 180, nRadii: 96)
+            var evalTypeI = hasFinite
+            if isBilayer {
+                let zp = st.minZeroPlusSchur(nAngles: 180)
+                let tolRel = 1e-10 * max(1e-18, abs(st.hAA0))
+                evalTypeI = (res.qMag > 1.05 * qSearchMin) && (res.schurMin < zp.schurMin - tolRel)
+                if !evalTypeI {
+                    if let dom = domainBox() {
+                        res = minDiscreteLatticeSchur(state: st, lxEff: dom.0, lyEff: dom.1)
+                    } else if zp.schurMin <= res.schurMin {
+                        res = (zp.schurMin, 0.0, zp.theta)
+                    } else {
+                        res = (res.schurMin, 0.0, res.theta)
+                    }
+                }
+            }
+            return (st, qHi, res, evalTypeI)
         }
 
         var muEval = activeThresh * (1.0 + safeOverdrive)
         var evalCur = evalStateAndMinSchur(muEval)
-        if evalCur.res.schurMin >= -1e-12 {
+        let hScaleThresh = max(1e-18, abs(stThresh.hAA0))
+        if evalCur.res.schurMin >= -1e-12 * hScaleThresh {
             let fallbackFracs = [0.25 * safeOverdrive, 0.05 * safeOverdrive, 1e-3, 1e-4, 1e-5, 0.0]
             for frac in fallbackFracs {
                 let muCand = muThreshold * (1.0 + frac)
@@ -1230,18 +1525,19 @@ public enum PhaseFieldStabilityAnalyzer {
                     muEval = muCand
                     evalCur = cand
                 }
-                if evalCur.res.schurMin < -1e-9 { break }
+                if evalCur.res.schurMin < -1e-9 * hScaleThresh { break }
             }
         }
         let stEval = evalCur.st
         let resEval = evalCur.res
+        let finalHasFinite = isBilayer ? evalCur.isTypeI : hasFinite
 
-        let qGrowth = hasFinite ? resEval.qMag : 0.0
-        let lambdaGrowth = (hasFinite && qGrowth > 1e-9) ? (2.0 * Double.pi / qGrowth) : .infinity
+        let qGrowth = finalHasFinite ? resEval.qMag : 0.0
+        let lambdaGrowth = (finalHasFinite && qGrowth > 1e-9) ? (2.0 * Double.pi / qGrowth) : .infinity
         let maxGrowth = -resEval.schurMin
 
         // Check rotational isotropy on the peak circle |q| = qRing
-        let qRing = hasFinite ? qGrowth : ((resEval.qMag > 1e-9) ? resEval.qMag : qSearchMin)
+        let qRing = finalHasFinite ? qGrowth : ((resEval.qMag > 1e-9) ? resEval.qMag : qSearchMin)
         var minOnRing = Double.infinity
         var maxOnRing = -Double.infinity
         for ia in 0..<72 {
@@ -1250,18 +1546,18 @@ public enum PhaseFieldStabilityAnalyzer {
             if sig < minOnRing { minOnRing = sig }
             if sig > maxOnRing { maxOnRing = sig }
         }
-        let isOriented = (maxOnRing - minOnRing) > 1e-4 * max(1e-6, abs(maxOnRing))
+        let isOriented = (maxOnRing - minOnRing) > 1e-4 * max(1e-18, abs(maxOnRing))
 
         // Locate distinct peak spots on the circle |q| = qGrowth (for visual crosshairs)
         var peakSpots: [PhaseFieldGrowthRateMap2D.WavevectorSpot] = []
-        if isOriented && hasFinite && qGrowth > 1e-9 {
+        if isOriented && finalHasFinite && qGrowth > 1e-9 {
             let nAngSpot = 360
             var ringSig = [Double](repeating: 0.0, count: nAngSpot)
             for ia in 0..<nAngSpot {
                 let th = Double(ia) * (2.0 * Double.pi) / Double(nAngSpot)
                 ringSig[ia] = stEval.growthRate(qx: qGrowth * cos(th), qy: qGrowth * sin(th))
             }
-            let peakFloor = maxGrowth - 0.08 * max(1e-9, maxOnRing - minOnRing)
+            let peakFloor = maxGrowth - 0.08 * max(1e-18, maxOnRing - minOnRing)
             for ia in 0..<nAngSpot {
                 let prev = ringSig[(ia + nAngSpot - 1) % nAngSpot]
                 let cur = ringSig[ia]
@@ -1280,15 +1576,15 @@ public enum PhaseFieldStabilityAnalyzer {
         }
 
         // Sample 2D map over [-qMapMax, +qMapMax]^2
-        let qMapMax = hasFinite ? max(1e-3, 2.15 * max(qThresh, qGrowth)) : max(1e-3, max(3.0 / safeEll, 1.6 * resEval.qMag))
+        let qMapMax = finalHasFinite ? max(1e-3, 2.15 * max(qThresh, qGrowth)) : max(1e-3, max(3.0 / safeEll, 1.6 * resEval.qMag))
         var grid = [Double](repeating: 0.0, count: safeGridN * safeGridN)
         let denom = Double(safeGridN - 1)
         for iy in 0..<safeGridN {
             let qy = -qMapMax + (2.0 * qMapMax) * Double(iy) / denom
             for ix in 0..<safeGridN {
                 let qx = -qMapMax + (2.0 * qMapMax) * Double(ix) / denom
-                if !hasFinite && abs(qx) <= 1e-15 && abs(qy) <= 1e-15 {
-                    grid[iy * safeGridN + ix] = maxGrowth
+                if !finalHasFinite && abs(qx) <= 1e-15 && abs(qy) <= 1e-15 {
+                    grid[iy * safeGridN + ix] = isBilayer ? -stEval.minZeroPlusSchur(nAngles: 36).schurMin : maxGrowth
                 } else {
                     grid[iy * safeGridN + ix] = stEval.growthRate(qx: qx, qy: qy)
                 }
@@ -1313,10 +1609,12 @@ public enum PhaseFieldStabilityAnalyzer {
             lambdaGrowth: lambdaGrowth,
             angleGrowthDeg: resEval.theta * 180.0 / Double.pi,
             maxGrowthRate: maxGrowth,
-            hasFiniteWavelength: hasFinite,
+            hasFiniteWavelength: finalHasFinite,
             isOriented: isOriented,
             zenerRatio: material.zenerRatio,
-            peakSpots: peakSpots
+            peakSpots: peakSpots,
+            isBilayer: isBilayer,
+            substrateYielded: stEval.substrateYielded || stThresh.substrateYielded
         )
     }
 }
@@ -1351,6 +1649,31 @@ extension PhaseFieldFracture2DModel {
             finiteDomain: kFound > 1e-12 ? nil : (mesh.lx, mesh.ly, mesh.bcX, mesh.bcY)
         )
     }
+}
+
+extension BilayerFracture2DModel {
+    /// Compute the exact 5-DOF film-interface-substrate Fourier Schur-complement growth-rate map `sigma(qx, qy) = -S(q)`.
+    public func stabilityMap(overdrive: Double = 0.03, gridN: Int = 65) -> PhaseFieldGrowthRateMap2D {
+        PhaseFieldStabilityAnalyzer.computeStabilityMap(
+            material: film.material,
+            pfKind: film.pfKind,
+            gc: film.gc,
+            ell: film.ell,
+            kRes: film.kRes,
+            kFound: kInt,
+            e0: (film.e0_11, film.e0_22, film.e0_g12),
+            overdrive: overdrive,
+            gridN: gridN,
+            irreversible: film.irreversible,
+            irreversibilityMode: film.irreversibilityMode,
+            crackLockThreshold: film.crackLockThreshold,
+            finiteDomain: (film.mesh.lx, film.mesh.ly, film.mesh.bcX, film.mesh.bcY),
+            bilayerSubstrate: substrate
+        )
+    }
+}
+
+extension PhaseFieldFracture2DModel {
 
     /// Solve the discrete Q1 FEM conic Rayleigh stability problem directly on the assembled sparse Hessian:
     ///   `lambda_cone = min_{da in C} (da^T (K_aa - K_au K_uu^(-1) K_ua) da) / (da^T W da)`

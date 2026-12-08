@@ -306,7 +306,7 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
             let minNu = (cfg.pfSplit == .miehe) ? 0.0 : -0.95
             let safeNu = min(0.499, max(minNu, cfg.pfPoissonNu.isFinite ? cfg.pfPoissonNu : 0.25))
             if safeNu != cfg.pfPoissonNu { cfg.pfPoissonNu = safeNu }
-            let safeGc = max(1e-6, cfg.pfGc.isFinite ? cfg.pfGc : 0.5)
+            let safeGc = max(1e-8, cfg.pfGc.isFinite ? cfg.pfGc : 0.5)
             if safeGc != cfg.pfGc { cfg.pfGc = safeGc }
             let safeEll = max(1e-4, cfg.pfEll.isFinite ? cfg.pfEll : 0.08)
             if safeEll != cfg.pfEll { cfg.pfEll = safeEll }
@@ -385,7 +385,7 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
                 if safeSubNu != cfg.pfSubPoissonNu { cfg.pfSubPoissonNu = safeSubNu }
                 let safeSubEta = max(1e-4, cfg.pfSubThicknessRatio.isFinite ? cfg.pfSubThicknessRatio : 2.0)
                 if safeSubEta != cfg.pfSubThicknessRatio { cfg.pfSubThicknessRatio = safeSubEta }
-                let safeSubSigY = max(1e-6, cfg.pfSubYieldStress.isFinite ? cfg.pfSubYieldStress : 0.15)
+                let safeSubSigY = max(1e-7, cfg.pfSubYieldStress.isFinite ? cfg.pfSubYieldStress : 0.15)
                 if cfg.pfSubLaw == .elastoplasticJ2 && safeSubSigY != cfg.pfSubYieldStress { cfg.pfSubYieldStress = safeSubSigY }
                 let safeSubH = max(0.0, cfg.pfSubHardeningH.isFinite ? cfg.pfSubHardeningH : 0.0)
                 if cfg.pfSubLaw == .elastoplasticJ2 && safeSubH != cfg.pfSubHardeningH { cfg.pfSubHardeningH = safeSubH }

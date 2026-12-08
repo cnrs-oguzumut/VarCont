@@ -619,67 +619,73 @@ private struct AlphaFourierSpectrumPanelView: View {
                         }
                     }
 
-                    // 2. Overlay analytical σ(q) = 0 unstable boundary contour (white)
-                    if let sm = stabilityMap, sm.isValid, sm.qMax > 1e-9 {
-                        let gn = sm.gridN
-                        let smCell = (CGFloat(sm.qMax) * 2.0 * scale) / CGFloat(gn)
-                        let smLeft = ox - CGFloat(sm.qMax) * scale
-                        let smBottom = oy + CGFloat(sm.qMax) * scale
-                        for iy in 1..<(gn - 1) {
-                            let row = iy * gn
-                            for ix in 1..<(gn - 1) {
-                                let v = sm.sigmaGrid[row + ix]
-                                guard v.isFinite && v > 0.0 else { continue }
-                                if sm.sigmaGrid[row + (ix - 1)] <= 0.0
-                                    || sm.sigmaGrid[row + (ix + 1)] <= 0.0
-                                    || sm.sigmaGrid[(iy - 1) * gn + ix] <= 0.0
-                                    || sm.sigmaGrid[(iy + 1) * gn + ix] <= 0.0 {
-                                    let rx = smLeft + CGFloat(ix) * smCell
-                                    let ry = smBottom - CGFloat(iy + 1) * smCell
-                                    let cr = CGRect(x: rx, y: ry, width: max(1.0, smCell + 0.4), height: max(1.0, smCell + 0.4))
-                                    if rect.intersects(cr) {
-                                        ctx.fill(Path(cr), with: .color(Color.white.opacity(0.68)))
+                    // 2–5. Overlay analytical contour, axes, peak ring/spots, and observed FFT peaks clipped to plot rect
+                    ctx.drawLayer { layerCtx in
+                        layerCtx.clip(to: Path(rect))
+
+                        if let sm = stabilityMap, sm.isValid, sm.qMax > 1e-9 {
+                            let gn = sm.gridN
+                            let smCell = (CGFloat(sm.qMax) * 2.0 * scale) / CGFloat(gn)
+                            let smLeft = ox - CGFloat(sm.qMax) * scale
+                            let smBottom = oy + CGFloat(sm.qMax) * scale
+                            for iy in 1..<(gn - 1) {
+                                let row = iy * gn
+                                for ix in 1..<(gn - 1) {
+                                    let v = sm.sigmaGrid[row + ix]
+                                    guard v.isFinite && v > 0.0 else { continue }
+                                    if sm.sigmaGrid[row + (ix - 1)] <= 0.0
+                                        || sm.sigmaGrid[row + (ix + 1)] <= 0.0
+                                        || sm.sigmaGrid[(iy - 1) * gn + ix] <= 0.0
+                                        || sm.sigmaGrid[(iy + 1) * gn + ix] <= 0.0 {
+                                        let rx = smLeft + CGFloat(ix) * smCell
+                                        let ry = smBottom - CGFloat(iy + 1) * smCell
+                                        let cr = CGRect(x: rx, y: ry, width: max(1.0, smCell + 0.4), height: max(1.0, smCell + 0.4))
+                                        if rect.intersects(cr) {
+                                            layerCtx.fill(Path(cr), with: .color(Color.white.opacity(0.68)))
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
 
-                    // 3. Axes qx = 0, qy = 0
-                    var axes = Path()
-                    axes.move(to: CGPoint(x: rect.minX, y: oy))
-                    axes.addLine(to: CGPoint(x: rect.maxX, y: oy))
-                    axes.move(to: CGPoint(x: ox, y: rect.minY))
-                    axes.addLine(to: CGPoint(x: ox, y: rect.maxY))
-                    ctx.stroke(axes, with: .color(Color.white.opacity(0.24)), style: StrokeStyle(lineWidth: 0.6, dash: [2, 2]))
+                        var axes = Path()
+                        axes.move(to: CGPoint(x: rect.minX, y: oy))
+                        axes.addLine(to: CGPoint(x: rect.maxX, y: oy))
+                        axes.move(to: CGPoint(x: ox, y: rect.minY))
+                        axes.addLine(to: CGPoint(x: ox, y: rect.maxY))
+                        layerCtx.stroke(axes, with: .color(Color.white.opacity(0.24)), style: StrokeStyle(lineWidth: 0.6, dash: [2, 2]))
 
-                    // 4. Analytical peak spots (gold circles)
-                    if let sm = stabilityMap, sm.isValid {
-                        for spot in sm.peakSpots {
-                            let sx = ox + CGFloat(spot.qx) * scale
-                            let sy = oy - CGFloat(spot.qy) * scale
-                            guard rect.contains(CGPoint(x: sx, y: sy)) else { continue }
-                            let r: CGFloat = 4.5
-                            var circ = Path()
-                            circ.addEllipse(in: CGRect(x: sx - r, y: sy - r, width: 2 * r, height: 2 * r))
-                            ctx.stroke(circ, with: .color(Color.yellow.opacity(0.95)), lineWidth: 1.35)
+                        if let sm = stabilityMap, sm.isValid {
+                            if !sm.isOriented && sm.hasFiniteWavelength && sm.qGrowth > 1e-9 {
+                                let ringR = CGFloat(sm.qGrowth) * scale
+                                if ringR <= 0.5 * side * 1.45 {
+                                    let ringRect = CGRect(x: ox - ringR, y: oy - ringR, width: 2.0 * ringR, height: 2.0 * ringR)
+                                    layerCtx.stroke(Path(ellipseIn: ringRect), with: .color(Color.yellow.opacity(0.85)), style: StrokeStyle(lineWidth: 1.15, dash: [3, 2]))
+                                }
+                            }
+                            for spot in sm.peakSpots {
+                                let sx = ox + CGFloat(spot.qx) * scale
+                                let sy = oy - CGFloat(spot.qy) * scale
+                                let r: CGFloat = 4.5
+                                var circ = Path()
+                                circ.addEllipse(in: CGRect(x: sx - r, y: sy - r, width: 2 * r, height: 2 * r))
+                                layerCtx.stroke(circ, with: .color(Color.yellow.opacity(0.95)), lineWidth: 1.35)
+                            }
                         }
-                    }
 
-                    // 5. Observed top FFT peak crosshairs (cyan)
-                    if spec.hasSignal {
-                        for (idx, pk) in spec.observedPeaks.enumerated() {
-                            let sx = ox + CGFloat(pk.qx) * scale
-                            let sy = oy - CGFloat(pk.qy) * scale
-                            guard rect.contains(CGPoint(x: sx, y: sy)) else { continue }
-                            let arm: CGFloat = (idx < 2) ? 4.5 : 3.0
-                            let alphaCol: Double = (idx < 2) ? 0.95 : 0.65
-                            var cross = Path()
-                            cross.move(to: CGPoint(x: sx - arm, y: sy))
-                            cross.addLine(to: CGPoint(x: sx + arm, y: sy))
-                            cross.move(to: CGPoint(x: sx, y: sy - arm))
-                            cross.addLine(to: CGPoint(x: sx, y: sy + arm))
-                            ctx.stroke(cross, with: .color(Color.cyan.opacity(alphaCol)), lineWidth: idx < 2 ? 1.4 : 1.0)
+                        if spec.hasSignal {
+                            for (idx, pk) in spec.observedPeaks.enumerated() {
+                                let sx = ox + CGFloat(pk.qx) * scale
+                                let sy = oy - CGFloat(pk.qy) * scale
+                                let arm: CGFloat = (idx < 2) ? 4.5 : 3.0
+                                let alphaCol: Double = (idx < 2) ? 0.95 : 0.65
+                                var cross = Path()
+                                cross.move(to: CGPoint(x: sx - arm, y: sy))
+                                cross.addLine(to: CGPoint(x: sx + arm, y: sy))
+                                cross.move(to: CGPoint(x: sx, y: sy - arm))
+                                cross.addLine(to: CGPoint(x: sx, y: sy + arm))
+                                layerCtx.stroke(cross, with: .color(Color.cyan.opacity(alphaCol)), lineWidth: idx < 2 ? 1.4 : 1.0)
+                            }
                         }
                     }
 

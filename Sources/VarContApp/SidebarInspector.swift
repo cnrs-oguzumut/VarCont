@@ -114,12 +114,12 @@ public struct SidebarInspector: View {
             vm.noteUserConfigEdit()
             if vm.isPhaseField2DMode { vm.refreshPotentialPreview() }
         }
-        .onChange(of: vm.pfSubLaw) { _, _ in vm.noteUserConfigEdit() }
-        .onChange(of: vm.pfSubYoungE) { _, _ in vm.noteUserConfigEdit() }
-        .onChange(of: vm.pfSubPoissonNu) { _, _ in vm.noteUserConfigEdit() }
-        .onChange(of: vm.pfSubThicknessRatio) { _, _ in vm.noteUserConfigEdit() }
-        .onChange(of: vm.pfSubYieldStress) { _, _ in vm.noteUserConfigEdit() }
-        .onChange(of: vm.pfSubHardeningH) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pfSubLaw) { _, _ in vm.noteUserConfigEdit(); if vm.isPhaseField2DMode && vm.useElasticFoundation && vm.pfUseBilayerSubstrate { vm.refreshPotentialPreview() } }
+        .onChange(of: vm.pfSubYoungE) { _, _ in vm.noteUserConfigEdit(); if vm.isPhaseField2DMode && vm.useElasticFoundation && vm.pfUseBilayerSubstrate { vm.refreshPotentialPreview() } }
+        .onChange(of: vm.pfSubPoissonNu) { _, _ in vm.noteUserConfigEdit(); if vm.isPhaseField2DMode && vm.useElasticFoundation && vm.pfUseBilayerSubstrate { vm.refreshPotentialPreview() } }
+        .onChange(of: vm.pfSubThicknessRatio) { _, _ in vm.noteUserConfigEdit(); if vm.isPhaseField2DMode && vm.useElasticFoundation && vm.pfUseBilayerSubstrate { vm.refreshPotentialPreview() } }
+        .onChange(of: vm.pfSubYieldStress) { _, _ in vm.noteUserConfigEdit(); if vm.isPhaseField2DMode && vm.useElasticFoundation && vm.pfUseBilayerSubstrate { vm.refreshPotentialPreview() } }
+        .onChange(of: vm.pfSubHardeningH) { _, _ in vm.noteUserConfigEdit(); if vm.isPhaseField2DMode && vm.useElasticFoundation && vm.pfUseBilayerSubstrate { vm.refreshPotentialPreview() } }
         .onChange(of: vm.pfUseOutOfPlane) { _, on in
             if !vm.isSuppressingPresetEdits && on { vm.pfSolverMode = .quasiStaticLBFGS }
             vm.noteUserConfigEdit()
@@ -140,10 +140,10 @@ public struct SidebarInspector: View {
         .onChange(of: vm.pfPinholeCount) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfPinholeRadius) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfPinholeSeed) { _, _ in vm.noteUserConfigEdit() }
-        .onChange(of: vm.pfBCX) { _, _ in vm.noteUserConfigEdit(); if vm.isPhaseField2DMode && !vm.useElasticFoundation { vm.refreshPotentialPreview() } }
-        .onChange(of: vm.pfBCY) { _, _ in vm.noteUserConfigEdit(); if vm.isPhaseField2DMode && !vm.useElasticFoundation { vm.refreshPotentialPreview() } }
-        .onChange(of: vm.pfLx) { _, _ in vm.noteUserConfigEdit(); if vm.isPhaseField2DMode && !vm.useElasticFoundation { vm.refreshPotentialPreview() } }
-        .onChange(of: vm.pfLy) { _, _ in vm.noteUserConfigEdit(); if vm.isPhaseField2DMode && !vm.useElasticFoundation { vm.refreshPotentialPreview() } }
+        .onChange(of: vm.pfBCX) { _, _ in vm.noteUserConfigEdit(); if vm.isPhaseField2DMode && (!vm.useElasticFoundation || vm.pfUseBilayerSubstrate) { vm.refreshPotentialPreview() } }
+        .onChange(of: vm.pfBCY) { _, _ in vm.noteUserConfigEdit(); if vm.isPhaseField2DMode && (!vm.useElasticFoundation || vm.pfUseBilayerSubstrate) { vm.refreshPotentialPreview() } }
+        .onChange(of: vm.pfLx) { _, _ in vm.noteUserConfigEdit(); if vm.isPhaseField2DMode && (!vm.useElasticFoundation || vm.pfUseBilayerSubstrate) { vm.refreshPotentialPreview() } }
+        .onChange(of: vm.pfLy) { _, _ in vm.noteUserConfigEdit(); if vm.isPhaseField2DMode && (!vm.useElasticFoundation || vm.pfUseBilayerSubstrate) { vm.refreshPotentialPreview() } }
         .onChange(of: vm.pfNx) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfNy) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfSolverMode) { _, newMode in
@@ -580,7 +580,8 @@ public struct SidebarInspector: View {
                     pfIrreversible: vm.pfKind == .at1 || vm.pfIrreversible,
                     pfBCX: vm.pfBCX,
                     pfBCY: vm.pfBCY,
-                    pfUseOutOfPlane: vm.pfUseOutOfPlane
+                    pfUseOutOfPlane: vm.pfUseOutOfPlane,
+                    pfUseBilayerSubstrate: vm.pfUseBilayerSubstrate
                 )
 
                 VStack(alignment: .leading, spacing: 4) {
@@ -903,38 +904,39 @@ public struct SidebarInspector: View {
                             .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.primary.opacity(0.10), lineWidth: 1))
 
                         let showIrrev = vm.pfIrreversible || vm.pfKind == .at1
+                        let biTag = stabMap.isBilayer ? (stabMap.substrateYielded ? " · 5-DOF J₂" : " · 5-DOF") : ""
                         if showIrrev {
                             let uniStr = stabMap.muUnilateral.isFinite
-                                ? String(format: "%.3f", stabMap.muUnilateral)
+                                ? String(format: "%.4g", stabMap.muUnilateral)
                                 : "∞"
                             if vm.pfKind == .at1 {
                                 let at1Text = (stabMap.muThreshold > stabMap.muElasticThreshold * 1.005)
-                                    ? String(format: "ε̄_e=%.3f · ε̄_b=%.3f · ε̄_s=%@", stabMap.muElasticThreshold, stabMap.muThreshold, uniStr)
-                                    : String(format: "ε̄_e=ε̄_b=%.3f · ε̄_s=%@ (δα≥0)", stabMap.muElasticThreshold, uniStr)
+                                    ? String(format: "ε̄_e=%.4g · ε̄_b=%.4g · ε̄_s=%@%@", stabMap.muElasticThreshold, stabMap.muThreshold, uniStr, biTag)
+                                    : String(format: "ε̄_e=ε̄_b=%.4g · ε̄_s=%@ (δα≥0)%@", stabMap.muElasticThreshold, uniStr, biTag)
                                 Text(at1Text)
                                     .font(.system(size: 9.5, weight: .medium, design: .monospaced))
                                     .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.85)
+                                    .lineLimit(2)
+                                    .fixedSize(horizontal: false, vertical: true)
                                     .help("ε̄_e: AT1 elastic damage nucleation threshold. ε̄_b: rate-bifurcation strain where min_q S(q; ε̄) = 0. ε̄_s: unilateral fixed-load stability limit where F₂[δα; ε̄] ≤ 0 first admits δα(x) ≥ 0 despite S(0) > 0.")
                             } else {
-                                Text(String(format: "ε̄_b=%.3f (rate) · ε̄_s=%@ (δα≥0)", stabMap.muThreshold, uniStr))
+                                Text(String(format: "ε̄_b=%.4g · ε̄_s=%@ (δα≥0)%@", stabMap.muThreshold, uniStr, biTag))
                                     .font(.system(size: 9.5, weight: .medium, design: .monospaced))
                                     .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.85)
+                                    .lineLimit(2)
+                                    .fixedSize(horizontal: false, vertical: true)
                                     .help("ε̄_b: rate-bifurcation strain where min_q S(q; ε̄) = 0 (forward loading α̇ ≥ 0). ε̄_s: unilateral fixed-load stability limit where F₂[δα; ε̄] ≤ 0 first admits a non-negative perturbation δα(x) ≥ 0 despite the homogeneous zero-mode penalty S(0) = H_αα(0) > 0.")
                             }
 
                             HStack(spacing: 6) {
                                 if stabMap.hasFiniteWavelength {
                                     let shiftPct = stabMap.wavelengthShiftFraction * 100.0
-                                    let wText = stabMap.widthUnilateral.isFinite ? String(format: " · w_s=%.2f", stabMap.widthUnilateral) : ""
-                                    Text(String(format: "λ_g=%.3f (%+.1f%%)%@", stabMap.lambdaGrowth, shiftPct, wText))
+                                    let wText = stabMap.widthUnilateral.isFinite ? String(format: " · w_s=%.3g", stabMap.widthUnilateral) : ""
+                                    Text(String(format: "λ_g=%.4g (%+.1f%%)%@", stabMap.lambdaGrowth, shiftPct, wText))
                                         .font(.system(size: 9.5, design: .monospaced))
                                         .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                        .minimumScaleFactor(0.85)
+                                        .lineLimit(2)
+                                        .fixedSize(horizontal: false, vertical: true)
                                     Spacer(minLength: 2)
                                     Button("L=λ") { vm.applyGrowthRateWavelength(periods: 1) }
                                         .buttonStyle(.bordered)
@@ -946,29 +948,23 @@ public struct SidebarInspector: View {
                                         .help("Set square domain Lx = Ly = 2·λ_growth (2 periods)")
                                 } else {
                                     let wDomText = (stabMap.widthUnilateral.isFinite && stabMap.widthUnilateral < 1.9 * max(vm.pfLx, vm.pfLy))
-                                        ? String(format: " · w_s=%.2f", stabMap.widthUnilateral)
+                                        ? String(format: " · w_s=%.3g", stabMap.widthUnilateral)
                                         : ""
-                                    Text("Type-II (finite Ω)\(wDomText)")
+                                    Text("Type-II (q→0 / finite Ω)\(wDomText)")
                                         .font(.system(size: 9.5, design: .monospaced))
                                         .foregroundStyle(.secondary)
                                 }
                             }
                         } else {
-                            HStack(spacing: 6) {
-                                if stabMap.hasFiniteWavelength {
-                                    let shiftPct = stabMap.wavelengthShiftFraction * 100.0
-                                    Text(String(format: "ε̄_c=%.3f · λ_g=%.3f (%+.1f%%)", stabMap.muThreshold, stabMap.lambdaGrowth, shiftPct))
-                                        .font(.system(size: 9.5, design: .monospaced))
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                        .minimumScaleFactor(0.85)
-                                } else {
-                                    Text(String(format: "ε̄_c=%.3f · Type-II (q→0)", stabMap.muThreshold))
-                                        .font(.system(size: 9.5, design: .monospaced))
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer(minLength: 2)
-                                if stabMap.hasFiniteWavelength {
+                            if stabMap.hasFiniteWavelength {
+                                let shiftPct = stabMap.wavelengthShiftFraction * 100.0
+                                Text(String(format: "ε̄_c=%.4g · λ_g=%.4g (%+.1f%%)%@", stabMap.muThreshold, stabMap.lambdaGrowth, shiftPct, biTag))
+                                    .font(.system(size: 9.5, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                HStack(spacing: 6) {
+                                    Spacer(minLength: 2)
                                     Button("L=λ") { vm.applyGrowthRateWavelength(periods: 1) }
                                         .buttonStyle(.bordered)
                                         .controlSize(.mini)
@@ -978,6 +974,12 @@ public struct SidebarInspector: View {
                                         .controlSize(.mini)
                                         .help("Set square domain Lx = Ly = 2·λ_growth (2 periods)")
                                 }
+                            } else {
+                                Text(String(format: "ε̄_c=%.4g · Type-II (q→0)%@", stabMap.muThreshold, biTag))
+                                    .font(.system(size: 9.5, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
                         }
                     }
@@ -985,7 +987,9 @@ public struct SidebarInspector: View {
                     let ratio = vm.useElasticFoundation && vm.lam2 > 1e-6 ? (vm.pfEll / vm.lam2) : 0.0
                     Label(
                         vm.useElasticFoundation
-                            ? String(format: "Homogeneous state stable for all ε̄ (substrate too stiff: ℓ/λ₂ = %.2f; increase λ₂ or reduce ℓ)", ratio)
+                            ? (vm.pfUseBilayerSubstrate
+                                ? String(format: "Homogeneous 5-DOF bilayer state stable for all ε̄ (E_s=%.3g, h_s/h_f=%.3g, ℓ/λ₂=%.2f)", vm.pfSubYoungE, vm.pfSubThicknessRatio, ratio)
+                                : String(format: "Homogeneous state stable for all ε̄ (substrate too stiff: ℓ/λ₂ = %.2f; increase λ₂ or reduce ℓ)", ratio))
                             : "No linear fracture instability detected for this loading tensor",
                         systemImage: "info.circle.fill"
                     )
@@ -2518,91 +2522,121 @@ private struct PhaseFieldGrowthRateMiniMapView: View {
     let data: PhaseFieldGrowthRateMap2D
 
     var body: some View {
-        Canvas { ctx, size in
-            let n = data.gridN
-            guard n >= 2, data.sigmaGrid.count == n * n else { return }
-
-            let padL: CGFloat = 18
-            let padB: CGFloat = 14
-            let padT: CGFloat = 16
-            let padR: CGFloat = 8
-            let plotW = max(20, size.width - padL - padR)
-            let plotH = max(20, size.height - padT - padB)
-            let side = min(plotW, plotH)
-            let plotRect = CGRect(
-                x: padL + 0.5 * (plotW - side),
-                y: padT + 0.5 * (plotH - side),
-                width: side,
-                height: side
-            )
-
-            let maxPos = max(1e-6, data.maxGrowthRate.isFinite ? data.maxGrowthRate : 1.0)
-            var maxNeg = 1e-6
-            for v in data.sigmaGrid where v.isFinite && v < 0.0 {
-                if -v > maxNeg { maxNeg = -v }
+        let biHdr = data.isBilayer ? (data.substrateYielded ? " · 5-DOF J₂" : " · 5-DOF") : ""
+        let header: String = {
+            if !data.hasFiniteWavelength {
+                return "σ(q) > 0 · Type-II (q→0)" + biHdr
+            } else if data.isOriented {
+                return "σ(q) > 0 · \(data.peakSpots.count) spots" + biHdr
+            } else {
+                return "σ(q) > 0 · isotropic ring" + biHdr
             }
-            let logNegScale = log1p(maxNeg / maxPos)
+        }()
+        VStack(spacing: 2) {
+            HStack(spacing: 4) {
+                Text(header)
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(.red)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                Spacer(minLength: 4)
+                Text(String(format: "±%.3g", data.qMax))
+                    .font(.system(size: 8, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
+            }
+            .padding(.leading, 18)
+            .padding(.trailing, 8)
+            .padding(.top, 3)
 
-            let cell = side / CGFloat(n)
-            for iy in 0..<n {
-                for ix in 0..<n {
-                    let v = data.sigmaGrid[iy * n + ix]
-                    guard v.isFinite else { continue }
-                    let col: Color
-                    if v > 0.0 {
-                        let t = min(1.0, max(0.0, v / maxPos))
-                        col = Color(red: 0.72 + 0.24 * t, green: 0.22 * (1.0 - t), blue: 0.14 * (1.0 - t))
-                    } else {
-                        let t = min(1.0, max(0.0, log1p(-v / maxPos) / max(1e-6, logNegScale)))
-                        col = Color(red: 0.12 + 0.16 * (1.0 - t), green: 0.24 + 0.26 * (1.0 - t), blue: 0.42 + 0.34 * (1.0 - t))
-                    }
-                    let rx = plotRect.minX + CGFloat(ix) * cell
-                    let ry = plotRect.maxY - CGFloat(iy + 1) * cell
-                    ctx.fill(Path(CGRect(x: rx, y: ry, width: cell + 0.6, height: cell + 0.6)), with: .color(col))
+            Canvas { ctx, size in
+                let n = data.gridN
+                guard n >= 2, data.sigmaGrid.count == n * n else { return }
 
-                    // Subtle zero-level contour highlight where sigma changes sign
-                    if v > 0.0 && ix > 0 && ix + 1 < n && iy > 0 && iy + 1 < n {
-                        let n0 = data.sigmaGrid[iy * n + (ix - 1)]
-                        let n1 = data.sigmaGrid[iy * n + (ix + 1)]
-                        let n2 = data.sigmaGrid[(iy - 1) * n + ix]
-                        let n3 = data.sigmaGrid[(iy + 1) * n + ix]
-                        if n0 <= 0.0 || n1 <= 0.0 || n2 <= 0.0 || n3 <= 0.0 {
-                            ctx.fill(Path(CGRect(x: rx, y: ry, width: cell + 0.4, height: cell + 0.4)), with: .color(Color.white.opacity(0.65)))
+                let padL: CGFloat = 18
+                let padB: CGFloat = 14
+                let padT: CGFloat = 2
+                let padR: CGFloat = 8
+                let plotW = max(20, size.width - padL - padR)
+                let plotH = max(20, size.height - padT - padB)
+                let side = min(plotW, plotH)
+                let plotRect = CGRect(
+                    x: padL + 0.5 * (plotW - side),
+                    y: padT + 0.5 * (plotH - side),
+                    width: side,
+                    height: side
+                )
+
+                let maxPos = max(1e-30, data.maxGrowthRate.isFinite ? data.maxGrowthRate : 1.0)
+                var maxNeg = 1e-30
+                for v in data.sigmaGrid where v.isFinite && v < 0.0 {
+                    if -v > maxNeg { maxNeg = -v }
+                }
+                let logNegScale = log1p(maxNeg / maxPos)
+
+                let cell = side / CGFloat(n)
+                for iy in 0..<n {
+                    for ix in 0..<n {
+                        let v = data.sigmaGrid[iy * n + ix]
+                        guard v.isFinite else { continue }
+                        let col: Color
+                        if v > 0.0 {
+                            let t = min(1.0, max(0.0, v / maxPos))
+                            col = Color(red: 0.72 + 0.24 * t, green: 0.22 * (1.0 - t), blue: 0.14 * (1.0 - t))
+                        } else {
+                            let t = min(1.0, max(0.0, log1p(-v / maxPos) / max(1e-6, logNegScale)))
+                            col = Color(red: 0.12 + 0.16 * (1.0 - t), green: 0.24 + 0.26 * (1.0 - t), blue: 0.42 + 0.34 * (1.0 - t))
+                        }
+                        let rx = plotRect.minX + CGFloat(ix) * cell
+                        let ry = plotRect.maxY - CGFloat(iy + 1) * cell
+                        ctx.fill(Path(CGRect(x: rx, y: ry, width: cell + 0.6, height: cell + 0.6)), with: .color(col))
+
+                        // Subtle zero-level contour highlight where sigma changes sign
+                        if v > 0.0 && ix > 0 && ix + 1 < n && iy > 0 && iy + 1 < n {
+                            let n0 = data.sigmaGrid[iy * n + (ix - 1)]
+                            let n1 = data.sigmaGrid[iy * n + (ix + 1)]
+                            let n2 = data.sigmaGrid[(iy - 1) * n + ix]
+                            let n3 = data.sigmaGrid[(iy + 1) * n + ix]
+                            if n0 <= 0.0 || n1 <= 0.0 || n2 <= 0.0 || n3 <= 0.0 {
+                                ctx.fill(Path(CGRect(x: rx, y: ry, width: cell + 0.4, height: cell + 0.4)), with: .color(Color.white.opacity(0.65)))
+                            }
                         }
                     }
                 }
-            }
 
-            // Axes qx = 0, qy = 0
-            let ox = plotRect.midX
-            let oy = plotRect.midY
-            var axes = Path()
-            axes.move(to: CGPoint(x: plotRect.minX, y: oy))
-            axes.addLine(to: CGPoint(x: plotRect.maxX, y: oy))
-            axes.move(to: CGPoint(x: ox, y: plotRect.minY))
-            axes.addLine(to: CGPoint(x: ox, y: plotRect.maxY))
-            ctx.stroke(axes, with: .color(Color.white.opacity(0.28)), style: StrokeStyle(lineWidth: 0.6, dash: [2, 2]))
+                // Axes, isotropic peak ring, and peak spot crosshairs strictly clipped to plotRect
+                let ox = plotRect.midX
+                let oy = plotRect.midY
+                ctx.drawLayer { layerCtx in
+                    layerCtx.clip(to: Path(plotRect))
+                    var axes = Path()
+                    axes.move(to: CGPoint(x: plotRect.minX, y: oy))
+                    axes.addLine(to: CGPoint(x: plotRect.maxX, y: oy))
+                    axes.move(to: CGPoint(x: ox, y: plotRect.minY))
+                    axes.addLine(to: CGPoint(x: ox, y: plotRect.maxY))
+                    layerCtx.stroke(axes, with: .color(Color.white.opacity(0.28)), style: StrokeStyle(lineWidth: 0.6, dash: [2, 2]))
 
-            // Peak spot crosshairs (4 spots for cubic equibiaxial, 2 spots for uniaxial)
-            if data.qMax > 1e-9 {
-                for spot in data.peakSpots {
-                    let sx = ox + CGFloat(spot.qx / data.qMax) * (0.5 * side)
-                    let sy = oy - CGFloat(spot.qy / data.qMax) * (0.5 * side)
-                    let r: CGFloat = 3.2
-                    var cross = Path()
-                    cross.addEllipse(in: CGRect(x: sx - r, y: sy - r, width: 2 * r, height: 2 * r))
-                    ctx.stroke(cross, with: .color(Color.yellow.opacity(0.95)), lineWidth: 1.2)
+                    if data.qMax > 1e-9 {
+                        if !data.isOriented && data.hasFiniteWavelength && data.qGrowth > 1e-9 {
+                            let ringR = CGFloat(data.qGrowth / data.qMax) * (0.5 * side)
+                            let ringRect = CGRect(x: ox - ringR, y: oy - ringR, width: 2.0 * ringR, height: 2.0 * ringR)
+                            layerCtx.stroke(Path(ellipseIn: ringRect), with: .color(Color.yellow.opacity(0.9)), style: StrokeStyle(lineWidth: 1.1, dash: [3, 2]))
+                        }
+                        for spot in data.peakSpots {
+                            let sx = ox + CGFloat(spot.qx / data.qMax) * (0.5 * side)
+                            let sy = oy - CGFloat(spot.qy / data.qMax) * (0.5 * side)
+                            let r: CGFloat = 3.2
+                            var cross = Path()
+                            cross.addEllipse(in: CGRect(x: sx - r, y: sy - r, width: 2 * r, height: 2 * r))
+                            layerCtx.stroke(cross, with: .color(Color.yellow.opacity(0.95)), lineWidth: 1.2)
+                        }
+                    }
                 }
-            }
 
-            ctx.stroke(Path(plotRect), with: .color(Color.primary.opacity(0.22)), lineWidth: 0.8)
-            let header = data.isOriented
-                ? "σ(q) > 0 · \(data.peakSpots.count) spots"
-                : "σ(q) > 0 · isotropic ring"
-            ctx.draw(Text(header).font(.system(size: 8.5, weight: .semibold)).foregroundStyle(.red), at: CGPoint(x: padL, y: 8), anchor: .leading)
-            ctx.draw(Text(String(format: "±%.1f", data.qMax)).font(.system(size: 8, design: .monospaced)).foregroundStyle(.secondary), at: CGPoint(x: size.width - padR, y: 8), anchor: .trailing)
-            ctx.draw(Text("qx").font(.system(size: 8, design: .monospaced)).foregroundStyle(.secondary), at: CGPoint(x: plotRect.midX, y: size.height - 6))
-            ctx.draw(Text("qy").font(.system(size: 8, design: .monospaced)).foregroundStyle(.secondary), at: CGPoint(x: 9, y: plotRect.midY))
+                ctx.stroke(Path(plotRect), with: .color(Color.primary.opacity(0.22)), lineWidth: 0.8)
+                ctx.draw(Text("qx").font(.system(size: 8, design: .monospaced)).foregroundStyle(.secondary), at: CGPoint(x: plotRect.midX, y: size.height - 6))
+                ctx.draw(Text("qy").font(.system(size: 8, design: .monospaced)).foregroundStyle(.secondary), at: CGPoint(x: 9, y: plotRect.midY))
+            }
         }
         .background(Color(nsColor: .textBackgroundColor))
     }
@@ -2622,6 +2656,7 @@ struct EnergyFunctionalFormulaCard: View {
     var pfBCX: EdgeBC2D = .dirichlet
     var pfBCY: EdgeBC2D = .natural
     var pfUseOutOfPlane: Bool = false
+    var pfUseBilayerSubstrate: Bool = false
     var pf1DSplit: PhaseField1DSplitKind = .isotropic
     var pf1DBC: EdgeBC1D = .dirichlet
     var pf1DSubstrateMode: SubstrateMode1D = .none
@@ -2658,11 +2693,18 @@ struct EnergyFunctionalFormulaCard: View {
         case .phaseField2D:
             let wTerm = (pfKind == .at2) ? (base("α") + sup("2") + base("/ℓ")) : base("α/ℓ")
             let cwLabel = (pfKind == .at2) ? "2" : "8/3"
-            var core = base("E[u,α] = |Ω|") + sup("−1") + base("∫") + sub("Ω")
+            let lhs: Text = (useElasticFoundation && pfUseBilayerSubstrate)
+                ? (base("E[w") + sub("f") + base(",α,w") + sub("s") + base("]"))
+                : base("E[u,α]")
+            var core = lhs + base(" = |Ω|") + sup("−1") + base("∫") + sub("Ω")
                 + base(" [ g(α)ψ") + sup("+") + base("(ε) + ψ") + sup("−") + base("(ε) + (G") + sub("c") + base("/\(cwLabel))(")
                 + wTerm + base(" + ℓ|∇α|") + sup("2") + base(")")
             if useElasticFoundation {
-                core = core + base(" + ½ λ") + sub("2") + sup("−2") + base("|w|") + sup("2")
+                if pfUseBilayerSubstrate {
+                    core = core + base(" + Φ") + sub("int") + base("(w") + sub("f") + base("−w") + sub("s") + base(") + η") + sub("h") + base("ψ") + sub("s") + base("(ε") + sub("s") + base(")")
+                } else {
+                    core = core + base(" + ½ λ") + sub("2") + sup("−2") + base("|w|") + sup("2")
+                }
             }
             if pfUseOutOfPlane {
                 core = core + base(" + Ψ") + sub("bend,MITC4") + base("(w") + sub("z") + base(",θ) + Φ") + sub("⊥") + base("(w") + sub("z") + base(")")
@@ -2711,8 +2753,9 @@ struct EnergyFunctionalFormulaCard: View {
             return "X₁: hard w=0 · X₂: \(transverseBC2D.rawValue) · γ̄=(cos \(th), sin \(th)) · σ=dE/dγ̄"
         case .phaseField2D:
             let irrev = pfIrreversible ? "Irrev (α̇≥0)" : "Reversible"
+            let biTag = (useElasticFoundation && pfUseBilayerSubstrate) ? " · Bilayer 5-DOF" : ""
             let oopTag = pfUseOutOfPlane ? " · FvK+MITC4" : ""
-            return "\(pfKind == .at1 ? "AT1" : "AT2") · \(pfSplit.rawValue) · \(irrev) · \(pfBCX.rawValue)×\(pfBCY.rawValue)\(oopTag)"
+            return "\(pfKind == .at1 ? "AT1" : "AT2") · \(pfSplit.rawValue) · \(irrev) · \(pfBCX.rawValue)×\(pfBCY.rawValue)\(biTag)\(oopTag)"
         case .phaseField1D:
             let irrev = pfIrreversible ? "Irrev (α̇≥0)" : "Reversible"
             let splitLabel = (pf1DSplit == .isotropic) ? "No Split" : "Tension Split"

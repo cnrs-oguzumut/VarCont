@@ -414,6 +414,7 @@ public enum VectorExporter {
         vmin: Double,
         vmax: Double,
         midValue: Double? = nil,
+        tRange: ClosedRange<Float> = 0.0...1.0,
         textColor: NSColor
     ) {
         let titleAttrs: [NSAttributedString.Key: Any] = [
@@ -429,8 +430,10 @@ public enum VectorExporter {
         let steps = 64
         let stripW = min(16.0, barRect.width * 0.45)
         let stripH = barRect.height / CGFloat(steps)
+        let tSpan = tRange.upperBound - tRange.lowerBound
         for i in 0..<steps {
-            let t = Float(steps - 1 - i) / Float(max(1, steps - 1))
+            let frac = Float(steps - 1 - i) / Float(max(1, steps - 1))
+            let t = tRange.lowerBound + frac * tSpan
             let rgb = colormap.sample(t)
             cg.setFillColor(CGColor(red: CGFloat(rgb.x), green: CGFloat(rgb.y), blue: CGFloat(rgb.z), alpha: 1.0))
             cg.fill(CGRect(x: barRect.minX, y: barRect.minY + CGFloat(i) * stripH, width: stripW, height: stripH + 0.6))
@@ -441,7 +444,7 @@ public enum VectorExporter {
 
         func fmtBar(_ v: Double) -> String {
             guard v.isFinite else { return "—" }
-            if abs(v) < 1e-12 { return "0" }
+            if abs(v) <= 1e-29 { return "0" }
             if abs(v) >= 100 || abs(v) < 1e-2 { return String(format: "%.2e", v) }
             return String(format: "%.4g", v)
         }
@@ -1030,23 +1033,30 @@ public enum VectorExporter {
         cg.fill(CGRect(origin: .zero, size: pageSize))
 
         let titleAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 12.0, weight: .semibold),
+            .font: NSFont.systemFont(ofSize: 11.5, weight: .semibold),
             .foregroundColor: NSColor.black
+        ]
+        let subtitleAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedSystemFont(ofSize: 9.5, weight: .regular),
+            .foregroundColor: NSColor.darkGray
         ]
         let tickAttrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.monospacedSystemFont(ofSize: 9.0, weight: .regular),
             .foregroundColor: NSColor.darkGray
         ]
-        let header = String(
-            format: "Schur Growth Rate σ(q) · ε̄_b=%.3f · ε̄_s=%@ · λ_g=%@ · max σ=%.3g",
+        let biTag = map.isBilayer ? (map.substrateYielded ? " · 5-DOF Bilayer (J₂ yielded)" : " · 5-DOF Bilayer") : ""
+        let headerTitle = "Schur Growth Rate σ(q)" + biTag
+        let headerSub = String(
+            format: "ε̄_b=%.4g · ε̄_s=%@ · λ_g=%@ · max σ=%.3g",
             map.muThreshold,
-            map.muUnilateral.isFinite ? String(format: "%.3f", map.muUnilateral) : "∞",
-            map.hasFiniteWavelength ? String(format: "%.3f", map.lambdaGrowth) : "∞",
+            map.muUnilateral.isFinite ? String(format: "%.4g", map.muUnilateral) : "∞",
+            map.hasFiniteWavelength ? String(format: "%.4g", map.lambdaGrowth) : "∞",
             map.maxGrowthRate
         )
-        (header as NSString).draw(at: CGPoint(x: 56, y: 12), withAttributes: titleAttrs)
+        (headerTitle as NSString).draw(at: CGPoint(x: 56, y: 8), withAttributes: titleAttrs)
+        (headerSub as NSString).draw(at: CGPoint(x: 56, y: 24), withAttributes: subtitleAttrs)
 
-        let padL: CGFloat = 58, padR: CGFloat = 104, padT: CGFloat = 38, padB: CGFloat = 46
+        let padL: CGFloat = 58, padR: CGFloat = 104, padT: CGFloat = 46, padB: CGFloat = 46
         let side = min(max(80, pageSize.width - padL - padR), max(80, pageSize.height - padT - padB))
         let plotRect = CGRect(
             x: padL + 0.5 * (max(80, pageSize.width - padL - padR) - side),
@@ -1057,9 +1067,14 @@ public enum VectorExporter {
 
         let gN = max(2, map.gridN)
         let finiteSig = map.sigmaGrid.filter(\.isFinite)
-        let sMin = finiteSig.min() ?? -1.0
-        let sMax = max(1e-9, finiteSig.max() ?? 1.0)
-        let sNegSpan = max(1e-9, abs(min(0.0, sMin)))
+        let sMinRaw = finiteSig.min() ?? -1.0
+        let sMaxRaw = finiteSig.max() ?? 1.0
+        let hasNeg = sMinRaw < -1e-29
+        let hasPos = sMaxRaw > 1e-29
+        let sMin = hasNeg ? sMinRaw : 0.0
+        let sMax = hasPos ? sMaxRaw : 0.0
+        let sNegSpan = max(1e-30, abs(sMin))
+        let sPosSpan = max(1e-30, sMax)
         var pixels = [UInt8](repeating: 255, count: gN * gN * 4)
         for iy in 0..<gN {
             let outRow = gN - 1 - iy
@@ -1072,7 +1087,7 @@ public enum VectorExporter {
                 } else {
                     // Zero-anchored mapping into .coolwarm (t = 0.5 strictly at sigma = 0)
                     let t: Float = (s >= 0.0)
-                        ? Float(0.5 + 0.5 * min(1.0, max(0.0, s / sMax)))
+                        ? Float(0.5 + 0.5 * min(1.0, max(0.0, s / sPosSpan)))
                         : Float(0.5 * (1.0 - min(1.0, max(0.0, abs(s) / sNegSpan))))
                     let c = MeshColormap.coolwarm.sample(t)
                     rgb = (
@@ -1100,8 +1115,18 @@ public enum VectorExporter {
             cg.restoreGState()
         }
 
-        // Unstable contour outline & fastest-growing spots
+        // Unstable contour outline & fastest-growing spots / isotropic peak ring
         cg.saveGState()
+        cg.clip(to: plotRect)
+        if !map.isOriented && map.hasFiniteWavelength && map.qGrowth > 1e-9 && map.qMax > 1e-9 {
+            let rx = CGFloat(map.qGrowth / (2.0 * map.qMax)) * plotRect.width
+            let ry = CGFloat(map.qGrowth / (2.0 * map.qMax)) * plotRect.height
+            cg.setStrokeColor(CGColor(red: 0.95, green: 0.80, blue: 0.10, alpha: 0.92))
+            cg.setLineWidth(1.4)
+            cg.setLineDash(phase: 0, lengths: [4.0, 3.0])
+            cg.strokeEllipse(in: CGRect(x: plotRect.midX - rx, y: plotRect.midY - ry, width: 2.0 * rx, height: 2.0 * ry))
+            cg.setLineDash(phase: 0, lengths: [])
+        }
         cg.setFillColor(CGColor(red: 0.9, green: 0.1, blue: 0.1, alpha: 0.95))
         cg.setStrokeColor(CGColor(gray: 1.0, alpha: 0.95))
         cg.setLineWidth(1.2)
@@ -1130,7 +1155,9 @@ public enum VectorExporter {
         ("qᵧ" as NSString).draw(at: CGPoint(x: 12, y: plotRect.midY - 6), withAttributes: tickAttrs)
 
         let barRect = CGRect(x: plotRect.maxX + 16, y: plotRect.minY + 14, width: 76, height: max(40, plotRect.height - 20))
-        drawVerticalColorbar(cg: cg, barRect: barRect, colormap: .coolwarm, label: "σ(q)", vmin: min(0.0, sMin), vmax: sMax, midValue: 0.0, textColor: .black)
+        let barTRange: ClosedRange<Float> = (hasNeg && hasPos) ? (0.0...1.0) : (hasNeg ? (0.0...0.5) : (0.5...1.0))
+        let barMid: Double? = (hasNeg && hasPos) ? 0.0 : nil
+        drawVerticalColorbar(cg: cg, barRect: barRect, colormap: .coolwarm, label: "σ(q)", vmin: sMin, vmax: sMax, midValue: barMid, tRange: barTRange, textColor: .black)
 
         _ = rasterScale
         NSGraphicsContext.restoreGraphicsState()
