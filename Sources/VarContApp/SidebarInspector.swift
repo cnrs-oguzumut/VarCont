@@ -105,6 +105,7 @@ public struct SidebarInspector: View {
         .onChange(of: vm.pfGcDisorderSeed) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfEll) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
         .onChange(of: vm.pfKRes) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
+        .onChange(of: vm.pfIntactAlphaThreshold) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfSubstratePlasticity) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfSubstrateYieldStress) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfSubstrateHardeningH) { _, _ in vm.noteUserConfigEdit() }
@@ -355,21 +356,33 @@ public struct SidebarInspector: View {
                     pf1DSubstrateMode: vm.pf1DSubstrateMode
                 )
 
-                Picker("Model", selection: $vm.pf1DKind) {
-                    ForEach(PhaseFieldModelKind.allCases) { kind in
-                        Text(kind == .at1 ? "AT1 (Linear)" : "AT2 (Quad)").tag(kind)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Model")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Picker("Model", selection: $vm.pf1DKind) {
+                        ForEach(PhaseFieldModelKind.allCases) { kind in
+                            Text(kind == .at1 ? "AT1 (Linear)" : "AT2 (Quad)").tag(kind)
+                        }
                     }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .controlSize(.small)
                 }
-                .pickerStyle(.segmented)
-                .controlSize(.small)
 
-                Picker("Split", selection: $vm.pf1DSplit) {
-                    ForEach(PhaseField1DSplitKind.allCases) { sp in
-                        Text(sp == .isotropic ? "No Split" : "Tension Split").tag(sp)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Split")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Picker("Split", selection: $vm.pf1DSplit) {
+                        ForEach(PhaseField1DSplitKind.allCases) { sp in
+                            Text(sp == .isotropic ? "No Split" : "Tension Split").tag(sp)
+                        }
                     }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .controlSize(.small)
                 }
-                .pickerStyle(.segmented)
-                .controlSize(.small)
 
                 Toggle("Irreversible damage (α̇ ≥ 0)", isOn: vm.pf1DKind == .at1 ? .constant(true) : $vm.pf1DIrreversible)
                     .font(.callout)
@@ -480,11 +493,15 @@ public struct SidebarInspector: View {
 
                 if vm.pf1DSubstrateMode == .deformableContinuum {
                     VStack(alignment: .leading, spacing: 4) {
+                        Text("Substrate Law")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                         Picker("Substrate Law", selection: $vm.pf1DSubLaw) {
                             ForEach(SubstrateLaw1D.allCases) { law in
                                 Text(law.rawValue).tag(law)
                             }
                         }
+                        .labelsHidden()
                         .pickerStyle(.segmented)
                         .controlSize(.small)
 
@@ -508,13 +525,19 @@ public struct SidebarInspector: View {
     private var phaseField1DMeshSection: some View {
         SidebarCard(title: "1D Domain & P1 Mesh", icon: "ruler") {
             VStack(alignment: .leading, spacing: 8) {
-                Picker("Boundary BC", selection: $vm.pf1DBC) {
-                    ForEach(EdgeBC1D.allCases) { bc in
-                        Text(bc.rawValue).tag(bc)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Boundary BC")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Picker("Boundary BC", selection: $vm.pf1DBC) {
+                        ForEach(EdgeBC1D.allCases) { bc in
+                            Text(bc.rawValue).tag(bc)
+                        }
                     }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .controlSize(.small)
                 }
-                .pickerStyle(.segmented)
-                .controlSize(.small)
 
                 LabeledNumberRow(label: "Domain length L", value: $vm.pf1DLengthL)
 
@@ -749,6 +772,8 @@ public struct SidebarInspector: View {
                 }
                 LabeledNumberRow(label: "Length scale ℓ", value: $vm.pfEll)
                 LabeledNumberRow(label: "Residual stiffness k", value: $vm.pfKRes)
+                LabeledNumberRow(label: "XRD intact α_th", value: $vm.pfIntactAlphaThreshold)
+                    .help("Damage threshold α < α_th defining the undamaged metal region for XRD-style intact-film stress averages ⟨σ₁₁⟩ and ⟨σ₂₂⟩ (and intact area fraction f_intact).")
 
                 Toggle("Winkler substrate (λ₂ < ∞)", isOn: $vm.useElasticFoundation)
                     .font(.callout)
@@ -784,11 +809,15 @@ public struct SidebarInspector: View {
                         .help("Solve a deformable 2D J₂ elastoplastic substrate (w^s₁, w^s₂) coupled to the brittle film (w^f₁, w^f₂, α) across the shear-lag interface.")
                     if vm.pfUseBilayerSubstrate {
                         VStack(alignment: .leading, spacing: 4) {
+                            Text("Substrate Law")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                             Picker("Substrate Law", selection: $vm.pfSubLaw) {
                                 ForEach(ContinuumSubstrateLaw.allCases) { law in
                                     Text(law.rawValue).tag(law)
                                 }
                             }
+                            .labelsHidden()
                             .pickerStyle(.segmented)
                             .controlSize(.small)
                             LabeledNumberRow(label: "Sub. Young's E_s", value: $vm.pfSubYoungE)
@@ -1556,21 +1585,28 @@ public struct SidebarInspector: View {
                         LabeledNumberRow(label: "Foundation scale λ₂", value: $vm.lam2)
                     }
                     LabeledNumberRow(label: "Boundary tilt c_sym", value: $vm.cSym)
-                    Picker("Parameter μ", selection: Binding(
-                        get: { vm.eulerianParam },
-                        set: { newVal in
-                            if vm.eulerianParam != newVal {
-                                vm.eulerianParam = newVal
-                                vm.noteUserConfigEdit()
-                                vm.syncScanWindowToPotential()
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Parameter μ")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Picker("Parameter μ", selection: Binding(
+                            get: { vm.eulerianParam },
+                            set: { newVal in
+                                if vm.eulerianParam != newVal {
+                                    vm.eulerianParam = newVal
+                                    vm.noteUserConfigEdit()
+                                    vm.syncScanWindowToPotential()
+                                }
+                            }
+                        )) {
+                            ForEach(EulerianParameterKind.allCases, id: \.self) { pk in
+                                Text(pk.rawValue).tag(pk)
                             }
                         }
-                    )) {
-                        ForEach(EulerianParameterKind.allCases, id: \.self) { pk in
-                            Text(pk.rawValue).tag(pk)
-                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .controlSize(.small)
                     }
-                    .pickerStyle(.segmented)
                     if vm.cSym > 0.0 {
                         LabeledNumberRow(label: "Initial μ₀ (unfolded)", value: $vm.initialMuUnfolded)
                     }
@@ -1603,11 +1639,18 @@ public struct SidebarInspector: View {
                 }
 
                 if vm.meshBeta > 0.0 {
-                    Picker("Clustering", selection: $vm.meshCenterGraded) {
-                        Text("Boundaries").tag(false)
-                        Text("Center").tag(true)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Clustering")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Picker("Clustering", selection: $vm.meshCenterGraded) {
+                            Text("Boundaries").tag(false)
+                            Text("Center").tag(true)
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .controlSize(.small)
                     }
-                    .pickerStyle(.segmented)
                 }
             }
         }

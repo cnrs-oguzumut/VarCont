@@ -187,7 +187,7 @@ public final class SparseCholeskyFactor: @unchecked Sendable {
                                 scalingMethod: SparseScalingDefault,
                                 scaling: nil,
                                 pivotTolerance: 0.0,
-                                zeroTolerance: 1e-15
+                                zeroTolerance: min(1e-15, 1e-14 * maxDiag)
                             )
                             let f = SparseFactor(sym, mat, nfopts)
                             if f.status == SparseStatusOK {
@@ -207,7 +207,7 @@ public final class SparseCholeskyFactor: @unchecked Sendable {
         } else {
             // Retry with mild diagonal regularization for nearly singular cracked meshes
             var shifted = matrix.values
-            let reg = max(1e-10, 1e-8 * maxDiag)
+            let reg = 1e-8 * maxDiag
             for j in 0..<matrix.n {
                 shifted[matrix.pattern.diagOffsets[j]] += reg
             }

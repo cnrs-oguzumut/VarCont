@@ -2480,4 +2480,278 @@ struct PhaseFieldFracture2DTests {
             Issue.record("Expected non-empty elastic-substrate bilayer trajectory")
         }
     }
+
+    @Test("XRD intact-film stress outputs (<sigma_11>, <sigma_22>, f_intact) across 2D models, live traces, CSV, and legacy Codable")
+    func testXRDIntactFilmStressOutputs() throws {
+        // 1. Homogeneous intact film under Custom Tensor E_0 = (1, -0.35, 0) (Cr nu_f=0.21 on PI nu_s=0.35)
+        let nx = 8, ny = 4
+        let nuF = 0.21, nuS = 0.35, youngE = 1.0
+        let muVal = 0.02
+        let mesh = QuadMesh2D(nx: nx, ny: ny, lx: 1.0, ly: 0.5, bcX: .periodic, bcY: .periodic)
+        let pfModel = PhaseFieldFracture2DModel(
+            material: ElasticMaterial2D(youngE: youngE, poissonNu: nuF, planeKind: .planeStress, split: .isotropic),
+            pfKind: .at1, gc: 1e-4, ell: 0.08, kRes: 1e-6, intactAlphaThreshold: 0.10,
+            lam2: .infinity, irreversible: true,
+            loadingKind: .custom, customE0: (1.0, -nuS, 0.0),
+            mesh: mesh
+        )
+        let zZero = pfModel.homogeneousState(mu: muVal)
+        let geHom = pfModel.evalEnergyAndGradient(zFree: zZero, mu: muVal)
+        let stHom = pfModel.evalState(wFree: zZero, mu: muVal, needJac: false)
+        let prefactor = (1.0 + pfModel.kRes) * youngE / (1.0 - nuF * nuF)
+        let expS11 = prefactor * (1.0 - nuF * nuS) * muVal
+        let expS22 = prefactor * (nuF - nuS) * muVal
+        #expect(abs(geHom.intactAreaFraction - 1.0) < 1e-12)
+        #expect(abs(geHom.intactStress11 - expS11) < 1e-12)
+        #expect(abs(geHom.intactStress22 - expS22) < 1e-12)
+        #expect(abs(stHom.extra.intactAreaFraction - 1.0) < 1e-12)
+        #expect(abs(stHom.extra.intactStress11 - expS11) < 1e-12)
+        #expect(abs(stHom.extra.intactStress22 - expS22) < 1e-12)
+
+        // 2. Partially cracked state: set alpha = 1 along a vertical strip of nodes (ix in {3, 4}) -> all GPs in strips ex in {2,3,4} see aVal >= 0.25 > 0.10
+        var zCrack = zZero
+        for ix in [3, 4] {
+            for iy in 0..<mesh.nNodeY {
+                let nd = ix * mesh.nNodeY + iy
+                zCrack[mesh.alphaNodeToCoupled[nd]] = 1.0
+            }
+        }
+        let geCrk = pfModel.evalEnergyAndGradient(zFree: zCrack, mu: muVal)
+        let stCrk = pfModel.evalState(wFree: zCrack, mu: muVal, needJac: false)
+        #expect(geCrk.intactAreaFraction > 0.2 && geCrk.intactAreaFraction < 0.8)
+        #expect(abs(geCrk.intactAreaFraction - stCrk.extra.intactAreaFraction) < 1e-12)
+        // Inside undamaged fragments (aVal == 0), isotropic stress matches exact (expS11, expS22),
+        // whereas total-domain average (E_0 projection or raw sigma_11 average) is diluted by the damaged strip.
+        #expect(abs(geCrk.intactStress11 - expS11) < 1e-12)
+        #expect(abs(geCrk.intactStress22 - expS22) < 1e-12)
+        #expect(abs(stCrk.extra.intactStress11 - expS11) < 1e-12)
+        #expect(abs(stCrk.extra.intactStress22 - expS22) < 1e-12)
+        #expect(geCrk.intactStress11 > stCrk.force)
+
+        // 3. Bilayer (5-DOF) & Buckling (6-DOF) parity on the same cracked state
+        let bilayer = BilayerFracture2DModel(
+            material: ElasticMaterial2D(youngE: youngE, poissonNu: nuF, planeKind: .planeStress, split: .isotropic),
+            pfKind: .at1, gc: 1e-4, ell: 0.08, kRes: 1e-6, intactAlphaThreshold: 0.10,
+            lam2: 0.80,
+            substrate: J2SubstrateMaterial2D(law: .linearElastic, youngE: 0.02, poissonNu: nuS, planeKind: .planeStress, thicknessRatio: 10.0),
+            irreversible: true, loadingKind: .custom, customE0: (1.0, -nuS, 0.0),
+            nx: nx, ny: ny, lx: 1.0, ly: 0.5, bcX: .periodic, bcY: .periodic
+        )
+        var zBi = bilayer.homogeneousState(mu: muVal)
+        for ix in [3, 4] {
+            for iy in 0..<bilayer.film.mesh.nNodeY {
+                let nd = ix * bilayer.film.mesh.nNodeY + iy
+                zBi[bilayer.film.mesh.alphaNodeToCoupled[nd]] = 1.0
+            }
+        }
+        let geBi = bilayer.evalEnergyAndGradient(zFree: zBi, mu: muVal)
+        let exBi = bilayer.stateExtra(from: geBi, zFree: zBi, mu: muVal)
+        #expect(abs(geBi.intactAreaFraction - geCrk.intactAreaFraction) < 1e-12)
+        #expect(abs(geBi.intactStress11 - expS11) < 1e-12)
+        #expect(abs(geBi.intactStress22 - expS22) < 1e-12)
+        #expect(exBi.intactStress11 == geBi.intactStress11)
+
+        let buckModel = BucklingFracture2DModel(
+            base: .singleLayer(pfModel),
+            outOfPlane: OutOfPlanePlateConfig2D(enabled: true, thicknessHf: 0.05, foundationKind: .bilateralWinkler, kPerp: 1.0)
+        )
+        var zBuck = buckModel.homogeneousState(mu: muVal)
+        for i in 0..<zCrack.count { zBuck[i] = zCrack[i] }
+        let geBuck = buckModel.evalEnergyAndGradient(zFree: zBuck, mu: muVal)
+        let exBuck = buckModel.stateExtra(from: geBuck, zFree: zBuck, mu: muVal)
+        #expect(abs(geBuck.intactAreaFraction - geCrk.intactAreaFraction) < 1e-12)
+        #expect(abs(geBuck.intactStress11 - expS11) < 1e-12)
+        #expect(abs(geBuck.intactStress22 - expS22) < 1e-12)
+        #expect(exBuck.intactStress22 == geBuck.intactStress22)
+
+        // 4. Live inner events + CSV export + BifurcationMeasure + legacy Codable compatibility
+        let box = SendableRecordsBox()
+        let opts = PhaseFieldLBFGSOptions(
+            muMin: 0.01, muMax: 0.02, nLoadSteps: 2, backend: .nativeSwift, preconditioner: .fixedUndamagedMTM,
+            historyM: 8, maxLBFGSIters: 40, gradTol: 1e-6, noiseAmplitude: 0.0,
+            recordInnerHistory: true, emitLiveInnerStates: true
+        )
+        let (tree, _) = PhaseFieldLBFGSSolver.runQuasiStatic(
+            model: pfModel, options: opts,
+            onInnerEvent: { ev in box.append(ev.record) }
+        )
+        let liveRecords = box.snapshot()
+        #expect(!liveRecords.isEmpty)
+        #expect(liveRecords.allSatisfy { $0.intactStress11.isFinite && $0.intactStress22.isFinite && $0.intactAreaFraction.isFinite })
+
+        if let lastBP = tree.branches.first?.points.last {
+            #expect(abs(BifurcationMeasure.intactStress11.value(for: lastBP, ne: nx) - lastBP.extra.intactStress11) < 1e-12)
+            #expect(abs(BifurcationMeasure.intactStress22.value(for: lastBP, ne: nx) - lastBP.extra.intactStress22) < 1e-12)
+            #expect(abs(BifurcationMeasure.intactAreaFraction.value(for: lastBP, ne: nx) - lastBP.extra.intactAreaFraction) < 1e-12)
+        } else {
+            Issue.record("Expected non-empty live sweep branch")
+        }
+
+        let csv = BranchExporter.exportCSV(tree: tree, ne: nx, includeTrivial: true)
+        let hdr = csv.split(separator: "\n").first.map(String.init) ?? ""
+        #expect(hdr.contains("sigma11_intact,sigma22_intact,intact_area_frac"))
+
+        // Codable round-trip (including NaN -> nil handling) and decoding legacy JSON without the new keys
+        let recWithNaN = InnerIterationRecord(
+            id: 7, loadStep: 1, mu: 0.05, outerPass: 0, innerIter: 3, cumulIter: 4, funcEvals: 5,
+            energy: 0.1, alEnergy: 0.1, gradNorm: 1e-6, maxViolation: 0.0, gammaAL: 0.0,
+            maxAlpha: 0.0, meanAlpha: 0.0
+        )
+        let encodedRec = try JSONEncoder().encode(recWithNaN)
+        let decodedRec = try JSONDecoder().decode(InnerIterationRecord.self, from: encodedRec)
+        #expect(decodedRec.intactStress11.isNaN && decodedRec.intactStress22.isNaN && decodedRec.intactAreaFraction.isNaN)
+
+        let legacyExtraJSON = """
+        {"eHom":0.1,"dE":0.0,"maxField":0.0,"minField":0.0,"phiL1":0.0,"normL2":0.0,"fieldLeft":0.0,"fieldRight":0.0,"fieldMid":0.0,"lam":1.0,"p":0.1,"deviceForceP":0.2}
+        """.data(using: .utf8)!
+        let decodedLegacyExtra = try JSONDecoder().decode(StateExtra.self, from: legacyExtraJSON)
+        #expect(decodedLegacyExtra.intactStress11.isNaN && decodedLegacyExtra.intactStress22.isNaN && decodedLegacyExtra.intactAreaFraction.isNaN)
+        #expect(decodedLegacyExtra.solverGradNorm.isNaN && decodedLegacyExtra.solverConverged.isNaN)
+    }
+
+    @Test func testSmallGcScaleInvariantConvergenceAndDiagnostics() throws {
+        // Reproduces 200 nm Cubic Ni / Kapton physical setup (G_c = 1.2e-5, ell = 0.045, gradTol = 1e-7)
+        // across both 3-DOF Winkler and 5-DOF Elastoplastic Bilayer, and both Native and Wolfe MTM backends.
+        let matNi = ElasticMaterial2D(
+            youngE: 1.0, poissonNu: 0.31, planeKind: .planeStress,
+            split: .cubicNoTension, cubicTextureF: 1.0, cubicAngleDeg: 20.0,
+            cubicSingleCrystal: (c11: 247.0, c12: 153.0, c44: 122.0),
+            normalizeCubicByYoungE: true
+        )
+        let nx = 18, ny = 18
+        let mesh = QuadMesh2D(nx: nx, ny: ny, lx: 1.0, ly: 1.0, bcX: .periodic, bcY: .periodic)
+        let pf3 = PhaseFieldFracture2DModel(
+            material: matNi, pfKind: .at1, gc: 1.2e-5, ell: 0.045, kRes: 1e-6,
+            lam2: 1.0, irreversible: true, irreversibilityMode: .monotoneEverywhere,
+            loadingKind: .uniaxialStress,
+            gcDisorderSigma: 0.08, gcCorrelationLength: 0.15, gcDisorderSeed: 7,
+            mesh: mesh
+        )
+        let bilayer = BilayerFracture2DModel(
+            material: matNi, pfKind: .at1, gc: 1.2e-5, ell: 0.045, kRes: 1e-6,
+            lam2: 1.0,
+            substrate: J2SubstrateMaterial2D(
+                law: .linearElastic, youngE: 0.014, poissonNu: 0.35,
+                planeKind: .planeStress, thicknessRatio: 250.0
+            ),
+            irreversible: true, irreversibilityMode: .monotoneEverywhere,
+            loadingKind: .uniaxialStress,
+            gcDisorderSigma: 0.08, gcCorrelationLength: 0.15, gcDisorderSeed: 7,
+            nx: nx, ny: ny, lx: 1.0, ly: 1.0, bcX: .periodic, bcY: .periodic
+        )
+
+        var backends: [PhaseFieldLBFGSBackend] = [.nativeSwift]
+        if PhaseFieldLBFGSBackend.isWolfeBackendAvailable {
+            backends.append(.wolfeMTM)
+        }
+
+        for backend in backends {
+            let opts = PhaseFieldLBFGSOptions(
+                muMin: 0.0, muMax: 0.025, nLoadSteps: 6,
+                backend: backend, preconditioner: .adaptiveBlockSPD,
+                historyM: 15, maxLBFGSIters: 350, gradTol: 1e-7, alMaxOuter: 6, alConstraintTol: 1e-5
+            )
+            let (tree3, stats3) = PhaseFieldLBFGSSolver.runQuasiStatic(model: pf3, options: opts)
+            #expect(stats3.unconvergedSteps == 0, "3-DOF \(backend.rawValue) unconverged steps: \(stats3.unconvergedSteps), maxG=\(stats3.maxStepGradNorm)")
+            #expect(stats3.maxStepGradNorm.isFinite && stats3.maxStepGradNorm <= 1.15e-7)
+            let pts3 = tree3.branches.first?.points ?? []
+            #expect(pts3.count == 7)
+            #expect((pts3.last?.extra.maxDamage ?? 0.0) > 0.5, "3-DOF \(backend.rawValue) expected fracture propagation by mu=0.025")
+            for pt in pts3 {
+                #expect(pt.extra.solverGradNorm.isFinite && pt.extra.solverGradNorm <= 1.15e-7)
+                #expect(pt.extra.solverKKTGradNorm.isFinite)
+                #expect(pt.extra.solverMaxViol <= 1e-5)
+                #expect(pt.extra.solverConverged == 1.0)
+                #expect(abs(BifurcationMeasure.solverGradNorm.value(for: pt, ne: nx) - pt.extra.solverGradNorm) < 1e-18)
+            }
+
+            let csv3 = BranchExporter.exportCSV(tree: tree3, ne: nx, includeTrivial: false)
+            let hdr3 = csv3.split(separator: "\n").first.map(String.init) ?? ""
+            #expect(hdr3.contains("solver_grad_norm,solver_kkt_grad_norm,solver_max_viol,solver_iters,solver_converged"))
+
+            let convCSV = BranchExporter.exportLBFGSConvergenceCSV(tree: tree3, gradTol: 1e-7, alTol: 1e-5)
+            let convLines = convCSV.split(separator: "\n").map(String.init)
+            #expect(convLines.first == "branch_label,step,mu,energy,force,max_alpha,grad_norm_P,kkt_grad_norm_P,grad_tol,max_viol,al_tol,iters,converged")
+            #expect(convLines.count == 8) // header + 7 load steps
+
+            let (tree5, stats5) = PhaseFieldLBFGSSolver.runBilayerQuasiStatic(model: bilayer, options: opts)
+            #expect(stats5.unconvergedSteps == 0, "5-DOF \(backend.rawValue) unconverged steps: \(stats5.unconvergedSteps), maxG=\(stats5.maxStepGradNorm)")
+            #expect(stats5.maxStepGradNorm.isFinite && stats5.maxStepGradNorm <= 1.15e-7)
+            let pts5 = tree5.branches.first?.points ?? []
+            #expect(pts5.count == 7)
+            #expect((pts5.last?.extra.maxDamage ?? 0.0) > 0.5, "5-DOF \(backend.rawValue) expected fracture propagation by mu=0.025")
+            for pt in pts5 {
+                #expect(pt.extra.solverGradNorm.isFinite && pt.extra.solverGradNorm <= 1.15e-7)
+                #expect(pt.extra.solverMaxViol <= 1e-5)
+                #expect(pt.extra.solverConverged == 1.0)
+            }
+        }
+
+        // Compact 6-DOF FvK buckling small-Gc convergence check
+        let mesh6 = QuadMesh2D(nx: 8, ny: 4, lx: 1.0, ly: 0.5, bcX: .periodic, bcY: .periodic)
+        let pf6Base = PhaseFieldFracture2DModel(
+            material: matNi, pfKind: .at1, gc: 1.2e-5, ell: 0.045, kRes: 1e-6,
+            lam2: 1.0, irreversible: true, irreversibilityMode: .monotoneEverywhere,
+            loadingKind: .uniaxialStress,
+            gcDisorderSigma: 0.08, gcCorrelationLength: 0.15, gcDisorderSeed: 7,
+            mesh: mesh6
+        )
+        let buckModel = BucklingFracture2DModel(
+            base: .singleLayer(pf6Base),
+            outOfPlane: OutOfPlanePlateConfig2D(enabled: true, thicknessHf: 0.05, foundationKind: .bilateralWinkler, kPerp: 1.0)
+        )
+        let opts6 = PhaseFieldLBFGSOptions(
+            muMin: 0.0, muMax: 0.025, nLoadSteps: 4,
+            backend: .nativeSwift, preconditioner: .adaptiveBlockSPD,
+            historyM: 15, maxLBFGSIters: 350, gradTol: 1e-7, alMaxOuter: 6, alConstraintTol: 1e-5
+        )
+        let (tree6, stats6) = PhaseFieldLBFGSSolver.runBucklingQuasiStatic(model: buckModel, options: opts6)
+        #expect(stats6.unconvergedSteps == 0, "6-DOF unconverged steps: \(stats6.unconvergedSteps), maxG=\(stats6.maxStepGradNorm)")
+        let pts6 = tree6.branches.first?.points ?? []
+        #expect(pts6.count == 5)
+        for pt in pts6 {
+            #expect(pt.extra.solverGradNorm.isFinite && pt.extra.solverGradNorm <= 1.15e-7)
+            #expect(pt.extra.solverConverged == 1.0)
+        }
+
+        // NaN/Inf Codable round-trip safety on InnerIterationRecord
+        let nanRec = InnerIterationRecord(
+            id: 42, loadStep: 3, mu: 0.015, outerPass: 0, innerIter: 5, cumulIter: 12, funcEvals: 20,
+            energy: .infinity, alEnergy: .nan, gradNorm: .nan, maxViolation: 0.0, gammaAL: 1.0,
+            maxAlpha: 0.25, meanAlpha: 0.05, intactStress11: .nan, intactStress22: 0.01, intactAreaFraction: .nan
+        )
+        let recData = try JSONEncoder().encode(nanRec)
+        let recDec = try JSONDecoder().decode(InnerIterationRecord.self, from: recData)
+        #expect(recDec.energy.isNaN && recDec.alEnergy.isNaN && recDec.gradNorm.isNaN && recDec.intactStress11.isNaN)
+        #expect(recDec.intactStress22 == 0.01)
+
+        // Failed unconverged steps with non-finite solverGradNorm must still be retained in lbfgs_convergence.csv
+        var extraFail = StateExtra.zero
+        extraFail.solverGradNorm = .infinity
+        extraFail.solverKKTGradNorm = .nan
+        extraFail.solverMaxViol = 2.5e-4
+        extraFail.solverIters = 350.0
+        extraFail.solverConverged = 0.0
+        let ptFail = BranchPoint(
+            mu: 0.02, w: [], energy: 0.1, force: 0.05, ampS: 0.0,
+            kappaRaw: .nan, kappaH1: .nan, nNeg: -1, tMu: 1.0, isFold: false, extra: extraFail
+        )
+        let treeFail = BifurcationTree(branches: [Branch(label: "2D L-BFGS (Failed)", depth: 0, modeN: 0, sign: 0, muStart: 0.02, points: [ptFail])])
+        let failCSV = BranchExporter.exportLBFGSConvergenceCSV(tree: treeFail, gradTol: 1e-5, alTol: 1e-5)
+        let failLines = failCSV.split(separator: "\n").map(String.init)
+        #expect(failLines.count == 2)
+        #expect(failLines[1].contains("350,0"))
+    }
+}
+
+private final class SendableRecordsBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [InnerIterationRecord] = []
+    func append(_ r: InnerIterationRecord) {
+        lock.lock(); items.append(r); lock.unlock()
+    }
+    func snapshot() -> [InnerIterationRecord] {
+        lock.lock(); defer { lock.unlock() }
+        return items
+    }
 }

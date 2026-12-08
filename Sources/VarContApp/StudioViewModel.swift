@@ -310,6 +310,7 @@ public final class StudioViewModel {
     public var pfGcDisorderSeed: Int = 42
     public var pfEll: Double = 0.08
     public var pfKRes: Double = 1e-6
+    public var pfIntactAlphaThreshold: Double = 0.10
     public var pfSubstratePlasticity: SubstratePlasticityKind = .linearElastic
     public var pfSubstrateYieldStress: Double = 0.5
     public var pfSubstrateHardeningH: Double = 0.0
@@ -810,6 +811,7 @@ public final class StudioViewModel {
                 "toughnessGc": String(format: "%.6g", pfGc),
                 "lengthScaleEll": String(format: "%.6g", pfEll),
                 "residualStiffnessK": String(format: "%.6g", pfKRes),
+                "xrdIntactAlphaThreshold": String(format: "%.4g", pfIntactAlphaThreshold),
                 "winklerSubstrate": "\(useElasticFoundation)",
                 "winklerLambdaS": useElasticFoundation ? String(format: "%.6g", lam2) : "inf",
                 "substrateLaw": useElasticFoundation ? pfSubstratePlasticity.rawValue : SubstratePlasticityKind.linearElastic.rawValue,
@@ -1238,6 +1240,19 @@ public final class StudioViewModel {
         !tree.branches.isEmpty || !tree.trivialSamples.isEmpty
     }
 
+    public var hasLBFGSConvergenceData: Bool {
+        tree.branches.contains {
+            $0.points.contains { $0.extra.solverGradNorm.isFinite || $0.extra.solverConverged.isFinite || $0.extra.solverIters.isFinite }
+        }
+    }
+
+    private nonisolated static func formatLBFGSConvergenceSuffix(_ st: PhaseFieldLBFGSStats) -> String {
+        guard st.maxStepGradNorm.isFinite else { return "" }
+        let nPts = st.totalLoadSteps + 1
+        let convTag = st.unconvergedSteps == 0 ? "all conv ✓" : "⚠ \(st.unconvergedSteps)/\(nPts) unconv"
+        return String(format: " · max ‖g‖_P=%.2e (%@)", st.maxStepGradNorm, convTag)
+    }
+
     public func noteUserConfigEdit() {
         if presetSuppressionCount == 0 {
             if selectedPreset != nil {
@@ -1293,6 +1308,7 @@ public final class StudioViewModel {
             pfGcDisorderSeed: pfGcDisorderSeed,
             pfEll: pfEll,
             pfKRes: pfKRes,
+            pfIntactAlphaThreshold: pfIntactAlphaThreshold,
             pfSubstratePlasticity: pfSubstratePlasticity,
             pfSubstrateYieldStress: pfSubstrateYieldStress,
             pfSubstrateHardeningH: pfSubstrateHardeningH,
@@ -1445,6 +1461,7 @@ public final class StudioViewModel {
         pfGcDisorderSeed = c.pfGcDisorderSeed
         pfEll = c.pfEll
         pfKRes = c.pfKRes
+        pfIntactAlphaThreshold = min(0.99, max(0.01, (c.pfIntactAlphaThreshold ?? 0.10).isFinite ? (c.pfIntactAlphaThreshold ?? 0.10) : 0.10))
         pfSubstratePlasticity = c.pfSubstratePlasticity
         pfSubstrateYieldStress = c.pfSubstrateYieldStress
         pfSubstrateHardeningH = c.pfSubstrateHardeningH
@@ -1942,6 +1959,7 @@ public final class StudioViewModel {
         pfLBFGSGradTol = 1e-5
         pfLBFGSNoiseAmp = 0.01
         pfLBFGSComputeStability = false
+        pfIntactAlphaThreshold = 0.10
         oneDSolverMode = .continuation
         oneDSweepDirection = .forward
         pf1DSolverMode = .continuation
@@ -3696,8 +3714,9 @@ public final class StudioViewModel {
                     : lbfgsOpts.backend
                 let dofTag = (buckModel.bilayer != nil) ? "8-DOF FvK+MITC4" : "6-DOF FvK+MITC4"
                 lbfgsSummary = String(
-                    format: "%@ %@ · %d steps · %d iters · %d P-refreshes · %.2fs",
-                    dofTag, usedBackend.rawValue, st.totalLoadSteps, st.totalLBFGSIters, st.preconditionerRefreshes, st.elapsedSeconds
+                    format: "%@ %@ · %d steps · %d iters · %d P-refreshes · %.2fs%@",
+                    dofTag, usedBackend.rawValue, st.totalLoadSteps, st.totalLBFGSIters, st.preconditionerRefreshes, st.elapsedSeconds,
+                    Self.formatLBFGSConvergenceSuffix(st)
                 )
             } else if let bilayerModel = model as? BilayerFracture2DModel {
                 let (t, st) = PhaseFieldLBFGSSolver.runBilayerQuasiStatic(
@@ -3710,8 +3729,9 @@ public final class StudioViewModel {
                     ? .nativeSwift
                     : lbfgsOpts.backend
                 lbfgsSummary = String(
-                    format: "5-DOF %@ · %d steps · %d iters · %d P-refreshes · %.2fs",
-                    usedBackend.rawValue, st.totalLoadSteps, st.totalLBFGSIters, st.preconditionerRefreshes, st.elapsedSeconds
+                    format: "5-DOF %@ · %d steps · %d iters · %d P-refreshes · %.2fs%@",
+                    usedBackend.rawValue, st.totalLoadSteps, st.totalLBFGSIters, st.preconditionerRefreshes, st.elapsedSeconds,
+                    Self.formatLBFGSConvergenceSuffix(st)
                 )
             } else if let pfModel = model as? PhaseFieldFracture2DModel {
                 if isLBFGSMode {
@@ -3725,8 +3745,9 @@ public final class StudioViewModel {
                         ? .nativeSwift
                         : lbfgsOpts.backend
                     lbfgsSummary = String(
-                        format: "%@ · %d steps · %d iters · %d P-refreshes · %.2fs",
-                        usedBackend.rawValue, st.totalLoadSteps, st.totalLBFGSIters, st.preconditionerRefreshes, st.elapsedSeconds
+                        format: "%@ · %d steps · %d iters · %d P-refreshes · %.2fs%@",
+                        usedBackend.rawValue, st.totalLoadSteps, st.totalLBFGSIters, st.preconditionerRefreshes, st.elapsedSeconds,
+                        Self.formatLBFGSConvergenceSuffix(st)
                     )
                 } else if pfModel.irreversible {
                     let tr = PhaseFieldSolvers.runIrreversibleEvolutionWithTrace(

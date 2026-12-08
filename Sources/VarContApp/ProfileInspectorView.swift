@@ -44,9 +44,36 @@ public struct ProfileInspectorView: View {
                             Label("LIVE", systemImage: "record.circle")
                                 .font(.caption.weight(.bold))
                                 .foregroundStyle(.red)
-                            Text(String(format: "step %d · %@ = %.4f · iter %d · E = %.5f · %@ = %.3f · ‖g‖ = %.2e",
+                            let intactText: String = {
+                                guard is2DPF, liveRec.intactStress11.isFinite || liveRec.intactStress22.isFinite else { return "" }
+                                let s11 = liveRec.intactStress11.isFinite ? String(format: "%.4g", liveRec.intactStress11) : "—"
+                                let s22 = liveRec.intactStress22.isFinite ? String(format: "%.4g", liveRec.intactStress22) : "—"
+                                let fPct = liveRec.intactAreaFraction.isFinite ? String(format: " · f_int = %.0f%%", liveRec.intactAreaFraction * 100.0) : ""
+                                return " · ⟨σ₁₁⟩ = \(s11) · ⟨σ₂₂⟩ = \(s22)\(fPct)"
+                            }()
+                            Text(String(format: "step %d · %@ = %.4f · iter %d · E = %.5f · %@ = %.3f",
                                         liveRec.loadStep, vm.activeParamLabel, liveRec.mu, liveRec.innerIter,
-                                        liveRec.energy, innerMetricName, liveRec.maxAlpha, liveRec.gradNorm))
+                                        liveRec.energy, innerMetricName, liveRec.maxAlpha) + intactText)
+                            let is2DPFLBFGS = (is2DPF && vm.pfSolverMode == .quasiStaticLBFGS)
+                            let is1DPFLBFGS = (is1DPF && vm.effectivePF1DSolverMode == .quasiStaticLBFGS)
+                            let is1DElasticLBFGS = (vm.is1DElasticMode && vm.oneDSolverMode == .quasiStaticLBFGS)
+                            if !liveRec.gradNorm.isFinite {
+                                Text("‖g‖ = —")
+                                    .foregroundStyle(.secondary)
+                            } else if is2DPFLBFGS || is1DPFLBFGS {
+                                let activeTol = max(1e-9, min(1e-2, vm.pfLBFGSGradTol.isFinite ? vm.pfLBFGSGradTol : 1e-5))
+                                Text(String(format: "‖g‖_P = %.2e / %.1e", liveRec.gradNorm, activeTol))
+                                    .foregroundStyle(liveRec.gradNorm <= activeTol ? Color.green : Color.orange)
+                                    .fontWeight(.semibold)
+                            } else if is1DElasticLBFGS {
+                                let activeTol = max(1e-10, min(1e-2, vm.oneDLBFGSGradTol.isFinite ? vm.oneDLBFGSGradTol : 1e-6))
+                                Text(String(format: "‖g‖_P = %.2e / %.1e", liveRec.gradNorm, activeTol))
+                                    .foregroundStyle(liveRec.gradNorm <= activeTol ? Color.green : Color.orange)
+                                    .fontWeight(.semibold)
+                            } else {
+                                Text(String(format: "‖g‖ = %.2e", liveRec.gradNorm))
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                         .font(.system(.caption, design: .monospaced))
                     }
@@ -59,9 +86,10 @@ public struct ProfileInspectorView: View {
                             Label("Inner \(idx + 1)/\(vm.innerFrames.count)", systemImage: "film")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(Color.accentColor)
-                            Text(String(format: "step %d · %@ = %.4f · iter %d · E = %.5f · %@ = %.3f · ‖g‖ = %.2e",
+                            let frGStr = fr.gradNorm.isFinite ? String(format: "%.2e", fr.gradNorm) : "—"
+                            Text(String(format: "step %d · %@ = %.4f · iter %d · E = %.5f · %@ = %.3f · ‖g‖ = %@",
                                         fr.loadStep, vm.activeParamLabel, fr.mu, fr.innerIter,
-                                        fr.energy, innerMetricName, fr.maxAlpha, fr.gradNorm))
+                                        fr.energy, innerMetricName, fr.maxAlpha, frGStr))
                         }
                         .font(.system(.caption, design: .monospaced))
                     }
@@ -78,10 +106,25 @@ public struct ProfileInspectorView: View {
                             if is2DPF || is1DPF {
                                 Text("max α = \(pt.extra.maxDamage.isFinite ? String(format: "%.3f", pt.extra.maxDamage) : "—")")
                                 Text("Γ = \(pt.extra.crackLength.isFinite ? String(format: "%.3f", pt.extra.crackLength) : "—")")
+                                if is2DPF && (pt.extra.intactStress11.isFinite || pt.extra.intactStress22.isFinite) {
+                                    Text("⟨σ₁₁⟩ = \(pt.extra.intactStress11.isFinite ? String(format: "%.4g", pt.extra.intactStress11) : "—")")
+                                    Text("⟨σ₂₂⟩ = \(pt.extra.intactStress22.isFinite ? String(format: "%.4g", pt.extra.intactStress22) : "—")")
+                                    if pt.extra.intactAreaFraction.isFinite {
+                                        Text(String(format: "f_int = %.0f%%", pt.extra.intactAreaFraction * 100.0))
+                                    }
+                                }
                             } else if is2DScalar {
                                 Text("‖u_{,2}‖ = \(pt.extra.transverseNormL2.isFinite ? String(format: "%.3e", pt.extra.transverseNormL2) : "—")")
                             }
                             Text("κ = \(pt.kappaRaw.isFinite ? String(format: "%.3e", pt.kappaRaw) : "—")")
+                            if pt.extra.solverGradNorm.isFinite {
+                                let convOk = (pt.extra.solverConverged == 1.0)
+                                let sym = convOk ? "✓" : "⚠"
+                                let itStr = pt.extra.solverIters.isFinite ? String(format: " (%.0f it)", pt.extra.solverIters) : ""
+                                Text(String(format: "‖g‖_P = %.2e %@%@", pt.extra.solverGradNorm, sym, itStr))
+                                    .foregroundStyle(convOk ? Color.green : Color.orange)
+                                    .fontWeight(.semibold)
+                            }
                             Text(pt.nNeg == 0 ? "Stable (0)" : (pt.nNeg < 0 ? "n₋ unchecked" : "Unstable (\(pt.nNeg))"))
                                 .foregroundStyle(pt.nNeg == 0 ? Color.green : (pt.nNeg < 0 ? Color.secondary : Color.red))
                                 .fontWeight(.semibold)

@@ -55,6 +55,7 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
     public var pfGcDisorderSeed: Int
     public var pfEll: Double
     public var pfKRes: Double
+    public var pfIntactAlphaThreshold: Double? = 0.10
     public var pfSubstratePlasticity: SubstratePlasticityKind
     public var pfSubstrateYieldStress: Double
     public var pfSubstrateHardeningH: Double
@@ -311,6 +312,9 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
             if safeEll != cfg.pfEll { cfg.pfEll = safeEll }
             let safeKRes = max(0.0, min(0.1, cfg.pfKRes.isFinite ? cfg.pfKRes : 1e-6))
             if safeKRes != cfg.pfKRes { cfg.pfKRes = safeKRes }
+            let rawIntactAlphaTh = cfg.pfIntactAlphaThreshold ?? 0.10
+            let safeIntactAlphaTh = min(0.99, max(0.01, rawIntactAlphaTh.isFinite ? rawIntactAlphaTh : 0.10))
+            if cfg.pfIntactAlphaThreshold != safeIntactAlphaTh { cfg.pfIntactAlphaThreshold = safeIntactAlphaTh }
             let safeLam2 = max(1e-4, cfg.lam2.isFinite ? cfg.lam2 : 0.35)
             if cfg.useElasticFoundation && safeLam2 != cfg.lam2 { cfg.lam2 = safeLam2 }
             let effectiveLam2 = cfg.useElasticFoundation ? safeLam2 : .infinity
@@ -401,6 +405,7 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
                     gc: safeGc,
                     ell: safeEll,
                     kRes: safeKRes,
+                    intactAlphaThreshold: safeIntactAlphaTh,
                     lam2: effectiveLam2,
                     interfacePlasticity: cfg.pfSubstratePlasticity,
                     interfaceYieldStress: safeSubTauY,
@@ -439,6 +444,7 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
                 gc: safeGc,
                 ell: safeEll,
                 kRes: safeKRes,
+                intactAlphaThreshold: safeIntactAlphaTh,
                 lam2: effectiveLam2,
                 substratePlasticity: cfg.useElasticFoundation ? cfg.pfSubstratePlasticity : .linearElastic,
                 substrateYieldStress: safeSubTauY,

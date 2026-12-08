@@ -27,6 +27,10 @@ public enum BifurcationMeasure: String, CaseIterable, Identifiable, Sendable, Co
     case elasticEnergy = "Elastic Energy E_el"
     case fractureEnergy = "Fracture Energy E_frac"
     case filmStress = "Film Stress σ_film"
+    case intactStress11 = "XRD Intact Stress ⟨σ₁₁⟩"
+    case intactStress22 = "XRD Intact Stress ⟨σ₂₂⟩"
+    case intactAreaFraction = "Intact Area Fraction f_intact"
+    case solverGradNorm = "Solver Grad Norm ‖g‖_P"
     case maxAbsWz = "Peak Buckling max |w_z|"
     case bendingEnergy = "Bending Energy E_bend"
 
@@ -62,6 +66,10 @@ public enum BifurcationMeasure: String, CaseIterable, Identifiable, Sendable, Co
         case .elasticEnergy: return "E_el"
         case .fractureEnergy: return "E_frac"
         case .filmStress: return "σ_f"
+        case .intactStress11: return "⟨σ₁₁⟩_intact"
+        case .intactStress22: return "⟨σ₂₂⟩_intact"
+        case .intactAreaFraction: return "f_intact"
+        case .solverGradNorm: return "‖g‖_P"
         case .maxAbsWz: return "max |w_z|"
         case .bendingEnergy: return "E_bend"
         }
@@ -94,6 +102,10 @@ public enum BifurcationMeasure: String, CaseIterable, Identifiable, Sendable, Co
         case .elasticEnergy: return pt.extra.elasticEnergy
         case .fractureEnergy: return pt.extra.fractureEnergy
         case .filmStress: return pt.extra.filmStress.isFinite ? pt.extra.filmStress : pt.extra.deviceForceP
+        case .intactStress11: return pt.extra.intactStress11
+        case .intactStress22: return pt.extra.intactStress22
+        case .intactAreaFraction: return pt.extra.intactAreaFraction
+        case .solverGradNorm: return pt.extra.solverGradNorm
         case .maxAbsWz: return pt.extra.maxAbsWz
         case .bendingEnergy: return pt.extra.bendingEnergy
         }
@@ -126,6 +138,10 @@ public enum BifurcationMeasure: String, CaseIterable, Identifiable, Sendable, Co
         case .elasticEnergy: return bp.extra.elasticEnergy
         case .fractureEnergy: return bp.extra.fractureEnergy
         case .filmStress: return bp.extra.filmStress.isFinite ? bp.extra.filmStress : bp.extra.deviceForceP
+        case .intactStress11: return bp.extra.intactStress11
+        case .intactStress22: return bp.extra.intactStress22
+        case .intactAreaFraction: return bp.extra.intactAreaFraction
+        case .solverGradNorm: return bp.extra.solverGradNorm
         case .maxAbsWz: return bp.extra.maxAbsWz
         case .bendingEnergy: return bp.extra.bendingEnergy
         }
@@ -185,12 +201,18 @@ public enum BranchExporter {
     public static func exportCSV(tree: BifurcationTree, ne: Int, includeTrivial: Bool = false, includeBuckling: Bool = false) -> String {
         let hasFilmStress = tree.branches.contains { $0.points.contains { $0.extra.filmStress.isFinite } }
             || tree.trivialSamples.contains { $0.extra.filmStress.isFinite }
+        let hasIntactStress = tree.branches.contains { $0.points.contains { $0.extra.intactStress11.isFinite || $0.extra.intactStress22.isFinite || $0.extra.intactAreaFraction.isFinite } }
+            || tree.trivialSamples.contains { $0.extra.intactStress11.isFinite || $0.extra.intactStress22.isFinite || $0.extra.intactAreaFraction.isFinite }
         let hasBuckling = includeBuckling
             || tree.branches.contains { $0.points.contains { $0.extra.maxAbsWz != 0.0 || $0.extra.bendingEnergy != 0.0 } }
             || tree.trivialSamples.contains { $0.extra.maxAbsWz != 0.0 || $0.extra.bendingEnergy != 0.0 }
+        let hasSolverGradNorm = tree.branches.contains { $0.points.contains { $0.extra.solverGradNorm.isFinite || $0.extra.solverConverged.isFinite || $0.extra.solverIters.isFinite } }
+            || tree.trivialSamples.contains { $0.extra.solverGradNorm.isFinite || $0.extra.solverConverged.isFinite || $0.extra.solverIters.isFinite }
         var header = "branch_label,depth,mode_n,sign,mu,energy,dE,force,amp_S,phi_L1,norm_L2,kappa_raw,kappa_ST21,kappa_H1,n_neg,is_fold,max_field,min_field,field_left,field_right,field_mid,beta_S,nu_S,transverse_norm_L2,max_damage,crack_length,elastic_energy,fracture_energy"
         if hasFilmStress { header += ",film_stress" }
+        if hasIntactStress { header += ",sigma11_intact,sigma22_intact,intact_area_frac" }
         if hasBuckling { header += ",max_abs_wz,bending_energy" }
+        if hasSolverGradNorm { header += ",solver_grad_norm,solver_kkt_grad_norm,solver_max_viol,solver_iters,solver_converged" }
         var lines: [String] = [header]
         lines.reserveCapacity(tree.branches.reduce(tree.trivialSamples.count + 1) { $0 + $1.points.count })
 
@@ -229,9 +251,21 @@ public enum BranchExporter {
             if hasFilmStress {
                 cols.append(fmtCSV(pt.extra.filmStress))
             }
+            if hasIntactStress {
+                cols.append(fmtCSV(pt.extra.intactStress11))
+                cols.append(fmtCSV(pt.extra.intactStress22))
+                cols.append(fmtCSV(pt.extra.intactAreaFraction))
+            }
             if hasBuckling {
                 cols.append(fmtCSV(pt.extra.maxAbsWz))
                 cols.append(fmtCSV(pt.extra.bendingEnergy))
+            }
+            if hasSolverGradNorm {
+                cols.append(fmtCSV(pt.extra.solverGradNorm))
+                cols.append(fmtCSV(pt.extra.solverKKTGradNorm))
+                cols.append(fmtCSV(pt.extra.solverMaxViol))
+                cols.append(fmtCSV(pt.extra.solverIters))
+                cols.append(fmtCSV(pt.extra.solverConverged))
             }
             lines.append(cols.joined(separator: ","))
         }
@@ -453,6 +487,38 @@ public enum BranchExporter {
                 fmtCSV(r.maxAlpha),
                 fmtCSV(r.meanAlpha)
             ].joined(separator: ","))
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    /// Export per-load-step L-BFGS convergence diagnostics (`lbfgs_convergence.csv`) verifying whether each accepted step met `gradTol` and `alTol`.
+    public static func exportLBFGSConvergenceCSV(
+        tree: BifurcationTree,
+        gradTol: Double = .nan,
+        alTol: Double = .nan
+    ) -> String {
+        var lines: [String] = [
+            "branch_label,step,mu,energy,force,max_alpha,grad_norm_P,kkt_grad_norm_P,grad_tol,max_viol,al_tol,iters,converged"
+        ]
+        for br in tree.branches {
+            let safeLabel = csvEscape(br.label.replacingOccurrences(of: ",", with: ";"))
+            for (stepIdx, pt) in br.points.enumerated() where (pt.extra.solverGradNorm.isFinite || pt.extra.solverConverged.isFinite || pt.extra.solverIters.isFinite) {
+                lines.append([
+                    safeLabel,
+                    "\(stepIdx)",
+                    fmtCSV(pt.mu),
+                    fmtCSV(pt.energy),
+                    fmtCSV(pt.extra.deviceForceP),
+                    fmtCSV(pt.extra.maxDamage),
+                    fmtCSV(pt.extra.solverGradNorm),
+                    fmtCSV(pt.extra.solverKKTGradNorm),
+                    fmtCSV(gradTol),
+                    fmtCSV(pt.extra.solverMaxViol),
+                    fmtCSV(alTol),
+                    fmtCSV(pt.extra.solverIters),
+                    fmtCSV(pt.extra.solverConverged)
+                ].joined(separator: ","))
+            }
         }
         return lines.joined(separator: "\n") + "\n"
     }

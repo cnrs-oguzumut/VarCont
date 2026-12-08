@@ -468,7 +468,7 @@ struct VarContCoreTests {
         if let firstPt = tree.branches.first?.points.first {
             for m in BifurcationMeasure.allCases {
                 let v = m.value(for: firstPt, ne: meshSmall.ne)
-                if m != .betaS && m != .nuS {
+                if m != .betaS && m != .nuS && m != .intactStress11 && m != .intactStress22 && m != .intactAreaFraction && m != .solverGradNorm {
                     #expect(v.isFinite, "Measure \(m.rawValue) should be finite")
                 }
             }

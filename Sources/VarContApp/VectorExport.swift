@@ -1247,6 +1247,15 @@ public enum VectorExporter {
         saveTextWithPanel(text: csv, defaultName: "VarCont_InnerMinimization.csv", contentType: .commaSeparatedText, vm: vm, successLabel: "inner minimization CSV")
     }
 
+    public static func exportLBFGSConvergenceCSV(vm: StudioViewModel) {
+        guard !vm.isSolving, vm.hasLBFGSConvergenceData else { return }
+        let snap = ExportSnapshot(vm: vm)
+        let rawTol = vm.lastSolvedConfig?.pfLBFGSGradTol ?? vm.pfLBFGSGradTol
+        let solvedGradTol = max(1e-9, min(1e-2, rawTol.isFinite ? rawTol : 1e-5))
+        let csv = BranchExporter.exportLBFGSConvergenceCSV(tree: snap.tree, gradTol: solvedGradTol, alTol: 1e-5)
+        saveTextWithPanel(text: csv, defaultName: "lbfgs_convergence.csv", contentType: .commaSeparatedText, vm: vm, successLabel: "L-BFGS convergence CSV")
+    }
+
     public static func exportJSON(vm: StudioViewModel) {
         guard !vm.isSolving, vm.hasExportableData else { return }
         let snap = ExportSnapshot(vm: vm)
@@ -1354,20 +1363,10 @@ public enum VectorExporter {
             if evaluateInnerPlotMeasures, let pfModel, fr.zFree.count == nDOFs {
                 let g = pfModel.evalEnergyAndGradient(zFree: fr.zFree, mu: fr.mu)
                 if g.valid {
-                    let exBase = pfModel.stateExtra(from: g, zFree: fr.zFree, mu: fr.mu)
                     let effEnergy = pfModel.usesPlasticSubstrateHistory ? fr.energy : g.energy
-                    let ex = pfModel.usesPlasticSubstrateHistory
-                        ? StateExtra(
-                            eHom: exBase.eHom, dE: effEnergy - exBase.eHom,
-                            maxField: exBase.maxField, minField: exBase.minField, phiL1: exBase.phiL1, normL2: exBase.normL2,
-                            fieldLeft: exBase.fieldLeft, fieldRight: exBase.fieldRight, fieldMid: exBase.fieldMid,
-                            lam: exBase.lam, p: exBase.p, deviceForceP: exBase.deviceForceP,
-                            betaS: exBase.betaS, nuS: exBase.nuS, transverseNormL2: exBase.transverseNormL2,
-                            maxDamage: exBase.maxDamage, crackLength: exBase.crackLength,
-                            elasticEnergy: exBase.elasticEnergy, fractureEnergy: exBase.fractureEnergy,
-                            filmStress: exBase.filmStress
-                        )
-                        : exBase
+                    var ex = pfModel.stateExtra(from: g, zFree: fr.zFree, mu: fr.mu)
+                    if pfModel.usesPlasticSubstrateHistory { ex.dE = effEnergy - ex.eHom }
+                    ex.solverGradNorm = fr.gradNorm
                     return BranchPoint(
                         mu: fr.mu,
                         w: [],
@@ -1386,18 +1385,10 @@ public enum VectorExporter {
             } else if evaluateInnerPlotMeasures, let bilayerModel, fr.zFree.count == nDOFs {
                 let g = bilayerModel.evalEnergyAndGradient(zFree: fr.zFree, mu: fr.mu)
                 if g.valid {
-                    let exBase = bilayerModel.stateExtra(from: g, zFree: fr.zFree, mu: fr.mu)
                     let effEnergy = fr.energy
-                    let ex = StateExtra(
-                        eHom: exBase.eHom, dE: effEnergy - exBase.eHom,
-                        maxField: exBase.maxField, minField: exBase.minField, phiL1: exBase.phiL1, normL2: exBase.normL2,
-                        fieldLeft: exBase.fieldLeft, fieldRight: exBase.fieldRight, fieldMid: exBase.fieldMid,
-                        lam: exBase.lam, p: exBase.p, deviceForceP: exBase.deviceForceP,
-                        betaS: exBase.betaS, nuS: exBase.nuS, transverseNormL2: exBase.transverseNormL2,
-                        maxDamage: exBase.maxDamage, crackLength: exBase.crackLength,
-                        elasticEnergy: exBase.elasticEnergy, fractureEnergy: exBase.fractureEnergy,
-                        filmStress: exBase.filmStress
-                    )
+                    var ex = bilayerModel.stateExtra(from: g, zFree: fr.zFree, mu: fr.mu)
+                    ex.dE = effEnergy - ex.eHom
+                    ex.solverGradNorm = fr.gradNorm
                     return BranchPoint(
                         mu: fr.mu,
                         w: [],
@@ -1418,21 +1409,10 @@ public enum VectorExporter {
             } else if evaluateInnerPlotMeasures, let buckModel, fr.zFree.count == nDOFs {
                 let g = buckModel.evalEnergyAndGradient(zFree: fr.zFree, mu: fr.mu)
                 if g.valid {
-                    let exBase = buckModel.stateExtra(from: g, zFree: fr.zFree, mu: fr.mu)
                     let effEnergy = buckModel.usesPlasticHistory ? fr.energy : g.energy
-                    let ex = buckModel.usesPlasticHistory
-                        ? StateExtra(
-                            eHom: exBase.eHom, dE: effEnergy - exBase.eHom,
-                            maxField: exBase.maxField, minField: exBase.minField, phiL1: exBase.phiL1, normL2: exBase.normL2,
-                            fieldLeft: exBase.fieldLeft, fieldRight: exBase.fieldRight, fieldMid: exBase.fieldMid,
-                            lam: exBase.lam, p: exBase.p, deviceForceP: exBase.deviceForceP,
-                            betaS: exBase.betaS, nuS: exBase.nuS, transverseNormL2: exBase.transverseNormL2,
-                            maxDamage: exBase.maxDamage, crackLength: exBase.crackLength,
-                            elasticEnergy: exBase.elasticEnergy, fractureEnergy: exBase.fractureEnergy,
-                            filmStress: exBase.filmStress,
-                            maxAbsWz: exBase.maxAbsWz, bendingEnergy: exBase.bendingEnergy
-                        )
-                        : exBase
+                    var ex = buckModel.stateExtra(from: g, zFree: fr.zFree, mu: fr.mu)
+                    if buckModel.usesPlasticHistory { ex.dE = effEnergy - ex.eHom }
+                    ex.solverGradNorm = fr.gradNorm
                     return BranchPoint(
                         mu: fr.mu,
                         w: [],
@@ -1453,20 +1433,10 @@ public enum VectorExporter {
             } else if evaluateInnerPlotMeasures, let pf1DModel, fr.zFree.count == nDOFs {
                 let g = pf1DModel.evalEnergyAndGradient(zFree: fr.zFree, mu: fr.mu)
                 if g.valid {
-                    let exBase = pf1DModel.stateExtra(from: g, zFree: fr.zFree, mu: fr.mu)
                     let effEnergy = pf1DModel.usesPlasticHistory ? fr.energy : g.energy
-                    let ex = pf1DModel.usesPlasticHistory
-                        ? StateExtra(
-                            eHom: exBase.eHom, dE: effEnergy - exBase.eHom,
-                            maxField: exBase.maxField, minField: exBase.minField, phiL1: exBase.phiL1, normL2: exBase.normL2,
-                            fieldLeft: exBase.fieldLeft, fieldRight: exBase.fieldRight, fieldMid: exBase.fieldMid,
-                            lam: exBase.lam, p: exBase.p, deviceForceP: exBase.deviceForceP,
-                            betaS: exBase.betaS, nuS: exBase.nuS, transverseNormL2: exBase.transverseNormL2,
-                            maxDamage: exBase.maxDamage, crackLength: exBase.crackLength,
-                            elasticEnergy: exBase.elasticEnergy, fractureEnergy: exBase.fractureEnergy,
-                            filmStress: exBase.filmStress
-                        )
-                        : exBase
+                    var ex = pf1DModel.stateExtra(from: g, zFree: fr.zFree, mu: fr.mu)
+                    if pf1DModel.usesPlasticHistory { ex.dE = effEnergy - ex.eHom }
+                    ex.solverGradNorm = fr.gradNorm
                     return BranchPoint(
                         mu: fr.mu,
                         w: [],
@@ -1486,6 +1456,8 @@ public enum VectorExporter {
             } else if evaluateInnerPlotMeasures, let m1DModel, fr.zFree.count == nDOFs {
                 let st = m1DModel.evalState(wFree: fr.zFree, mu: fr.mu, needJac: false)
                 if st.valid {
+                    var ex = st.extra
+                    ex.solverGradNorm = fr.gradNorm
                     return BranchPoint(
                         mu: fr.mu,
                         w: [],
@@ -1497,7 +1469,7 @@ public enum VectorExporter {
                         nNeg: -1,
                         tMu: 1.0,
                         isFold: false,
-                        extra: st.extra
+                        extra: ex
                     )
                 }
             }
@@ -1524,7 +1496,8 @@ public enum VectorExporter {
                 maxDamage: fr.maxAlpha,
                 crackLength: .nan,
                 elasticEnergy: .nan,
-                fractureEnergy: .nan
+                fractureEnergy: .nan,
+                solverGradNorm: fr.gradNorm
             )
             return BranchPoint(
                 mu: fr.mu,
@@ -2219,6 +2192,9 @@ public enum VectorExporter {
         let stabMap = vm.pfStabilityMap
         let spinMap = vm.spinodalMap2D
         let innerRecs = vm.innerRecords
+        let hasLBFGSConv = vm.hasLBFGSConvergenceData
+        let rawGradTol = vm.lastSolvedConfig?.pfLBFGSGradTol ?? vm.pfLBFGSGradTol
+        let lbfgsGradTol = max(1e-9, min(1e-2, rawGradTol.isFinite ? rawGradTol : 1e-5))
         let app2D = resolvedExportFieldAppearance(for: model, mode: vm.field2DDisplayMode, colormap: vm.field2DColormap)
         let settings = ExportRenderSettings(
             activeNe: vm.activeNe,
@@ -2267,6 +2243,10 @@ public enum VectorExporter {
                         try BranchExporter.exportInnerMinimizationCSV(records: innerRecs)
                             .write(to: rootDir.appendingPathComponent("inner_minimization.csv"), atomically: true, encoding: .utf8)
                     }
+                    if hasLBFGSConv {
+                        try BranchExporter.exportLBFGSConvergenceCSV(tree: snap.tree, gradTol: lbfgsGradTol, alTol: 1e-5)
+                            .write(to: rootDir.appendingPathComponent("lbfgs_convergence.csv"), atomically: true, encoding: .utf8)
+                    }
 
                     let (pageSize, cols, rows) = diagramPageLayout(for: snap.layoutMode)
                     if let dPDF = makePDFData(pageSize: pageSize, drawFlipped: { renderGridIntoContext(cg: $0, pageSize: pageSize, cols: cols, rows: rows, snap: snap) }) {
@@ -2280,12 +2260,21 @@ public enum VectorExporter {
                         switch snap.formulation {
                         case .phaseField2D:
                             var curves: [(stem: String, x: BifurcationMeasure, y: BifurcationMeasure)] = [
-                                ("stress_vs_strain", .mu, .force),
+                                ("stress_vs_strain", .mu, .force)
+                            ]
+                            let hasIntactStress = snap.tree.branches.contains {
+                                $0.points.contains { $0.extra.intactStress11.isFinite || $0.extra.intactStress22.isFinite }
+                            }
+                            if hasIntactStress {
+                                curves.append(("xrd_sigma11_vs_strain", .mu, .intactStress11))
+                                curves.append(("xrd_sigma22_vs_strain", .mu, .intactStress22))
+                            }
+                            curves.append(contentsOf: [
                                 ("energy_vs_strain", .mu, .energy),
                                 ("excess_energy_vs_strain", .mu, .deltaEnergy),
                                 ("max_damage_vs_strain", .mu, .maxDamage),
                                 ("crack_length_vs_strain", .mu, .crackLength)
-                            ]
+                            ])
                             if model is BilayerFracture2DModel {
                                 curves.append(("film_stress_vs_strain", .mu, .filmStress))
                             } else if let buck = model as? BucklingFracture2DModel {
@@ -2294,6 +2283,9 @@ public enum VectorExporter {
                                 if buck.bilayer != nil {
                                     curves.append(("film_stress_vs_strain", .mu, .filmStress))
                                 }
+                            }
+                            if hasLBFGSConv {
+                                curves.append(("solver_grad_norm_vs_strain", .mu, .solverGradNorm))
                             }
                             return curves
                         case .lagrangian2D:
@@ -2879,6 +2871,10 @@ public struct VarContExportMenuContent: View {
                 .disabled(!hasSpatial || vm.isSolving)
             if (vm.isPhaseField2DMode && vm.pfStabilityMap?.isValid == true) || (vm.is2DMode && vm.spinodalMap2D != nil) {
                 Button("Stability / Spinodal Map CSV…") { VectorExporter.exportStabilityMapCSV(vm: vm) }
+                    .disabled(vm.isSolving)
+            }
+            if vm.hasLBFGSConvergenceData {
+                Button("L-BFGS Convergence CSV…") { VectorExporter.exportLBFGSConvergenceCSV(vm: vm) }
                     .disabled(vm.isSolving)
             }
             if !vm.innerRecords.isEmpty {

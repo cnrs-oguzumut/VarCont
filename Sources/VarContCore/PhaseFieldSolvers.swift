@@ -475,6 +475,9 @@ public enum PhaseFieldSolvers {
                     z: zStep,
                     alphaLower: alphaLower,
                     substrateHistory: substrateHistory,
+                    intactStress11: stStep.valid ? stStep.intactStress11 : .nan,
+                    intactStress22: stStep.valid ? stStep.intactStress22 : .nan,
+                    intactAreaFraction: stStep.valid ? stStep.intactAreaFraction : .nan,
                     forceFrame: convergedAM
                 )
             }
@@ -509,6 +512,9 @@ public enum PhaseFieldSolvers {
                 z: pol.z,
                 alphaLower: alphaLower,
                 substrateHistory: substrateHistory,
+                intactStress11: pol.state.extra.intactStress11,
+                intactStress22: pol.state.extra.intactStress22,
+                intactAreaFraction: pol.state.extra.intactAreaFraction,
                 forceFrame: true
             )
         }

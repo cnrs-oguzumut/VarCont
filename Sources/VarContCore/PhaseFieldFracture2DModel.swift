@@ -91,6 +91,8 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
     public let gc: Double
     public let ell: Double
     public let kRes: Double
+    /// Damage cutoff `alpha_th` used to compute XRD-style undamaged intact-film stress averages `⟨sigma_11⟩, ⟨sigma_22⟩`.
+    public let intactAlphaThreshold: Double
     public let lam2: Double
     public let kFound: Double
     /// Substrate shear-lag constitutive law (`.linearElastic`, `.huberNonlinear`, or `.elastoplastic`).
@@ -169,6 +171,7 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
         gc: Double = 0.5,
         ell: Double = 0.08,
         kRes: Double = 1e-6,
+        intactAlphaThreshold: Double = 0.10,
         lam2: Double = .infinity,
         substratePlasticity: SubstratePlasticityKind = .linearElastic,
         substrateYieldStress: Double = 0.5,
@@ -195,6 +198,7 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
         self.gc = safeGc
         self.ell = safeEll
         self.kRes = safeKRes
+        self.intactAlphaThreshold = min(0.99, max(0.01, intactAlphaThreshold.isFinite ? intactAlphaThreshold : 0.10))
         self.lam2 = lam2
         let rawKf = (lam2.isFinite && lam2 > 0.0) ? (1.0 / (lam2 * lam2)) : 0.0
         self.kFound = rawKf.isFinite ? rawKf : 0.0
@@ -1335,6 +1339,10 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
         var energySub = 0.0
         var sigmaMac = 0.0
         var normW2 = 0.0
+        var wIntact = 0.0
+        var s11Intact = 0.0
+        var s22Intact = 0.0
+        let alphaTh = intactAlphaThreshold
 
         var localU1 = (0.0, 0.0, 0.0, 0.0)
         var localU2 = (0.0, 0.0, 0.0, 0.0)
@@ -1429,6 +1437,11 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
                     energySub += wt * (0.5 * kFound * wSq)
                 }
                 sigmaMac += wt * (sig11 * e0_11 + sig22 * e0_22 + sig12 * e0_g12)
+                if aVal < alphaTh {
+                    wIntact += wt
+                    s11Intact += wt * sig11
+                    s22Intact += wt * sig22
+                }
 
                 // Populate active slot shape helpers
                 for a in 0..<m {
@@ -1553,6 +1566,10 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
         }
         guard totalEnergy.isFinite, sigmaMac.isFinite, rFree.allSatisfy(\.isFinite) else { return .invalid }
 
+        let intactFrac = min(1.0, max(0.0, wIntact))
+        let intactS11 = (wIntact > 1e-12) ? (s11Intact / wIntact) : .nan
+        let intactS22 = (wIntact > 1e-12) ? (s22Intact / wIntact) : .nan
+
         let extra = StateExtra(
             eHom: eHom,
             dE: totalEnergy - eHom,
@@ -1573,7 +1590,10 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
             crackLength: crackLen,
             elasticEnergy: energyElastic + energySub,
             fractureEnergy: energyFrac,
-            filmStress: sigmaMac
+            filmStress: sigmaMac,
+            intactStress11: intactS11,
+            intactStress22: intactS22,
+            intactAreaFraction: intactFrac
         )
         return EvalState(
             valid: true,
@@ -1832,6 +1852,9 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
         public let substrateEnergy: Double
         public let normW2: Double
         public let geomCrackDensity: Double
+        public let intactStress11: Double
+        public let intactStress22: Double
+        public let intactAreaFraction: Double
     }
 
     /// Evaluate exact energy `E(z; mu)` and gradient `grad E(z; mu)` with zero Jacobian assembly.
@@ -1845,7 +1868,8 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
         let nFree = mesh.nFree
         guard mu.isFinite, zFree.count == nFree, zFree.allSatisfy(\.isFinite) else {
             return GradientEval(valid: false, energy: .nan, force: .nan, gradient: [],
-                                elasticEnergy: .nan, fractureEnergy: .nan, substrateEnergy: .nan, normW2: .nan, geomCrackDensity: .nan)
+                                elasticEnergy: .nan, fractureEnergy: .nan, substrateEnergy: .nan, normW2: .nan, geomCrackDensity: .nan,
+                                intactStress11: .nan, intactStress22: .nan, intactAreaFraction: .nan)
         }
 
         let eBar11 = mu * e0_11
@@ -1878,11 +1902,15 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
             var energySub: Double = 0.0
             var sigmaMac: Double = 0.0
             var normW2: Double = 0.0
+            var wIntact: Double = 0.0
+            var s11Intact: Double = 0.0
+            var s22Intact: Double = 0.0
         }
 
         let evalChunk: @Sendable (Int, Int) -> ChunkResult = { startIdx, endIdx in
             var gLoc = [Double](repeating: 0.0, count: nFree)
             var eEl = 0.0, eFr = 0.0, gCrk = 0.0, eSub = 0.0, sMac = 0.0, nW2 = 0.0
+            var wInt = 0.0, s11Int = 0.0, s22Int = 0.0
             let elems = self.mesh.elements
             let gcArr = self.gcElem
             let u1DOF = self.mesh.u1DOF
@@ -1891,6 +1919,7 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
             let mat = self.material
             let pfK = self.pfKind
             let kR = self.kRes
+            let alphaTh = self.intactAlphaThreshold
             let kF = self.kFound
             let e011 = self.e0_11, e022 = self.e0_22, e0g12 = self.e0_g12
 
@@ -1957,6 +1986,11 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
                         eSub += wt * (0.5 * kF * wSq)
                     }
                     sMac += wt * (sig11 * e011 + sig22 * e022 + sig12 * e0g12)
+                    if aVal < alphaTh {
+                        wInt += wt
+                        s11Int += wt * sig11
+                        s22Int += wt * sig22
+                    }
 
                     let dPsiDa = dgDeg * ev.psiPlus
                     for a in 0..<m {
@@ -1987,7 +2021,11 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
                     }
                 }
             }
-            return ChunkResult(grad: gLoc, energyElastic: eEl, energyFrac: eFr, geomCrackDensity: gCrk, energySub: eSub, sigmaMac: sMac, normW2: nW2)
+            return ChunkResult(
+                grad: gLoc, energyElastic: eEl, energyFrac: eFr, geomCrackDensity: gCrk,
+                energySub: eSub, sigmaMac: sMac, normW2: nW2,
+                wIntact: wInt, s11Intact: s11Int, s22Intact: s22Int
+            )
         }
 
         var energyElastic = 0.0
@@ -1996,6 +2034,9 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
         var energySub = 0.0
         var sigmaMac = 0.0
         var normW2 = 0.0
+        var wIntact = 0.0
+        var s11Intact = 0.0
+        var s22Intact = 0.0
 
         if nChunks == 1 {
             let r = evalChunk(0, nElems)
@@ -2006,6 +2047,9 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
             energySub = r.energySub
             sigmaMac = r.sigmaMac
             normW2 = r.normW2
+            wIntact = r.wIntact
+            s11Intact = r.s11Intact
+            s22Intact = r.s22Intact
         } else {
             let chunkSize = (nElems + nChunks - 1) / nChunks
             let buf = UnsafeMutablePointer<ChunkResult>.allocate(capacity: nChunks)
@@ -2033,13 +2077,20 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
                 energySub += r.energySub
                 sigmaMac += r.sigmaMac
                 normW2 += r.normW2
+                wIntact += r.wIntact
+                s11Intact += r.s11Intact
+                s22Intact += r.s22Intact
             }
         }
 
         let totalEnergy = energyElastic + energyFrac + energySub
+        let intactFrac = min(1.0, max(0.0, wIntact))
+        let intactS11 = (wIntact > 1e-12) ? (s11Intact / wIntact) : .nan
+        let intactS22 = (wIntact > 1e-12) ? (s22Intact / wIntact) : .nan
         guard totalEnergy.isFinite && sigmaMac.isFinite && grad.allSatisfy(\.isFinite) else {
             return GradientEval(valid: false, energy: .nan, force: .nan, gradient: [],
-                                elasticEnergy: .nan, fractureEnergy: .nan, substrateEnergy: .nan, normW2: .nan, geomCrackDensity: .nan)
+                                elasticEnergy: .nan, fractureEnergy: .nan, substrateEnergy: .nan, normW2: .nan, geomCrackDensity: .nan,
+                                intactStress11: .nan, intactStress22: .nan, intactAreaFraction: .nan)
         }
         return GradientEval(
             valid: true,
@@ -2050,7 +2101,10 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
             fractureEnergy: energyFrac,
             substrateEnergy: energySub,
             normW2: normW2,
-            geomCrackDensity: geomCrackDensity
+            geomCrackDensity: geomCrackDensity,
+            intactStress11: intactS11,
+            intactStress22: intactS22,
+            intactAreaFraction: intactFrac
         )
     }
 
@@ -2164,7 +2218,10 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
             crackLength: crackLen,
             elasticEnergy: eval.elasticEnergy + eval.substrateEnergy,
             fractureEnergy: eval.fractureEnergy,
-            filmStress: eval.force
+            filmStress: eval.force,
+            intactStress11: eval.intactStress11,
+            intactStress22: eval.intactStress22,
+            intactAreaFraction: eval.intactAreaFraction
         )
     }
 

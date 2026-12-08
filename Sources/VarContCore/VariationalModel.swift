@@ -22,6 +22,14 @@ public struct StateExtra: Sendable, Equatable, Codable {
     public var elasticEnergy: Double
     public var fractureEnergy: Double
     public var filmStress: Double
+    public var intactStress11: Double
+    public var intactStress22: Double
+    public var intactAreaFraction: Double
+    public var solverGradNorm: Double
+    public var solverKKTGradNorm: Double
+    public var solverMaxViol: Double
+    public var solverIters: Double
+    public var solverConverged: Double
     public var maxAbsWz: Double
     public var bendingEnergy: Double
 
@@ -30,13 +38,18 @@ public struct StateExtra: Sendable, Equatable, Codable {
         fieldLeft: 0, fieldRight: 0, fieldMid: 0, lam: 1, p: 0,
         deviceForceP: 0, betaS: .nan, nuS: .nan, transverseNormL2: 0.0,
         maxDamage: 0.0, crackLength: 0.0, elasticEnergy: 0.0, fractureEnergy: 0.0,
-        filmStress: .nan, maxAbsWz: 0.0, bendingEnergy: 0.0
+        filmStress: .nan, intactStress11: .nan, intactStress22: .nan, intactAreaFraction: .nan,
+        solverGradNorm: .nan, solverKKTGradNorm: .nan, solverMaxViol: .nan,
+        solverIters: .nan, solverConverged: .nan,
+        maxAbsWz: 0.0, bendingEnergy: 0.0
     )
 
     private enum CodingKeys: String, CodingKey {
         case eHom, dE, maxField, minField, phiL1, normL2
         case fieldLeft, fieldRight, fieldMid, lam, p, deviceForceP, betaS, nuS, transverseNormL2
         case maxDamage, crackLength, elasticEnergy, fractureEnergy, filmStress
+        case intactStress11, intactStress22, intactAreaFraction
+        case solverGradNorm, solverKKTGradNorm, solverMaxViol, solverIters, solverConverged
         case maxAbsWz, bendingEnergy
     }
 
@@ -47,6 +60,14 @@ public struct StateExtra: Sendable, Equatable, Codable {
         maxDamage: Double = 0.0, crackLength: Double = 0.0,
         elasticEnergy: Double = 0.0, fractureEnergy: Double = 0.0,
         filmStress: Double = .nan,
+        intactStress11: Double = .nan,
+        intactStress22: Double = .nan,
+        intactAreaFraction: Double = .nan,
+        solverGradNorm: Double = .nan,
+        solverKKTGradNorm: Double = .nan,
+        solverMaxViol: Double = .nan,
+        solverIters: Double = .nan,
+        solverConverged: Double = .nan,
         maxAbsWz: Double = 0.0,
         bendingEnergy: Double = 0.0
     ) {
@@ -70,6 +91,14 @@ public struct StateExtra: Sendable, Equatable, Codable {
         self.elasticEnergy = elasticEnergy
         self.fractureEnergy = fractureEnergy
         self.filmStress = filmStress
+        self.intactStress11 = intactStress11
+        self.intactStress22 = intactStress22
+        self.intactAreaFraction = intactAreaFraction
+        self.solverGradNorm = solverGradNorm
+        self.solverKKTGradNorm = solverKKTGradNorm
+        self.solverMaxViol = solverMaxViol
+        self.solverIters = solverIters
+        self.solverConverged = solverConverged
         self.maxAbsWz = maxAbsWz
         self.bendingEnergy = bendingEnergy
     }
@@ -96,6 +125,14 @@ public struct StateExtra: Sendable, Equatable, Codable {
         elasticEnergy = try c.decodeIfPresent(Double.self, forKey: .elasticEnergy) ?? .nan
         fractureEnergy = try c.decodeIfPresent(Double.self, forKey: .fractureEnergy) ?? .nan
         filmStress = try c.decodeIfPresent(Double.self, forKey: .filmStress) ?? .nan
+        intactStress11 = try c.decodeIfPresent(Double.self, forKey: .intactStress11) ?? .nan
+        intactStress22 = try c.decodeIfPresent(Double.self, forKey: .intactStress22) ?? .nan
+        intactAreaFraction = try c.decodeIfPresent(Double.self, forKey: .intactAreaFraction) ?? .nan
+        solverGradNorm = try c.decodeIfPresent(Double.self, forKey: .solverGradNorm) ?? .nan
+        solverKKTGradNorm = try c.decodeIfPresent(Double.self, forKey: .solverKKTGradNorm) ?? .nan
+        solverMaxViol = try c.decodeIfPresent(Double.self, forKey: .solverMaxViol) ?? .nan
+        solverIters = try c.decodeIfPresent(Double.self, forKey: .solverIters) ?? .nan
+        solverConverged = try c.decodeIfPresent(Double.self, forKey: .solverConverged) ?? .nan
         maxAbsWz = try c.decodeIfPresent(Double.self, forKey: .maxAbsWz) ?? 0.0
         bendingEnergy = try c.decodeIfPresent(Double.self, forKey: .bendingEnergy) ?? 0.0
     }
@@ -122,6 +159,14 @@ public struct StateExtra: Sendable, Equatable, Codable {
         try c.encode(elasticEnergy.isFinite ? elasticEnergy : nil, forKey: .elasticEnergy)
         try c.encode(fractureEnergy.isFinite ? fractureEnergy : nil, forKey: .fractureEnergy)
         try c.encode(filmStress.isFinite ? filmStress : nil, forKey: .filmStress)
+        try c.encode(intactStress11.isFinite ? intactStress11 : nil, forKey: .intactStress11)
+        try c.encode(intactStress22.isFinite ? intactStress22 : nil, forKey: .intactStress22)
+        try c.encode(intactAreaFraction.isFinite ? intactAreaFraction : nil, forKey: .intactAreaFraction)
+        try c.encode(solverGradNorm.isFinite ? solverGradNorm : nil, forKey: .solverGradNorm)
+        try c.encode(solverKKTGradNorm.isFinite ? solverKKTGradNorm : nil, forKey: .solverKKTGradNorm)
+        try c.encode(solverMaxViol.isFinite ? solverMaxViol : nil, forKey: .solverMaxViol)
+        try c.encode(solverIters.isFinite ? solverIters : nil, forKey: .solverIters)
+        try c.encode(solverConverged.isFinite ? solverConverged : nil, forKey: .solverConverged)
         try c.encode(maxAbsWz.isFinite ? maxAbsWz : 0.0, forKey: .maxAbsWz)
         try c.encode(bendingEnergy.isFinite ? bendingEnergy : 0.0, forKey: .bendingEnergy)
     }

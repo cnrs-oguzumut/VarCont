@@ -370,6 +370,9 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
         public let normW2: Double
         public let maxAbsWz: Double
         public let minPrincipalStress: Double
+        public let intactStress11: Double
+        public let intactStress22: Double
+        public let intactAreaFraction: Double
     }
 
     public func evalEnergyAndGradient(
@@ -384,7 +387,8 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
                 valid: false, energy: .nan, force: .nan, filmStress: .nan, gradient: [],
                 elasticEnergy: .nan, membraneEnergy: .nan, bendingEnergy: .nan, foundationPerpEnergy: .nan,
                 fractureEnergy: .nan, substrateEnergy: .nan, interfaceEnergy: .nan,
-                geomCrackDensity: .nan, normW2: .nan, maxAbsWz: .nan, minPrincipalStress: .nan
+                geomCrackDensity: .nan, normW2: .nan, maxAbsWz: .nan, minPrincipalStress: .nan,
+                intactStress11: .nan, intactStress22: .nan, intactAreaFraction: .nan
             )
         }
 
@@ -444,6 +448,9 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
             var sigTot: Double = 0.0
             var normW2: Double = 0.0
             var minPrinSig: Double = .infinity
+            var wIntact: Double = 0.0
+            var s11Intact: Double = 0.0
+            var s22Intact: Double = 0.0
         }
 
         let evalChunk: @Sendable (Int, Int) -> ChunkResult = { startIdx, endIdx in
@@ -451,6 +458,7 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
             var eMem = 0.0, eBend = 0.0, ePerp = 0.0, eFrac = 0.0, gCrk = 0.0
             var eSub = 0.0, eInt = 0.0, sigF = 0.0, sigT = 0.0, nW2 = 0.0
             var minSigP = Double.infinity
+            var wInt = 0.0, s11Int = 0.0, s22Int = 0.0
 
             let fElems = fMesh.elements
             let pElems = pMesh.elements
@@ -461,6 +469,7 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
             let mat = film.material
             let pfK = film.pfKind
             let kR = film.kRes
+            let alphaTh = film.intactAlphaThreshold
             let kF = film.kFound
             let e011 = film.e0_11, e022 = film.e0_22, e0g12 = film.e0_g12
             let degradeB = outOfPlane.degradeBending
@@ -656,6 +665,11 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
                     let sigFGP = sig11 * e011 + sig22 * e022 + sig12 * e0g12
                     sigF += wt * sigFGP
                     sigT += wt * (sigFGP + (subS11 * e011 + subS22 * e022 + subS12 * e0g12))
+                    if aVal < alphaTh {
+                        wInt += wt
+                        s11Int += wt * sig11
+                        s22Int += wt * sig22
+                    }
 
                     // 5. Gradient accumulation: film (w_f, alpha)
                     let fvkStrainStress = 0.5 * (sig11 * wzx * wzx + sig22 * wzy * wzy) + sig12 * wzx * wzy
@@ -738,13 +752,15 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
             }
             return ChunkResult(
                 grad: gLoc, eMem: eMem, eBend: eBend, ePerp: ePerp, eFrac: eFrac, gCrk: gCrk,
-                eSub: eSub, eInt: eInt, sigFilm: sigF, sigTot: sigT, normW2: nW2, minPrinSig: minSigP
+                eSub: eSub, eInt: eInt, sigFilm: sigF, sigTot: sigT, normW2: nW2, minPrinSig: minSigP,
+                wIntact: wInt, s11Intact: s11Int, s22Intact: s22Int
             )
         }
 
         var eMem = 0.0, eBend = 0.0, ePerp = 0.0, eFrac = 0.0, gCrk = 0.0
         var eSub = 0.0, eInt = 0.0, sigF = 0.0, sigT = 0.0, normW2 = 0.0
         var minSigP = Double.infinity
+        var wIntact = 0.0, s11Intact = 0.0, s22Intact = 0.0
 
         if nChunks == 1 {
             let r = evalChunk(0, nElems)
@@ -752,6 +768,7 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
             eMem = r.eMem; eBend = r.eBend; ePerp = r.ePerp; eFrac = r.eFrac; gCrk = r.gCrk
             eSub = r.eSub; eInt = r.eInt; sigF = r.sigFilm; sigT = r.sigTot; normW2 = r.normW2
             minSigP = r.minPrinSig
+            wIntact = r.wIntact; s11Intact = r.s11Intact; s22Intact = r.s22Intact
         } else {
             let chunkSize = (nElems + nChunks - 1) / nChunks
             let buf = UnsafeMutablePointer<ChunkResult>.allocate(capacity: nChunks)
@@ -771,6 +788,7 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
                 eMem += r.eMem; eBend += r.eBend; ePerp += r.ePerp; eFrac += r.eFrac; gCrk += r.gCrk
                 eSub += r.eSub; eInt += r.eInt; sigF += r.sigFilm; sigT += r.sigTot; normW2 += r.normW2
                 if r.minPrinSig < minSigP { minSigP = r.minPrinSig }
+                wIntact += r.wIntact; s11Intact += r.s11Intact; s22Intact += r.s22Intact
             }
         }
 
@@ -786,12 +804,16 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
         let elasticTot = eMem + eBend + ePerp
         let totalE = elasticTot + eFrac + eSub + eInt
         let forceVal = isBilayer ? sigT : sigF
+        let intactFrac = min(1.0, max(0.0, wIntact))
+        let intactS11 = (wIntact > 1e-12) ? (s11Intact / wIntact) : .nan
+        let intactS22 = (wIntact > 1e-12) ? (s22Intact / wIntact) : .nan
         guard totalE.isFinite && forceVal.isFinite && grad.allSatisfy(\.isFinite) else {
             return GradientEval(
                 valid: false, energy: .nan, force: .nan, filmStress: .nan, gradient: [],
                 elasticEnergy: .nan, membraneEnergy: .nan, bendingEnergy: .nan, foundationPerpEnergy: .nan,
                 fractureEnergy: .nan, substrateEnergy: .nan, interfaceEnergy: .nan,
-                geomCrackDensity: .nan, normW2: .nan, maxAbsWz: .nan, minPrincipalStress: .nan
+                geomCrackDensity: .nan, normW2: .nan, maxAbsWz: .nan, minPrincipalStress: .nan,
+                intactStress11: .nan, intactStress22: .nan, intactAreaFraction: .nan
             )
         }
         return GradientEval(
@@ -810,7 +832,10 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
             geomCrackDensity: gCrk,
             normW2: normW2,
             maxAbsWz: maxAbsW,
-            minPrincipalStress: minSigP.isFinite ? minSigP : 0.0
+            minPrincipalStress: minSigP.isFinite ? minSigP : 0.0,
+            intactStress11: intactS11,
+            intactStress22: intactS22,
+            intactAreaFraction: intactFrac
         )
     }
 
@@ -1094,6 +1119,9 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
             elasticEnergy: ge.elasticEnergy + ge.substrateEnergy + ge.interfaceEnergy,
             fractureEnergy: ge.fractureEnergy,
             filmStress: ge.filmStress,
+            intactStress11: ge.intactStress11,
+            intactStress22: ge.intactStress22,
+            intactAreaFraction: ge.intactAreaFraction,
             maxAbsWz: ge.maxAbsWz,
             bendingEnergy: ge.bendingEnergy
         )
