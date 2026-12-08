@@ -408,6 +408,8 @@ public struct ProfileInspectorView: View {
                         displayMode: $vm.field2DDisplayMode,
                         colormap: $vm.field2DColormap,
                         showWireframe: $vm.field2DShowWireframe,
+                        showGrainBoundaries: $vm.field2DShowGrainBoundaries,
+                        showCrackOverlay: $vm.field2DShowCrackOverlay,
                         showQuiver: $vm.field2DShowQuiver,
                         showFFT: $vm.field2DShowFFT,
                         fftLogScale: $vm.field2DFFTLogScale,

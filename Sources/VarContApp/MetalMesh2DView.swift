@@ -83,6 +83,7 @@ public struct MeshGeometry: Sendable {
     public var triPositions: [SIMD2<Float>]
     public var edgePositions: [SIMD2<Float>]
     public var outlineSegments: [SIMD2<Float>]
+    public var grainBoundarySegments: [SIMD2<Float>]
     public let bounds: (min: SIMD2<Float>, max: SIMD2<Float>)
 
     public var triangleCount: Int { triPositions.count / 3 }
@@ -91,12 +92,14 @@ public struct MeshGeometry: Sendable {
         id: String,
         triPositions: [SIMD2<Float>],
         edgePositions: [SIMD2<Float>],
-        outlineSegments: [SIMD2<Float>]
+        outlineSegments: [SIMD2<Float>],
+        grainBoundarySegments: [SIMD2<Float>] = []
     ) {
         self.id = id
         self.triPositions = triPositions
         self.edgePositions = edgePositions
         self.outlineSegments = outlineSegments
+        self.grainBoundarySegments = grainBoundarySegments
 
         let all = triPositions.isEmpty ? outlineSegments : triPositions
         if var lo = all.first {
@@ -113,6 +116,13 @@ public struct MeshGeometry: Sendable {
 public struct MeshValues: Sendable {
     public let version: Int
     public let perVertex: [Float]
+    public let alphaOverlay: [Float]?
+
+    public init(version: Int, perVertex: [Float], alphaOverlay: [Float]? = nil) {
+        self.version = version
+        self.perVertex = perVertex
+        self.alphaOverlay = alphaOverlay
+    }
 }
 
 public struct MeshQuiver: Sendable {
@@ -148,9 +158,12 @@ public struct MeshAppearance: Equatable, Sendable {
     public var showEdges = true
     public var showOutline = true
     public var showArrows = false
+    public var showGrainBoundaries = true
+    public var showCrackOverlay = true
     public var deformScale: Float = 0.0
     public var solidFill = SIMD4<Float>(0.31, 0.55, 0.85, 0.30)
     public var edgeColor = SIMD4<Float>(1.0, 1.0, 1.0, 0.22)
+    public var grainBoundaryColor = SIMD4<Float>(0.05, 0.07, 0.11, 0.84)
     public var outlineColor = SIMD4<Float>(0.45, 0.78, 1.0, 0.92)
     public var background = SIMD4<Float>(0.055, 0.072, 0.106, 1.0)
 
@@ -164,17 +177,20 @@ public struct MeshDisplacements: Sendable {
     public var triDisplacements: [SIMD2<Float>]
     public var edgeDisplacements: [SIMD2<Float>]
     public var outlineDisplacements: [SIMD2<Float>]
+    public var grainBoundaryDisplacements: [SIMD2<Float>]
 
     public init(
         version: Int,
         triDisplacements: [SIMD2<Float>],
         edgeDisplacements: [SIMD2<Float>],
-        outlineDisplacements: [SIMD2<Float>]
+        outlineDisplacements: [SIMD2<Float>],
+        grainBoundaryDisplacements: [SIMD2<Float>] = []
     ) {
         self.version = version
         self.triDisplacements = triDisplacements
         self.edgeDisplacements = edgeDisplacements
         self.outlineDisplacements = outlineDisplacements
+        self.grainBoundaryDisplacements = grainBoundaryDisplacements
     }
 }
 
@@ -197,6 +213,8 @@ public enum Field2DDisplayMode: String, CaseIterable, Identifiable, Sendable, Co
     case dispU1 = "u₁ (X₁ Displacement)"
     case dispU2 = "u₂ (X₂ Displacement)"
     case toughnessGc = "G_c (Toughness Field)"
+    case grainOrientation = "φ(X) (Polycrystal Grains)"
+    case grainModulus = "M_g (Grain Biaxial Modulus)"
     case substrateSlip = "p_s (Substrate Slip)"
     case substratePlasticStrain = "p_sub (Sub. Plastic Strain)"
     case substrateVonMises = "σ_sub (Sub. Von Mises)"
@@ -211,6 +229,12 @@ public enum Field2DDisplayMode: String, CaseIterable, Identifiable, Sendable, Co
             var list: [Field2DDisplayMode] = [.damageAlpha, .vonMises, .psiPlus, .dispMag, .dispU1, .dispU2]
             if snap.gcField != nil {
                 list.append(.toughnessGc)
+            }
+            if snap.grainOrientation != nil {
+                list.append(.grainOrientation)
+            }
+            if snap.grainModulus != nil {
+                list.append(.grainModulus)
             }
             if snap.substrateSlip != nil {
                 list.append(.substrateSlip)
@@ -250,6 +274,8 @@ public enum Field2DDisplayMode: String, CaseIterable, Identifiable, Sendable, Co
         case .dispU1: return "u₁"
         case .dispU2: return "u₂"
         case .toughnessGc: return "G_c"
+        case .grainOrientation: return "φ_g"
+        case .grainModulus: return "M_g"
         case .substrateSlip: return "p_s"
         case .substratePlasticStrain: return "p_sub"
         case .substrateVonMises: return "σ_sub"
@@ -259,9 +285,34 @@ public enum Field2DDisplayMode: String, CaseIterable, Identifiable, Sendable, Co
         }
     }
 
+    /// Snapshot-aware display menu label (keeps `rawValue` stable for Codable `.vc` archives).
+    public func menuLabel(for snap: FieldSnapshot2D) -> String {
+        if self == .grainOrientation && snap.grainOrientationMode == .random3D {
+            return "θ_Z(X) (Polycrystal Grains)"
+        }
+        return rawValue
+    }
+
+    /// Snapshot-aware colorbar/HUD symbol (`θ_Z (°)` in 3D random mode, `φ_g (°)` in 2D fiber mode).
+    public func shortLabel(for snap: FieldSnapshot2D) -> String {
+        if self == .grainOrientation {
+            return snap.grainOrientationMode == .random3D ? "θ_Z (°)" : "φ_g (°)"
+        }
+        return shortLabel
+    }
+
+    /// Snapshot-aware default colormap (`turbo` for 3D `[0, 54.7°]` tilt, `cyclic` for 2D `[0, 90°)` fiber azimuth).
+    public func defaultColormap(for snap: FieldSnapshot2D) -> MeshColormap {
+        if self == .grainOrientation {
+            return snap.grainOrientationMode == .random3D ? .turbo : .cyclic
+        }
+        return defaultColormap
+    }
+
     public var defaultColormap: MeshColormap {
         switch self {
-        case .gradNorm, .vonMises, .dispMag, .toughnessGc, .substrateVonMises: return .viridis
+        case .gradNorm, .vonMises, .dispMag, .toughnessGc, .grainModulus, .substrateVonMises: return .viridis
+        case .grainOrientation: return .cyclic
         case .substrateSlip, .substratePlasticStrain: return .plasma
         case .damageAlpha, .psiPlus, .conicMode: return .inferno
         case .gx, .gy, .perturbationW, .totalU, .ellipticity, .dispU1, .dispU2, .bucklingWz, .minPrincipalStress: return .coolwarm
@@ -294,6 +345,8 @@ public enum Field2DDisplayMode: String, CaseIterable, Identifiable, Sendable, Co
         case .dispU1: return snap.u1 ?? snap.gx
         case .dispU2: return snap.u2 ?? snap.gy
         case .toughnessGc: return snap.gcField ?? snap.w
+        case .grainOrientation: return snap.grainOrientation ?? snap.w
+        case .grainModulus: return snap.grainModulus ?? snap.w
         case .substrateSlip: return snap.substrateSlip ?? snap.w
         case .substratePlasticStrain: return snap.substratePlasticStrain ?? snap.w
         case .substrateVonMises: return snap.substrateVonMises ?? snap.w
@@ -392,8 +445,47 @@ public enum Field2DMeshBuilder {
             ]
         }
 
+        let cellNx = max(0, gnx - 1)
+        let cellNy = max(0, gny - 1)
+        var gbSegments: [SIMD2<Float>] = []
+        if snap.isPhaseField && gnx >= 2 && gny >= 2 {
+            if let gIDs = snap.grainID, gIDs.count == cellNx * cellNy {
+                for iy in 0..<cellNy {
+                    let row = iy * cellNx
+                    for ix in 1..<cellNx where gIDs[row + ix - 1] != gIDs[row + ix] {
+                        gbSegments.append(posAt(ix, iy))
+                        gbSegments.append(posAt(ix, iy + 1))
+                    }
+                }
+                for iy in 1..<cellNy {
+                    let row0 = (iy - 1) * cellNx
+                    let row1 = iy * cellNx
+                    for ix in 0..<cellNx where gIDs[row0 + ix] != gIDs[row1 + ix] {
+                        gbSegments.append(posAt(ix, iy))
+                        gbSegments.append(posAt(ix + 1, iy))
+                    }
+                }
+            } else if let gOrient = snap.grainOrientation, gOrient.count == cellNx * cellNy {
+                for iy in 0..<cellNy {
+                    let row = iy * cellNx
+                    for ix in 1..<cellNx where abs(gOrient[row + ix - 1] - gOrient[row + ix]) > 1e-6 {
+                        gbSegments.append(posAt(ix, iy))
+                        gbSegments.append(posAt(ix, iy + 1))
+                    }
+                }
+                for iy in 1..<cellNy {
+                    let row0 = (iy - 1) * cellNx
+                    let row1 = iy * cellNx
+                    for ix in 0..<cellNx where abs(gOrient[row0 + ix] - gOrient[row1 + ix]) > 1e-6 {
+                        gbSegments.append(posAt(ix, iy))
+                        gbSegments.append(posAt(ix + 1, iy))
+                    }
+                }
+            }
+        }
+
         let geomID = "\(snap.isPhaseField ? "pf" : "sc")_\(snap.nx)x\(snap.ny)s\(snap.subdivisions)_\(snap.lx)_\(snap.ly)_\(snap.meshGeometryTag)"
-        return MeshGeometry(id: geomID, triPositions: tri, edgePositions: edges, outlineSegments: outline)
+        return MeshGeometry(id: geomID, triPositions: tri, edgePositions: edges, outlineSegments: outline, grainBoundarySegments: gbSegments)
     }
 
     /// Builds per-vertex total displacements `(u1, u2)` aligned 1:1 with `buildGeometry` for GPU-uniform deformation.
@@ -450,24 +542,70 @@ public enum Field2DMeshBuilder {
             outD.append(dispAt(gnx - 1, iy + 1))
         }
 
+        let cellNx = max(0, gnx - 1)
+        let cellNy = max(0, gny - 1)
+        var gbD: [SIMD2<Float>] = []
+        if snap.isPhaseField && gnx >= 2 && gny >= 2 {
+            if let gIDs = snap.grainID, gIDs.count == cellNx * cellNy {
+                for iy in 0..<cellNy {
+                    let row = iy * cellNx
+                    for ix in 1..<cellNx where gIDs[row + ix - 1] != gIDs[row + ix] {
+                        gbD.append(dispAt(ix, iy))
+                        gbD.append(dispAt(ix, iy + 1))
+                    }
+                }
+                for iy in 1..<cellNy {
+                    let row0 = (iy - 1) * cellNx
+                    let row1 = iy * cellNx
+                    for ix in 0..<cellNx where gIDs[row0 + ix] != gIDs[row1 + ix] {
+                        gbD.append(dispAt(ix, iy))
+                        gbD.append(dispAt(ix + 1, iy))
+                    }
+                }
+            } else if let gOrient = snap.grainOrientation, gOrient.count == cellNx * cellNy {
+                for iy in 0..<cellNy {
+                    let row = iy * cellNx
+                    for ix in 1..<cellNx where abs(gOrient[row + ix - 1] - gOrient[row + ix]) > 1e-6 {
+                        gbD.append(dispAt(ix, iy))
+                        gbD.append(dispAt(ix, iy + 1))
+                    }
+                }
+                for iy in 1..<cellNy {
+                    let row0 = (iy - 1) * cellNx
+                    let row1 = iy * cellNx
+                    for ix in 0..<cellNx where abs(gOrient[row0 + ix] - gOrient[row1 + ix]) > 1e-6 {
+                        gbD.append(dispAt(ix, iy))
+                        gbD.append(dispAt(ix + 1, iy))
+                    }
+                }
+            }
+        }
+
         return MeshDisplacements(
             version: version,
             triDisplacements: triD,
             edgeDisplacements: edgeD,
-            outlineDisplacements: outD
+            outlineDisplacements: outD,
+            grainBoundaryDisplacements: gbD
         )
     }
 
-    /// Maps vertex field values to triangle-soup vertex buffer + auto-range `(vmin, vmax)`.
+    /// Maps vertex field values to triangle-soup vertex buffer + auto-range `(vmin, vmax)`
+    /// (and optional smooth nodal phase-field `alpha` overlay for polycrystal crack composite rendering).
     public static func buildValues(
         for snap: FieldSnapshot2D,
         mode: Field2DDisplayMode,
-        version: Int
+        version: Int,
+        includeCrackOverlay: Bool = false
     ) -> (values: MeshValues, vmin: Float, vmax: Float) {
         let gnx = snap.gridNx
         let gny = snap.gridNy
+        let cellNx = max(1, gnx - 1)
+        let cellNy = max(1, gny - 1)
+        let cellCount = cellNx * cellNy
         let raw = mode.values(from: snap)
-        guard gnx >= 2, gny >= 2, raw.count >= gnx * gny else {
+        let isCellCentered = (gnx >= 2 && gny >= 2 && raw.count == cellCount)
+        guard gnx >= 2, gny >= 2, isCellCentered || raw.count >= gnx * gny else {
             return (MeshValues(version: version, perVertex: []), 0, 1)
         }
 
@@ -485,6 +623,14 @@ public enum Field2DMeshBuilder {
         if mode.fixedUnitRange {
             lo = 0.0
             hi = 1.0
+        } else if mode == .grainOrientation {
+            if snap.grainOrientationMode == .random3D {
+                lo = 0.0
+                hi = 54.7356103
+            } else if snap.grainOrientationMode == .fiber2D || (lo >= 0.0 && hi <= 90.0 && hi > 56.0) {
+                lo = 0.0
+                hi = 90.0
+            }
         } else if mode.prefersSymmetricRange || (mode == .conicMode && lo < -1e-4) {
             let m = max(abs(lo), abs(hi), 1e-4)
             lo = -m
@@ -501,19 +647,47 @@ public enum Field2DMeshBuilder {
         }
 
         var perV: [Float] = []
-        perV.reserveCapacity(max(0, (gnx - 1) * (gny - 1) * 6))
-        for iy in 0..<(gny - 1) {
-            let r0 = iy * gnx
-            let r1 = (iy + 1) * gnx
-            for ix in 0..<(gnx - 1) {
-                let v00 = Float(raw[r0 + ix])
-                let v10 = Float(raw[r0 + ix + 1])
-                let v11 = Float(raw[r1 + ix + 1])
-                let v01 = Float(raw[r1 + ix])
-                perV.append(contentsOf: [v00, v10, v11, v00, v11, v01])
+        perV.reserveCapacity(cellCount * 6)
+        if isCellCentered {
+            for iy in 0..<cellNy {
+                let row = iy * cellNx
+                for ix in 0..<cellNx {
+                    let ve = Float(raw[row + ix])
+                    perV.append(contentsOf: [ve, ve, ve, ve, ve, ve])
+                }
+            }
+        } else {
+            for iy in 0..<cellNy {
+                let r0 = iy * gnx
+                let r1 = (iy + 1) * gnx
+                for ix in 0..<cellNx {
+                    let v00 = Float(raw[r0 + ix])
+                    let v10 = Float(raw[r0 + ix + 1])
+                    let v11 = Float(raw[r1 + ix + 1])
+                    let v01 = Float(raw[r1 + ix])
+                    perV.append(contentsOf: [v00, v10, v11, v00, v11, v01])
+                }
             }
         }
-        return (MeshValues(version: version, perVertex: perV), lo, hi)
+        var alphaOv: [Float]? = nil
+        if includeCrackOverlay && snap.isPhaseField && (mode == .grainOrientation || mode == .grainModulus),
+           let alphaArr = snap.alpha, alphaArr.count >= gnx * gny {
+            var ov: [Float] = []
+            ov.reserveCapacity(cellCount * 6)
+            for iy in 0..<cellNy {
+                let r0 = iy * gnx
+                let r1 = (iy + 1) * gnx
+                for ix in 0..<cellNx {
+                    let a00 = Float(alphaArr[r0 + ix])
+                    let a10 = Float(alphaArr[r0 + ix + 1])
+                    let a11 = Float(alphaArr[r1 + ix + 1])
+                    let a01 = Float(alphaArr[r1 + ix])
+                    ov.append(contentsOf: [a00, a10, a11, a00, a11, a01])
+                }
+            }
+            alphaOv = ov
+        }
+        return (MeshValues(version: version, perVertex: perV, alphaOverlay: alphaOv), lo, hi)
     }
 
     /// Pre-tessellates MTM-style halo + foreground 2D quiver arrows representing strain `nabla u` or displacement `w`.
@@ -622,7 +796,10 @@ public enum Field2DMeshBuilder {
     ) -> Double? {
         let gnx = snap.gridNx
         let gny = snap.gridNy
-        guard gnx >= 2, gny >= 2, field.count >= gnx * gny else { return nil }
+        let cellNx = max(1, gnx - 1)
+        let cellNy = max(1, gny - 1)
+        let isCellCentered = (gnx >= 2 && gny >= 2 && field.count == cellNx * cellNy)
+        guard gnx >= 2, gny >= 2, isCellCentered || field.count >= gnx * gny else { return nil }
         let px = Double(world.x)
         let py = Double(world.y)
         guard px.isFinite && py.isFinite else { return nil }
@@ -703,10 +880,10 @@ public enum Field2DMeshBuilder {
                     let minY = min(min(y00, y10), min(y11, y01))
                     let maxY = max(max(y00, y10), max(y11, y01))
                     guard py >= minY && py <= maxY else { continue }
-                    if let hit = baryHit(x00, y00, field[i00], x10, y10, field[i10], x11, y11, field[i11]) {
+                    if let hit = baryHit(x00, y00, isCellCentered ? field[iy * cellNx + ix] : field[i00], x10, y10, isCellCentered ? field[iy * cellNx + ix] : field[i10], x11, y11, isCellCentered ? field[iy * cellNx + ix] : field[i11]) {
                         return hit
                     }
-                    if let hit = baryHit(x00, y00, field[i00], x11, y11, field[i11], x01, y01, field[i01]) {
+                    if let hit = baryHit(x00, y00, isCellCentered ? field[iy * cellNx + ix] : field[i00], x11, y11, isCellCentered ? field[iy * cellNx + ix] : field[i11], x01, y01, isCellCentered ? field[iy * cellNx + ix] : field[i01]) {
                         return hit
                     }
                 }
@@ -727,10 +904,10 @@ public enum Field2DMeshBuilder {
                 let r1 = (iy + 1) * gnx
                 for ix in xLo...xHi {
                     let i00 = r0 + ix, i10 = r0 + ix + 1, i11 = r1 + ix + 1, i01 = r1 + ix
-                    if let hit = baryHit(vX![i00], vY![i00], field[i00], vX![i10], vY![i10], field[i10], vX![i11], vY![i11], field[i11]) {
+                    if let hit = baryHit(vX![i00], vY![i00], isCellCentered ? field[iy * cellNx + ix] : field[i00], vX![i10], vY![i10], isCellCentered ? field[iy * cellNx + ix] : field[i10], vX![i11], vY![i11], isCellCentered ? field[iy * cellNx + ix] : field[i11]) {
                         return hit
                     }
-                    if let hit = baryHit(vX![i00], vY![i00], field[i00], vX![i11], vY![i11], field[i11], vX![i01], vY![i01], field[i01]) {
+                    if let hit = baryHit(vX![i00], vY![i00], isCellCentered ? field[iy * cellNx + ix] : field[i00], vX![i11], vY![i11], isCellCentered ? field[iy * cellNx + ix] : field[i11], vX![i01], vY![i01], isCellCentered ? field[iy * cellNx + ix] : field[i01]) {
                         return hit
                     }
                 }
@@ -743,6 +920,9 @@ public enum Field2DMeshBuilder {
         let fy = (py / max(1e-12, snap.ly)) * Double(gny - 1)
         let ix = min(gnx - 2, max(0, Int(floor(fx))))
         let iy = min(gny - 2, max(0, Int(floor(fy))))
+        if isCellCentered {
+            return field[iy * cellNx + ix]
+        }
         let tx = fx - Double(ix)
         let ty = fy - Double(iy)
 
@@ -972,16 +1152,20 @@ public final class MetalMesh2DRenderer: NSObject, MTKViewDelegate {
     private var queue: MTLCommandQueue!
     private var fillPipeline: MTLRenderPipelineState!
     private var solidPipeline: MTLRenderPipelineState!
+    private var crackOverlayPipeline: MTLRenderPipelineState!
     private var lutTexture: MTLTexture?
     private var lutColormap: MeshColormap?
 
     private var triBuffer: MTLBuffer?, triCount = 0
     private var edgeBuffer: MTLBuffer?, edgeCount = 0
     private var outlineBuffer: MTLBuffer?, outlineCount = 0
+    private var gbBuffer: MTLBuffer?, gbCount = 0
     private var valueBuffer: MTLBuffer?
+    private var alphaOverlayBuffer: MTLBuffer?
     private var triDispBuffer: MTLBuffer?
     private var edgeDispBuffer: MTLBuffer?
     private var outlineDispBuffer: MTLBuffer?
+    private var gbDispBuffer: MTLBuffer?
     private var quiverHaloBuffer: MTLBuffer?, quiverHaloCount = 0
     private var quiverArrowBuffer: MTLBuffer?, quiverArrowCount = 0
     private var quiverArrowColor = SIMD4<Float>(0.99, 0.99, 1.0, 0.94)
@@ -1031,6 +1215,7 @@ public final class MetalMesh2DRenderer: NSObject, MTKViewDelegate {
             }
             fillPipeline = try pipe("fill_vertex", "fill_fragment")
             solidPipeline = try pipe("solid_vertex", "solid_fragment")
+            crackOverlayPipeline = try pipe("crack_overlay_vertex", "crack_overlay_fragment")
         } catch {
             NSLog("MetalMesh2DRenderer shader compile error: \(error)")
             return false
@@ -1068,6 +1253,11 @@ public final class MetalMesh2DRenderer: NSObject, MTKViewDelegate {
             } else {
                 valueBuffer = nil
             }
+            if let v = values, let ov = v.alphaOverlay, ov.count == triCount {
+                alphaOverlayBuffer = makeBuffer(ov)
+            } else {
+                alphaOverlayBuffer = nil
+            }
             dirty = true
         }
         if displacements?.version != displacementsVersion {
@@ -1076,11 +1266,13 @@ public final class MetalMesh2DRenderer: NSObject, MTKViewDelegate {
                 triDispBuffer = makeBuffer(d.triDisplacements)
                 edgeDispBuffer = (d.edgeDisplacements.count == edgeCount) ? makeBuffer(d.edgeDisplacements) : nil
                 outlineDispBuffer = (d.outlineDisplacements.count == outlineCount) ? makeBuffer(d.outlineDisplacements) : nil
+                gbDispBuffer = (d.grainBoundaryDisplacements.count == gbCount) ? makeBuffer(d.grainBoundaryDisplacements) : nil
                 refTriDisplacements = d.triDisplacements
             } else {
                 triDispBuffer = nil
                 edgeDispBuffer = nil
                 outlineDispBuffer = nil
+                gbDispBuffer = nil
                 refTriDisplacements = []
             }
             dirty = true
@@ -1119,8 +1311,8 @@ public final class MetalMesh2DRenderer: NSObject, MTKViewDelegate {
 
     private func upload(_ g: MeshGeometry?) {
         guard let g else {
-            triBuffer = nil; edgeBuffer = nil; outlineBuffer = nil
-            triCount = 0; edgeCount = 0; outlineCount = 0
+            triBuffer = nil; edgeBuffer = nil; outlineBuffer = nil; gbBuffer = nil
+            triCount = 0; edgeCount = 0; outlineCount = 0; gbCount = 0
             refTriPositions = []; refTriDisplacements = []
             return
         }
@@ -1131,6 +1323,8 @@ public final class MetalMesh2DRenderer: NSObject, MTKViewDelegate {
         edgeCount = g.edgePositions.count
         outlineBuffer = makeBuffer(g.outlineSegments)
         outlineCount = g.outlineSegments.count
+        gbBuffer = makeBuffer(g.grainBoundarySegments)
+        gbCount = g.grainBoundarySegments.count
         let newBounds = g.bounds
         let ext = newBounds.max - newBounds.min
         let oldExt = bounds.max - bounds.min
@@ -1315,6 +1509,27 @@ public final class MetalMesh2DRenderer: NSObject, MTKViewDelegate {
             enc.drawPrimitives(type: .line, vertexStart: 0, vertexCount: edgeCount)
         }
 
+        // 2b. Polycrystal Voronoi grain boundaries
+        if appearance.showGrainBoundaries, let gb = gbBuffer, gbCount > 0 {
+            let hasD = gbDispBuffer != nil
+            enc.setRenderPipelineState(solidPipeline)
+            enc.setVertexBuffer(gb, offset: 0, index: 0)
+            enc.setVertexBuffer(gbDispBuffer ?? gb, offset: 0, index: 3)
+            setU(uniforms(appearance.grainBoundaryColor, hasDisp: hasD))
+            enc.drawPrimitives(type: .line, vertexStart: 0, vertexCount: gbCount)
+        }
+
+        // 2c. Smooth phase-field crack overlay alpha(X) directly over colored polycrystal grains
+        if appearance.showCrackOverlay, let tb = triBuffer, let ab = alphaOverlayBuffer, triCount > 0 {
+            let hasD = triDispBuffer != nil
+            enc.setRenderPipelineState(crackOverlayPipeline)
+            enc.setVertexBuffer(tb, offset: 0, index: 0)
+            enc.setVertexBuffer(ab, offset: 0, index: 1)
+            enc.setVertexBuffer(triDispBuffer ?? tb, offset: 0, index: 3)
+            setU(uniforms(SIMD4(1, 1, 1, 1), hasDisp: hasD))
+            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: triCount)
+        }
+
         // 3. Domain border outline
         if appearance.showOutline, let ob = outlineBuffer, outlineCount > 0 {
             let hasD = outlineDispBuffer != nil
@@ -1390,5 +1605,22 @@ public final class MetalMesh2DRenderer: NSObject, MTKViewDelegate {
         return o;
     }
     fragment float4 solid_fragment(VOut in [[stage_in]]) { return in.color; }
+    vertex VOut crack_overlay_vertex(uint vid [[vertex_id]], const device float2* pos [[buffer(0)]],
+                                     const device float* alphaVal [[buffer(1)]], constant Uniforms& u [[buffer(2)]],
+                                     const device float2* disp [[buffer(3)]]) {
+        VOut o;
+        float2 p = pos[vid];
+        if (u.hasDisp != 0) { p += u.deformScale * disp[vid]; }
+        o.pos = float4((p - u.center) * u.scale, 0.0, 1.0);
+        o.t = isfinite(alphaVal[vid]) ? clamp(alphaVal[vid], 0.0, 1.0) : 0.0;
+        o.color = u.color;
+        return o;
+    }
+    fragment float4 crack_overlay_fragment(VOut in [[stage_in]]) {
+        float a = smoothstep(0.12, 0.90, in.t);
+        if (a <= 0.002) { discard_fragment(); }
+        float3 col = mix(float3(0.08, 0.08, 0.11), float3(0.01, 0.01, 0.02), smoothstep(0.35, 0.85, in.t));
+        return float4(col, a * 0.94);
+    }
     """
 }

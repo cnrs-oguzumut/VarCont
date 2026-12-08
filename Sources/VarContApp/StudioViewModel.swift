@@ -305,6 +305,12 @@ public final class StudioViewModel {
     public var pfNormalizeCubicByE: Bool = true
     public var pfCubicTextureF: Double = 0.5
     public var pfCubicAngleDeg: Double = 0.0
+    public var pfUsePolycrystal: Bool = false
+    public var pfPolycrystalMode: PolycrystalOrientationMode = .random3D
+    public var pfPolycrystalGrainCount: Int = 16
+    public var pfPolycrystalMinMisorientationDeg: Double = 10.0
+    public var pfPolycrystalGBRatio: Double = 1.0
+    public var pfPolycrystalSeed: Int = 42
     public var pfGc: Double = 0.5
     public var pfUseGcDisorder: Bool = false
     public var pfGcDisorderSigma: Double = 0.25
@@ -474,6 +480,8 @@ public final class StudioViewModel {
     public var field2DDisplayMode: Field2DDisplayMode = .damageAlpha
     public var field2DColormap: MeshColormap = .inferno
     public var field2DShowWireframe: Bool = true
+    public var field2DShowGrainBoundaries: Bool = true
+    public var field2DShowCrackOverlay: Bool = true
     public var field2DShowQuiver: Bool = false
     public var field2DShowFFT: Bool = false
     public var field2DFFTLogScale: Bool = true
@@ -863,13 +871,24 @@ public final class StudioViewModel {
                 params["pinholeRadius"] = String(format: "%.6g", pfPinholeRadius)
                 params["pinholeSeed"] = "\(pfPinholeSeed)"
             }
+            if pfUsePolycrystal {
+                let p = currentPolycrystalConfig
+                params["polycrystal"] = "true"
+                params["polycrystalMode"] = p.orientationMode.rawValue
+                params["polycrystalGrains"] = "\(p.grainCount)"
+                params["polycrystalMinMisorientationDeg"] = String(format: "%.4g", p.minMisorientationDeg)
+                params["polycrystalGBRatio"] = String(format: "%.4g", p.gbToughnessRatio)
+                params["polycrystalSeed"] = "\(p.seed)"
+            }
             if pfSplit.isCubicAnisotropic {
                 params["crystalPreset"] = pfCubicPreset.rawValue
                 params["singleCrystalCij_GPa"] = String(format: "[%.4g, %.4g, %.4g]", cubMat.singleCrystalC11, cubMat.singleCrystalC12, cubMat.singleCrystalC44)
                 params["effectiveCij"] = String(format: "[%.6g, %.6g, %.6g]", cubMat.cubicC11, cubMat.cubicC12, cubMat.cubicC44)
                 params["zenerAnisotropyA"] = String(format: "%.4f", cubMat.zenerRatio)
                 params["cubicTextureF"] = String(format: "%.4f", cubMat.cubicTextureF)
-                params["cubicAngleDeg"] = String(format: "%.4g", cubMat.cubicAngleDeg)
+                if !pfUsePolycrystal {
+                    params["cubicAngleDeg"] = String(format: "%.4g", cubMat.cubicAngleDeg)
+                }
                 params["scaleCijToYoungE"] = "\(pfNormalizeCubicByE)"
                 if pfNormalizeCubicByE {
                     params["youngE"] = String(format: "%.6g", pfYoungE)
@@ -1269,6 +1288,17 @@ public final class StudioViewModel {
 
     // MARK: - Project Save / Load Serialization
 
+    public var currentPolycrystalConfig: PolycrystalConfig2D {
+        PolycrystalConfig2D(
+            enabled: pfUsePolycrystal,
+            orientationMode: pfPolycrystalMode,
+            grainCount: pfPolycrystalGrainCount,
+            minMisorientationDeg: pfPolycrystalMinMisorientationDeg,
+            gbToughnessRatio: pfPolycrystalGBRatio,
+            seed: pfPolycrystalSeed
+        ).sanitized()
+    }
+
     public func captureModelConfig() -> SimulationModelConfig {
         SimulationModelConfig(
             selectedPreset: selectedPreset,
@@ -1306,6 +1336,7 @@ public final class StudioViewModel {
             pfNormalizeCubicByE: pfNormalizeCubicByE,
             pfCubicTextureF: pfCubicTextureF,
             pfCubicAngleDeg: pfCubicAngleDeg,
+            pfPolycrystal: currentPolycrystalConfig,
             pfGc: pfGc,
             pfUseGcDisorder: pfUseGcDisorder,
             pfGcDisorderSigma: pfGcDisorderSigma,
@@ -1459,6 +1490,29 @@ public final class StudioViewModel {
         pfNormalizeCubicByE = c.pfNormalizeCubicByE
         pfCubicTextureF = c.pfCubicTextureF
         pfCubicAngleDeg = c.pfCubicAngleDeg
+        if let poly = c.pfPolycrystal {
+            let sp = poly.sanitized()
+            pfUsePolycrystal = sp.enabled
+            pfPolycrystalMode = sp.orientationMode
+            pfPolycrystalGrainCount = sp.grainCount
+            pfPolycrystalMinMisorientationDeg = sp.minMisorientationDeg
+            pfPolycrystalGBRatio = sp.gbToughnessRatio
+            pfPolycrystalSeed = sp.seed
+        } else {
+            let dPoly = PolycrystalConfig2D()
+            pfUsePolycrystal = false
+        let polyDef = PolycrystalConfig2D()
+        pfPolycrystalMode = polyDef.orientationMode
+        pfPolycrystalGrainCount = polyDef.grainCount
+        pfPolycrystalMinMisorientationDeg = polyDef.minMisorientationDeg
+        pfPolycrystalGBRatio = polyDef.gbToughnessRatio
+        pfPolycrystalSeed = polyDef.seed
+            pfPolycrystalMode = dPoly.orientationMode
+            pfPolycrystalGrainCount = dPoly.grainCount
+            pfPolycrystalMinMisorientationDeg = dPoly.minMisorientationDeg
+            pfPolycrystalGBRatio = dPoly.gbToughnessRatio
+            pfPolycrystalSeed = dPoly.seed
+        }
         pfGc = c.pfGc
         pfUseGcDisorder = c.pfUseGcDisorder
         pfGcDisorderSigma = c.pfGcDisorderSigma
@@ -1956,6 +2010,13 @@ public final class StudioViewModel {
         pfNormalizeCubicByE = true
         pfCubicTextureF = 0.0
         pfCubicAngleDeg = 0.0
+        pfUsePolycrystal = false
+        let polyDef = PolycrystalConfig2D()
+        pfPolycrystalMode = polyDef.orientationMode
+        pfPolycrystalGrainCount = polyDef.grainCount
+        pfPolycrystalMinMisorientationDeg = polyDef.minMisorientationDeg
+        pfPolycrystalGBRatio = polyDef.gbToughnessRatio
+        pfPolycrystalSeed = polyDef.seed
         pfUseMeshJitter = false
         pfMeshJitter = 0.0
         pfIrreversibilityMode = .monotoneEverywhere
@@ -2938,7 +2999,8 @@ public final class StudioViewModel {
         } else if formulation == .phaseField2D {
             let validPF: [Field2DDisplayMode] = [
                 .damageAlpha, .vonMises, .psiPlus, .dispMag, .dispU1, .dispU2,
-                .toughnessGc, .substrateSlip, .substratePlasticStrain, .substrateVonMises, .conicMode,
+                .toughnessGc, .grainOrientation, .grainModulus,
+                .substrateSlip, .substratePlasticStrain, .substrateVonMises, .conicMode,
                 .bucklingWz, .minPrincipalStress
             ]
             if !validPF.contains(field2DDisplayMode) {
@@ -2962,7 +3024,8 @@ public final class StudioViewModel {
         } else if formulation == .phaseField2D {
             let validPF: [Field2DDisplayMode] = [
                 .damageAlpha, .vonMises, .psiPlus, .dispMag, .dispU1, .dispU2,
-                .toughnessGc, .substrateSlip, .substratePlasticStrain, .substrateVonMises, .conicMode,
+                .toughnessGc, .grainOrientation, .grainModulus,
+                .substrateSlip, .substratePlasticStrain, .substrateVonMises, .conicMode,
                 .bucklingWz, .minPrincipalStress
             ]
             if !validPF.contains(field2DDisplayMode) {
@@ -3260,7 +3323,7 @@ public final class StudioViewModel {
             )
             : nil
 
-        let mat = ElasticMaterial2D(
+        let rawMat = ElasticMaterial2D(
             youngE: safeE,
             poissonNu: safeNu,
             planeKind: pfPlaneKind,
@@ -3270,6 +3333,31 @@ public final class StudioViewModel {
             cubicSingleCrystal: (sc11, sc12, sc44),
             normalizeCubicByYoungE: pfNormalizeCubicByE
         )
+        let safeLx = max(0.05, pfLx.isFinite ? pfLx : 1.0)
+        let safeLy = max(0.05, pfLy.isFinite ? pfLy : 0.6)
+        let mat: ElasticMaterial2D
+        if pfUsePolycrystal && pfSplit.isCubicAnisotropic && safeF > 1e-9 {
+            let micro = PolycrystalMicrostructure2D(
+                config: currentPolycrystalConfig,
+                baseMaterial: rawMat,
+                lx: safeLx,
+                ly: safeLy,
+                bcX: pfBCX,
+                bcY: pfBCY
+            )
+            let invN = 1.0 / Double(max(1, micro.grains.count))
+            var avgV = Voigt3x3.zero
+            var avgPS = Voigt3x3.zero
+            var avgSh = 0.0
+            for g in micro.grains {
+                avgV = avgV.combined(scaleA: 1.0, with: g.material.cubicVoigt, scaleB: invN)
+                avgPS = avgPS.combined(scaleA: 1.0, with: g.material.cubicPlaneStressVoigt, scaleB: invN)
+                avgSh += invN * g.material.cubicOutOfPlaneShear
+            }
+            mat = rawMat.withCustomCubicVoigt(avgV, planeStressVoigt: avgPS, outOfPlaneShear: avgSh)
+        } else {
+            mat = rawMat
+        }
         let e0: (Double, Double, Double)
         switch pfLoadingKind {
         case .uniaxialStress:
@@ -3304,8 +3392,6 @@ public final class StudioViewModel {
             pfStabilityMap = nil
             return
         }
-        let safeLx = max(0.05, pfLx.isFinite ? pfLx : 1.0)
-        let safeLy = max(0.05, pfLy.isFinite ? pfLy : 0.6)
         pfStabilityMap = PhaseFieldStabilityAnalyzer.computeStabilityMap(
             material: mat,
             pfKind: pfKind,

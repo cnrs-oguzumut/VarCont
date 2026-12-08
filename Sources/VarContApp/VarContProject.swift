@@ -48,6 +48,7 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
     public var pfNormalizeCubicByE: Bool
     public var pfCubicTextureF: Double
     public var pfCubicAngleDeg: Double
+    public var pfPolycrystal: PolycrystalConfig2D? = nil
     public var pfGc: Double
     public var pfUseGcDisorder: Bool
     public var pfGcDisorderSigma: Double
@@ -329,6 +330,8 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
             if sc44 != cfg.pfCubicC44 { cfg.pfCubicC44 = sc44 }
             let sc12 = min(0.995 * sc11, max(-0.495 * sc11, cfg.pfCubicC12.isFinite ? cfg.pfCubicC12 : 153.0))
             if sc12 != cfg.pfCubicC12 { cfg.pfCubicC12 = sc12 }
+            let sanitizedPoly = cfg.pfPolycrystal?.sanitized()
+            if cfg.pfPolycrystal != sanitizedPoly { cfg.pfPolycrystal = sanitizedPoly }
 
             if !cfg.pfUseMeshJitter && cfg.pfMeshJitter > 1e-4 {
                 cfg.pfUseMeshJitter = true
@@ -422,6 +425,7 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
                     pinholeCount: safePinCount,
                     pinholeRadius: safePinRad,
                     pinholeSeed: UInt64(bitPattern: Int64(cfg.pfPinholeSeed)),
+                    polycrystal: sanitizedPoly,
                     nx: clampedNx,
                     ny: clampedNy,
                     lx: safeLx,
@@ -460,6 +464,7 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
                 pinholeCount: safePinCount,
                 pinholeRadius: safePinRad,
                 pinholeSeed: UInt64(bitPattern: Int64(cfg.pfPinholeSeed)),
+                polycrystal: sanitizedPoly,
                 mesh: meshQ1
             )
             if oopEnabled, let oop = cfg.pfOutOfPlane {

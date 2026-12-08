@@ -29,6 +29,9 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
     public let bendingModulusD: Double
     /// Transverse shear modulus `kappa_s * G` (`kappa_s = 5/6`).
     public let effectiveShearModulus: Double
+    /// Per-grain scaled bending stiffness matrices and transverse shear moduli when polycrystal is active.
+    public let grainBendingVoigts: [Voigt3x3]
+    public let grainEffectiveShears: [Double]
     /// Tiny diagonal mass floor applied strictly when `hasRigidWzMode` and zero foundation stiffness.
     public let kPerpGauge: Double
 
@@ -58,6 +61,7 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
 
     public var mesh: QuadMesh2D { film.mesh }
     public var hasHeterogeneousGc: Bool { film.hasHeterogeneousGc }
+    public var hasPolycrystal: Bool { film.hasPolycrystal }
     public var hasNonlinearSubstrate: Bool {
         if let bi = bilayer { return bi.hasNonlinearSubstrate }
         return film.hasNonlinearSubstrate
@@ -111,7 +115,7 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
         self.thicknessHf = safeHf
 
         let hf2Over12 = (safeHf * safeHf) / 12.0
-        let mat = self.film.material
+        let mat = self.film.hasPolycrystalElasticContrast ? self.film.voigtAverageMaterial : self.film.material
         let cB: Voigt3x3
         let effG: Double
         if mat.split.isCubicAnisotropic {
@@ -120,7 +124,8 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
                 c00: cv.c00 * hf2Over12, c01: cv.c01 * hf2Over12, c02: cv.c02 * hf2Over12,
                 c11: cv.c11 * hf2Over12, c12: cv.c12 * hf2Over12, c22: cv.c22 * hf2Over12
             )
-            effG = (5.0 / 6.0) * mat.cubicC44
+            // Isotropic trace-average transverse shear (C_2323' + C_1313') / 2; appropriate for thin MITC4 plates.
+            effG = (5.0 / 6.0) * mat.cubicOutOfPlaneShear
         } else {
             let eMod = mat.youngE
             let nu = mat.poissonNu
@@ -132,8 +137,23 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
             effG = (5.0 / 6.0) * mat.shearG
         }
         self.bendingVoigt = cB
-        self.bendingModulusD = cB.c00
+        self.bendingModulusD = 0.5 * (cB.c00 + cB.c11)
         self.effectiveShearModulus = effG
+
+        if self.film.hasPolycrystalElasticContrast {
+            self.grainBendingVoigts = self.film.grainMaterials.map { gMat in
+                let cv = gMat.cubicPlaneStressVoigt
+                return Voigt3x3(
+                    c00: cv.c00 * hf2Over12, c01: cv.c01 * hf2Over12, c02: cv.c02 * hf2Over12,
+                    c11: cv.c11 * hf2Over12, c12: cv.c12 * hf2Over12, c22: cv.c22 * hf2Over12
+                )
+            }
+            // Isotropic trace-average transverse shear per grain for thin-film MITC4 constraint.
+            self.grainEffectiveShears = self.film.grainMaterials.map { (5.0 / 6.0) * $0.cubicOutOfPlaneShear }
+        } else {
+            self.grainBendingVoigts = []
+            self.grainEffectiveShears = []
+        }
         let hasZeroFoundation = (cfg.foundationKind == .none || safeKPerp <= 0.0)
         self.kPerpGauge = ((hasZeroFoundation || cfg.foundationKind == .unilateralCohesiveDelam) && pMesh.hasRigidWzMode) ? 1e-8 : 0.0
 
@@ -146,7 +166,12 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
         var b1 = [Double](repeating: 0.0, count: 12)
         var b2 = [Double](repeating: 0.0, count: 12)
 
-        for pe in pMesh.elements {
+        for ei in 0..<pMesh.elements.count {
+            let pe = pMesh.elements[ei]
+            let usePoly = self.film.hasPolycrystalElasticContrast
+            let gId = usePoly ? self.film.elemGrain[ei] : 0
+            let cBE = usePoly ? self.grainBendingVoigts[gId] : cB
+            let effGE = usePoly ? self.grainEffectiveShears[gId] : effG
             let mP = pe.activeDOFs.count
             for gp in pe.gaussPoints {
                 let wt = gp.weight
@@ -167,7 +192,7 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
                 var sIdx = 0
                 for a in 0..<mP {
                     let sa = pe.activeSlots[a]
-                    let cbVec = cB.matVec(b0[a], b1[a], b2[a])
+                    let cbVec = cBE.matVec(b0[a], b1[a], b2[a])
                     let gxA = gp.bGammaX[sa]
                     let gyA = gp.bGammaY[sa]
                     for b in a..<mP {
@@ -175,7 +200,7 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
                         let scatterK = pe.scatterPlate[sIdx]
                         sIdx += 1
                         let bendVal = cbVec.0 * b0[b] + cbVec.1 * b1[b] + cbVec.2 * b2[b]
-                        let shearVal = effG * (gxA * gp.bGammaX[sb] + gyA * gp.bGammaY[sb])
+                        let shearVal = effGE * (gxA * gp.bGammaX[sb] + gyA * gp.bGammaY[sb])
                         kPVals[scatterK] += wt * (bendVal + shearVal)
                         let sMetric = kBendNorm * (b0[a] * b0[b] + b1[a] * b1[b] + 0.5 * b2[a] * b2[b])
                             + 0.1 * (gxA * gp.bGammaX[sb] + gyA * gp.bGammaY[sb])
@@ -409,353 +434,15 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
         let nElems = fMesh.elements.count
         let nGP = 4 * nElems
 
-        let eBar11 = mu * film.e0_11
-        let eBar22 = mu * film.e0_22
-        let eBarG12 = mu * film.e0_g12
-        let invCwEll = 1.0 / (film.pfKind.cw * film.ell)
-        let ellOverCw = film.ell / film.pfKind.cw
-
         let isBilayer = (bilayer != nil)
-        let etaH = bilayer?.substrate.thicknessRatio ?? 0.0
         let subMat = bilayer?.substrate
-        let sMesh = bilayer?.subMesh
-        let kInt = bilayer?.kInt ?? 0.0
-        let intLaw = bilayer?.interfacePlasticity ?? .linearElastic
-        let intTauY = bilayer?.interfaceYieldStress ?? 0.0
-        let intHardH = bilayer?.interfaceHardeningH ?? 0.0
-
         let pHist: J2PlasticHistory2D? = (isBilayer && subMat?.isPlastic == true && subPlasticHistory?.count == nGP)
             ? subPlasticHistory : nil
         let iHist: SubstratePlasticHistory? = (usesPlasticSubstrateHistory && intSlipHistory?.count == nGP)
             ? intSlipHistory : nil
 
-        let nlSubSingle = !isBilayer && film.hasNonlinearSubstrate
-        let linSubSingle = !isBilayer && !film.hasNonlinearSubstrate && film.kFound > 0.0
-
         let useParallel = nElems >= 512
         let nChunks = useParallel ? min(max(2, ProcessInfo.processInfo.activeProcessorCount), max(2, nElems / 128)) : 1
-
-        struct ChunkResult: Sendable {
-            var grad: [Double]
-            var eMem: Double = 0.0
-            var eBend: Double = 0.0
-            var ePerp: Double = 0.0
-            var eFrac: Double = 0.0
-            var gCrk: Double = 0.0
-            var eSub: Double = 0.0
-            var eInt: Double = 0.0
-            var sigFilm: Double = 0.0
-            var sigTot: Double = 0.0
-            var normW2: Double = 0.0
-            var minPrinSig: Double = .infinity
-            var wIntact: Double = 0.0
-            var s11Intact: Double = 0.0
-            var s22Intact: Double = 0.0
-        }
-
-        let evalChunk: @Sendable (Int, Int) -> ChunkResult = { startIdx, endIdx in
-            var gLoc = [Double](repeating: 0.0, count: nTot)
-            var eMem = 0.0, eBend = 0.0, ePerp = 0.0, eFrac = 0.0, gCrk = 0.0
-            var eSub = 0.0, eInt = 0.0, sigF = 0.0, sigT = 0.0, nW2 = 0.0
-            var minSigP = Double.infinity
-            var wInt = 0.0, s11Int = 0.0, s22Int = 0.0
-
-            let fElems = fMesh.elements
-            let pElems = pMesh.elements
-            let gcArr = film.gcElem
-            let u1DOF = fMesh.u1DOF
-            let u2DOF = fMesh.u2DOF
-            let aDOF = fMesh.alphaDOF
-            let mat = film.material
-            let pfK = film.pfKind
-            let kR = film.kRes
-            let alphaTh = film.intactAlphaThreshold
-            let kF = film.kFound
-            let e011 = film.e0_11, e022 = film.e0_22, e0g12 = film.e0_g12
-            let degradeB = outOfPlane.degradeBending
-            let cB = bendingVoigt
-            let kSh = effectiveShearModulus
-            let fKindOOP = outOfPlane.foundationKind
-            let kP = outOfPlane.kPerp
-            let gOOP = outOfPlane.cohesiveGamma
-            let pRatio = outOfPlane.contactPenaltyRatio
-            let gFloor = kPerpGauge
-            let nPlanar = nPlanarDOFs
-            let nFilm = nFilmDOFs
-            let su1SubDOF = sMesh?.u1SubDOF
-            let su2SubDOF = sMesh?.u2SubDOF
-            let sElems = sMesh?.elements
-
-            var qPlate = [Double](repeating: 0.0, count: 12)
-            var dtx = [Double](repeating: 0.0, count: 4)
-            var dty = [Double](repeating: 0.0, count: 4)
-            var dwz = [Double](repeating: 0.0, count: 4)
-
-            for ei in startIdx..<endIdx {
-                let fe = fElems[ei]
-                let pe = pElems[ei]
-                let gcE = gcArr[ei]
-                let n0 = fe.nodes.0, n1 = fe.nodes.1, n2 = fe.nodes.2, n3 = fe.nodes.3
-
-                let wf10 = u1DOF[n0] >= 0 ? zFree[u1DOF[n0]] : 0.0
-                let wf11 = u1DOF[n1] >= 0 ? zFree[u1DOF[n1]] : 0.0
-                let wf12 = u1DOF[n2] >= 0 ? zFree[u1DOF[n2]] : 0.0
-                let wf13 = u1DOF[n3] >= 0 ? zFree[u1DOF[n3]] : 0.0
-                let wf20 = u2DOF[n0] >= 0 ? zFree[u2DOF[n0]] : 0.0
-                let wf21 = u2DOF[n1] >= 0 ? zFree[u2DOF[n1]] : 0.0
-                let wf22 = u2DOF[n2] >= 0 ? zFree[u2DOF[n2]] : 0.0
-                let wf23 = u2DOF[n3] >= 0 ? zFree[u2DOF[n3]] : 0.0
-                let a0 = zFree[aDOF[n0]], a1 = zFree[aDOF[n1]], a2 = zFree[aDOF[n2]], a3 = zFree[aDOF[n3]]
-
-                let ws10: Double, ws11: Double, ws12: Double, ws13: Double
-                let ws20: Double, ws21: Double, ws22: Double, ws23: Double
-                if isBilayer, let su1 = su1SubDOF, let su2 = su2SubDOF {
-                    ws10 = su1[n0] >= 0 ? zFree[nFilm + su1[n0]] : 0.0
-                    ws11 = su1[n1] >= 0 ? zFree[nFilm + su1[n1]] : 0.0
-                    ws12 = su1[n2] >= 0 ? zFree[nFilm + su1[n2]] : 0.0
-                    ws13 = su1[n3] >= 0 ? zFree[nFilm + su1[n3]] : 0.0
-                    ws20 = su2[n0] >= 0 ? zFree[nFilm + su2[n0]] : 0.0
-                    ws21 = su2[n1] >= 0 ? zFree[nFilm + su2[n1]] : 0.0
-                    ws22 = su2[n2] >= 0 ? zFree[nFilm + su2[n2]] : 0.0
-                    ws23 = su2[n3] >= 0 ? zFree[nFilm + su2[n3]] : 0.0
-                } else {
-                    ws10 = 0; ws11 = 0; ws12 = 0; ws13 = 0
-                    ws20 = 0; ws21 = 0; ws22 = 0; ws23 = 0
-                }
-
-                for s in 0..<12 {
-                    let pd = pe.plateDOFs[s]
-                    qPlate[s] = pd >= 0 ? zFree[nPlanar + pd] : 0.0
-                }
-                for c in 0..<4 {
-                    dwz[c] = qPlate[c]
-                    dtx[c] = qPlate[4 + c]
-                    dty[c] = qPlate[8 + c]
-                }
-
-                let mF = fe.activeCoupledDOFs.count
-                let gpBase = ei * 4
-
-                for gIdx in 0..<fe.gaussPoints.count {
-                    let fGP = fe.gaussPoints[gIdx]
-                    let pGP = pe.gaussPoints[gIdx]
-                    let wt = pGP.weight
-                    let flatGP = gpBase + gIdx
-
-                    let wf1Val = fGP.n.0 * wf10 + fGP.n.1 * wf11 + fGP.n.2 * wf12 + fGP.n.3 * wf13
-                    let wf2Val = fGP.n.0 * wf20 + fGP.n.1 * wf21 + fGP.n.2 * wf22 + fGP.n.3 * wf23
-                    let w1x = pGP.dNdx.0 * wf10 + pGP.dNdx.1 * wf11 + pGP.dNdx.2 * wf12 + pGP.dNdx.3 * wf13
-                    let w1y = pGP.dNdy.0 * wf10 + pGP.dNdy.1 * wf11 + pGP.dNdy.2 * wf12 + pGP.dNdy.3 * wf13
-                    let w2x = pGP.dNdx.0 * wf20 + pGP.dNdx.1 * wf21 + pGP.dNdx.2 * wf22 + pGP.dNdx.3 * wf23
-                    let w2y = pGP.dNdy.0 * wf20 + pGP.dNdy.1 * wf21 + pGP.dNdy.2 * wf22 + pGP.dNdy.3 * wf23
-
-                    let wzVal = pGP.n.0 * dwz[0] + pGP.n.1 * dwz[1] + pGP.n.2 * dwz[2] + pGP.n.3 * dwz[3]
-                    let wzx = pGP.dNdx.0 * dwz[0] + pGP.dNdx.1 * dwz[1] + pGP.dNdx.2 * dwz[2] + pGP.dNdx.3 * dwz[3]
-                    let wzy = pGP.dNdy.0 * dwz[0] + pGP.dNdy.1 * dwz[1] + pGP.dNdy.2 * dwz[2] + pGP.dNdy.3 * dwz[3]
-
-                    let aVal = pGP.n.0 * a0 + pGP.n.1 * a1 + pGP.n.2 * a2 + pGP.n.3 * a3
-                    let ax = pGP.dNdx.0 * a0 + pGP.dNdx.1 * a1 + pGP.dNdx.2 * a2 + pGP.dNdx.3 * a3
-                    let ay = pGP.dNdy.0 * a0 + pGP.dNdy.1 * a1 + pGP.dNdy.2 * a2 + pGP.dNdy.3 * a3
-
-                    let oneMinusA = 1.0 - aVal
-                    let gDeg = oneMinusA * oneMinusA + kR
-                    let dgDeg = -2.0 * oneMinusA
-                    let gBend = degradeB ? gDeg : 1.0
-                    let dgBend = degradeB ? dgDeg : 0.0
-
-                    // 1. Nonlinear FvK membrane strain & degraded stress
-                    //    Scale nonlinear FvK coupling by gBend so degraded cracks act as zero-moment hinges
-                    //    without carrying undegraded compressive membrane buckling into 1e-6 bending stiffness.
-                    let e11 = eBar11 + w1x + 0.5 * gBend * wzx * wzx
-                    let e22 = eBar22 + w2y + 0.5 * gBend * wzy * wzy
-                    let g12 = eBarG12 + w1y + w2x + gBend * wzx * wzy
-                    let ev = mat.evaluate(e11: e11, e22: e22, g12: g12)
-
-                    let sig11 = gDeg * ev.sigPlus.0 + ev.sigMinus.0
-                    let sig22 = gDeg * ev.sigPlus.1 + ev.sigMinus.1
-                    let sig12 = gDeg * ev.sigPlus.2 + ev.sigMinus.2
-                    let sigPrinMin = 0.5 * (sig11 + sig22) - hypot(0.5 * (sig11 - sig22), sig12)
-                    if sigPrinMin < minSigP { minSigP = sigPrinMin }
-
-                    eMem += wt * (gDeg * ev.psiPlus + ev.psiMinus)
-                    let wLoc = (pfK == .at2) ? (aVal * aVal) : aVal
-                    let geomDens = invCwEll * wLoc + ellOverCw * (ax * ax + ay * ay)
-                    gCrk += wt * geomDens
-                    eFrac += wt * (gcE * geomDens)
-                    nW2 += wt * (wf1Val * wf1Val + wf2Val * wf2Val + wzVal * wzVal)
-
-                    // 2. Mindlin-Reissner bending + MITC4 assumed transverse shear
-                    let kap0 = pGP.dNdx.0 * dtx[0] + pGP.dNdx.1 * dtx[1] + pGP.dNdx.2 * dtx[2] + pGP.dNdx.3 * dtx[3]
-                    let kap1 = pGP.dNdy.0 * dty[0] + pGP.dNdy.1 * dty[1] + pGP.dNdy.2 * dty[2] + pGP.dNdy.3 * dty[3]
-                    let kap2 = pGP.dNdy.0 * dtx[0] + pGP.dNdy.1 * dtx[1] + pGP.dNdy.2 * dtx[2] + pGP.dNdy.3 * dtx[3]
-                        + pGP.dNdx.0 * dty[0] + pGP.dNdx.1 * dty[1] + pGP.dNdx.2 * dty[2] + pGP.dNdx.3 * dty[3]
-                    let mom = cB.matVec(kap0, kap1, kap2)
-                    let psiBend = 0.5 * (kap0 * mom.0 + kap1 * mom.1 + kap2 * mom.2)
-
-                    var gamX = 0.0, gamY = 0.0
-                    for s in 0..<12 where pe.plateDOFs[s] >= 0 {
-                        gamX += pGP.bGammaX[s] * qPlate[s]
-                        gamY += pGP.bGammaY[s] * qPlate[s]
-                    }
-                    let psiShear = 0.5 * kSh * (gamX * gamX + gamY * gamY)
-                    eBend += wt * (gBend * (psiBend + psiShear))
-
-                    // 3. Out-of-plane foundation Phi_perp(w_z)
-                    let fEval = OutOfPlaneFoundationKind2D.evaluate(
-                        wz: wzVal, kind: fKindOOP, kPerp: kP,
-                        cohesiveGamma: gOOP, penaltyRatio: pRatio, gaugeFloor: gFloor
-                    )
-                    ePerp += wt * fEval.energy
-
-                    // 4. Substrate & interface (single-layer Winkler/Huber/J2 or bilayer J2 continuum + shear-lag)
-                    var subT1 = 0.0, subT2 = 0.0
-                    var subS11 = 0.0, subS22 = 0.0, subS12 = 0.0
-                    var intT1 = 0.0, intT2 = 0.0
-
-                    if isBilayer, let sMat = subMat {
-                        let ws1Val = pGP.n.0 * ws10 + pGP.n.1 * ws11 + pGP.n.2 * ws12 + pGP.n.3 * ws13
-                        let ws2Val = pGP.n.0 * ws20 + pGP.n.1 * ws21 + pGP.n.2 * ws22 + pGP.n.3 * ws23
-                        let ws1x = pGP.dNdx.0 * ws10 + pGP.dNdx.1 * ws11 + pGP.dNdx.2 * ws12 + pGP.dNdx.3 * ws13
-                        let ws1y = pGP.dNdy.0 * ws10 + pGP.dNdy.1 * ws11 + pGP.dNdy.2 * ws12 + pGP.dNdy.3 * ws13
-                        let ws2x = pGP.dNdx.0 * ws20 + pGP.dNdx.1 * ws21 + pGP.dNdx.2 * ws22 + pGP.dNdx.3 * ws23
-                        let ws2y = pGP.dNdy.0 * ws20 + pGP.dNdy.1 * ws21 + pGP.dNdy.2 * ws22 + pGP.dNdy.3 * ws23
-                        let evS = sMat.evaluate(
-                            e11: eBar11 + ws1x, e22: eBar22 + ws2y, g12: eBarG12 + ws1y + ws2x,
-                            ep11Old: pHist?.ep11[flatGP] ?? 0.0,
-                            ep22Old: pHist?.ep22[flatGP] ?? 0.0,
-                            gp12Old: pHist?.gp12[flatGP] ?? 0.0,
-                            pOld: pHist?.p[flatGP] ?? 0.0
-                        )
-                        eSub += wt * etaH * evS.energy
-                        subS11 = etaH * evS.sig11; subS22 = etaH * evS.sig22; subS12 = etaH * evS.sig12
-
-                        if kInt > 0.0 {
-                            let dw1 = wf1Val - ws1Val
-                            let dw2 = wf2Val - ws2Val
-                            if intLaw == .linearElastic {
-                                eInt += wt * (0.5 * kInt * (dw1 * dw1 + dw2 * dw2))
-                                intT1 = kInt * dw1
-                                intT2 = kInt * dw2
-                            } else {
-                                let iRes = PhaseFieldFracture2DModel.evalSubstratePoint(
-                                    w1: dw1, w2: dw2,
-                                    wp1: iHist?.wp1[flatGP] ?? 0.0,
-                                    wp2: iHist?.wp2[flatGP] ?? 0.0,
-                                    pOld: iHist?.p[flatGP] ?? 0.0,
-                                    kFound: kInt, tauY: intTauY, hardH: intHardH
-                                )
-                                eInt += wt * iRes.energy
-                                intT1 = iRes.t1; intT2 = iRes.t2
-                            }
-                        }
-                    } else if nlSubSingle {
-                        let sRes = PhaseFieldFracture2DModel.evalSubstratePoint(
-                            w1: wf1Val, w2: wf2Val,
-                            wp1: iHist?.wp1[flatGP] ?? 0.0,
-                            wp2: iHist?.wp2[flatGP] ?? 0.0,
-                            pOld: iHist?.p[flatGP] ?? 0.0,
-                            kFound: kF, tauY: film.substrateYieldStress, hardH: film.substrateHardeningH
-                        )
-                        eSub += wt * sRes.energy
-                        subT1 = sRes.t1; subT2 = sRes.t2
-                    } else if linSubSingle {
-                        eSub += wt * (0.5 * kF * (wf1Val * wf1Val + wf2Val * wf2Val))
-                    }
-
-                    let sigFGP = sig11 * e011 + sig22 * e022 + sig12 * e0g12
-                    sigF += wt * sigFGP
-                    sigT += wt * (sigFGP + (subS11 * e011 + subS22 * e022 + subS12 * e0g12))
-                    if aVal < alphaTh {
-                        wInt += wt
-                        s11Int += wt * sig11
-                        s22Int += wt * sig22
-                    }
-
-                    // 5. Gradient accumulation: film (w_f, alpha)
-                    let fvkStrainStress = 0.5 * (sig11 * wzx * wzx + sig22 * wzy * wzy) + sig12 * wzx * wzy
-                    let dPsiDa = dgDeg * ev.psiPlus + dgBend * (psiBend + psiShear + fvkStrainStress)
-                    let tFilm1 = isBilayer ? intT1 : subT1
-                    let tFilm2 = isBilayer ? intT2 : subT2
-
-                    for a in 0..<mF {
-                        let dofA = fe.activeCoupledDOFs[a]
-                        let slot = fe.activeCoupledSlots[a]
-                        let comp = slot / 4
-                        let corner = slot % 4
-                        let dnx: Double, dny: Double, nv: Double
-                        switch corner {
-                        case 0: dnx = pGP.dNdx.0; dny = pGP.dNdy.0; nv = pGP.n.0
-                        case 1: dnx = pGP.dNdx.1; dny = pGP.dNdy.1; nv = pGP.n.1
-                        case 2: dnx = pGP.dNdx.2; dny = pGP.dNdy.2; nv = pGP.n.2
-                        default: dnx = pGP.dNdx.3; dny = pGP.dNdy.3; nv = pGP.n.3
-                        }
-                        if comp == 0 {
-                            gLoc[dofA] += wt * (sig11 * dnx + sig12 * dny + tFilm1 * nv)
-                        } else if comp == 1 {
-                            gLoc[dofA] += wt * (sig22 * dny + sig12 * dnx + tFilm2 * nv)
-                        } else {
-                            gLoc[dofA] += wt * (dPsiDa * nv)
-                        }
-                    }
-
-                    // 6. Gradient accumulation: bilayer continuum substrate w_s
-                    if isBilayer, let se = sElems?[ei] {
-                        let mS = se.activeUDOFs.count
-                        for a in 0..<mS {
-                            let dofA = nFilm + se.activeUDOFs[a]
-                            let slot = se.activeUSlots[a]
-                            let corner = slot % 4
-                            let dnx: Double, dny: Double, nv: Double
-                            switch corner {
-                            case 0: dnx = pGP.dNdx.0; dny = pGP.dNdy.0; nv = pGP.n.0
-                            case 1: dnx = pGP.dNdx.1; dny = pGP.dNdy.1; nv = pGP.n.1
-                            case 2: dnx = pGP.dNdx.2; dny = pGP.dNdy.2; nv = pGP.n.2
-                            default: dnx = pGP.dNdx.3; dny = pGP.dNdy.3; nv = pGP.n.3
-                            }
-                            if slot < 4 {
-                                gLoc[dofA] += wt * (subS11 * dnx + subS12 * dny - intT1 * nv)
-                            } else {
-                                gLoc[dofA] += wt * (subS22 * dny + subS12 * dnx - intT2 * nv)
-                            }
-                        }
-                    }
-
-                    // 7. Gradient accumulation: plate (w_z, theta_x, theta_y)
-                    let mP = pe.activeDOFs.count
-                    let fvkX = gBend * (sig11 * wzx + sig12 * wzy)
-                    let fvkY = gBend * (sig12 * wzx + sig22 * wzy)
-                    let gshX = gBend * kSh * gamX
-                    let gshY = gBend * kSh * gamY
-
-                    for a in 0..<mP {
-                        let pSlot = pe.activeSlots[a]
-                        let dofA = nPlanar + pe.activeDOFs[a]
-                        let corner = pSlot % 4
-                        let dnx: Double, dny: Double, nv: Double
-                        switch corner {
-                        case 0: dnx = pGP.dNdx.0; dny = pGP.dNdy.0; nv = pGP.n.0
-                        case 1: dnx = pGP.dNdx.1; dny = pGP.dNdy.1; nv = pGP.n.1
-                        case 2: dnx = pGP.dNdx.2; dny = pGP.dNdy.2; nv = pGP.n.2
-                        default: dnx = pGP.dNdx.3; dny = pGP.dNdy.3; nv = pGP.n.3
-                        }
-                        var val = gshX * pGP.bGammaX[pSlot] + gshY * pGP.bGammaY[pSlot]
-                        if pSlot < 4 {
-                            val += fvkX * dnx + fvkY * dny + fEval.d1 * nv
-                        } else if pSlot < 8 {
-                            val += gBend * (mom.0 * dnx + mom.2 * dny)
-                        } else {
-                            val += gBend * (mom.1 * dny + mom.2 * dnx)
-                        }
-                        gLoc[dofA] += wt * val
-                    }
-                }
-            }
-            return ChunkResult(
-                grad: gLoc, eMem: eMem, eBend: eBend, ePerp: ePerp, eFrac: eFrac, gCrk: gCrk,
-                eSub: eSub, eInt: eInt, sigFilm: sigF, sigTot: sigT, normW2: nW2, minPrinSig: minSigP,
-                wIntact: wInt, s11Intact: s11Int, s22Intact: s22Int
-            )
-        }
 
         var eMem = 0.0, eBend = 0.0, ePerp = 0.0, eFrac = 0.0, gCrk = 0.0
         var eSub = 0.0, eInt = 0.0, sigF = 0.0, sigT = 0.0, normW2 = 0.0
@@ -763,7 +450,14 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
         var wIntact = 0.0, s11Intact = 0.0, s22Intact = 0.0
 
         if nChunks == 1 {
-            let r = evalChunk(0, nElems)
+            let r = evalEnergyAndGradientChunk(
+                startIdx: 0,
+                endIdx: nElems,
+                zFree: zFree,
+                mu: mu,
+                subPlasticHistory: pHist,
+                intSlipHistory: iHist
+            )
             for i in 0..<nTot { grad[i] += r.grad[i] }
             eMem = r.eMem; eBend = r.eBend; ePerp = r.ePerp; eFrac = r.eFrac; gCrk = r.gCrk
             eSub = r.eSub; eInt = r.eInt; sigF = r.sigFilm; sigT = r.sigTot; normW2 = r.normW2
@@ -771,14 +465,23 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
             wIntact = r.wIntact; s11Intact = r.s11Intact; s22Intact = r.s22Intact
         } else {
             let chunkSize = (nElems + nChunks - 1) / nChunks
-            let buf = UnsafeMutablePointer<ChunkResult>.allocate(capacity: nChunks)
-            buf.initialize(repeating: ChunkResult(grad: []), count: nChunks)
+            let buf = UnsafeMutablePointer<BucklingChunkResult>.allocate(capacity: nChunks)
+            buf.initialize(repeating: BucklingChunkResult(grad: []), count: nChunks)
             defer { buf.deinitialize(count: nChunks); buf.deallocate() }
             nonisolated(unsafe) let basePtr = buf
             DispatchQueue.concurrentPerform(iterations: nChunks) { c in
                 let s = c * chunkSize
                 let e = min(nElems, s + chunkSize)
-                if s < e { (basePtr + c).pointee = evalChunk(s, e) }
+                if s < e {
+                    (basePtr + c).pointee = self.evalEnergyAndGradientChunk(
+                        startIdx: s,
+                        endIdx: e,
+                        zFree: zFree,
+                        mu: mu,
+                        subPlasticHistory: pHist,
+                        intSlipHistory: iHist
+                    )
+                }
             }
             for c in 0..<nChunks {
                 let r = (buf + c).pointee
@@ -837,6 +540,450 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
             intactStress22: intactS22,
             intactAreaFraction: intactFrac
         )
+    }
+
+    private struct BucklingChunkResult: Sendable {
+        var grad: [Double]
+        var eMem: Double = 0.0
+        var eBend: Double = 0.0
+        var ePerp: Double = 0.0
+        var eFrac: Double = 0.0
+        var gCrk: Double = 0.0
+        var eSub: Double = 0.0
+        var eInt: Double = 0.0
+        var sigFilm: Double = 0.0
+        var sigTot: Double = 0.0
+        var normW2: Double = 0.0
+        var minPrinSig: Double = .infinity
+        var wIntact: Double = 0.0
+        var s11Intact: Double = 0.0
+        var s22Intact: Double = 0.0
+    }
+
+    @inline(never)
+    private func evalEnergyAndGradientChunk(
+        startIdx: Int,
+        endIdx: Int,
+        zFree: [Double],
+        mu: Double,
+        subPlasticHistory pHist: J2PlasticHistory2D?,
+        intSlipHistory iHist: SubstratePlasticHistory?
+    ) -> BucklingChunkResult {
+        let nTot = nFreeDOFs
+        let fMesh = film.mesh
+        let pMesh = plateMesh
+        let fElems = fMesh.elements
+        let pElems = pMesh.elements
+        let u1DOF = fMesh.u1DOF
+        let u2DOF = fMesh.u2DOF
+        let aDOF = fMesh.alphaDOF
+        let nPlanar = nPlanarDOFs
+        let nFilm = nFilmDOFs
+        let isBilayer = (bilayer != nil)
+        let su1SubDOF = bilayer?.subMesh.u1SubDOF
+        let su2SubDOF = bilayer?.subMesh.u2SubDOF
+
+        var acc = BucklingChunkResult(grad: [Double](repeating: 0.0, count: nTot))
+        var qPlate = [Double](repeating: 0.0, count: 12)
+        var dtx = [Double](repeating: 0.0, count: 4)
+        var dty = [Double](repeating: 0.0, count: 4)
+        var dwz = [Double](repeating: 0.0, count: 4)
+
+        for ei in startIdx..<endIdx {
+            let fe = fElems[ei]
+            let pe = pElems[ei]
+            let n0 = fe.nodes.0, n1 = fe.nodes.1, n2 = fe.nodes.2, n3 = fe.nodes.3
+
+            let wf1 = (
+                u1DOF[n0] >= 0 ? zFree[u1DOF[n0]] : 0.0,
+                u1DOF[n1] >= 0 ? zFree[u1DOF[n1]] : 0.0,
+                u1DOF[n2] >= 0 ? zFree[u1DOF[n2]] : 0.0,
+                u1DOF[n3] >= 0 ? zFree[u1DOF[n3]] : 0.0
+            )
+            let wf2 = (
+                u2DOF[n0] >= 0 ? zFree[u2DOF[n0]] : 0.0,
+                u2DOF[n1] >= 0 ? zFree[u2DOF[n1]] : 0.0,
+                u2DOF[n2] >= 0 ? zFree[u2DOF[n2]] : 0.0,
+                u2DOF[n3] >= 0 ? zFree[u2DOF[n3]] : 0.0
+            )
+            let aLoc = (zFree[aDOF[n0]], zFree[aDOF[n1]], zFree[aDOF[n2]], zFree[aDOF[n3]])
+
+            let ws1: (Double, Double, Double, Double)
+            let ws2: (Double, Double, Double, Double)
+            if isBilayer, let su1 = su1SubDOF, let su2 = su2SubDOF {
+                ws1 = (
+                    su1[n0] >= 0 ? zFree[nFilm + su1[n0]] : 0.0,
+                    su1[n1] >= 0 ? zFree[nFilm + su1[n1]] : 0.0,
+                    su1[n2] >= 0 ? zFree[nFilm + su1[n2]] : 0.0,
+                    su1[n3] >= 0 ? zFree[nFilm + su1[n3]] : 0.0
+                )
+                ws2 = (
+                    su2[n0] >= 0 ? zFree[nFilm + su2[n0]] : 0.0,
+                    su2[n1] >= 0 ? zFree[nFilm + su2[n1]] : 0.0,
+                    su2[n2] >= 0 ? zFree[nFilm + su2[n2]] : 0.0,
+                    su2[n3] >= 0 ? zFree[nFilm + su2[n3]] : 0.0
+                )
+            } else {
+                ws1 = (0, 0, 0, 0)
+                ws2 = (0, 0, 0, 0)
+            }
+
+            for s in 0..<12 {
+                let pd = pe.plateDOFs[s]
+                qPlate[s] = pd >= 0 ? zFree[nPlanar + pd] : 0.0
+            }
+            for c in 0..<4 {
+                dwz[c] = qPlate[c]
+                dtx[c] = qPlate[4 + c]
+                dty[c] = qPlate[8 + c]
+            }
+
+            let isBi = (bilayer != nil)
+            let hasSub = isBi || film.hasNonlinearSubstrate || film.kFound > 0.0
+            for gIdx in 0..<fe.gaussPoints.count {
+                let fp = evalBucklingFilmAndPlateGP(
+                    ei: ei, gIdx: gIdx, mu: mu,
+                    wf1: wf1, wf2: wf2, aLoc: aLoc,
+                    qPlate: qPlate, dwz: dwz, dtx: dtx, dty: dty,
+                    acc: &acc
+                )
+                let sr: BucklingSubstrateGPResult = hasSub
+                    ? evalBucklingSubstrateGP(
+                        ei: ei, gIdx: gIdx, mu: mu, wt: fp.wt,
+                        wf1Val: fp.wf1Val, wf2Val: fp.wf2Val,
+                        ws1: ws1, ws2: ws2,
+                        pHist: pHist, iHist: iHist, acc: &acc
+                    )
+                    : BucklingSubstrateGPResult()
+
+                let sigFGP = fp.sig11 * film.e0_11 + fp.sig22 * film.e0_22 + fp.sig12 * film.e0_g12
+                acc.sigFilm += fp.wt * sigFGP
+                acc.sigTot += fp.wt * (sigFGP + (sr.subS11 * film.e0_11 + sr.subS22 * film.e0_22 + sr.subS12 * film.e0_g12))
+                if fp.aVal < film.intactAlphaThreshold {
+                    acc.wIntact += fp.wt
+                    acc.s11Intact += fp.wt * fp.sig11
+                    acc.s22Intact += fp.wt * fp.sig22
+                }
+
+                let gpRes = BucklingGPResult(
+                    wt: fp.wt,
+                    sig11: fp.sig11, sig22: fp.sig22, sig12: fp.sig12,
+                    wzx: fp.wzx, wzy: fp.wzy,
+                    gBend: fp.gBend,
+                    dPsiDa: fp.dPsiDa,
+                    tFilm1: isBi ? sr.intT1 : sr.subT1,
+                    tFilm2: isBi ? sr.intT2 : sr.subT2,
+                    subS11: sr.subS11, subS22: sr.subS22, subS12: sr.subS12,
+                    intT1: sr.intT1, intT2: sr.intT2,
+                    gshX: fp.gshX, gshY: fp.gshY,
+                    fEvalD1: fp.fEvalD1,
+                    mom0: fp.mom0, mom1: fp.mom1, mom2: fp.mom2
+                )
+                accumulateBucklingGPGradients(
+                    ei: ei,
+                    gIdx: gIdx,
+                    gpRes: gpRes,
+                    grad: &acc.grad
+                )
+            }
+        }
+        return acc
+    }
+
+    private struct BucklingGPResult {
+        var wt: Double
+        var sig11: Double
+        var sig22: Double
+        var sig12: Double
+        var wzx: Double
+        var wzy: Double
+        var gBend: Double
+        var dPsiDa: Double
+        var tFilm1: Double
+        var tFilm2: Double
+        var subS11: Double
+        var subS22: Double
+        var subS12: Double
+        var intT1: Double
+        var intT2: Double
+        var gshX: Double
+        var gshY: Double
+        var fEvalD1: Double
+        var mom0: Double
+        var mom1: Double
+        var mom2: Double
+    }
+
+    private struct BucklingFilmPlateGPResult {
+        var wt: Double
+        var wf1Val: Double
+        var wf2Val: Double
+        var aVal: Double
+        var sig11: Double
+        var sig22: Double
+        var sig12: Double
+        var wzx: Double
+        var wzy: Double
+        var gBend: Double
+        var dPsiDa: Double
+        var gshX: Double
+        var gshY: Double
+        var fEvalD1: Double
+        var mom0: Double
+        var mom1: Double
+        var mom2: Double
+    }
+
+    private struct BucklingSubstrateGPResult {
+        var subT1: Double = 0.0
+        var subT2: Double = 0.0
+        var subS11: Double = 0.0
+        var subS22: Double = 0.0
+        var subS12: Double = 0.0
+        var intT1: Double = 0.0
+        var intT2: Double = 0.0
+    }
+
+    @inline(never)
+    private func evalBucklingFilmAndPlateGP(
+        ei: Int,
+        gIdx: Int,
+        mu: Double,
+        wf1: (Double, Double, Double, Double),
+        wf2: (Double, Double, Double, Double),
+        aLoc: (Double, Double, Double, Double),
+        qPlate: [Double],
+        dwz: [Double],
+        dtx: [Double],
+        dty: [Double],
+        acc: inout BucklingChunkResult
+    ) -> BucklingFilmPlateGPResult {
+        let pe = plateMesh.elements[ei]
+        let pGP = pe.gaussPoints[gIdx]
+        let wt = pGP.weight
+
+        let usePoly = film.hasPolycrystalElasticContrast
+        let gId = usePoly ? film.elemGrain[ei] : 0
+        let gcE = film.gcElem[ei]
+        let kShE = usePoly ? grainEffectiveShears[gId] : effectiveShearModulus
+        let cBE = usePoly ? grainBendingVoigts[gId] : bendingVoigt
+
+        let wf1Val = pGP.n.0 * wf1.0 + pGP.n.1 * wf1.1 + pGP.n.2 * wf1.2 + pGP.n.3 * wf1.3
+        let wf2Val = pGP.n.0 * wf2.0 + pGP.n.1 * wf2.1 + pGP.n.2 * wf2.2 + pGP.n.3 * wf2.3
+        let w1x = pGP.dNdx.0 * wf1.0 + pGP.dNdx.1 * wf1.1 + pGP.dNdx.2 * wf1.2 + pGP.dNdx.3 * wf1.3
+        let w1y = pGP.dNdy.0 * wf1.0 + pGP.dNdy.1 * wf1.1 + pGP.dNdy.2 * wf1.2 + pGP.dNdy.3 * wf1.3
+        let w2x = pGP.dNdx.0 * wf2.0 + pGP.dNdx.1 * wf2.1 + pGP.dNdx.2 * wf2.2 + pGP.dNdx.3 * wf2.3
+        let w2y = pGP.dNdy.0 * wf2.0 + pGP.dNdy.1 * wf2.1 + pGP.dNdy.2 * wf2.2 + pGP.dNdy.3 * wf2.3
+
+        let wzVal = pGP.n.0 * dwz[0] + pGP.n.1 * dwz[1] + pGP.n.2 * dwz[2] + pGP.n.3 * dwz[3]
+        let wzx = pGP.dNdx.0 * dwz[0] + pGP.dNdx.1 * dwz[1] + pGP.dNdx.2 * dwz[2] + pGP.dNdx.3 * dwz[3]
+        let wzy = pGP.dNdy.0 * dwz[0] + pGP.dNdy.1 * dwz[1] + pGP.dNdy.2 * dwz[2] + pGP.dNdy.3 * dwz[3]
+
+        let aVal = pGP.n.0 * aLoc.0 + pGP.n.1 * aLoc.1 + pGP.n.2 * aLoc.2 + pGP.n.3 * aLoc.3
+        let ax = pGP.dNdx.0 * aLoc.0 + pGP.dNdx.1 * aLoc.1 + pGP.dNdx.2 * aLoc.2 + pGP.dNdx.3 * aLoc.3
+        let ay = pGP.dNdy.0 * aLoc.0 + pGP.dNdy.1 * aLoc.1 + pGP.dNdy.2 * aLoc.2 + pGP.dNdy.3 * aLoc.3
+
+        let oneMinusA = 1.0 - aVal
+        let gDeg = oneMinusA * oneMinusA + film.kRes
+        let dgDeg = -2.0 * oneMinusA
+        let degradeB = outOfPlane.degradeBending
+        let gBend = degradeB ? gDeg : 1.0
+        let dgBend = degradeB ? dgDeg : 0.0
+
+        let e11 = mu * film.e0_11 + w1x + 0.5 * gBend * wzx * wzx
+        let e22 = mu * film.e0_22 + w2y + 0.5 * gBend * wzy * wzy
+        let g12 = mu * film.e0_g12 + w1y + w2x + gBend * wzx * wzy
+        let ev = usePoly
+            ? film.grainMaterials[gId].evaluate(e11: e11, e22: e22, g12: g12)
+            : film.material.evaluate(e11: e11, e22: e22, g12: g12)
+
+        let sig11 = gDeg * ev.sigPlus.0 + ev.sigMinus.0
+        let sig22 = gDeg * ev.sigPlus.1 + ev.sigMinus.1
+        let sig12 = gDeg * ev.sigPlus.2 + ev.sigMinus.2
+        let sigPrinMin = 0.5 * (sig11 + sig22) - hypot(0.5 * (sig11 - sig22), sig12)
+        if sigPrinMin < acc.minPrinSig { acc.minPrinSig = sigPrinMin }
+
+        acc.eMem += wt * (gDeg * ev.psiPlus + ev.psiMinus)
+        let pfK = film.pfKind
+        let wLoc = (pfK == .at2) ? (aVal * aVal) : aVal
+        let geomDens = (wLoc / (pfK.cw * film.ell)) + (film.ell / pfK.cw) * (ax * ax + ay * ay)
+        acc.gCrk += wt * geomDens
+        acc.eFrac += wt * (gcE * geomDens)
+        acc.normW2 += wt * (wf1Val * wf1Val + wf2Val * wf2Val + wzVal * wzVal)
+
+        let kap0 = pGP.dNdx.0 * dtx[0] + pGP.dNdx.1 * dtx[1] + pGP.dNdx.2 * dtx[2] + pGP.dNdx.3 * dtx[3]
+        let kap1 = pGP.dNdy.0 * dty[0] + pGP.dNdy.1 * dty[1] + pGP.dNdy.2 * dty[2] + pGP.dNdy.3 * dty[3]
+        let kap2 = pGP.dNdy.0 * dtx[0] + pGP.dNdy.1 * dtx[1] + pGP.dNdy.2 * dtx[2] + pGP.dNdy.3 * dtx[3]
+            + pGP.dNdx.0 * dty[0] + pGP.dNdx.1 * dty[1] + pGP.dNdx.2 * dty[2] + pGP.dNdx.3 * dty[3]
+        let mom = cBE.matVec(kap0, kap1, kap2)
+        let psiBend = 0.5 * (kap0 * mom.0 + kap1 * mom.1 + kap2 * mom.2)
+
+        var gamX = 0.0, gamY = 0.0
+        for s in 0..<12 where pe.plateDOFs[s] >= 0 {
+            gamX += pGP.bGammaX[s] * qPlate[s]
+            gamY += pGP.bGammaY[s] * qPlate[s]
+        }
+        let psiShear = 0.5 * kShE * (gamX * gamX + gamY * gamY)
+        acc.eBend += wt * (gBend * (psiBend + psiShear))
+
+        let fEval = OutOfPlaneFoundationKind2D.evaluate(
+            wz: wzVal, kind: outOfPlane.foundationKind, kPerp: outOfPlane.kPerp,
+            cohesiveGamma: outOfPlane.cohesiveGamma, penaltyRatio: outOfPlane.contactPenaltyRatio, gaugeFloor: kPerpGauge
+        )
+        acc.ePerp += wt * fEval.energy
+
+        let fvkStrainStress = 0.5 * (sig11 * wzx * wzx + sig22 * wzy * wzy) + sig12 * wzx * wzy
+        return BucklingFilmPlateGPResult(
+            wt: wt, wf1Val: wf1Val, wf2Val: wf2Val, aVal: aVal,
+            sig11: sig11, sig22: sig22, sig12: sig12,
+            wzx: wzx, wzy: wzy, gBend: gBend,
+            dPsiDa: dgDeg * ev.psiPlus + dgBend * (psiBend + psiShear + fvkStrainStress),
+            gshX: gBend * kShE * gamX, gshY: gBend * kShE * gamY,
+            fEvalD1: fEval.d1,
+            mom0: mom.0, mom1: mom.1, mom2: mom.2
+        )
+    }
+
+    @inline(never)
+    private func evalBucklingSubstrateGP(
+        ei: Int,
+        gIdx: Int,
+        mu: Double,
+        wt: Double,
+        wf1Val: Double,
+        wf2Val: Double,
+        ws1: (Double, Double, Double, Double),
+        ws2: (Double, Double, Double, Double),
+        pHist: J2PlasticHistory2D?,
+        iHist: SubstratePlasticHistory?,
+        acc: inout BucklingChunkResult
+    ) -> BucklingSubstrateGPResult {
+        var res = BucklingSubstrateGPResult()
+        let flatGP = ei * 4 + gIdx
+        if let bi = bilayer {
+            let pGP = plateMesh.elements[ei].gaussPoints[gIdx]
+            let etaH = bi.substrate.thicknessRatio
+            let ws1Val = pGP.n.0 * ws1.0 + pGP.n.1 * ws1.1 + pGP.n.2 * ws1.2 + pGP.n.3 * ws1.3
+            let ws2Val = pGP.n.0 * ws2.0 + pGP.n.1 * ws2.1 + pGP.n.2 * ws2.2 + pGP.n.3 * ws2.3
+            let ws1x = pGP.dNdx.0 * ws1.0 + pGP.dNdx.1 * ws1.1 + pGP.dNdx.2 * ws1.2 + pGP.dNdx.3 * ws1.3
+            let ws1y = pGP.dNdy.0 * ws1.0 + pGP.dNdy.1 * ws1.1 + pGP.dNdy.2 * ws1.2 + pGP.dNdy.3 * ws1.3
+            let ws2x = pGP.dNdx.0 * ws2.0 + pGP.dNdx.1 * ws2.1 + pGP.dNdx.2 * ws2.2 + pGP.dNdx.3 * ws2.3
+            let ws2y = pGP.dNdy.0 * ws2.0 + pGP.dNdy.1 * ws2.1 + pGP.dNdy.2 * ws2.2 + pGP.dNdy.3 * ws2.3
+            let evS = bi.substrate.evaluate(
+                e11: mu * film.e0_11 + ws1x, e22: mu * film.e0_22 + ws2y, g12: mu * film.e0_g12 + ws1y + ws2x,
+                ep11Old: pHist?.ep11[flatGP] ?? 0.0,
+                ep22Old: pHist?.ep22[flatGP] ?? 0.0,
+                gp12Old: pHist?.gp12[flatGP] ?? 0.0,
+                pOld: pHist?.p[flatGP] ?? 0.0
+            )
+            acc.eSub += wt * etaH * evS.energy
+            res.subS11 = etaH * evS.sig11
+            res.subS22 = etaH * evS.sig22
+            res.subS12 = etaH * evS.sig12
+
+            if bi.kInt > 0.0 {
+                let dw1 = wf1Val - ws1Val
+                let dw2 = wf2Val - ws2Val
+                if bi.interfacePlasticity == .linearElastic {
+                    acc.eInt += wt * (0.5 * bi.kInt * (dw1 * dw1 + dw2 * dw2))
+                    res.intT1 = bi.kInt * dw1
+                    res.intT2 = bi.kInt * dw2
+                } else {
+                    let iRes = PhaseFieldFracture2DModel.evalSubstratePoint(
+                        w1: dw1, w2: dw2,
+                        wp1: iHist?.wp1[flatGP] ?? 0.0,
+                        wp2: iHist?.wp2[flatGP] ?? 0.0,
+                        pOld: iHist?.p[flatGP] ?? 0.0,
+                        kFound: bi.kInt, tauY: bi.interfaceYieldStress, hardH: bi.interfaceHardeningH
+                    )
+                    acc.eInt += wt * iRes.energy
+                    res.intT1 = iRes.t1
+                    res.intT2 = iRes.t2
+                }
+            }
+        } else if film.hasNonlinearSubstrate {
+            let sRes = PhaseFieldFracture2DModel.evalSubstratePoint(
+                w1: wf1Val, w2: wf2Val,
+                wp1: iHist?.wp1[flatGP] ?? 0.0,
+                wp2: iHist?.wp2[flatGP] ?? 0.0,
+                pOld: iHist?.p[flatGP] ?? 0.0,
+                kFound: film.kFound, tauY: film.substrateYieldStress, hardH: film.substrateHardeningH
+            )
+            acc.eSub += wt * sRes.energy
+            res.subT1 = sRes.t1
+            res.subT2 = sRes.t2
+        } else if film.kFound > 0.0 {
+            acc.eSub += wt * (0.5 * film.kFound * (wf1Val * wf1Val + wf2Val * wf2Val))
+        }
+        return res
+    }
+
+    @inline(never)
+    private func accumulateBucklingGPGradients(
+        ei: Int,
+        gIdx: Int,
+        gpRes: BucklingGPResult,
+        grad gLoc: inout [Double]
+    ) {
+        let fe = film.mesh.elements[ei]
+        let pe = plateMesh.elements[ei]
+        let pGP = pe.gaussPoints[gIdx]
+        let wt = gpRes.wt
+
+        @inline(__always) func shapeAt(_ corner: Int) -> (Double, Double, Double) {
+            switch corner {
+            case 0: return (pGP.dNdx.0, pGP.dNdy.0, pGP.n.0)
+            case 1: return (pGP.dNdx.1, pGP.dNdy.1, pGP.n.1)
+            case 2: return (pGP.dNdx.2, pGP.dNdy.2, pGP.n.2)
+            default: return (pGP.dNdx.3, pGP.dNdy.3, pGP.n.3)
+            }
+        }
+
+        for a in 0..<fe.activeCoupledDOFs.count {
+            let dofA = fe.activeCoupledDOFs[a]
+            let slot = fe.activeCoupledSlots[a]
+            let comp = slot / 4
+            let (dnx, dny, nv) = shapeAt(slot % 4)
+            if comp == 0 {
+                gLoc[dofA] += wt * (gpRes.sig11 * dnx + gpRes.sig12 * dny + gpRes.tFilm1 * nv)
+            } else if comp == 1 {
+                gLoc[dofA] += wt * (gpRes.sig22 * dny + gpRes.sig12 * dnx + gpRes.tFilm2 * nv)
+            } else {
+                gLoc[dofA] += wt * (gpRes.dPsiDa * nv)
+            }
+        }
+
+        if let se = bilayer?.subMesh.elements[ei] {
+            let nFilm = nFilmDOFs
+            for a in 0..<se.activeUDOFs.count {
+                let dofA = nFilm + se.activeUDOFs[a]
+                let slot = se.activeUSlots[a]
+                let (dnx, dny, nv) = shapeAt(slot % 4)
+                if slot < 4 {
+                    gLoc[dofA] += wt * (gpRes.subS11 * dnx + gpRes.subS12 * dny - gpRes.intT1 * nv)
+                } else {
+                    gLoc[dofA] += wt * (gpRes.subS22 * dny + gpRes.subS12 * dnx - gpRes.intT2 * nv)
+                }
+            }
+        }
+
+        let nPlanar = nPlanarDOFs
+        let fvkX = gpRes.gBend * (gpRes.sig11 * gpRes.wzx + gpRes.sig12 * gpRes.wzy)
+        let fvkY = gpRes.gBend * (gpRes.sig12 * gpRes.wzx + gpRes.sig22 * gpRes.wzy)
+        for a in 0..<pe.activeDOFs.count {
+            let pSlot = pe.activeSlots[a]
+            let dofA = nPlanar + pe.activeDOFs[a]
+            let (dnx, dny, nv) = shapeAt(pSlot % 4)
+            var val = gpRes.gshX * pGP.bGammaX[pSlot] + gpRes.gshY * pGP.bGammaY[pSlot]
+            if pSlot < 4 {
+                val += fvkX * dnx + fvkY * dny + gpRes.fEvalD1 * nv
+            } else if pSlot < 8 {
+                val += gpRes.gBend * (gpRes.mom0 * dnx + gpRes.mom2 * dny)
+            } else {
+                val += gpRes.gBend * (gpRes.mom1 * dny + gpRes.mom2 * dnx)
+            }
+            gLoc[dofA] += wt * val
+        }
     }
 
     // MARK: - VariationalModel Required Evaluation & Metric
@@ -947,7 +1094,9 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
         var b1 = [Double](repeating: 0.0, count: 12)
         var b2 = [Double](repeating: 0.0, count: 12)
 
-        for pe in pMesh.elements {
+        let usePoly = film.hasPolycrystalElasticContrast
+        for ei in 0..<pMesh.elements.count {
+            let pe = pMesh.elements[ei]
             let nds = pe.nodes
             let aN = (
                 min(1.0, max(0.0, zUse[aDOF[nds.0]])),
@@ -964,7 +1113,11 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
                 dty[c] = qPlate[8 + c]
             }
             let mP = pe.activeDOFs.count
-            let fElem = fMesh.elements[pe.ex * fMesh.ny + pe.ey]
+            let fEi = pe.ex * fMesh.ny + pe.ey
+            let fElem = fMesh.elements[fEi]
+            let gId = usePoly ? film.elemGrain[fEi] : 0
+            let cBE = usePoly ? grainBendingVoigts[gId] : cB
+            let kShE = usePoly ? grainEffectiveShears[gId] : kSh
 
             for gp in pe.gaussPoints {
                 let wt = gp.weight
@@ -997,7 +1150,7 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
                 var sIdx = 0
                 for a in 0..<mP {
                     let sa = pe.activeSlots[a]
-                    let cbVec = cB.matVec(b0[a], b1[a], b2[a])
+                    let cbVec = cBE.matVec(b0[a], b1[a], b2[a])
                     let gxA = gp.bGammaX[sa]
                     let gyA = gp.bGammaY[sa]
                     for b in a..<mP {
@@ -1005,7 +1158,7 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
                         let kIdx = pe.scatterPlate[sIdx]
                         sIdx += 1
                         var val = gb * (cbVec.0 * b0[b] + cbVec.1 * b1[b] + cbVec.2 * b2[b]
-                            + kSh * (gxA * gp.bGammaX[sb] + gyA * gp.bGammaY[sb]))
+                            + kShE * (gxA * gp.bGammaX[sb] + gyA * gp.bGammaY[sb]))
                         if sa < 4 && sb < 4 {
                             val += kPerpEff * nVec[sa] * nVec[sb]
                         }
@@ -1018,14 +1171,14 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
                     let kap1 = dnyArr[0] * dty[0] + dnyArr[1] * dty[1] + dnyArr[2] * dty[2] + dnyArr[3] * dty[3]
                     let kap2 = dnyArr[0] * dtx[0] + dnyArr[1] * dtx[1] + dnyArr[2] * dtx[2] + dnyArr[3] * dtx[3]
                         + dnxArr[0] * dty[0] + dnxArr[1] * dty[1] + dnxArr[2] * dty[2] + dnxArr[3] * dty[3]
-                    let mom = cB.matVec(kap0, kap1, kap2)
+                    let mom = cBE.matVec(kap0, kap1, kap2)
                     let psiBend = 0.5 * (kap0 * mom.0 + kap1 * mom.1 + kap2 * mom.2)
                     var gamX = 0.0, gamY = 0.0
                     for s in 0..<12 where pe.plateDOFs[s] >= 0 {
                         gamX += gp.bGammaX[s] * qPlate[s]
                         gamY += gp.bGammaY[s] * qPlate[s]
                     }
-                    let psiShear = 0.5 * kSh * (gamX * gamX + gamY * gamY)
+                    let psiShear = 0.5 * kShE * (gamX * gamX + gamY * gamY)
                     let twoPsiB = 2.0 * (psiBend + psiShear)
                     if twoPsiB > 0.0 {
                         var sAIdx = 0
@@ -1185,7 +1338,9 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
         var psiSum = [Double](repeating: 0.0, count: fMesh.nNodes)
         var cnt = [Double](repeating: 0.0, count: fMesh.nNodes)
 
-        for elem in fMesh.elements {
+        for ei in 0..<fMesh.elements.count {
+            let elem = fMesh.elements[ei]
+            let matE = film.elementMaterial(ei)
             let r0 = elem.ey * gnx
             let r1 = (elem.ey + 1) * gnx
             let i00 = r0 + elem.ex
@@ -1208,25 +1363,19 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
             let e11 = eBar11 + w1x + 0.5 * gBend * wzx * wzx
             let e22 = eBar22 + w2y + 0.5 * gBend * wzy * wzy
             let g12 = eBarG12 + w1y + w2x + gBend * wzx * wzy
-            let ev = film.material.evaluate(e11: e11, e22: e22, g12: g12)
+            let ev = matE.evaluate(e11: e11, e22: e22, g12: g12)
             let s11 = gDeg * ev.sigPlus.0 + ev.sigMinus.0
             let s22 = gDeg * ev.sigPlus.1 + ev.sigMinus.1
             let s12 = gDeg * ev.sigPlus.2 + ev.sigMinus.2
             let sigMin = 0.5 * (s11 + s22) - hypot(0.5 * (s11 - s22), s12)
             let vm: Double
-            if film.material.planeKind == .planeStrain {
-                let s33: Double
-                if film.material.split == .cubic {
-                    s33 = gDeg * film.material.cubicC12 * (e11 + e22)
-                } else if film.material.split == .cubicNoTension {
-                    let eMinus = film.material.cubicCompliance.matVec(ev.sigMinus.0, ev.sigMinus.1, ev.sigMinus.2)
-                    let trM = eMinus.0 + eMinus.1
-                    s33 = film.material.cubicC12 * (gDeg * ((e11 + e22) - trM) + trM)
-                } else {
-                    s33 = film.material.poissonNu * (s11 + s22)
-                }
+            if matE.planeKind == .planeStrain {
+                let (s33, s23, s13) = matE.planeStrainOutOfPlaneStress(
+                    e11: e11, e22: e22, g12: g12,
+                    gDeg: gDeg, ev: ev, s11: s11, s22: s22
+                )
                 let d12 = s11 - s22, d23 = s22 - s33, d31 = s33 - s11
-                vm = sqrt(max(0.0, 0.5 * (d12 * d12 + d23 * d23 + d31 * d31) + 3.0 * s12 * s12))
+                vm = sqrt(max(0.0, 0.5 * (d12 * d12 + d23 * d23 + d31 * d31) + 3.0 * (s12 * s12 + s23 * s23 + s13 * s13)))
             } else {
                 vm = sqrt(max(0.0, s11 * s11 - s11 * s22 + s22 * s22 + 3.0 * s12 * s12))
             }
@@ -1266,6 +1415,10 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
             vonMises: vmGrid,
             psiPlus: psiGrid,
             gcField: base.gcField,
+            grainOrientation: base.grainOrientation,
+            grainOrientationMode: base.grainOrientationMode,
+            grainModulus: base.grainModulus,
+            grainID: base.grainID,
             substrateSlip: base.substrateSlip,
             substratePlasticStrain: base.substratePlasticStrain,
             substrateVonMises: base.substrateVonMises,

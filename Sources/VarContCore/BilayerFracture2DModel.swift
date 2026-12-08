@@ -60,6 +60,7 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
 
     public var mesh: QuadMesh2D { film.mesh }
     public var hasHeterogeneousGc: Bool { film.hasHeterogeneousGc }
+    public var hasPolycrystal: Bool { film.hasPolycrystal }
     public var hasNonlinearSubstrate: Bool { kInt > 0.0 && interfacePlasticity != .linearElastic }
     public var usesPlasticSubstrateHistory: Bool { kInt > 0.0 && interfacePlasticity == .elastoplastic }
     public var hasCoupledSubstrate: Bool { true }
@@ -89,6 +90,7 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
         pinholeCount: Int = 15,
         pinholeRadius: Double = 0.08,
         pinholeSeed: UInt64 = 42,
+        polycrystal: PolycrystalConfig2D? = nil,
         nx: Int = 24,
         ny: Int = 16,
         lx: Double = 1.0,
@@ -144,6 +146,7 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
             pinholeCount: pinholeCount,
             pinholeRadius: pinholeRadius,
             pinholeSeed: pinholeSeed,
+            polycrystal: polycrystal,
             mesh: filmMesh
         )
         self.film = filmModel
@@ -451,6 +454,9 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
         let su1SubDOF = subMesh.u1SubDOF
         let su2SubDOF = subMesh.u2SubDOF
         let filmMat = film.material
+        let usePoly = film.hasPolycrystalElasticContrast
+        let grainMats = usePoly ? film.grainMaterials : [filmMat]
+        let elemGrains = film.elemGrain
         let subMat = substrate
         let etaH = substrate.thicknessRatio
         let pfK = film.pfKind
@@ -472,6 +478,7 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
             for ei in startIdx..<endIdx {
                 let elem = elems[ei]
                 let gcE = gcArr[ei]
+                let gId = usePoly ? elemGrains[ei] : 0
                 let n0 = elem.nodes.0, n1 = elem.nodes.1, n2 = elem.nodes.2, n3 = elem.nodes.3
 
                 let wf1_0 = fu1DOF[n0] >= 0 ? zFree[fu1DOF[n0]] : 0.0
@@ -522,7 +529,7 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
                     let ax = gp.dNdx.0 * a0 + gp.dNdx.1 * a1 + gp.dNdx.2 * a2 + gp.dNdx.3 * a3
                     let ay = gp.dNdy.0 * a0 + gp.dNdy.1 * a1 + gp.dNdy.2 * a2 + gp.dNdy.3 * a3
 
-                    let evF = filmMat.evaluate(e11: eBar11 + wf1x, e22: eBar22 + wf2y, g12: eBarG12 + wf1y + wf2x)
+                    let evF = grainMats[gId].evaluate(e11: eBar11 + wf1x, e22: eBar22 + wf2y, g12: eBarG12 + wf1y + wf2x)
                     let oneMinusA = 1.0 - aVal
                     let gDeg = oneMinusA * oneMinusA + kR
                     let dgDeg = -2.0 * oneMinusA
@@ -823,8 +830,9 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
 
                 // Film tangent cEffF
                 let cEffF: Voigt3x3
+                let matE = film.elementMaterial(ei)
                 if undamaged {
-                    let evF = film.material.evaluate(e11: eBar11, e22: eBar22, g12: eBarG12)
+                    let evF = matE.evaluate(e11: eBar11, e22: eBar22, g12: eBarG12)
                     cEffF = evF.cPlus.combined(scaleA: 1.0 + film.kRes, with: evF.cMinus, scaleB: 1.0)
                 } else {
                     let wf1x = gp.dNdx.0 * wf1.0 + gp.dNdx.1 * wf1.1 + gp.dNdx.2 * wf1.2 + gp.dNdx.3 * wf1.3
@@ -832,7 +840,7 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
                     let wf2x = gp.dNdx.0 * wf2.0 + gp.dNdx.1 * wf2.1 + gp.dNdx.2 * wf2.2 + gp.dNdx.3 * wf2.3
                     let wf2y = gp.dNdy.0 * wf2.0 + gp.dNdy.1 * wf2.1 + gp.dNdy.2 * wf2.2 + gp.dNdy.3 * wf2.3
                     let aVal = gp.n.0 * aN.0 + gp.n.1 * aN.1 + gp.n.2 * aN.2 + gp.n.3 * aN.3
-                    let evF = film.material.evaluate(e11: eBar11 + wf1x, e22: eBar22 + wf2y, g12: eBarG12 + wf1y + wf2x)
+                    let evF = matE.evaluate(e11: eBar11 + wf1x, e22: eBar22 + wf2y, g12: eBarG12 + wf1y + wf2x)
                     let gDeg = (1.0 - aVal) * (1.0 - aVal) + film.kRes
                     cEffF = evF.cPlus.combined(scaleA: gDeg, with: evF.cMinus, scaleB: 1.0)
                 }
@@ -1541,6 +1549,10 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
             vonMises: base.vonMises,
             psiPlus: base.psiPlus,
             gcField: base.gcField,
+            grainOrientation: base.grainOrientation,
+            grainOrientationMode: base.grainOrientationMode,
+            grainModulus: base.grainModulus,
+            grainID: base.grainID,
             substrateSlip: slipGrid,
             substratePlasticStrain: pSubGrid,
             substrateVonMises: vmSubGrid,

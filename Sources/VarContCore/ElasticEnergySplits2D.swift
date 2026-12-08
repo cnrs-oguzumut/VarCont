@@ -105,6 +105,134 @@ public struct Voigt3x3: Sendable, Equatable {
     }
 }
 
+/// Orthonormal 3D crystal axes `[100], [010], [001]` expressed in lab coordinates (columns of `R in SO(3)`).
+public struct CrystalAxes3D: Sendable, Equatable {
+    public var a0x: Double, a0y: Double, a0z: Double
+    public var a1x: Double, a1y: Double, a1z: Double
+    public var a2x: Double, a2y: Double, a2z: Double
+
+    public static let identity = CrystalAxes3D(
+        a0x: 1, a0y: 0, a0z: 0,
+        a1x: 0, a1y: 1, a1z: 0,
+        a2x: 0, a2y: 0, a2z: 1
+    )
+
+    @inlinable
+    public init(
+        a0x: Double, a0y: Double, a0z: Double,
+        a1x: Double, a1y: Double, a1z: Double,
+        a2x: Double, a2y: Double, a2z: Double
+    ) {
+        self.a0x = a0x; self.a0y = a0y; self.a0z = a0z
+        self.a1x = a1x; self.a1y = a1y; self.a1z = a1z
+        self.a2x = a2x; self.a2y = a2y; self.a2z = a2z
+    }
+
+    /// In-plane rotation about lab `X3` (`[001]` fiber texture) by `angleDeg`.
+    public static func rotationZ(angleDeg: Double) -> CrystalAxes3D {
+        let phi = angleDeg * Double.pi / 180.0
+        let c = cos(phi)
+        let s = sin(phi)
+        return CrystalAxes3D(
+            a0x: c, a0y: s, a0z: 0.0,
+            a1x: -s, a1y: c, a1z: 0.0,
+            a2x: 0.0, a2y: 0.0, a2z: 1.0
+        )
+    }
+
+    /// Rotation matrix `R in SO(3)` from quaternion `(w, x, y, z)` (normalized internally).
+    public static func fromUnitQuaternion(w: Double, x: Double, y: Double, z: Double) -> CrystalAxes3D {
+        let n = sqrt(w * w + x * x + y * y + z * z)
+        guard n > 1e-18 else { return .identity }
+        let inv = 1.0 / n
+        let qw = w * inv, qx = x * inv, qy = y * inv, qz = z * inv
+        let xx = qx * qx, yy = qy * qy, zz = qz * qz
+        let xy = qx * qy, xz = qx * qz, yz = qy * qz
+        let wx = qw * qx, wy = qw * qy, wz = qw * qz
+        return CrystalAxes3D(
+            a0x: 1.0 - 2.0 * (yy + zz), a0y: 2.0 * (xy + wz),       a0z: 2.0 * (xz - wy),
+            a1x: 2.0 * (xy - wz),       a1y: 1.0 - 2.0 * (xx + zz), a1z: 2.0 * (yz + wx),
+            a2x: 2.0 * (xz + wy),       a2y: 2.0 * (yz - wx),       a2z: 1.0 - 2.0 * (xx + yy)
+        )
+    }
+
+    /// Out-of-plane misorientation tilt (degrees) between lab `Z` and the nearest `<001>` crystal axis (`[0, 54.7356°]`).
+    public var outOfPlaneTiltDeg: Double {
+        let maxAbsZ = min(1.0, max(abs(a0z), max(abs(a1z), abs(a2z))))
+        return acos(maxAbsZ) * 180.0 / Double.pi
+    }
+
+    /// In-plane azimuth angle `[0, 90)` (degrees) of the projected crystal axis most aligned with the `XY` plane.
+    public var inPlaneAzimuthDeg: Double {
+        let m0 = a0x * a0x + a0y * a0y
+        let m1 = a1x * a1x + a1y * a1y
+        let m2 = a2x * a2x + a2y * a2y
+        let (px, py): (Double, Double)
+        if m0 >= m1 && m0 >= m2 {
+            (px, py) = (a0x, a0y)
+        } else if m1 >= m2 {
+            (px, py) = (a1x, a1y)
+        } else {
+            (px, py) = (a2x, a2y)
+        }
+        var ang = (atan2(py, px) * 180.0 / Double.pi).truncatingRemainder(dividingBy: 90.0)
+        if ang < 0.0 { ang += 90.0 }
+        return ang
+    }
+}
+
+/// Out-of-plane stress coupling matrix `C_OI` mapping in-plane engineering strain `(e11, e22, gamma12)`
+/// to `(sigma33, sigma23, sigma13)` under 3D Plane Strain (`epsilon_33 = gamma_23 = gamma_13 = 0`).
+public struct PlaneStrainOutOfPlane3x3: Sendable, Equatable {
+    public var r33_0: Double, r33_1: Double, r33_2: Double
+    public var r23_0: Double, r23_1: Double, r23_2: Double
+    public var r13_0: Double, r13_1: Double, r13_2: Double
+
+    public static let zero = PlaneStrainOutOfPlane3x3(
+        r33_0: 0, r33_1: 0, r33_2: 0,
+        r23_0: 0, r23_1: 0, r23_2: 0,
+        r13_0: 0, r13_1: 0, r13_2: 0
+    )
+
+    @inlinable
+    public init(
+        r33_0: Double, r33_1: Double, r33_2: Double,
+        r23_0: Double, r23_1: Double, r23_2: Double,
+        r13_0: Double, r13_1: Double, r13_2: Double
+    ) {
+        self.r33_0 = r33_0; self.r33_1 = r33_1; self.r33_2 = r33_2
+        self.r23_0 = r23_0; self.r23_1 = r23_1; self.r23_2 = r23_2
+        self.r13_0 = r13_0; self.r13_1 = r13_1; self.r13_2 = r13_2
+    }
+
+    @inlinable
+    public func adding(_ other: PlaneStrainOutOfPlane3x3, scale: Double) -> PlaneStrainOutOfPlane3x3 {
+        PlaneStrainOutOfPlane3x3(
+            r33_0: r33_0 + scale * other.r33_0, r33_1: r33_1 + scale * other.r33_1, r33_2: r33_2 + scale * other.r33_2,
+            r23_0: r23_0 + scale * other.r23_0, r23_1: r23_1 + scale * other.r23_1, r23_2: r23_2 + scale * other.r23_2,
+            r13_0: r13_0 + scale * other.r13_0, r13_1: r13_1 + scale * other.r13_1, r13_2: r13_2 + scale * other.r13_2
+        )
+    }
+
+    @inlinable
+    public func scaled(by s: Double) -> PlaneStrainOutOfPlane3x3 {
+        PlaneStrainOutOfPlane3x3(
+            r33_0: r33_0 * s, r33_1: r33_1 * s, r33_2: r33_2 * s,
+            r23_0: r23_0 * s, r23_1: r23_1 * s, r23_2: r23_2 * s,
+            r13_0: r13_0 * s, r13_1: r13_1 * s, r13_2: r13_2 * s
+        )
+    }
+
+    @inlinable
+    public func mul(_ e0: Double, _ e1: Double, _ e2: Double) -> (s33: Double, s23: Double, s13: Double) {
+        (
+            r33_0 * e0 + r33_1 * e1 + r33_2 * e2,
+            r23_0 * e0 + r23_1 * e1 + r23_2 * e2,
+            r13_0 * e0 + r13_1 * e1 + r13_2 * e2
+        )
+    }
+}
+
 /// Single-crystal cubic elasticity presets `(C₁₁, C₁₂, C₄₄)` in GPa.
 public enum CubicCrystalPreset: String, CaseIterable, Identifiable, Sendable, Codable {
     case nickel = "Nickel (Ni · A = 2.60)"
@@ -253,10 +381,58 @@ public struct ElasticMaterial2D: Sendable, Equatable {
     public let cubicPlaneStressVoigt: Voigt3x3
     /// Exact 2D cubic compliance matrix `S*(phi) = C*(phi)^(-1)`.
     public let cubicCompliance: Voigt3x3
+    /// Boxed optional 3D orientation extras so `ElasticMaterial2D` stays compact in value-type structs.
+    private final class Cubic3DExtras: Sendable, Equatable {
+        let planeStrainOutOfPlane: PlaneStrainOutOfPlane3x3
+        let outOfPlaneShear: Double
+        let effectiveZenerRatio: Double?
 
-    /// Zener elastic anisotropy ratio `A = 2 c44 / (c11 - c12)` (`1.0` when isotropic, interpolating toward single-crystal `A` with `f`).
+        init(
+            planeStrainOutOfPlane: PlaneStrainOutOfPlane3x3,
+            outOfPlaneShear: Double,
+            effectiveZenerRatio: Double? = nil
+        ) {
+            self.planeStrainOutOfPlane = planeStrainOutOfPlane
+            self.outOfPlaneShear = outOfPlaneShear
+            self.effectiveZenerRatio = effectiveZenerRatio
+        }
+
+        static func == (lhs: Cubic3DExtras, rhs: Cubic3DExtras) -> Bool {
+            lhs.planeStrainOutOfPlane == rhs.planeStrainOutOfPlane &&
+                lhs.outOfPlaneShear == rhs.outOfPlaneShear &&
+                lhs.effectiveZenerRatio == rhs.effectiveZenerRatio
+        }
+    }
+
+    private let cubic3DExtras: Cubic3DExtras?
+
+    /// Out-of-plane stress coupling matrix `C_OI` for exact 3D plane-strain von Mises evaluation.
+    public var cubicPlaneStrainOutOfPlane: PlaneStrainOutOfPlane3x3 {
+        if let ext = cubic3DExtras { return ext.planeStrainOutOfPlane }
+        return PlaneStrainOutOfPlane3x3(
+            r33_0: cubicC12, r33_1: cubicC12, r33_2: 0.0,
+            r23_0: 0.0, r23_1: 0.0, r23_2: 0.0,
+            r13_0: 0.0, r13_1: 0.0, r13_2: 0.0
+        )
+    }
+
+    /// Effective out-of-plane transverse shear modulus `(C44' + C55') / 2` for Mindlin-Reissner plate buckling.
+    public var cubicOutOfPlaneShear: Double {
+        cubic3DExtras?.outOfPlaneShear ?? cubicC44
+    }
+
+    /// In-plane equibiaxial modulus `M = (C_00 + 2*C_01 + C_11) / 2` in current 2D elasticity (`planeStress` or `planeStrain`).
+    public var biaxialModulus: Double {
+        if split.isCubicAnisotropic {
+            return 0.5 * (cubicVoigt.c00 + 2.0 * cubicVoigt.c01 + cubicVoigt.c11)
+        }
+        return 2.0 * bulkK2D
+    }
+
+    /// Zener elastic anisotropy ratio `A = 2 c44 / (c11 - c12)` (`1.0` when isotropic, or effective average for Voigt polycrystals).
     public var zenerRatio: Double {
         guard split.isCubicAnisotropic else { return 1.0 }
+        if let customA = cubic3DExtras?.effectiveZenerRatio { return customA }
         let denom = max(1e-12, cubicC11 - cubicC12)
         return (2.0 * cubicC44) / denom
     }
@@ -354,6 +530,169 @@ public struct ElasticMaterial2D: Sendable, Equatable {
         }
         self.cubicVoigt = cMat
         self.cubicCompliance = cMat.symmetricInverse()
+        self.cubic3DExtras = nil
+    }
+
+    private init(
+        template: ElasticMaterial2D,
+        angleDeg: Double,
+        cubicVoigt: Voigt3x3,
+        cubicPlaneStressVoigt: Voigt3x3,
+        cubic3DExtras: Cubic3DExtras?
+    ) {
+        self.youngE = template.youngE
+        self.poissonNu = template.poissonNu
+        self.planeKind = template.planeKind
+        self.split = template.split
+        self.cubicTextureF = template.cubicTextureF
+        self.cubicAngleDeg = angleDeg
+        self.shearG = template.shearG
+        self.lameLambda = template.lameLambda
+        self.bulkK2D = template.bulkK2D
+        self.singleCrystalC11 = template.singleCrystalC11
+        self.singleCrystalC12 = template.singleCrystalC12
+        self.singleCrystalC44 = template.singleCrystalC44
+        self.normalizeCubicByYoungE = template.normalizeCubicByYoungE
+        self.cubicIsoYoungE = template.cubicIsoYoungE
+        self.cubicC11 = template.cubicC11
+        self.cubicC12 = template.cubicC12
+        self.cubicC44 = template.cubicC44
+        self.cubicPlaneStressVoigt = cubicPlaneStressVoigt
+        self.cubicVoigt = cubicVoigt
+        self.cubicCompliance = cubicVoigt.symmetricInverse()
+        self.cubic3DExtras = cubic3DExtras
+    }
+
+    /// Returns a copy oriented by arbitrary 3D crystal axes `R in SO(3)` using the exact Bond-equivalent
+    /// 4th-order cubic tensor decomposition and analytical plane-stress Schur condensation / plane-strain projection.
+    public func withOrientation3D(_ axes: CrystalAxes3D, angleDeg: Double? = nil) -> ElasticMaterial2D {
+        guard split.isCubicAnisotropic else { return self }
+
+        let c11 = cubicC11
+        let c12 = cubicC12
+        let c44 = cubicC44
+        let deltaA = c11 - c12 - 2.0 * c44
+
+        // Engineering Voigt pairs I in {0..5}: 0:(0,0), 1:(1,1), 2:(2,2), 3:(1,2), 4:(0,2), 5:(0,1)
+        let a0 = (axes.a0x, axes.a0y, axes.a0z)
+        let a1 = (axes.a1x, axes.a1y, axes.a1z)
+        let a2 = (axes.a2x, axes.a2y, axes.a2z)
+
+        @inline(__always) func voigtVec(_ a: (Double, Double, Double)) -> (Double, Double, Double, Double, Double, Double) {
+            (a.0 * a.0, a.1 * a.1, a.2 * a.2, a.1 * a.2, a.0 * a.2, a.0 * a.1)
+        }
+        let v0 = voigtVec(a0)
+        let v1 = voigtVec(a1)
+        let v2 = voigtVec(a2)
+        let vv0 = [v0.0, v0.1, v0.2, v0.3, v0.4, v0.5]
+        let vv1 = [v1.0, v1.1, v1.2, v1.3, v1.4, v1.5]
+        let vv2 = [v2.0, v2.1, v2.2, v2.3, v2.4, v2.5]
+
+        @inline(__always) func c6(_ i: Int, _ j: Int) -> Double {
+            var val = deltaA * (vv0[i] * vv0[j] + vv1[i] * vv1[j] + vv2[i] * vv2[j])
+            if i < 3 && j < 3 {
+                val += c12 + (i == j ? 2.0 * c44 : 0.0)
+            } else if i >= 3 && j >= 3 && i == j {
+                val += c44
+            }
+            return val
+        }
+
+        // In-plane I = (0, 1, 5), Out-of-plane O = (2, 3, 4)
+        let cII = Voigt3x3(
+            c00: c6(0, 0), c01: c6(0, 1), c02: c6(0, 5),
+            c11: c6(1, 1), c12: c6(1, 5), c22: c6(5, 5)
+        )
+        let cOO = Voigt3x3(
+            c00: c6(2, 2), c01: c6(2, 3), c02: c6(2, 4),
+            c11: c6(3, 3), c12: c6(3, 4), c22: c6(4, 4)
+        )
+        let invCOO = cOO.symmetricInverse()
+
+        // Columns of C_OI (rows 2, 3, 4; cols 0, 1, 5)
+        let oi0 = (c6(2, 0), c6(3, 0), c6(4, 0))
+        let oi1 = (c6(2, 1), c6(3, 1), c6(4, 1))
+        let oi2 = (c6(2, 5), c6(3, 5), c6(4, 5))
+
+        let z0 = invCOO.matVec(oi0.0, oi0.1, oi0.2)
+        let z1 = invCOO.matVec(oi1.0, oi1.1, oi1.2)
+        let z2 = invCOO.matVec(oi2.0, oi2.1, oi2.2)
+
+        @inline(__always) func dot(_ x: (Double, Double, Double), _ y: (Double, Double, Double)) -> Double {
+            x.0 * y.0 + x.1 * y.1 + x.2 * y.2
+        }
+        let s01 = 0.5 * (dot(oi0, z1) + dot(oi1, z0))
+        let s02 = 0.5 * (dot(oi0, z2) + dot(oi2, z0))
+        let s12 = 0.5 * (dot(oi1, z2) + dot(oi2, z1))
+        let cPS = Voigt3x3(
+            c00: cII.c00 - dot(oi0, z0),
+            c01: cII.c01 - s01,
+            c02: cII.c02 - s02,
+            c11: cII.c11 - dot(oi1, z1),
+            c12: cII.c12 - s12,
+            c22: cII.c22 - dot(oi2, z2)
+        )
+
+        let cOI = PlaneStrainOutOfPlane3x3(
+            r33_0: oi0.0, r33_1: oi1.0, r33_2: oi2.0,
+            r23_0: oi0.1, r23_1: oi1.1, r23_2: oi2.1,
+            r13_0: oi0.2, r13_1: oi1.2, r13_2: oi2.2
+        )
+        let cChosen = (planeKind == .planeStress) ? cPS : cII
+        let effAngle = angleDeg ?? axes.outOfPlaneTiltDeg
+        let avgShear = 0.5 * (cOO.c11 + cOO.c22)
+
+        return ElasticMaterial2D(
+            template: self,
+            angleDeg: effAngle,
+            cubicVoigt: cChosen,
+            cubicPlaneStressVoigt: cPS,
+            cubic3DExtras: Cubic3DExtras(planeStrainOutOfPlane: cOI, outOfPlaneShear: avgShear)
+        )
+    }
+
+    /// Returns a copy with custom precomputed 2D cubic Voigt stiffness matrices (e.g., Voigt area average).
+    public func withCustomCubicVoigt(
+        _ voigt: Voigt3x3,
+        planeStressVoigt: Voigt3x3,
+        outOfPlaneShear: Double? = nil,
+        planeStrainOutOfPlane: PlaneStrainOutOfPlane3x3? = nil
+    ) -> ElasticMaterial2D {
+        let effA = (2.0 * voigt.c22) / max(1e-12, 0.5 * (voigt.c00 + voigt.c11) - voigt.c01)
+        let extras = Cubic3DExtras(
+            planeStrainOutOfPlane: planeStrainOutOfPlane ?? cubicPlaneStrainOutOfPlane,
+            outOfPlaneShear: outOfPlaneShear ?? cubicOutOfPlaneShear,
+            effectiveZenerRatio: effA
+        )
+        return ElasticMaterial2D(
+            template: self,
+            angleDeg: 0.0,
+            cubicVoigt: voigt,
+            cubicPlaneStressVoigt: planeStressVoigt,
+            cubic3DExtras: extras
+        )
+    }
+
+    /// Evaluates exact 3D out-of-plane stresses `(s33, s23, s13)` under 2D plane strain (`(0,0,0)` for plane stress).
+    public func planeStrainOutOfPlaneStress(
+        e11: Double, e22: Double, g12: Double,
+        gDeg: Double, ev: ElasticSplitEval,
+        s11: Double, s22: Double
+    ) -> (s33: Double, s23: Double, s13: Double) {
+        guard planeKind == .planeStrain else { return (0.0, 0.0, 0.0) }
+        if split == .cubic {
+            let raw = cubicPlaneStrainOutOfPlane.mul(e11, e22, g12)
+            return (gDeg * raw.s33, gDeg * raw.s23, gDeg * raw.s13)
+        } else if split == .cubicNoTension {
+            let eM = cubicCompliance.matVec(ev.sigMinus.0, ev.sigMinus.1, ev.sigMinus.2)
+            let raw = cubicPlaneStrainOutOfPlane.mul(
+                gDeg * (e11 - eM.0) + eM.0,
+                gDeg * (e22 - eM.1) + eM.1,
+                gDeg * (g12 - eM.2) + eM.2
+            )
+            return raw
+        }
+        return (poissonNu * (s11 + s22), 0.0, 0.0)
     }
 
     /// Rotate a 2D Voigt stiffness matrix `C` by crystal angle `phi` (degrees):

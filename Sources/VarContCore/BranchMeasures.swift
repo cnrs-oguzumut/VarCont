@@ -295,11 +295,15 @@ public enum BranchExporter {
             let hasVMSub = (snapshot.substrateVonMises != nil)
             let hasWz = (snapshot.wz != nil)
             let hasSigMin = (snapshot.minPrincipalStress != nil)
+            let hasGrainOrient = (snapshot.grainOrientation != nil)
+            let hasGrainMod = (snapshot.grainModulus != nil)
             var header = "ix,iy,x,y,x_deformed,y_deformed,alpha,u1,u2,w1,w2,psi_plus,sigma_vm,conic_delta_alpha"
             if hasPSub { header += ",p_sub" }
             if hasVMSub { header += ",sigma_sub" }
             if hasWz { header += ",w_z" }
             if hasSigMin { header += ",sigma_min" }
+            if hasGrainOrient { header += ",grain_orientation" }
+            if hasGrainMod { header += ",grain_modulus" }
             lines.append(header)
             let alphas = snapshot.alpha ?? []
             let u1s = snapshot.u1 ?? []
@@ -313,6 +317,10 @@ public enum BranchExporter {
             let vmSub = snapshot.substrateVonMises ?? []
             let wzs = snapshot.wz ?? []
             let sigMins = snapshot.minPrincipalStress ?? []
+            let grainOrients = snapshot.grainOrientation ?? []
+            let grainMods = snapshot.grainModulus ?? []
+            let cellNx = max(1, gnx - 1)
+            let cellNy = max(1, gny - 1)
             let vx = snapshot.vertexX
             let vy = snapshot.vertexY
             for iy in 0..<gny {
@@ -351,6 +359,16 @@ public enum BranchExporter {
                     if hasSigMin {
                         let smStr = idx < sigMins.count ? fmtCSV(sigMins[idx]) : ""
                         rowStr += ",\(smStr)"
+                    }
+                    if hasGrainOrient {
+                        let cIdx = min(iy, cellNy - 1) * cellNx + min(ix, cellNx - 1)
+                        let goStr = cIdx < grainOrients.count ? fmtCSV(grainOrients[cIdx]) : ""
+                        rowStr += ",\(goStr)"
+                    }
+                    if hasGrainMod {
+                        let cIdx = min(iy, cellNy - 1) * cellNx + min(ix, cellNx - 1)
+                        let gmStr = cIdx < grainMods.count ? fmtCSV(grainMods[cIdx]) : ""
+                        rowStr += ",\(gmStr)"
                     }
                     lines.append(rowStr)
                 }

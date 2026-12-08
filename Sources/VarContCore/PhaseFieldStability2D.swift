@@ -1634,7 +1634,7 @@ extension PhaseFieldFracture2DModel {
     /// Compute the exact Fourier Schur-complement growth-rate map `sigma(qx, qy) = -S(q)` for this model.
     public func stabilityMap(overdrive: Double = 0.03, gridN: Int = 65) -> PhaseFieldGrowthRateMap2D {
         PhaseFieldStabilityAnalyzer.computeStabilityMap(
-            material: material,
+            material: hasPolycrystalElasticContrast ? voigtAverageMaterial : material,
             pfKind: pfKind,
             gc: gc,
             ell: ell,
@@ -1655,7 +1655,7 @@ extension BilayerFracture2DModel {
     /// Compute the exact 5-DOF film-interface-substrate Fourier Schur-complement growth-rate map `sigma(qx, qy) = -S(q)`.
     public func stabilityMap(overdrive: Double = 0.03, gridN: Int = 65) -> PhaseFieldGrowthRateMap2D {
         PhaseFieldStabilityAnalyzer.computeStabilityMap(
-            material: film.material,
+            material: film.hasPolycrystalElasticContrast ? film.voigtAverageMaterial : film.material,
             pfKind: film.pfKind,
             gc: film.gc,
             ell: film.ell,

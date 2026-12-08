@@ -269,6 +269,10 @@ public struct FieldSnapshot2D: Sendable, Equatable {
     public let vonMises: [Double]?       // Equivalent von Mises stress
     public let psiPlus: [Double]?        // Tensile elastic energy density psi+
     public let gcField: [Double]?        // Optional spatially heterogeneous toughness field G_c(X) on display grid
+    public let grainOrientation: [Double]? // Optional per-cell polycrystal orientation angle (row-major nx * ny)
+    public let grainOrientationMode: PolycrystalOrientationMode? // Polycrystal orientation mode (.fiber2D vs .random3D)
+    public let grainModulus: [Double]?     // Optional per-cell polycrystal biaxial modulus M_g (row-major nx * ny)
+    public let grainID: [Int]?             // Optional per-cell polycrystal grain ID (row-major nx * ny)
     public let substrateSlip: [Double]?  // Optional substrate plastic/yielded slip field p_s(X) on display grid
     public let substratePlasticStrain: [Double]? // Optional 2D bilayer substrate equivalent plastic strain p_sub(X) on display grid
     public let substrateVonMises: [Double]?      // Optional 2D bilayer substrate von Mises stress sigma_sub(X) on display grid
@@ -304,6 +308,10 @@ public struct FieldSnapshot2D: Sendable, Equatable {
         vonMises: [Double]? = nil,
         psiPlus: [Double]? = nil,
         gcField: [Double]? = nil,
+        grainOrientation: [Double]? = nil,
+        grainOrientationMode: PolycrystalOrientationMode? = nil,
+        grainModulus: [Double]? = nil,
+        grainID: [Int]? = nil,
         substrateSlip: [Double]? = nil,
         substratePlasticStrain: [Double]? = nil,
         substrateVonMises: [Double]? = nil,
@@ -341,6 +349,10 @@ public struct FieldSnapshot2D: Sendable, Equatable {
         self.vonMises = vonMises
         self.psiPlus = psiPlus
         self.gcField = gcField
+        self.grainOrientation = grainOrientation
+        self.grainOrientationMode = grainOrientationMode
+        self.grainModulus = grainModulus
+        self.grainID = grainID
         self.substrateSlip = substrateSlip
         self.substratePlasticStrain = substratePlasticStrain
         self.substrateVonMises = substrateVonMises
@@ -440,6 +452,7 @@ public protocol PhaseField2DInspectable: VariationalModel {
     var hasCoupledSubstrate: Bool { get }
     var hasPlasticContinuumSubstrate: Bool { get }
     var hasOutOfPlaneBuckling: Bool { get }
+    var hasPolycrystal: Bool { get }
     func fieldSnapshot2D(
         zFree: [Double],
         mu: Double,
@@ -451,6 +464,7 @@ public protocol PhaseField2DInspectable: VariationalModel {
 
 extension PhaseField2DInspectable {
     public var hasOutOfPlaneBuckling: Bool { false }
+    public var hasPolycrystal: Bool { false }
 }
 
 /// Specialized protocol for 1D C^1 cubic Hermite variational models (preserves exact 1D APIs).

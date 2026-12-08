@@ -520,4 +520,83 @@ struct ProjectArchiveTests {
         #expect(unpacked.contains(.maxAbsWz))
         #expect(unpacked.contains(.bendingEnergy))
     }
+
+    @Test("PolycrystalConfig2D archive round-trip & legacy default decoding")
+    func testPolycrystalConfigArchiveRoundTrip() throws {
+        let cfg = PolycrystalConfig2D(
+            enabled: true,
+            orientationMode: .random3D,
+            grainCount: 24,
+            minMisorientationDeg: 14.0,
+            gbToughnessRatio: 0.65,
+            seed: 777
+        )
+        let packed = try VarContArchiveCodec.encode(cfg, compress: true)
+        let unpacked = try VarContArchiveCodec.decode(PolycrystalConfig2D.self, from: packed)
+        #expect(unpacked == cfg)
+
+        // Legacy / minimal dictionary with missing keys decodes to disabled safe defaults
+        let emptyData = try PropertyListSerialization.data(fromPropertyList: [String: Any](), format: .binary, options: 0)
+        let legacyDec = try PropertyListDecoder().decode(PolycrystalConfig2D.self, from: emptyData)
+        #expect(legacyDec == PolycrystalConfig2D())
+        #expect(!legacyDec.enabled)
+        #expect(legacyDec.gbToughnessRatio == 1.0)
+    }
+
+    @Test("End-to-end polycrystalline 2D model .vc archive round-trip & deterministic FieldSnapshot2D reconstruction")
+    func testPolycrystalEndToEndModelArchiveRoundTrip() throws {
+        struct PolyModelBundle: Codable {
+            let poly: PolycrystalConfig2D
+            let tree: BifurcationTree
+        }
+        for mode in [PolycrystalOrientationMode.fiber2D, PolycrystalOrientationMode.random3D] {
+            let polyCfg = PolycrystalConfig2D(
+                enabled: true,
+                orientationMode: mode,
+                grainCount: 10,
+                minMisorientationDeg: 10.0,
+                gbToughnessRatio: 0.72,
+                seed: 515
+            )
+            let mat = ElasticMaterial2D(
+                youngE: 1.0, poissonNu: 0.28, planeKind: .planeStrain,
+                split: .cubic, cubicTextureF: 1.0, cubicAngleDeg: 0.0,
+                cubicSingleCrystal: (247.0, 153.0, 122.0), normalizeCubicByYoungE: true
+            )
+            let mesh = QuadMesh2D(
+                nx: 6, ny: 5, lx: 1.3, ly: 1.0,
+                bcX: .periodic, bcY: .periodic, pinRigidModes: false
+            )
+            let modelOrig = PhaseFieldFracture2DModel(
+                material: mat, pfKind: .at1, gc: 0.4, ell: 0.09, kRes: 1e-6, lam2: 0.8,
+                irreversible: true, loadingKind: .equibiaxial,
+                polycrystal: polyCfg, mesh: mesh
+            )
+            let wState = (0..<modelOrig.nFreeDOFs).map { 0.02 * sin(Double($0 + 1) * 0.43) }
+            let stOrig = modelOrig.evalState(wFree: wState, mu: 0.9, needJac: false)
+            let ptOrig = BranchPoint(
+                mu: 0.9, w: wState, energy: stOrig.energy, force: stOrig.force,
+                ampS: 0.05, kappaRaw: 0.01, kappaH1: .nan, nNeg: 0, tMu: 1.0,
+                isFold: false, lowestEigs: [], extra: stOrig.extra
+            )
+            let treeOrig = BifurcationTree(branches: [Branch(label: "poly", depth: 0, modeN: 1, sign: 1, muStart: 0.0, points: [ptOrig])])
+            let packed = try VarContArchiveCodec.encode(PolyModelBundle(poly: polyCfg, tree: treeOrig), compress: true)
+            let decoded = try VarContArchiveCodec.decode(PolyModelBundle.self, from: packed)
+
+            let modelDec = PhaseFieldFracture2DModel(
+                material: mat, pfKind: .at1, gc: 0.4, ell: 0.09, kRes: 1e-6, lam2: 0.8,
+                irreversible: true, loadingKind: .equibiaxial,
+                polycrystal: decoded.poly, mesh: mesh
+            )
+            try VarContArchiveCodec.validateDOFCounts(tree: decoded.tree, innerFrames: [], expectedDOFs: modelDec.nFreeDOFs)
+            let ptDec = decoded.tree.branches[0].points[0]
+            let snapOrig = modelOrig.fieldSnapshot2D(zFree: ptOrig.w, mu: ptOrig.mu)
+            let snapDec = modelDec.fieldSnapshot2D(zFree: ptDec.w, mu: ptDec.mu)
+
+            #expect(snapDec.grainOrientationMode == mode)
+            #expect(snapOrig.grainOrientation == snapDec.grainOrientation)
+            #expect(snapOrig.grainModulus == snapDec.grainModulus)
+            #expect(snapOrig.vonMises == snapDec.vonMises)
+        }
+    }
 }

@@ -3009,6 +3009,531 @@ struct PhaseFieldFracture2DTests {
         #expect(mapFlip21.isValid && mapFlip21.isBilayer && mapFlip21.hasFiniteWavelength,
                 "flip21: muB=\(mapFlip21.muThreshold) muE=\(mapFlip21.muEval) qG=\(mapFlip21.qGrowth) finite=\(mapFlip21.hasFiniteWavelength)")
     }
+
+    @Test("Polycrystal Voronoi PBC wrapping, self-contact guard & misorientation floor (2D Fiber + 3D SO(3))")
+    func polycrystalVoronoiPBCAndMisorientation() throws {
+        let baseMat = ElasticMaterial2D(
+            youngE: 1.0, poissonNu: 0.28, planeKind: .planeStress,
+            split: .cubic, cubicTextureF: 1.0,
+            cubicSingleCrystal: (247.0, 153.0, 122.0), normalizeCubicByYoungE: false
+        )
+        let mesh = QuadMesh2D(nx: 24, ny: 12, lx: 2.0, ly: 1.0, bcX: .periodic, bcY: .periodic, pinRigidModes: false)
+
+        for mode in [PolycrystalOrientationMode.fiber2D, PolycrystalOrientationMode.random3D] {
+            let cfg = PolycrystalConfig2D(
+                enabled: true,
+                orientationMode: mode,
+                grainCount: 12,
+                minMisorientationDeg: 10.0,
+                gbToughnessRatio: 0.65,
+                seed: 77
+            )
+            let micro = PolycrystalMicrostructure2D(
+                config: cfg,
+                baseMaterial: baseMat,
+                lx: 2.0,
+                ly: 1.0,
+                bcX: .periodic,
+                bcY: .periodic
+            )
+            #expect(micro.grains.count == 12)
+            #expect(micro.pbcSelfContactFree)
+            #expect(micro.minNeighborMisorientationDeg >= 9.9, "Mode \(mode.rawValue) min misorientation=\(micro.minNeighborMisorientationDeg)")
+
+            // Exact periodic seam invariance across X and Y boundaries
+            for y in [0.15, 0.45, 0.85] {
+                let hL = micro.nearestTwoGrains(x: 0.002, y: y)
+                let hR = micro.nearestTwoGrains(x: 2.002, y: y)
+                #expect(hL.g1 == hR.g1)
+                #expect(abs(hL.dGB - hR.dGB) < 1e-12)
+            }
+            for x in [0.25, 1.05, 1.75] {
+                let hB = micro.nearestTwoGrains(x: x, y: 0.002)
+                let hT = micro.nearestTwoGrains(x: x, y: 1.002)
+                #expect(hB.g1 == hT.g1)
+                #expect(abs(hB.dGB - hT.dGB) < 1e-12)
+            }
+
+            let assign = micro.assignToMesh(mesh, ell: 0.08)
+            #expect(assign.elemGrain.count == mesh.elements.count)
+            #expect(assign.elemGrain.allSatisfy { $0 >= 0 && $0 < 12 })
+            #expect(assign.elemOrientation.count == mesh.nx * mesh.ny)
+            #expect(assign.elemBiaxialModulus.count == mesh.nx * mesh.ny)
+            let minGB = assign.elemGBScale.min() ?? 1.0
+            let maxGB = assign.elemGBScale.max() ?? 0.0
+            #expect(minGB >= 0.64 && minGB < 0.85)
+            #expect(maxGB <= 1.0 && maxGB > 0.92 && maxGB > minGB + 0.20)
+        }
+
+        // Test doubly-periodic, semi-periodic, non-periodic, stretched aspect ratio, small/large grain counts, and dGB continuity
+        let semiConfigs: [(bcX: EdgeBC2D, bcY: EdgeBC2D, lx: Double, ly: Double, grains: Int, expectSafe: Bool)] = [
+            (.periodic, .natural, 4.0, 1.0, 8, true),
+            (.dirichlet, .periodic, 1.0, 3.0, 8, true),
+            (.dirichlet, .natural, 1.5, 1.0, 6, true),
+            (.periodic, .periodic, 1.0, 1.0, 2, false),
+            (.periodic, .periodic, 1.0, 1.0, 3, false),
+            (.periodic, .periodic, 1.0, 1.0, 64, true)
+        ]
+        for sc in semiConfigs {
+            let cfg = PolycrystalConfig2D(
+                enabled: true,
+                orientationMode: .random3D,
+                grainCount: sc.grains,
+                minMisorientationDeg: sc.grains >= 4 ? 8.0 : 0.0,
+                gbToughnessRatio: 0.70,
+                seed: 101
+            )
+            let micro = PolycrystalMicrostructure2D(
+                config: cfg,
+                baseMaterial: baseMat,
+                lx: sc.lx,
+                ly: sc.ly,
+                bcX: sc.bcX,
+                bcY: sc.bcY
+            )
+            #expect(micro.grains.count == sc.grains)
+            #expect(micro.pbcSelfContactFree == sc.expectSafe,
+                    "Unexpected pbcSelfContactFree for (\(sc.bcX), \(sc.bcY), grains=\(sc.grains))")
+
+            if sc.grains == 64 {
+                // Stratified jitter without [0.06, 0.94] pile-up must allow outer seeds closer than 0.06 * L
+                let hasNearEdge = micro.grains.contains {
+                    $0.seedX < 0.055 * sc.lx || $0.seedX > 0.945 * sc.lx ||
+                    $0.seedY < 0.055 * sc.ly || $0.seedY > 0.945 * sc.ly
+                }
+                #expect(hasNearEdge, "Seeds for grainCount=64 should not pile up inside [0.06, 0.94]")
+            }
+        }
+
+        // Exact C^0 Lipschitz continuity of dGB along dense slices passing near Voronoi vertices
+        let microCont = PolycrystalMicrostructure2D(
+            config: PolycrystalConfig2D(enabled: true, orientationMode: .random3D, grainCount: 16, minMisorientationDeg: 10.0, gbToughnessRatio: 0.5, seed: 42),
+            baseMaterial: baseMat,
+            lx: 1.4,
+            ly: 1.0,
+            bcX: .periodic,
+            bcY: .periodic
+        )
+        let nSamples = 600
+        let ds = 1.4 / Double(nSamples)
+        for ySlice in [0.21, 0.49, 0.77] {
+            var prevD = microCont.nearestTwoGrains(x: 0.0, y: ySlice).dGB
+            for k in 1...nSamples {
+                let d = microCont.nearestTwoGrains(x: Double(k) * ds, y: ySlice).dGB
+                #expect(abs(d - prevD) <= ds * 1.001 + 1e-11, "dGB jump \(abs(d - prevD)) exceeded step \(ds)")
+                prevD = d
+            }
+        }
+
+        // gbToughnessRatio = 1.0 produces unit GB scale everywhere; 32-grain 3D random Voigt Zener ratio is near 1.0
+        let micro32 = PolycrystalMicrostructure2D(
+            config: PolycrystalConfig2D(enabled: true, orientationMode: .random3D, grainCount: 32, minMisorientationDeg: 10.0, gbToughnessRatio: 1.0, seed: 99),
+            baseMaterial: baseMat,
+            lx: 1.0,
+            ly: 1.0,
+            bcX: .periodic,
+            bcY: .periodic
+        )
+        let assign32 = micro32.assignToMesh(QuadMesh2D(nx: 12, ny: 12, lx: 1.0, ly: 1.0, bcX: .periodic, bcY: .periodic, pinRigidModes: false), ell: 0.08)
+        #expect(assign32.elemGBScale.allSatisfy { abs($0 - 1.0) < 1e-14 })
+        #expect(assign32.voigtAverageMaterial.zenerRatio < 1.35, "32-grain 3D Voigt Zener ratio should be nearly isotropic, got \(assign32.voigtAverageMaterial.zenerRatio)")
+        #expect(assign32.voigtAverageMaterial.cubicPlaneStrainOutOfPlane != micro32.grains[0].material.cubicPlaneStrainOutOfPlane)
+    }
+
+    @Test("3D SO(3) cubic Bond rotation invariants, 2D rotationZ parity, and exact Ni (001)/(111) biaxial moduli")
+    func polycrystal3DRotationInvariantsAndNiModuli() throws {
+        // 1. f = 0 exact SO(3) isotropy invariance
+        let matIsoF0 = ElasticMaterial2D(
+            youngE: 1.0, poissonNu: 0.25, planeKind: .planeStress,
+            split: .cubic, cubicTextureF: 0.0, cubicAngleDeg: 0.0,
+            cubicSingleCrystal: (247.0, 153.0, 122.0), normalizeCubicByYoungE: true
+        )
+        let arbitraryAxes = CrystalAxes3D.fromUnitQuaternion(w: 0.5, x: -0.3, y: 0.6, z: 0.54)
+        let rotIso = matIsoF0.withOrientation3D(arbitraryAxes)
+        #expect(abs(rotIso.cubicVoigt.c00 - matIsoF0.cubicVoigt.c00) < 1e-13)
+        #expect(abs(rotIso.cubicVoigt.c01 - matIsoF0.cubicVoigt.c01) < 1e-13)
+        #expect(abs(rotIso.cubicVoigt.c02 - matIsoF0.cubicVoigt.c02) < 1e-13)
+        #expect(abs(rotIso.cubicVoigt.c11 - matIsoF0.cubicVoigt.c11) < 1e-13)
+        #expect(abs(rotIso.cubicVoigt.c22 - matIsoF0.cubicVoigt.c22) < 1e-13)
+
+        // 2. Exact parity between rotationZ(phi) and 2D rotateVoigt in both planeStress and planeStrain
+        for pKind in [PlaneElasticityKind.planeStress, PlaneElasticityKind.planeStrain] {
+            let matRef = ElasticMaterial2D(
+                youngE: 1.0, poissonNu: 0.25, planeKind: pKind,
+                split: .cubicNoTension, cubicTextureF: 1.0, cubicAngleDeg: 27.5,
+                cubicSingleCrystal: (247.0, 153.0, 122.0), normalizeCubicByYoungE: false
+            )
+            let matBase0 = ElasticMaterial2D(
+                youngE: 1.0, poissonNu: 0.25, planeKind: pKind,
+                split: .cubicNoTension, cubicTextureF: 1.0, cubicAngleDeg: 0.0,
+                cubicSingleCrystal: (247.0, 153.0, 122.0), normalizeCubicByYoungE: false
+            )
+            let matZ = matBase0.withOrientation3D(CrystalAxes3D.rotationZ(angleDeg: 27.5), angleDeg: 27.5)
+            #expect(abs(matZ.cubicVoigt.c00 - matRef.cubicVoigt.c00) < 1e-11)
+            #expect(abs(matZ.cubicVoigt.c01 - matRef.cubicVoigt.c01) < 1e-11)
+            #expect(abs(matZ.cubicVoigt.c02 - matRef.cubicVoigt.c02) < 1e-11)
+            #expect(abs(matZ.cubicVoigt.c11 - matRef.cubicVoigt.c11) < 1e-11)
+            #expect(abs(matZ.cubicVoigt.c12 - matRef.cubicVoigt.c12) < 1e-11)
+            #expect(abs(matZ.cubicVoigt.c22 - matRef.cubicVoigt.c22) < 1e-11)
+        }
+
+        // 3. Analytical Ni (001) vs (111) plane-stress biaxial moduli
+        let c11 = 247.0, c12 = 153.0, c44 = 122.0
+        let niMat = ElasticMaterial2D(
+            youngE: 1.0, poissonNu: 0.25, planeKind: .planeStress,
+            split: .cubic, cubicTextureF: 1.0, cubicAngleDeg: 0.0,
+            cubicSingleCrystal: (c11, c12, c44), normalizeCubicByYoungE: false
+        )
+        let m001Analytic = c11 + c12 - (2.0 * c12 * c12) / c11
+        #expect(abs(niMat.biaxialModulus - m001Analytic) < 1e-10)
+
+        let invS2 = 1.0 / sqrt(2.0), invS6 = 1.0 / sqrt(6.0), invS3 = 1.0 / sqrt(3.0)
+        let axes111 = CrystalAxes3D(
+            a0x: invS2,  a0y: invS6,        a0z: invS3,
+            a1x: -invS2, a1y: invS6,        a1z: invS3,
+            a2x: 0.0,    a2y: -2.0 * invS6, a2z: invS3
+        )
+        let ni111 = niMat.withOrientation3D(axes111)
+        let m111Analytic = (6.0 * c44 * (c11 + 2.0 * c12)) / (c11 + 2.0 * c12 + 4.0 * c44)
+        #expect(abs(ni111.biaxialModulus - m111Analytic) < 1e-10,
+                "Expected Ni (111) biaxial modulus \(m111Analytic), got \(ni111.biaxialModulus)")
+
+        // 4. Every random 3D grain is strictly SPD and yields strong biaxial contrast
+        let poly3D = PolycrystalMicrostructure2D(
+            config: PolycrystalConfig2D(enabled: true, orientationMode: .random3D, grainCount: 16, minMisorientationDeg: 10, gbToughnessRatio: 1.0, seed: 42),
+            baseMaterial: niMat,
+            lx: 1.0, ly: 1.0, bcX: .periodic, bcY: .periodic
+        )
+        for g in poly3D.grains {
+            let v = g.material.cubicVoigt
+            #expect(v.c00 > 0.0)
+            let minor2 = v.c00 * v.c11 - v.c01 * v.c01
+            #expect(minor2 > 0.0)
+            let det = v.c00 * (v.c11 * v.c22 - v.c12 * v.c12)
+                - v.c01 * (v.c01 * v.c22 - v.c12 * v.c02)
+                + v.c02 * (v.c01 * v.c12 - v.c11 * v.c02)
+            #expect(det > 0.0)
+        }
+        #expect(poly3D.modulusMax > poly3D.modulusMin * 1.35)
+
+        // 5. 3D SO(3) + cubicNoTension explicitly in the mixed tension-compression cone (FD tangents + planeStrain OOI stress)
+        let niPlaneStrain = ElasticMaterial2D(
+            youngE: 1.0, poissonNu: 0.25, planeKind: .planeStrain,
+            split: .cubicNoTension, cubicTextureF: 1.0, cubicAngleDeg: 0.0,
+            cubicSingleCrystal: (c11, c12, c44), normalizeCubicByYoungE: false
+        )
+        let rotNT = niPlaneStrain.withOrientation3D(arbitraryAxes)
+        let rotCub = ElasticMaterial2D(
+            youngE: 1.0, poissonNu: 0.25, planeKind: .planeStrain,
+            split: .cubic, cubicTextureF: 1.0, cubicAngleDeg: 0.0,
+            cubicSingleCrystal: (c11, c12, c44), normalizeCubicByYoungE: false
+        ).withOrientation3D(arbitraryAxes)
+
+        let eTest = (0.8, -1.2, 0.7) // Mixed tension-compression + shear
+        let evNT = rotNT.evaluate(e11: eTest.0, e22: eTest.1, g12: eTest.2)
+        // Complementarity sigPlus : eMinus == 0 and mixed partition 0 < psiPlus < psiTotal
+        let psiTot = rotCub.evaluate(e11: eTest.0, e22: eTest.1, g12: eTest.2).psiPlus
+        #expect(evNT.psiPlus > 1e-4 && evNT.psiMinus > 1e-4)
+        #expect(abs((evNT.psiPlus + evNT.psiMinus) - psiTot) < 1e-10)
+        let eM = rotNT.cubicCompliance.matVec(evNT.sigMinus.0, evNT.sigMinus.1, evNT.sigMinus.2)
+        let comp = evNT.sigPlus.0 * eM.0 + evNT.sigPlus.1 * eM.1 + evNT.sigPlus.2 * eM.2
+        #expect(abs(comp) < 1e-10, "Complementarity residual=\(comp)")
+
+        // Central FD tangent parity for cPlus and cMinus on general 3D SO(3) rotated Voigt
+        let hStrain = 1e-6
+        let dirs: [(Double, Double, Double)] = [(1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)]
+        for (idx, d) in dirs.enumerated() {
+            let evP = rotNT.evaluate(e11: eTest.0 + hStrain * d.0, e22: eTest.1 + hStrain * d.1, g12: eTest.2 + hStrain * d.2)
+            let evM = rotNT.evaluate(e11: eTest.0 - hStrain * d.0, e22: eTest.1 - hStrain * d.1, g12: eTest.2 - hStrain * d.2)
+            let fdSigP = ((evP.psiPlus - evM.psiPlus) / (2.0 * hStrain))
+            let anSigP = (idx == 0 ? evNT.sigPlus.0 : (idx == 1 ? evNT.sigPlus.1 : evNT.sigPlus.2))
+            #expect(abs(anSigP - fdSigP) / max(1.0, abs(fdSigP)) < 1e-6)
+
+            let dSigP = (
+                (evP.sigPlus.0 - evM.sigPlus.0) / (2.0 * hStrain),
+                (evP.sigPlus.1 - evM.sigPlus.1) / (2.0 * hStrain),
+                (evP.sigPlus.2 - evM.sigPlus.2) / (2.0 * hStrain)
+            )
+            let colP = (
+                idx == 0 ? (evNT.cPlus.c00, evNT.cPlus.c01, evNT.cPlus.c02)
+                : (idx == 1 ? (evNT.cPlus.c01, evNT.cPlus.c11, evNT.cPlus.c12)
+                : (evNT.cPlus.c02, evNT.cPlus.c12, evNT.cPlus.c22))
+            )
+            #expect(abs(colP.0 - dSigP.0) / max(1.0, abs(dSigP.0)) < 1e-5)
+            #expect(abs(colP.1 - dSigP.1) / max(1.0, abs(dSigP.1)) < 1e-5)
+            #expect(abs(colP.2 - dSigP.2) / max(1.0, abs(dSigP.2)) < 1e-5)
+        }
+
+        // Plane-strain out-of-plane shear stresses s23, s13 must be nonzero for general 3D SO(3) grain
+        let ooiCub = rotCub.planeStrainOutOfPlaneStress(
+            e11: eTest.0, e22: eTest.1, g12: eTest.2, gDeg: 0.7, ev: rotCub.evaluate(e11: eTest.0, e22: eTest.1, g12: eTest.2),
+            s11: 0, s22: 0
+        )
+        let ooiNT = rotNT.planeStrainOutOfPlaneStress(
+            e11: eTest.0, e22: eTest.1, g12: eTest.2, gDeg: 0.7, ev: evNT,
+            s11: 0, s22: 0
+        )
+        #expect(abs(ooiCub.s23) > 1.0 && abs(ooiCub.s13) > 1.0)
+        #expect(abs(ooiNT.s23) > 1.0 && abs(ooiNT.s13) > 1.0)
+    }
+
+    @Test("Exact analytical gradient & Jacobian parity vs central FD across 3-DOF, 5-DOF & 6-DOF polycrystalline models")
+    func polycrystalAnalyticalGradientAndHessianParity() throws {
+        let polyCfg = PolycrystalConfig2D(
+            enabled: true,
+            orientationMode: .random3D,
+            grainCount: 8,
+            minMisorientationDeg: 10.0,
+            gbToughnessRatio: 0.60,
+            seed: 314
+        )
+        let matNoT = ElasticMaterial2D(
+            youngE: 1.0, poissonNu: 0.28, planeKind: .planeStrain,
+            split: .cubicNoTension, cubicTextureF: 1.0, cubicAngleDeg: 0.0,
+            cubicSingleCrystal: (247.0, 153.0, 122.0), normalizeCubicByYoungE: true
+        )
+        let matCubic = ElasticMaterial2D(
+            youngE: 1.0, poissonNu: 0.28, planeKind: .planeStress,
+            split: .cubic, cubicTextureF: 1.0, cubicAngleDeg: 0.0,
+            cubicSingleCrystal: (247.0, 153.0, 122.0), normalizeCubicByYoungE: true
+        )
+
+        // 1. 3-DOF PhaseFieldFracture2DModel (AT1 + cubicNoTension + jittered periodic mesh + GB weakening)
+        let mesh3 = QuadMesh2D(
+            nx: 6, ny: 5, lx: 1.4, ly: 1.1,
+            bcX: .periodic, bcY: .periodic, pinRigidModes: false,
+            meshJitter: 0.12, meshJitterSeed: 55
+        )
+        let model3 = PhaseFieldFracture2DModel(
+            material: matNoT, pfKind: .at1, gc: 0.45, ell: 0.10, kRes: 1e-5, lam2: 0.80,
+            irreversible: true, loadingKind: .equibiaxial,
+            polycrystal: polyCfg, mesh: mesh3
+        )
+        #expect(model3.hasPolycrystal)
+        #expect(model3.hasHeterogeneousGc)
+        #expect(!model3.hasTrivialBranch)
+        #expect(!model3.supportsGoldstoneTranslation)
+
+        let n3 = model3.nFreeDOFs
+        var z3 = [Double](repeating: 0.0, count: n3)
+        for i in 0..<n3 { z3[i] = 0.09 * sin(Double(i + 1) * 0.91) }
+        for nd in 0..<mesh3.nNodes {
+            z3[mesh3.alphaNodeToCoupled[nd]] = 0.30 + 0.22 * cos(Double(nd + 2) * 0.63)
+        }
+        let mu = 1.05
+        let st3 = model3.evalState(wFree: z3, mu: mu, needJac: true)
+        let ge3 = model3.evalEnergyAndGradient(zFree: z3, mu: mu)
+        #expect(st3.valid && ge3.valid)
+        #expect(abs(ge3.energy - st3.energy) < 1e-12)
+        #expect(abs(ge3.force - st3.force) < 1e-12)
+        for i in 0..<n3 { #expect(abs(ge3.gradient[i] - st3.residual[i]) < 1e-12) }
+
+        let eps = 1e-6
+        var dir3 = (0..<n3).map { cos(Double($0 + 1) * 0.47) }
+        let dNorm3 = sqrt(dir3.reduce(0.0) { $0 + $1 * $1 })
+        for i in 0..<n3 { dir3[i] /= dNorm3 }
+        let z3P = zip(z3, dir3).map { $0 + eps * $1 }
+        let z3M = zip(z3, dir3).map { $0 - eps * $1 }
+        let s3P = model3.evalState(wFree: z3P, mu: mu, needJac: true)
+        let s3M = model3.evalState(wFree: z3M, mu: mu, needJac: true)
+        let fdGrad3 = (s3P.energy - s3M.energy) / (2.0 * eps)
+        let anGrad3 = zip(st3.residual, dir3).reduce(0.0) { $0 + $1.0 * $1.1 }
+        #expect(abs(anGrad3 - fdGrad3) / max(1.0, abs(fdGrad3)) < 1e-6)
+
+        let jac3 = try #require(st3.stiffness)
+        if case .sparse(let kMat) = jac3 {
+            let kDir = kMat.matVec(dir3)
+            var maxHessErr = 0.0
+            for i in 0..<n3 {
+                let fdK = (s3P.residual[i] - s3M.residual[i]) / (2.0 * eps)
+                maxHessErr = max(maxHessErr, abs(kDir[i] - fdK))
+            }
+            #expect(maxHessErr < 1e-5, "3-DOF analytical Hessian-vector mismatch=\(maxHessErr)")
+        }
+
+        // Verify decoupled u and alpha subproblems match full coupled gradient
+        let uSub = (0..<mesh3.nFreeU).map { z3[mesh3.uSubToCoupled[$0]] }
+        let aNodes = (0..<mesh3.nNodes).map { z3[mesh3.alphaNodeToCoupled[$0]] }
+        let uEval = model3.evalDisplacementSubproblem(uSub: uSub, alphaNodes: aNodes, mu: mu)
+        for iu in 0..<mesh3.nFreeU {
+            #expect(abs(uEval.residual[iu] - st3.residual[mesh3.uSubToCoupled[iu]]) < 1e-12)
+        }
+        let aSub = model3.assembleDamageQuadraticSubproblem(uSub: uSub, mu: mu)
+        let hTimesA = aSub.H.matVec(aNodes)
+        for nd in 0..<mesh3.nNodes {
+            #expect(abs((hTimesA[nd] - aSub.rhs[nd]) - st3.residual[mesh3.alphaNodeToCoupled[nd]]) < 1e-12)
+        }
+
+        let snap3 = model3.fieldSnapshot2D(zFree: z3, mu: mu)
+        #expect(snap3.grainOrientation?.count == mesh3.nx * mesh3.ny)
+        #expect(snap3.grainModulus?.count == mesh3.nx * mesh3.ny)
+        #expect(snap3.gcField?.count == (mesh3.nx + 1) * (mesh3.ny + 1))
+
+        // 2. 5-DOF BilayerFracture2DModel
+        let biModel = BilayerFracture2DModel(
+            material: matCubic, pfKind: .at2, gc: 0.4, ell: 0.09, lam2: 0.65,
+            substrate: J2SubstrateMaterial2D(law: .linearElastic, youngE: 0.3, poissonNu: 0.3, thicknessRatio: 2.0),
+            loadingKind: .equibiaxial,
+            polycrystal: polyCfg,
+            nx: 6, ny: 5, lx: 1.4, ly: 1.1, bcX: .periodic, bcY: .periodic
+        )
+        #expect(biModel.hasPolycrystal)
+        let n5 = biModel.nFreeDOFs
+        let z5 = (0..<n5).map { 0.08 * sin(Double($0 + 2) * 0.73) }
+        var dir5 = (0..<n5).map { cos(Double($0 + 1) * 0.39) }
+        let dNorm5 = sqrt(dir5.reduce(0.0) { $0 + $1 * $1 })
+        for i in 0..<n5 { dir5[i] /= dNorm5 }
+        let ge5 = biModel.evalEnergyAndGradient(zFree: z5, mu: mu)
+        let e5P = biModel.evalEnergyAndGradient(zFree: zip(z5, dir5).map { $0 + eps * $1 }, mu: mu).energy
+        let e5M = biModel.evalEnergyAndGradient(zFree: zip(z5, dir5).map { $0 - eps * $1 }, mu: mu).energy
+        let fdGrad5 = (e5P - e5M) / (2.0 * eps)
+        let anGrad5 = zip(ge5.gradient, dir5).reduce(0.0) { $0 + $1.0 * $1.1 }
+        #expect(abs(anGrad5 - fdGrad5) / max(1.0, abs(fdGrad5)) < 1e-6)
+        let snap5 = biModel.fieldSnapshot2D(zFree: z5, mu: mu)
+        #expect(snap5.grainOrientation?.count == 30)
+        #expect(snap5.grainModulus?.count == 30)
+
+        // 3. 6-DOF BucklingFracture2DModel (includes per-grain bending + per-grain out-of-plane shear)
+        let filmForBuck = PhaseFieldFracture2DModel(
+            material: matCubic, pfKind: .at2, gc: 0.4, ell: 0.09, lam2: 0.85,
+            loadingKind: .equibiaxial, polycrystal: polyCfg,
+            mesh: QuadMesh2D(nx: 6, ny: 5, lx: 1.4, ly: 1.1, bcX: .periodic, bcY: .periodic, pinRigidModes: false)
+        )
+        let buckModel = BucklingFracture2DModel(
+            base: .singleLayer(filmForBuck),
+            outOfPlane: OutOfPlanePlateConfig2D(enabled: true, thicknessHf: 0.08, foundationKind: .bilateralWinkler, kPerp: 1.5, degradeBending: true)
+        )
+        #expect(buckModel.hasPolycrystal)
+        #expect(buckModel.grainBendingVoigts.count == 8)
+        #expect(buckModel.grainEffectiveShears.count == 8)
+        let n6 = buckModel.nFreeDOFs
+        let z6 = (0..<n6).map { 0.07 * sin(Double($0 + 3) * 0.61) }
+        var dir6 = (0..<n6).map { cos(Double($0 + 2) * 0.43) }
+        let dNorm6 = sqrt(dir6.reduce(0.0) { $0 + $1 * $1 })
+        for i in 0..<n6 { dir6[i] /= dNorm6 }
+        let ge6 = buckModel.evalEnergyAndGradient(zFree: z6, mu: -0.4)
+        let e6P = buckModel.evalEnergyAndGradient(zFree: zip(z6, dir6).map { $0 + eps * $1 }, mu: -0.4).energy
+        let e6M = buckModel.evalEnergyAndGradient(zFree: zip(z6, dir6).map { $0 - eps * $1 }, mu: -0.4).energy
+        let fdGrad6 = (e6P - e6M) / (2.0 * eps)
+        let anGrad6 = zip(ge6.gradient, dir6).reduce(0.0) { $0 + $1.0 * $1.1 }
+        #expect(abs(anGrad6 - fdGrad6) / max(1.0, abs(fdGrad6)) < 1e-6)
+        let snap6 = buckModel.fieldSnapshot2D(zFree: z6, mu: -0.4)
+        #expect(snap6.grainOrientation?.count == 30)
+        #expect(snap6.grainOrientationMode == .random3D)
+        #expect(snap6.grainModulus?.count == 30)
+
+        // 4. 5-DOF Bilayer assembleCoupledTangent FD parity + dE/dmu FD parity + gcDisorderSigma
+        let biDisorder = BilayerFracture2DModel(
+            material: matCubic, pfKind: .at2, gc: 0.4, ell: 0.09, lam2: 0.65,
+            substrate: J2SubstrateMaterial2D(law: .linearElastic, youngE: 0.3, poissonNu: 0.3, thicknessRatio: 2.0),
+            loadingKind: .equibiaxial,
+            gcDisorderSigma: 0.18, gcCorrelationLength: 0.2, gcDisorderSeed: 7,
+            polycrystal: polyCfg,
+            nx: 6, ny: 5, lx: 1.4, ly: 1.1, bcX: .periodic, bcY: .periodic
+        )
+        let ge5d = biDisorder.evalEnergyAndGradient(zFree: z5, mu: mu)
+        let z5P = (0..<n5).map { z5[$0] + eps * dir5[$0] }
+        let z5M = (0..<n5).map { z5[$0] - eps * dir5[$0] }
+        let ge5dP = biDisorder.evalEnergyAndGradient(zFree: z5P, mu: mu)
+        let ge5dM = biDisorder.evalEnergyAndGradient(zFree: z5M, mu: mu)
+        if let k5 = biDisorder.assembleCoupledTangent(zFree: z5, mu: mu) {
+            let k5Dir = k5.matVec(dir5)
+            var max5Err = 0.0
+            for i in 0..<n5 {
+                let fd = (ge5dP.gradient[i] - ge5dM.gradient[i]) / (2.0 * eps)
+                max5Err = max(max5Err, abs(k5Dir[i] - fd))
+            }
+            #expect(max5Err < 1e-5, "5-DOF assembleCoupledTangent FD mismatch=\(max5Err)")
+        } else {
+            Issue.record("Expected non-nil 5-DOF coupled tangent")
+        }
+        let e5dMuP = biDisorder.evalEnergyAndGradient(zFree: z5, mu: mu + eps).energy
+        let e5dMuM = biDisorder.evalEnergyAndGradient(zFree: z5, mu: mu - eps).energy
+        let dMu5 = (e5dMuP - e5dMuM) / (2.0 * eps)
+        let errMu5 = abs(ge5d.force - dMu5) / max(1.0, abs(dMu5))
+        #expect(errMu5 < 1e-6)
+
+        // 5. 8-DOF Bilayer + Buckling (BucklingFracture2DModel(base: .bilayer(...))) with 3D SO(3) polycrystal
+        let buck8 = BucklingFracture2DModel(
+            base: .bilayer(biDisorder),
+            outOfPlane: OutOfPlanePlateConfig2D(enabled: true, thicknessHf: 0.08, foundationKind: .bilateralWinkler, kPerp: 1.5, degradeBending: true)
+        )
+        #expect(buck8.hasPolycrystal)
+        let n8 = buck8.nFreeDOFs
+        let z8 = (0..<n8).map { 0.06 * sin(Double($0 + 1) * 0.59) }
+        var dir8 = (0..<n8).map { cos(Double($0 + 2) * 0.41) }
+        let dNorm8 = sqrt(dir8.reduce(0.0) { $0 + $1 * $1 })
+        for i in 0..<n8 { dir8[i] /= dNorm8 }
+        let z8P = (0..<n8).map { z8[$0] + eps * dir8[$0] }
+        let z8M = (0..<n8).map { z8[$0] - eps * dir8[$0] }
+        let ge8 = buck8.evalEnergyAndGradient(zFree: z8, mu: -0.35)
+        let e8P = buck8.evalEnergyAndGradient(zFree: z8P, mu: -0.35).energy
+        let e8M = buck8.evalEnergyAndGradient(zFree: z8M, mu: -0.35).energy
+        let fdGrad8 = (e8P - e8M) / (2.0 * eps)
+        var anGrad8 = 0.0
+        for i in 0..<n8 { anGrad8 += ge8.gradient[i] * dir8[i] }
+        let errGrad8 = abs(anGrad8 - fdGrad8) / max(1.0, abs(fdGrad8))
+        #expect(errGrad8 < 1e-6)
+        let e8MuP = buck8.evalEnergyAndGradient(zFree: z8, mu: -0.35 + eps).energy
+        let e8MuM = buck8.evalEnergyAndGradient(zFree: z8, mu: -0.35 - eps).energy
+        let dMu8 = (e8MuP - e8MuM) / (2.0 * eps)
+        let errMu8 = abs(ge8.force - dMu8) / max(1.0, abs(dMu8))
+        #expect(errMu8 < 1e-6)
+        let snap8 = buck8.fieldSnapshot2D(zFree: z8, mu: -0.35)
+        #expect(snap8.grainOrientation?.count == 30)
+        #expect(snap8.grainOrientationMode == PolycrystalOrientationMode.random3D)
+        #expect(snap8.grainModulus?.count == 30)
+
+        // 6. .uniaxialStress polycrystal: Voigt transverse stress neutrality, residualMu FD, elasticThresholdMu, homogeneousEnergy, conic & stabilityMap
+        let singleAt1 = PhaseFieldFracture2DModel(
+            material: matCubic, pfKind: .at1, gc: 0.45, ell: 0.10, kRes: 1e-5, lam2: 0.80,
+            irreversible: true, loadingKind: .uniaxialStress,
+            polycrystal: nil, mesh: mesh3
+        )
+        let polyUniax = PhaseFieldFracture2DModel(
+            material: matCubic, pfKind: .at1, gc: 0.45, ell: 0.10, kRes: 1e-5, lam2: 0.80,
+            irreversible: true, loadingKind: .uniaxialStress,
+            polycrystal: polyCfg, mesh: mesh3
+        )
+        #expect(polyUniax.elasticThresholdMu < singleAt1.elasticThresholdMu,
+                "Polycrystal with stiff grains + weak GB must nucleate strictly below (001) single crystal")
+
+        let zeroZ = [Double](repeating: 0.0, count: polyUniax.nFreeDOFs)
+        let stZero = polyUniax.evalState(wFree: zeroZ, mu: 0.35, needJac: false)
+        #expect(stZero.energy <= polyUniax.homogeneousEnergy(mu: 0.35) + 1e-12)
+
+        // Area-averaged sigma_22 and sigma_12 at affine E0 must vanish under Voigt-average uniaxial stress
+        var sumS22 = 0.0, sumS12 = 0.0, sumWt = 0.0
+        for (ei, elem) in mesh3.elements.enumerated() {
+            var wE = 0.0
+            for gp in elem.gaussPoints { wE += gp.weight }
+            let evE = polyUniax.elementMaterial(ei).evaluate(e11: polyUniax.e0_11, e22: polyUniax.e0_22, g12: polyUniax.e0_g12)
+            let s = (evE.sigPlus.0 + evE.sigMinus.0, evE.sigPlus.1 + evE.sigMinus.1, evE.sigPlus.2 + evE.sigMinus.2)
+            sumS22 += wE * s.1
+            sumS12 += wE * s.2
+            sumWt += wE
+        }
+        #expect(abs(sumS22 / sumWt) < 1e-12 && abs(sumS12 / sumWt) < 1e-12)
+
+        // 3-DOF conjugate force & residualMu FD parity on .uniaxialStress
+        let stU = polyUniax.evalState(wFree: z3, mu: mu, needJac: true)
+        let rMuU = try #require(stU.residualMu)
+        let sUP = polyUniax.evalState(wFree: z3, mu: mu + eps, needJac: false)
+        let sUM = polyUniax.evalState(wFree: z3, mu: mu - eps, needJac: false)
+        let dEMu3 = (sUP.energy - sUM.energy) / (2.0 * eps)
+        #expect(abs(stU.force - dEMu3) / max(1.0, abs(dEMu3)) < 1e-6)
+        for i in 0..<n3 {
+            let fdRMu = (sUP.residual[i] - sUM.residual[i]) / (2.0 * eps)
+            #expect(abs(rMuU[i] - fdRMu) < 1e-5)
+        }
+
+        // Conic stability & Voigt stability map execute cleanly
+        let conicPoly = polyUniax.evalDiscreteConicStability(zFree: zeroZ, mu: 0.35)
+        #expect(conicPoly.isUnilaterallyStable)
+        let stabPoly = polyUniax.stabilityMap(overdrive: 0.05, gridN: 25)
+        #expect(stabPoly.isValid)
+        #expect(stabPoly.zenerRatio < 1.5)
+    }
 }
 
 private final class SendableRecordsBox: @unchecked Sendable {

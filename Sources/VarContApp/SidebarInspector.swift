@@ -98,6 +98,29 @@ public struct SidebarInspector: View {
         .onChange(of: vm.pfNormalizeCubicByE) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
         .onChange(of: vm.pfCubicTextureF) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
         .onChange(of: vm.pfCubicAngleDeg) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
+        .onChange(of: vm.pfUsePolycrystal) { _, _ in
+            vm.noteUserConfigEdit()
+            if vm.activeSheet != .polycrystal { vm.refreshPotentialPreview() }
+        }
+        .onChange(of: vm.pfPolycrystalMode) { _, _ in
+            vm.noteUserConfigEdit()
+            if vm.activeSheet != .polycrystal { vm.refreshPotentialPreview() }
+        }
+        .onChange(of: vm.pfPolycrystalGrainCount) { _, _ in
+            vm.noteUserConfigEdit()
+            if vm.activeSheet != .polycrystal { vm.refreshPotentialPreview() }
+        }
+        .onChange(of: vm.pfPolycrystalMinMisorientationDeg) { _, _ in
+            vm.noteUserConfigEdit()
+            if vm.activeSheet != .polycrystal { vm.refreshPotentialPreview() }
+        }
+        .onChange(of: vm.pfPolycrystalGBRatio) { _, _ in
+            vm.noteUserConfigEdit()
+        }
+        .onChange(of: vm.pfPolycrystalSeed) { _, _ in
+            vm.noteUserConfigEdit()
+            if vm.activeSheet != .polycrystal { vm.refreshPotentialPreview() }
+        }
         .onChange(of: vm.pfGc) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
         .onChange(of: vm.pfUseGcDisorder) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfGcDisorderSigma) { _, _ in vm.noteUserConfigEdit() }
@@ -140,10 +163,10 @@ public struct SidebarInspector: View {
         .onChange(of: vm.pfPinholeCount) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfPinholeRadius) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfPinholeSeed) { _, _ in vm.noteUserConfigEdit() }
-        .onChange(of: vm.pfBCX) { _, _ in vm.noteUserConfigEdit(); if vm.isPhaseField2DMode && (!vm.useElasticFoundation || vm.pfUseBilayerSubstrate) { vm.refreshPotentialPreview() } }
-        .onChange(of: vm.pfBCY) { _, _ in vm.noteUserConfigEdit(); if vm.isPhaseField2DMode && (!vm.useElasticFoundation || vm.pfUseBilayerSubstrate) { vm.refreshPotentialPreview() } }
-        .onChange(of: vm.pfLx) { _, _ in vm.noteUserConfigEdit(); if vm.isPhaseField2DMode && (!vm.useElasticFoundation || vm.pfUseBilayerSubstrate) { vm.refreshPotentialPreview() } }
-        .onChange(of: vm.pfLy) { _, _ in vm.noteUserConfigEdit(); if vm.isPhaseField2DMode && (!vm.useElasticFoundation || vm.pfUseBilayerSubstrate) { vm.refreshPotentialPreview() } }
+        .onChange(of: vm.pfBCX) { _, _ in vm.noteUserConfigEdit(); if vm.isPhaseField2DMode && (!vm.useElasticFoundation || vm.pfUseBilayerSubstrate || vm.pfUsePolycrystal) { vm.refreshPotentialPreview() } }
+        .onChange(of: vm.pfBCY) { _, _ in vm.noteUserConfigEdit(); if vm.isPhaseField2DMode && (!vm.useElasticFoundation || vm.pfUseBilayerSubstrate || vm.pfUsePolycrystal) { vm.refreshPotentialPreview() } }
+        .onChange(of: vm.pfLx) { _, _ in vm.noteUserConfigEdit(); if vm.isPhaseField2DMode && (!vm.useElasticFoundation || vm.pfUseBilayerSubstrate || vm.pfUsePolycrystal) { vm.refreshPotentialPreview() } }
+        .onChange(of: vm.pfLy) { _, _ in vm.noteUserConfigEdit(); if vm.isPhaseField2DMode && (!vm.useElasticFoundation || vm.pfUseBilayerSubstrate || vm.pfUsePolycrystal) { vm.refreshPotentialPreview() } }
         .onChange(of: vm.pfNx) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfNy) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfSolverMode) { _, newMode in
@@ -709,7 +732,9 @@ public struct SidebarInspector: View {
                         Slider(value: $vm.pfCubicTextureF, in: 0.0...1.0, step: 0.05)
                             .controlSize(.small)
                     }
-                    LabeledNumberRow(label: "Crystal angle φ (°)", value: $vm.pfCubicAngleDeg)
+                    if !vm.pfUsePolycrystal {
+                        LabeledNumberRow(label: "Crystal angle φ (°)", value: $vm.pfCubicAngleDeg)
+                    }
                 } else {
                     Picker("Material", selection: Binding(
                         get: { vm.pfIsotropicPreset },
@@ -736,6 +761,43 @@ public struct SidebarInspector: View {
                         set: { v in vm.pfPoissonNu = v; vm.pfIsotropicPreset = .custom }
                     ))
                 }
+
+                // Compact 2-row Polycrystal launcher -> opens full attached Polycrystal Studio sheet
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Toggle("Polycrystal", isOn: $vm.pfUsePolycrystal)
+                            .font(.caption)
+                            .fixedSize()
+                        Spacer(minLength: 4)
+                        Button {
+                            vm.presentSheet(.polycrystal)
+                        } label: {
+                            Label("Studio…", systemImage: "hexagon.fill")
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.bordered)
+                        .fixedSize()
+                        .help("Open Polycrystal Microstructure Studio (2D Fiber / 3D SO(3) Voronoi preview, misorientation floor & grain-boundary toughness)")
+                    }
+                    if vm.pfUsePolycrystal {
+                        let modeTag = (vm.pfPolycrystalMode == .random3D) ? "3D" : "2D"
+                        let noElasticContrast = (!vm.pfSplit.isCubicAnisotropic || vm.pfCubicTextureF < 0.05)
+                        let noEffect = noElasticContrast && vm.pfPolycrystalGBRatio >= 0.995
+                        HStack(spacing: 4) {
+                            Text(String(format: "%dG · %@ · ρ=%.2f", vm.pfPolycrystalGrainCount, modeTag, vm.pfPolycrystalGBRatio))
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(noEffect ? Color.orange : Color.accentColor)
+                            if noEffect {
+                                Text("· Isotropic (no contrast)")
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(.orange)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.leading, 18)
+                    }
+                }
+
                 LabeledNumberRow(label: "Toughness G_c", value: $vm.pfGc)
                 Toggle("Spatial G_c(X) disorder (log-normal)", isOn: $vm.pfUseGcDisorder)
                     .font(.caption)

@@ -42,11 +42,21 @@ private final class Field2DMeshCache {
         return g
     }
 
-    func values(for snap: FieldSnapshot2D, mode: Field2DDisplayMode, version: Int) -> (MeshValues, Float, Float) {
+    func values(
+        for snap: FieldSnapshot2D,
+        mode: Field2DDisplayMode,
+        includeCrackOverlay: Bool,
+        version: Int
+    ) -> (MeshValues, Float, Float) {
         if version == lastValKey, let v = cachedValues {
             return v
         }
-        let built = Field2DMeshBuilder.buildValues(for: snap, mode: mode, version: version)
+        let built = Field2DMeshBuilder.buildValues(
+            for: snap,
+            mode: mode,
+            version: version,
+            includeCrackOverlay: includeCrackOverlay
+        )
         lastValKey = version
         cachedValues = built
         return built
@@ -113,6 +123,8 @@ public struct Field2DInspectorView: View {
     @Binding var displayMode: Field2DDisplayMode
     @Binding var colormap: MeshColormap
     @Binding var showWireframe: Bool
+    @Binding var showGrainBoundaries: Bool
+    @Binding var showCrackOverlay: Bool
     @Binding var showQuiver: Bool
     @Binding var showFFT: Bool
     @Binding var fftLogScale: Bool
@@ -134,6 +146,8 @@ public struct Field2DInspectorView: View {
         displayMode: Binding<Field2DDisplayMode> = .constant(.damageAlpha),
         colormap: Binding<MeshColormap> = .constant(.inferno),
         showWireframe: Binding<Bool> = .constant(true),
+        showGrainBoundaries: Binding<Bool> = .constant(true),
+        showCrackOverlay: Binding<Bool> = .constant(true),
         showQuiver: Binding<Bool> = .constant(false),
         showFFT: Binding<Bool> = .constant(false),
         fftLogScale: Binding<Bool> = .constant(true),
@@ -147,6 +161,8 @@ public struct Field2DInspectorView: View {
         self._displayMode = displayMode
         self._colormap = colormap
         self._showWireframe = showWireframe
+        self._showGrainBoundaries = showGrainBoundaries
+        self._showCrackOverlay = showCrackOverlay
         self._showQuiver = showQuiver
         self._showFFT = showFFT
         self._fftLogScale = fftLogScale
@@ -164,19 +180,28 @@ public struct Field2DInspectorView: View {
     }
 
     private var effectiveColormap: MeshColormap {
-        availableModes.contains(displayMode) ? colormap : effectiveMode.defaultColormap
+        availableModes.contains(displayMode) ? colormap : effectiveMode.defaultColormap(for: snapshot)
     }
 
     public var body: some View {
         let mode = effectiveMode
         let cmap = effectiveColormap
         let effDeform = snapshot.isPhaseField ? Float(deformScale) : 0.0
+        let hasGrainGeometry = (snapshot.grainID != nil || snapshot.grainOrientation != nil)
+        let supportsCrackOverlay = snapshot.isPhaseField && (mode == .grainOrientation || mode == .grainModulus)
+        let includeCrackOverlay = showCrackOverlay && supportsCrackOverlay
         let geometry = cache.geometry(for: snapshot)
         var valHasher = Hasher()
         valHasher.combine(snapshotKey)
         valHasher.combine(mode)
+        valHasher.combine(includeCrackOverlay)
         let valVersion = valHasher.finalize()
-        let (values, vmin, vmax) = cache.values(for: snapshot, mode: mode, version: valVersion)
+        let (values, vmin, vmax) = cache.values(
+            for: snapshot,
+            mode: mode,
+            includeCrackOverlay: includeCrackOverlay,
+            version: valVersion
+        )
         let displacements = cache.displacements(for: snapshot, version: snapshotKey)
         let quiver: MeshQuiver? = showQuiver
             ? cache.quiver(for: snapshot, version: snapshotKey, deformScale: effDeform)
@@ -187,6 +212,12 @@ public struct Field2DInspectorView: View {
         appearance.rangeMin = vmin
         appearance.rangeMax = vmax
         appearance.showEdges = showWireframe
+        appearance.showGrainBoundaries = showGrainBoundaries && hasGrainGeometry
+        let isBrightCmap = (cmap == .viridis || cmap == .turbo || cmap == .coolwarm || cmap == .cyclic)
+        appearance.grainBoundaryColor = isBrightCmap
+            ? SIMD4<Float>(0.05, 0.07, 0.11, 0.84)
+            : SIMD4<Float>(0.92, 0.97, 1.0, 0.82)
+        appearance.showCrackOverlay = includeCrackOverlay
         appearance.showArrows = showQuiver
         appearance.deformScale = effDeform
 
@@ -199,11 +230,11 @@ public struct Field2DInspectorView: View {
                         displayMode = newMode
                         colormap = (newMode == .conicMode && ((snapshot.conicMode?.min() ?? 0.0) < -1e-4))
                             ? .coolwarm
-                            : newMode.defaultColormap
+                            : newMode.defaultColormap(for: snapshot)
                     }
                 )) {
                     ForEach(availableModes) { m in
-                        Text(m.rawValue).tag(m)
+                        Text(m.menuLabel(for: snapshot)).tag(m)
                     }
                 }
                 .labelsHidden()
@@ -225,6 +256,22 @@ public struct Field2DInspectorView: View {
                     .toggleStyle(.checkbox)
                     .font(.caption)
                     .fixedSize()
+
+                if hasGrainGeometry {
+                    Toggle("GBs", isOn: $showGrainBoundaries)
+                        .toggleStyle(.checkbox)
+                        .font(.caption)
+                        .fixedSize()
+                        .help("Overlay polycrystal Voronoi grain boundaries on the 2D field")
+                }
+
+                if supportsCrackOverlay {
+                    Toggle("Cracks α", isOn: $showCrackOverlay)
+                        .toggleStyle(.checkbox)
+                        .font(.caption)
+                        .fixedSize()
+                        .help("Overlay damage phase field α(X) directly onto the polycrystal grains")
+                }
 
                 Toggle(snapshot.isPhaseField ? "Quiver w" : "Quiver ∇u", isOn: $showQuiver)
                     .toggleStyle(.checkbox)
@@ -302,7 +349,7 @@ public struct Field2DInspectorView: View {
                 // Compact vertical colorbar
                 Colorbar2DView(
                     colormap: cmap,
-                    label: mode.shortLabel,
+                    label: mode.shortLabel(for: snapshot),
                     vmin: Double(vmin),
                     vmax: Double(vmax)
                 )
@@ -343,49 +390,68 @@ public struct Field2DInspectorView: View {
             if !hasConic && displayMode == .conicMode {
                 let fallback: Field2DDisplayMode = snapshot.isPhaseField ? .damageAlpha : .gradNorm
                 displayMode = fallback
-                colormap = fallback.defaultColormap
+                colormap = fallback.defaultColormap(for: snapshot)
             }
         }
         .onChange(of: snapshot.gcField != nil) { _, hasGc in
             if !hasGc && displayMode == .toughnessGc {
                 let fallback: Field2DDisplayMode = snapshot.isPhaseField ? .damageAlpha : .gradNorm
                 displayMode = fallback
-                colormap = fallback.defaultColormap
+                colormap = fallback.defaultColormap(for: snapshot)
+            }
+        }
+        .onChange(of: snapshot.grainOrientation != nil) { _, hasOrient in
+            if !hasOrient && displayMode == .grainOrientation {
+                let fallback: Field2DDisplayMode = snapshot.isPhaseField ? .damageAlpha : .gradNorm
+                displayMode = fallback
+                colormap = fallback.defaultColormap(for: snapshot)
+            }
+        }
+        .onChange(of: snapshot.grainOrientationMode) { _, _ in
+            if displayMode == .grainOrientation {
+                colormap = displayMode.defaultColormap(for: snapshot)
+            }
+        }
+        .onChange(of: snapshot.grainModulus != nil) { _, hasMod in
+            if !hasMod && displayMode == .grainModulus {
+                let fallback: Field2DDisplayMode = snapshot.isPhaseField ? .damageAlpha : .gradNorm
+                displayMode = fallback
+                colormap = fallback.defaultColormap(for: snapshot)
             }
         }
         .onChange(of: snapshot.substrateSlip != nil) { _, hasSlip in
             if !hasSlip && displayMode == .substrateSlip {
                 let fallback: Field2DDisplayMode = snapshot.isPhaseField ? .damageAlpha : .gradNorm
                 displayMode = fallback
-                colormap = fallback.defaultColormap
+                colormap = fallback.defaultColormap(for: snapshot)
             }
         }
         .onChange(of: snapshot.substratePlasticStrain != nil) { _, hasPSub in
             if !hasPSub && displayMode == .substratePlasticStrain {
                 let fallback: Field2DDisplayMode = snapshot.isPhaseField ? .damageAlpha : .gradNorm
                 displayMode = fallback
-                colormap = fallback.defaultColormap
+                colormap = fallback.defaultColormap(for: snapshot)
             }
         }
         .onChange(of: snapshot.substrateVonMises != nil) { _, hasVMSub in
             if !hasVMSub && displayMode == .substrateVonMises {
                 let fallback: Field2DDisplayMode = snapshot.isPhaseField ? .damageAlpha : .gradNorm
                 displayMode = fallback
-                colormap = fallback.defaultColormap
+                colormap = fallback.defaultColormap(for: snapshot)
             }
         }
         .onChange(of: snapshot.wz != nil) { _, hasWz in
             if !hasWz && displayMode == .bucklingWz {
                 let fallback: Field2DDisplayMode = snapshot.isPhaseField ? .damageAlpha : .gradNorm
                 displayMode = fallback
-                colormap = fallback.defaultColormap
+                colormap = fallback.defaultColormap(for: snapshot)
             }
         }
         .onChange(of: snapshot.minPrincipalStress != nil) { _, hasSigMin in
             if !hasSigMin && displayMode == .minPrincipalStress {
                 let fallback: Field2DDisplayMode = snapshot.isPhaseField ? .damageAlpha : .gradNorm
                 displayMode = fallback
-                colormap = fallback.defaultColormap
+                colormap = fallback.defaultColormap(for: snapshot)
             }
         }
         .onChange(of: autoSelectConicToken) { _, _ in
@@ -404,7 +470,7 @@ public struct Field2DInspectorView: View {
         } else if forceReset || !availableModes.contains(displayMode) {
             let target: Field2DDisplayMode = snapshot.isPhaseField ? .damageAlpha : .gradNorm
             displayMode = target
-            colormap = target.defaultColormap
+            colormap = target.defaultColormap(for: snapshot)
         }
         if forceReset {
             showWireframe = (snapshot.nx * snapshot.ny) <= 3600
@@ -423,12 +489,16 @@ private struct Field2DHoverReadoutView: View {
            let val = Field2DMeshBuilder.sample(snap: snapshot, field: displayMode.values(from: snapshot), at: pt, deformScale: deformScale) {
             HStack(spacing: 6) {
                 Text(String(format: "(%.3f, %.3f)", pt.x, pt.y))
-                Text("\(displayMode.shortLabel)=\(String(format: "%.4g", val))")
+                Text("\(displayMode.shortLabel(for: snapshot))=\(String(format: "%.4g", val))")
                     .fontWeight(.semibold)
                 if snapshot.isPhaseField {
                     let aVal: Double? = (displayMode == .damageAlpha)
                         ? val
                         : (snapshot.alpha.flatMap { Field2DMeshBuilder.sample(snap: snapshot, field: $0, at: pt, deformScale: deformScale) })
+                    if (displayMode == .grainOrientation || displayMode == .grainModulus), let aVal {
+                        Text(String(format: "α=%.2f", aVal))
+                            .foregroundStyle(.primary)
+                    }
                     if let aVal, aVal > 0.85 {
                         Text("CRACKED")
                             .font(.system(size: 9, weight: .bold))

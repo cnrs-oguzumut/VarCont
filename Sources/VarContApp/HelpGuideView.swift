@@ -4,6 +4,7 @@ import VarContCore
 public enum ActiveStudioSheet: String, Identifiable, Sendable {
     case onboarding
     case helpGuide
+    case polycrystal
     #if VARCONT_DIRECT_LICENSING
     case license
     #endif

@@ -26,7 +26,7 @@ public enum VectorExporter {
             let valid = Field2DDisplayMode.modes(for: snap)
             if valid.contains(mode) { return (mode, colormap) }
             let defMode: Field2DDisplayMode = snap.isPhaseField ? .damageAlpha : .gradNorm
-            return (defMode, defMode.defaultColormap)
+            return (defMode, defMode.defaultColormap(for: snap))
         }
         if let f = model?.formulation {
             switch f {
@@ -38,6 +38,10 @@ public enum VectorExporter {
                 var validPF: [Field2DDisplayMode] = [.damageAlpha, .vonMises, .psiPlus, .dispMag, .dispU1, .dispU2, .conicMode]
                 if let pf = model as? any PhaseField2DInspectable {
                     if pf.hasHeterogeneousGc { validPF.append(.toughnessGc) }
+                    if pf.hasPolycrystal {
+                        validPF.append(.grainOrientation)
+                        validPF.append(.grainModulus)
+                    }
                     if pf.hasNonlinearSubstrate { validPF.append(.substrateSlip) }
                     if pf.hasPlasticContinuumSubstrate { validPF.append(.substratePlasticStrain) }
                     if pf.hasCoupledSubstrate { validPF.append(.substrateVonMises) }
@@ -297,6 +301,7 @@ public enum VectorExporter {
     nonisolated private static func rasterizeTriangleSoupCGImage(
         triPositions: [SIMD2<Float>],
         vertexValues: [Float],
+        alphaOverlay: [Float]? = nil,
         vmin: Float,
         vmax: Float,
         colormap: MeshColormap,
@@ -340,6 +345,12 @@ public enum VectorExporter {
             return (r, g, b)
         }
 
+        let hasOverlay = (alphaOverlay?.count == triPositions.count)
+        @inline(__always) func smoothstep(_ edge0: Float, _ edge1: Float, _ x: Float) -> Float {
+            let t = min(1.0, max(0.0, (x - edge0) / max(1e-6, edge1 - edge0)))
+            return t * t * (3.0 - 2.0 * t)
+        }
+
         let nTris = triPositions.count / 3
         let epsEdge: Float = -2e-3
         for tIdx in 0..<nTris {
@@ -362,6 +373,9 @@ public enum VectorExporter {
             let tVal0 = (vertexValues[3 * tIdx] - vmin) * invValSpan
             let tVal1 = (vertexValues[3 * tIdx + 1] - vmin) * invValSpan
             let tVal2 = (vertexValues[3 * tIdx + 2] - vmin) * invValSpan
+            let aOv0 = hasOverlay ? alphaOverlay![3 * tIdx] : 0.0
+            let aOv1 = hasOverlay ? alphaOverlay![3 * tIdx + 1] : 0.0
+            let aOv2 = hasOverlay ? alphaOverlay![3 * tIdx + 2] : 0.0
 
             let minPx = max(0, Int(floor(min(x0, min(x1, x2)))))
             let maxPx = min(imgW - 1, Int(ceil(max(x0, max(x1, x2)))))
@@ -379,10 +393,25 @@ public enum VectorExporter {
                     let w2 = 1.0 - w0 - w1
                     if w0 >= epsEdge && w1 >= epsEdge && w2 >= epsEdge {
                         let c = sampleLUT(w0 * tVal0 + w1 * tVal1 + w2 * tVal2)
+                        var rOut = c.0, gOut = c.1, bOut = c.2
+                        if hasOverlay {
+                            let aVal = min(1.0, max(0.0, w0 * aOv0 + w1 * aOv1 + w2 * aOv2))
+                            let aBlend = smoothstep(0.12, 0.90, aVal) * 0.94
+                            if aBlend > 0.002 {
+                                let tCol = smoothstep(0.35, 0.85, aVal)
+                                let cr = (0.08 * (1.0 - tCol) + 0.01 * tCol) * 255.0
+                                let cgC = (0.08 * (1.0 - tCol) + 0.01 * tCol) * 255.0
+                                let cb = (0.11 * (1.0 - tCol) + 0.02 * tCol) * 255.0
+                                let invA = 1.0 - aBlend
+                                rOut = UInt8(min(255, max(0, Int((Float(rOut) * invA + cr * aBlend).rounded()))))
+                                gOut = UInt8(min(255, max(0, Int((Float(gOut) * invA + cgC * aBlend).rounded()))))
+                                bOut = UInt8(min(255, max(0, Int((Float(bOut) * invA + cb * aBlend).rounded()))))
+                            }
+                        }
                         let o = (rowOff + px) * 4
-                        pixels[o] = c.0
-                        pixels[o + 1] = c.1
-                        pixels[o + 2] = c.2
+                        pixels[o] = rOut
+                        pixels[o + 1] = gOut
+                        pixels[o + 2] = bOut
                         pixels[o + 3] = 255
                     }
                 }
@@ -469,6 +498,8 @@ public enum VectorExporter {
         mode: Field2DDisplayMode,
         colormap: MeshColormap,
         showWireframe: Bool,
+        showGrainBoundaries: Bool = true,
+        showCrackOverlay: Bool = true,
         showQuiver: Bool,
         deformScale: Float,
         rasterScale: CGFloat = 3.0
@@ -506,7 +537,14 @@ public enum VectorExporter {
             }
             return Field2DMeshBuilder.buildGeometry(for: snapshot)
         }()
-        let (values, vmin, vmax) = Field2DMeshBuilder.buildValues(for: snapshot, mode: mode, version: 1)
+        let supportsCrackOverlay = snapshot.isPhaseField && (mode == .grainOrientation || mode == .grainModulus)
+        let includeCrackOverlay = showCrackOverlay && supportsCrackOverlay
+        let (values, vmin, vmax) = Field2DMeshBuilder.buildValues(
+            for: snapshot,
+            mode: mode,
+            version: 1,
+            includeCrackOverlay: includeCrackOverlay
+        )
         let disps = snapshot.isPhaseField ? Field2DMeshBuilder.buildDisplacements(for: snapshot, version: 1) : nil
         let quiver = showQuiver ? Field2DMeshBuilder.buildStrainQuiver(for: snapshot, version: 1, deformScale: deformScale) : nil
 
@@ -520,6 +558,12 @@ public enum VectorExporter {
         if snapshot.isPhaseField, deformScale != 0.0, let ed = disps?.edgeDisplacements, ed.count == deformedEdges.count {
             for i in 0..<deformedEdges.count {
                 deformedEdges[i] += deformScale * ed[i]
+            }
+        }
+        var deformedGBs = geom.grainBoundarySegments
+        if snapshot.isPhaseField, deformScale != 0.0, let gbd = disps?.grainBoundaryDisplacements, gbd.count == deformedGBs.count {
+            for i in 0..<deformedGBs.count {
+                deformedGBs[i] += deformScale * gbd[i]
             }
         }
         var deformedOutline = geom.outlineSegments
@@ -563,6 +607,7 @@ public enum VectorExporter {
         if let cgImg = rasterizeTriangleSoupCGImage(
             triPositions: deformedTris,
             vertexValues: values.perVertex,
+            alphaOverlay: values.alphaOverlay,
             vmin: vmin,
             vmax: vmax,
             colormap: colormap,
@@ -585,10 +630,10 @@ public enum VectorExporter {
         }
 
         // Vector wireframe (drawn sharply up to 65,536 elements)
+        let isBrightCmap = (colormap == .viridis || colormap == .turbo || colormap == .coolwarm || colormap == .cyclic)
         if showWireframe && snapshot.nx * snapshot.ny <= 65_536 && deformedEdges.count >= 2 {
             cg.saveGState()
             cg.clip(to: plotRect)
-            let isBrightCmap = (colormap == .viridis || colormap == .turbo || colormap == .coolwarm)
             cg.setStrokeColor(isBrightCmap ? CGColor(gray: 0.0, alpha: 0.22) : CGColor(gray: 1.0, alpha: 0.28))
             cg.setLineWidth(snapshot.nx * snapshot.ny > 3600 ? 0.25 : 0.45)
             cg.beginPath()
@@ -596,6 +641,27 @@ public enum VectorExporter {
             while i + 1 < deformedEdges.count {
                 cg.move(to: toPage(deformedEdges[i]))
                 cg.addLine(to: toPage(deformedEdges[i + 1]))
+                i += 2
+            }
+            cg.strokePath()
+            cg.restoreGState()
+        }
+
+        // Vector Voronoi grain boundaries
+        if showGrainBoundaries && deformedGBs.count >= 2 {
+            cg.saveGState()
+            cg.clip(to: plotRect)
+            cg.setStrokeColor(
+                isBrightCmap
+                    ? CGColor(red: 0.05, green: 0.07, blue: 0.11, alpha: 0.84)
+                    : CGColor(red: 0.92, green: 0.97, blue: 1.0, alpha: 0.82)
+            )
+            cg.setLineWidth(0.9)
+            cg.beginPath()
+            var i = 0
+            while i + 1 < deformedGBs.count {
+                cg.move(to: toPage(deformedGBs[i]))
+                cg.addLine(to: toPage(deformedGBs[i + 1]))
                 i += 2
             }
             cg.strokePath()
@@ -678,7 +744,7 @@ public enum VectorExporter {
         cg.restoreGState()
 
         let barRect = CGRect(x: plotRect.maxX + 16, y: plotRect.minY + 14, width: 76, height: max(40, plotRect.height - 20))
-        drawVerticalColorbar(cg: cg, barRect: barRect, colormap: colormap, label: mode.shortLabel, vmin: Double(vmin), vmax: Double(vmax), textColor: .black)
+        drawVerticalColorbar(cg: cg, barRect: barRect, colormap: colormap, label: mode.shortLabel(for: snapshot), vmin: Double(vmin), vmax: Double(vmax), textColor: .black)
 
         NSGraphicsContext.restoreGraphicsState()
         cg.restoreGState()
@@ -1177,7 +1243,10 @@ public enum VectorExporter {
                 renderField2DFigure(
                     cg: cg, pageSize: pageSize, snapshot: snap, title: title,
                     mode: app.0, colormap: app.1,
-                    showWireframe: vm.field2DShowWireframe, showQuiver: vm.field2DShowQuiver,
+                    showWireframe: vm.field2DShowWireframe,
+                    showGrainBoundaries: vm.field2DShowGrainBoundaries,
+                    showCrackOverlay: vm.field2DShowCrackOverlay,
+                    showQuiver: vm.field2DShowQuiver,
                     deformScale: Float(vm.field2DDeformScale)
                 )
             }
@@ -1204,7 +1273,10 @@ public enum VectorExporter {
                 renderField2DFigure(
                     cg: cg, pageSize: pageSize, snapshot: snap, title: title,
                     mode: app.0, colormap: app.1,
-                    showWireframe: vm.field2DShowWireframe, showQuiver: vm.field2DShowQuiver,
+                    showWireframe: vm.field2DShowWireframe,
+                    showGrainBoundaries: vm.field2DShowGrainBoundaries,
+                    showCrackOverlay: vm.field2DShowCrackOverlay,
+                    showQuiver: vm.field2DShowQuiver,
                     deformScale: Float(vm.field2DDeformScale), rasterScale: scale
                 )
             }
@@ -1354,6 +1426,8 @@ public enum VectorExporter {
         let field2DMode: Field2DDisplayMode
         let field2DColormap: MeshColormap
         let showWireframe: Bool
+        let showGrainBoundaries: Bool
+        let showCrackOverlay: Bool
         let showQuiver: Bool
         let deformScale: Double
         let showStretchF: Bool
@@ -1856,10 +1930,12 @@ public enum VectorExporter {
                 targetRect: bottomRect,
                 snapshot: f2d,
                 precomputedGeometry: precomputedGeometry,
-                title: "\(frame.titleHeader) · \(settings.field2DMode.shortLabel)",
+                title: "\(frame.titleHeader) · \(settings.field2DMode.shortLabel(for: f2d))",
                 mode: settings.field2DMode,
                 colormap: settings.field2DColormap,
                 showWireframe: settings.showWireframe,
+                showGrainBoundaries: settings.showGrainBoundaries,
+                showCrackOverlay: settings.showCrackOverlay,
                 showQuiver: settings.showQuiver,
                 deformScale: Float(settings.deformScale),
                 rasterScale: rasterScale
@@ -1940,6 +2016,8 @@ public enum VectorExporter {
             field2DMode: app2D.0,
             field2DColormap: app2D.1,
             showWireframe: vm.field2DShowWireframe,
+            showGrainBoundaries: vm.field2DShowGrainBoundaries,
+            showCrackOverlay: vm.field2DShowCrackOverlay,
             showQuiver: vm.field2DShowQuiver,
             deformScale: vm.field2DDeformScale,
             showStretchF: vm.showStretchFInProfile,
@@ -2042,6 +2120,8 @@ public enum VectorExporter {
                                     mode: settings.field2DMode,
                                     colormap: settings.field2DColormap,
                                     showWireframe: settings.showWireframe,
+                                    showGrainBoundaries: settings.showGrainBoundaries,
+                                    showCrackOverlay: settings.showCrackOverlay,
                                     showQuiver: settings.showQuiver,
                                     deformScale: Float(settings.deformScale),
                                     rasterScale: 2.0
@@ -2113,6 +2193,8 @@ public enum VectorExporter {
             field2DMode: app2D.0,
             field2DColormap: app2D.1,
             showWireframe: vm.field2DShowWireframe,
+            showGrainBoundaries: vm.field2DShowGrainBoundaries,
+            showCrackOverlay: vm.field2DShowCrackOverlay,
             showQuiver: vm.field2DShowQuiver,
             deformScale: vm.field2DDeformScale,
             showStretchF: vm.showStretchFInProfile,
@@ -2167,7 +2249,10 @@ public enum VectorExporter {
                                         cg: cg, pageSize: frameSize, snapshot: f2d, precomputedGeometry: preGeom,
                                         title: "\(fr.titleHeader) · \(settings.field2DMode.rawValue)",
                                         mode: settings.field2DMode, colormap: settings.field2DColormap,
-                                        showWireframe: settings.showWireframe, showQuiver: settings.showQuiver,
+                                        showWireframe: settings.showWireframe,
+                                        showGrainBoundaries: settings.showGrainBoundaries,
+                                        showCrackOverlay: settings.showCrackOverlay,
+                                        showQuiver: settings.showQuiver,
                                         deformScale: Float(settings.deformScale), rasterScale: 2.0
                                     )
                                 case .profile1D(let prof):
@@ -2228,6 +2313,8 @@ public enum VectorExporter {
             field2DMode: app2D.0,
             field2DColormap: app2D.1,
             showWireframe: vm.field2DShowWireframe,
+            showGrainBoundaries: vm.field2DShowGrainBoundaries,
+            showCrackOverlay: vm.field2DShowCrackOverlay,
             showQuiver: vm.field2DShowQuiver,
             deformScale: vm.field2DDeformScale,
             showStretchF: vm.showStretchFInProfile,
@@ -2358,12 +2445,12 @@ public enum VectorExporter {
                             let fSize = CGSize(width: 720, height: 520)
                             let title = "\(resolved.titleTag) · \(settings.field2DMode.rawValue)"
                             if let fPDF = makePDFData(pageSize: fSize, drawFlipped: {
-                                renderField2DFigure(cg: $0, pageSize: fSize, snapshot: f2d, title: title, mode: settings.field2DMode, colormap: settings.field2DColormap, showWireframe: settings.showWireframe, showQuiver: settings.showQuiver, deformScale: Float(settings.deformScale))
+                                renderField2DFigure(cg: $0, pageSize: fSize, snapshot: f2d, title: title, mode: settings.field2DMode, colormap: settings.field2DColormap, showWireframe: settings.showWireframe, showGrainBoundaries: settings.showGrainBoundaries, showCrackOverlay: settings.showCrackOverlay, showQuiver: settings.showQuiver, deformScale: Float(settings.deformScale))
                             }) {
                                 try fPDF.write(to: figDir.appendingPathComponent("active_spatial.pdf"), options: .atomic)
                             }
                             if let fPNG = makePNGData(pageSize: fSize, scale: 3.0, drawFlipped: {
-                                renderField2DFigure(cg: $0, pageSize: fSize, snapshot: f2d, title: title, mode: settings.field2DMode, colormap: settings.field2DColormap, showWireframe: settings.showWireframe, showQuiver: settings.showQuiver, deformScale: Float(settings.deformScale), rasterScale: 3.0)
+                                renderField2DFigure(cg: $0, pageSize: fSize, snapshot: f2d, title: title, mode: settings.field2DMode, colormap: settings.field2DColormap, showWireframe: settings.showWireframe, showGrainBoundaries: settings.showGrainBoundaries, showCrackOverlay: settings.showCrackOverlay, showQuiver: settings.showQuiver, deformScale: Float(settings.deformScale), rasterScale: 3.0)
                             }) {
                                 try fPNG.write(to: figDir.appendingPathComponent("active_spatial.png"), options: .atomic)
                             }
@@ -2485,7 +2572,10 @@ public enum VectorExporter {
                                         cg: cg, pageSize: effSize, snapshot: f2d, precomputedGeometry: preGeom,
                                         title: "\(fr.titleHeader) · \(settings.field2DMode.rawValue)",
                                         mode: settings.field2DMode, colormap: settings.field2DColormap,
-                                        showWireframe: settings.showWireframe, showQuiver: settings.showQuiver,
+                                        showWireframe: settings.showWireframe,
+                                        showGrainBoundaries: settings.showGrainBoundaries,
+                                        showCrackOverlay: settings.showCrackOverlay,
+                                        showQuiver: settings.showQuiver,
                                         deformScale: Float(settings.deformScale), rasterScale: 2.0
                                     )
                                 case .profile1D(let prof):
@@ -2533,7 +2623,10 @@ public enum VectorExporter {
                                             cg: cg, pageSize: fieldSize, snapshot: f2d, precomputedGeometry: preGeom,
                                             title: "\(fr.titleHeader) · \(settings.field2DMode.rawValue)",
                                             mode: settings.field2DMode, colormap: settings.field2DColormap,
-                                            showWireframe: settings.showWireframe, showQuiver: settings.showQuiver,
+                                            showWireframe: settings.showWireframe,
+                                            showGrainBoundaries: settings.showGrainBoundaries,
+                                            showCrackOverlay: settings.showCrackOverlay,
+                                            showQuiver: settings.showQuiver,
                                             deformScale: Float(settings.deformScale), rasterScale: 2.0
                                         )
                                     case .profile1D(let prof):
@@ -2619,6 +2712,8 @@ public enum VectorExporter {
         let mode = app2D.0
         let cmap = app2D.1
         let wire = vm.field2DShowWireframe
+        let showGBs = vm.field2DShowGrainBoundaries
+        let showCracks = vm.field2DShowCrackOverlay
         let quiv = vm.field2DShowQuiver
         let defScale = vm.field2DDeformScale
         let showStretch = vm.showStretchFInProfile
@@ -2662,7 +2757,7 @@ public enum VectorExporter {
                                 .write(to: outDir.appendingPathComponent("\(stem).csv"), atomically: true, encoding: .utf8)
                             let fSize = CGSize(width: 680, height: 490)
                             if let png = makePNGData(pageSize: fSize, scale: 2.0, drawFlipped: {
-                                renderField2DFigure(cg: $0, pageSize: fSize, snapshot: f2d, precomputedGeometry: preGeom, title: "\(title) · \(mode.rawValue)", mode: mode, colormap: cmap, showWireframe: wire, showQuiver: quiv, deformScale: Float(defScale), rasterScale: 2.0)
+                                renderField2DFigure(cg: $0, pageSize: fSize, snapshot: f2d, precomputedGeometry: preGeom, title: "\(title) · \(mode.rawValue)", mode: mode, colormap: cmap, showWireframe: wire, showGrainBoundaries: showGBs, showCrackOverlay: showCracks, showQuiver: quiv, deformScale: Float(defScale), rasterScale: 2.0)
                             }) {
                                 try png.write(to: outDir.appendingPathComponent("\(stem).png"), options: .atomic)
                             }
@@ -2710,6 +2805,8 @@ public enum VectorExporter {
         let mode = app2D.0
         let cmap = app2D.1
         let wire = vm.field2DShowWireframe
+        let showGBs = vm.field2DShowGrainBoundaries
+        let showCracks = vm.field2DShowCrackOverlay
         let quiv = vm.field2DShowQuiver
         let defScale = vm.field2DDeformScale
         let showStretch = vm.showStretchFInProfile
@@ -2758,7 +2855,7 @@ public enum VectorExporter {
                                 .write(to: outDir.appendingPathComponent("\(stem).csv"), atomically: true, encoding: .utf8)
                             let fSize = CGSize(width: 680, height: 490)
                             if let png = makePNGData(pageSize: fSize, scale: 2.0, drawFlipped: {
-                                renderField2DFigure(cg: $0, pageSize: fSize, snapshot: f2d, precomputedGeometry: preGeom, title: "\(title) · \(mode.rawValue)", mode: mode, colormap: cmap, showWireframe: wire, showQuiver: quiv, deformScale: Float(defScale), rasterScale: 2.0)
+                                renderField2DFigure(cg: $0, pageSize: fSize, snapshot: f2d, precomputedGeometry: preGeom, title: "\(title) · \(mode.rawValue)", mode: mode, colormap: cmap, showWireframe: wire, showGrainBoundaries: showGBs, showCrackOverlay: showCracks, showQuiver: quiv, deformScale: Float(defScale), rasterScale: 2.0)
                             }) {
                                 try png.write(to: outDir.appendingPathComponent("\(stem).png"), options: .atomic)
                             }

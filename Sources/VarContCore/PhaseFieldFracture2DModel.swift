@@ -125,9 +125,63 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
     public let gcElem: [Double]
     public let gcMin: Double
     public let gcMax: Double
-    public var hasHeterogeneousGc: Bool { gcDisorderSigma > 0.0 }
+    public var hasHeterogeneousGc: Bool { gcDisorderSigma > 0.0 || hasPolycrystalGBWeakening }
     /// Nodal area-averaged `G_c(X)` on the `(mesh.nx + 1) * (mesh.ny + 1)` display grid (populated when heterogeneous).
     public let gcDisplayGrid: [Double]?
+
+    private final class PolycrystalStorage: Sendable {
+        let config: PolycrystalConfig2D
+        let microstructure: PolycrystalMicrostructure2D
+        let assignment: PolycrystalMeshAssignment
+        let grainMaterials: [ElasticMaterial2D]
+        let elemGrain: [Int]
+        let hasElasticContrast: Bool
+        let hasGBWeakening: Bool
+        let voigtAverageMaterial: ElasticMaterial2D
+        let effectiveGcMean: Double
+        let minElementElasticThresholdMu: Double
+
+        init(
+            config: PolycrystalConfig2D,
+            microstructure: PolycrystalMicrostructure2D,
+            assignment: PolycrystalMeshAssignment,
+            hasElasticContrast: Bool,
+            hasGBWeakening: Bool,
+            voigtAverageMaterial: ElasticMaterial2D,
+            effectiveGcMean: Double,
+            minElementElasticThresholdMu: Double
+        ) {
+            self.config = config
+            self.microstructure = microstructure
+            self.assignment = assignment
+            self.grainMaterials = microstructure.grains.map(\.material)
+            self.elemGrain = assignment.elemGrain
+            self.hasElasticContrast = hasElasticContrast
+            self.hasGBWeakening = hasGBWeakening
+            self.voigtAverageMaterial = voigtAverageMaterial
+            self.effectiveGcMean = effectiveGcMean
+            self.minElementElasticThresholdMu = minElementElasticThresholdMu
+        }
+    }
+
+    private let polycrystalStorage: PolycrystalStorage?
+
+    /// Optional polycrystalline microstructure configuration and precomputed per-grain materials.
+    public var polycrystalConfig: PolycrystalConfig2D? { polycrystalStorage?.config }
+    public var polycrystal: PolycrystalMicrostructure2D? { polycrystalStorage?.microstructure }
+    public var polycrystalAssignment: PolycrystalMeshAssignment? { polycrystalStorage?.assignment }
+    public var grainMaterials: [ElasticMaterial2D] { polycrystalStorage?.grainMaterials ?? [] }
+    public var elemGrain: [Int] { polycrystalStorage?.elemGrain ?? [] }
+    public var hasPolycrystal: Bool { polycrystalStorage != nil }
+    public var hasPolycrystalElasticContrast: Bool { polycrystalStorage?.hasElasticContrast ?? false }
+    public var hasPolycrystalGBWeakening: Bool { polycrystalStorage?.hasGBWeakening ?? false }
+    /// Area-weighted Voigt-average film material (equals `material` when single-crystal / uniform).
+    public var voigtAverageMaterial: ElasticMaterial2D { polycrystalStorage?.voigtAverageMaterial ?? material }
+
+    @inline(__always)
+    public func elementMaterial(_ elementIndex: Int) -> ElasticMaterial2D {
+        hasPolycrystalElasticContrast ? grainMaterials[elemGrain[elementIndex]] : material
+    }
 
     /// Macroscopic unit strain tensor `E0` in engineering Voigt `(E11, E22, Gamma12 = 2*E12)`.
     public let e0_11: Double
@@ -157,10 +211,10 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
     public let forceLabel: String = "σ"
     public let hasTrivialBranch: Bool
     public var supportsGoldstoneTranslation: Bool {
-        mesh.hasPeriodicBC && mesh.meshJitter == 0.0 && !hasHeterogeneousGc && notchKind == .none && !usesPlasticSubstrateHistory
+        mesh.hasPeriodicBC && mesh.meshJitter == 0.0 && !hasHeterogeneousGc && !hasPolycrystal && notchKind == .none && !usesPlasticSubstrateHistory
     }
     public var hasPeriodicTransverseSymmetry: Bool {
-        mesh.bcY == .periodic && mesh.meshJitter == 0.0 && !hasHeterogeneousGc && notchKind == .none
+        mesh.bcY == .periodic && mesh.meshJitter == 0.0 && !hasHeterogeneousGc && !hasPolycrystal && notchKind == .none
     }
     public var periodicMultiplicityCap: Int { mesh.periodicMultiplicityCap }
     public var defaultGoldstonePinDOFs: [Int] { [] }
@@ -188,6 +242,7 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
         pinholeCount: Int = 15,
         pinholeRadius: Double = 0.08,
         pinholeSeed: UInt64 = 42,
+        polycrystal polycrystalIn: PolycrystalConfig2D? = nil,
         mesh: QuadMesh2D
     ) {
         self.material = material
@@ -219,12 +274,30 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
         self.pinholeRadius = max(0.0, pinholeRadius.isFinite ? pinholeRadius : safeEll)
         self.pinholeSeed = pinholeSeed
 
+        let sanitizedPoly = polycrystalIn?.sanitized()
+        let polyActive = (sanitizedPoly?.enabled == true)
+        let polyMicro: PolycrystalMicrostructure2D? = polyActive
+            ? PolycrystalMicrostructure2D(
+                config: sanitizedPoly!,
+                baseMaterial: material,
+                lx: mesh.lx,
+                ly: mesh.ly,
+                bcX: mesh.bcX,
+                bcY: mesh.bcY
+            )
+            : nil
+        let polyAssign: PolycrystalMeshAssignment? = polyMicro?.assignToMesh(mesh, ell: safeEll)
+        let hasPolyContrast = polyActive && material.split.isCubicAnisotropic && material.cubicTextureF > 1e-9
+        let hasPolyGB = polyActive && ((sanitizedPoly?.gbToughnessRatio ?? 1.0) < 1.0 - 1e-9)
+        let avgMat = (hasPolyContrast ? polyAssign?.voigtAverageMaterial : nil) ?? material
+
         switch loadingKind {
         case .uniaxialStress:
             self.e0_11 = 1.0
             if material.split.isCubicAnisotropic {
                 // Exact traction-free transverse response sigma_22 = 0, sigma_12 = 0 for cubic C*(phi)
-                let c = material.cubicVoigt
+                // (uses area-weighted Voigt average when polycrystal is active to prevent single-grain shear bias).
+                let c = avgMat.cubicVoigt
                 let det = c.c11 * c.c22 - c.c12 * c.c12
                 if abs(det) > 1e-18 {
                     self.e0_22 = -(c.c22 * c.c01 - c.c12 * c.c02) / det
@@ -258,14 +331,27 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
         self.metricS = mesh.buildCoupledMetric(ell: safeEll)
 
         // Generate per-element toughness field G_c^(e) and pre-assemble exact constant operators
-        if safeSigmaG > 0.0 {
-            let (elemGc, gMin, gMax, dispGrid) = Self.generateLogNormalGcField(
-                mesh: mesh,
-                gcMean: safeGc,
-                sigmaG: safeSigmaG,
-                corrLength: safeXi,
-                seed: gcDisorderSeed
-            )
+        if safeSigmaG > 0.0 || hasPolyGB {
+            var elemGc: [Double]
+            if safeSigmaG > 0.0 {
+                let (disGc, _, _, _) = Self.generateLogNormalGcField(
+                    mesh: mesh,
+                    gcMean: safeGc,
+                    sigmaG: safeSigmaG,
+                    corrLength: safeXi,
+                    seed: gcDisorderSeed
+                )
+                elemGc = disGc
+            } else {
+                elemGc = [Double](repeating: safeGc, count: mesh.elements.count)
+            }
+            if hasPolyGB, let gbScales = polyAssign?.elemGBScale, gbScales.count == elemGc.count {
+                let gcFloor = 1e-4 * safeGc
+                for ei in 0..<elemGc.count {
+                    elemGc[ei] = max(gcFloor, elemGc[ei] * gbScales[ei])
+                }
+            }
+            let (gMin, gMax, dispGrid) = Self.buildGcDisplayGrid(mesh: mesh, elemGc: elemGc, gcMean: safeGc)
             self.gcElem = elemGc
             self.gcMin = gMin
             self.gcMax = gMax
@@ -403,9 +489,45 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
             self.kConstCoupled = kc
         }
 
+        if let sCfg = sanitizedPoly, polyActive, let pMicro = polyMicro, let pAssign = polyAssign {
+            let gMats = pMicro.grains.map(\.material)
+            let eGrains = pAssign.elemGrain
+            var gcSum = 0.0
+            var areaSum = 0.0
+            var minMuE = (pfKind == .at1) ? Double.infinity : 0.0
+            for ei in 0..<mesh.elements.count {
+                var eArea = 0.0
+                for gp in mesh.elements[ei].gaussPoints { eArea += gp.weight }
+                let gcE = self.gcElem[ei]
+                gcSum += eArea * gcE
+                areaSum += eArea
+                if pfKind == .at1 {
+                    let gMat = hasPolyContrast ? gMats[eGrains[ei]] : material
+                    let psiUnit = gMat.evaluate(e11: self.e0_11, e22: self.e0_22, g12: self.e0_g12).psiPlus
+                    if psiUnit > 1e-18 {
+                        let cand = sqrt((3.0 * gcE) / (16.0 * safeEll * psiUnit))
+                        if cand < minMuE { minMuE = cand }
+                    }
+                }
+            }
+            let meanGc = areaSum > 1e-18 ? (gcSum / areaSum) : safeGc
+            self.polycrystalStorage = PolycrystalStorage(
+                config: sCfg,
+                microstructure: pMicro,
+                assignment: pAssign,
+                hasElasticContrast: hasPolyContrast,
+                hasGBWeakening: hasPolyGB,
+                voigtAverageMaterial: avgMat,
+                effectiveGcMean: meanGc,
+                minElementElasticThresholdMu: minMuE
+            )
+        } else {
+            self.polycrystalStorage = nil
+        }
+
         // Determine whether the damaged homogeneous state z_hom(mu) = (0, alpha_hom(mu)) is an exact equilibrium
         // (catches nonzero boundary traction on `.natural` edges under Poisson effect or Miehe split!).
-        if notchKind != .none || safeSigmaG > 0.0 {
+        if notchKind != .none || safeSigmaG > 0.0 || polyActive {
             self.hasTrivialBranch = false
         } else if mesh.bcX != .natural && mesh.bcY != .natural {
             self.hasTrivialBranch = true
@@ -441,10 +563,18 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
     // MARK: - Analytical Homogeneous Branch & Elastic Threshold
 
     /// Exact AT1 elastic nucleation threshold `mu_e` where `psi+(mu_e * E0) = 3 * Gc / (16 * ell)`
-    /// (returns `0.0` for AT2 since AT2 has no elastic threshold).
+    /// (returns `0.0` for AT2; uses the minimum grain/element threshold when polycrystal or heterogeneous `G_c` is active).
     public var elasticThresholdMu: Double {
-        Self.elasticThresholdMu(
-            material: material, pfKind: pfKind, gc: gc, ell: ell, e0: (e0_11, e0_22, e0_g12)
+        guard pfKind == .at1 else { return 0.0 }
+        if let st = polycrystalStorage {
+            return st.minElementElasticThresholdMu
+        }
+        return Self.elasticThresholdMu(
+            material: material,
+            pfKind: pfKind,
+            gc: hasHeterogeneousGc ? gcMin : gc,
+            ell: ell,
+            e0: (e0_11, e0_22, e0_g12)
         )
     }
 
@@ -462,10 +592,13 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
         return sqrt((3.0 * gc) / (16.0 * ell * psiUnit))
     }
 
-    /// Exact homogeneous equilibrium damage `alpha_hom(mu) in [0, 1)` for affine strain `mu * E0`.
+    /// Exact homogeneous equilibrium damage `alpha_hom(mu) in [0, 1)` for affine strain `mu * E0`
+    /// (evaluated at `voigtAverageMaterial` and area-weighted mean `G_c` when polycrystal is active).
     public func homogeneousAlpha(mu: Double) -> Double {
-        Self.homogeneousAlpha(
-            mu: mu, material: material, pfKind: pfKind, gc: gc, ell: ell, e0: (e0_11, e0_22, e0_g12)
+        let refMat = hasPolycrystalElasticContrast ? voigtAverageMaterial : material
+        let refGc = polycrystalStorage?.effectiveGcMean ?? gc
+        return Self.homogeneousAlpha(
+            mu: mu, material: refMat, pfKind: pfKind, gc: refGc, ell: ell, e0: (e0_11, e0_22, e0_g12)
         )
     }
 
@@ -492,13 +625,15 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
         }
     }
 
-    /// Exact homogeneous energy density `E_hom(mu)` of `(w = 0, alpha = alpha_hom(mu))`.
+    /// Exact homogeneous / Voigt-reference energy density `E_hom(mu)` of `(w = 0, alpha = alpha_hom(mu))`.
     public func homogeneousEnergy(mu: Double) -> Double {
+        let refMat = hasPolycrystalElasticContrast ? voigtAverageMaterial : material
+        let refGc = polycrystalStorage?.effectiveGcMean ?? gc
         let a = homogeneousAlpha(mu: mu)
-        let ev = material.evaluate(e11: mu * e0_11, e22: mu * e0_22, g12: mu * e0_g12)
+        let ev = refMat.evaluate(e11: mu * e0_11, e22: mu * e0_22, g12: mu * e0_g12)
         let gVal = (1.0 - a) * (1.0 - a) + kRes
         let wAlpha = (pfKind == .at2) ? (a * a) : a
-        return gVal * ev.psiPlus + ev.psiMinus + (gc / (pfKind.cw * ell)) * wAlpha
+        return gVal * ev.psiPlus + ev.psiMinus + (refGc / (pfKind.cw * ell)) * wAlpha
     }
 
     /// Exact homogeneous DOF state `z_hom(mu) = (w = 0, alpha = alpha_hom(mu))`.
@@ -718,17 +853,35 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
         let gcHi = 20.0 * gcMean
         let shift = -0.5 * sigmaG * sigmaG
         var elemGc = [Double](repeating: gcMean, count: nElems)
-        var gMin = Double.infinity
-        var gMax = -Double.infinity
         for ei in 0..<nElems {
             let z = (eta[ei] - meanEta) / stdEta
-            let gVal = min(gcHi, max(gcLo, gcMean * exp(sigmaG * z + shift)))
-            elemGc[ei] = gVal
+            elemGc[ei] = min(gcHi, max(gcLo, gcMean * exp(sigmaG * z + shift)))
+        }
+
+        let (gMin, gMax, displayGrid) = buildGcDisplayGrid(mesh: mesh, elemGc: elemGc, gcMean: gcMean)
+        return (elemGc, gMin, gMax, displayGrid)
+    }
+
+    private static func buildGcDisplayGrid(
+        mesh: QuadMesh2D,
+        elemGc: [Double],
+        gcMean: Double
+    ) -> (gcMin: Double, gcMax: Double, displayGrid: [Double]) {
+        let elems = mesh.elements
+        let nElems = elems.count
+        var gMin = Double.infinity
+        var gMax = -Double.infinity
+        for gVal in elemGc {
             if gVal < gMin { gMin = gVal }
             if gVal > gMax { gMax = gVal }
         }
+        if !gMin.isFinite || !gMax.isFinite {
+            gMin = gcMean
+            gMax = gcMean
+        }
 
-        // Build nodal area-averaged display grid (gnx * gny) with exact periodic seam wraparound
+        let perX = (mesh.bcX == .periodic)
+        let perY = (mesh.bcY == .periodic)
         var nodeSum = [Double](repeating: 0.0, count: mesh.nNodes)
         var nodeCnt = [Double](repeating: 0.0, count: mesh.nNodes)
         for ei in 0..<nElems {
@@ -751,8 +904,7 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
                 displayGrid[row + ix] = nodeSum[nd] / max(1.0, nodeCnt[nd])
             }
         }
-
-        return (elemGc, gMin, gMax, displayGrid)
+        return (gMin, gMax, displayGrid)
     }
 
     /// Build initial nodal damage lower bound (all zeros if `.none`, `1.0` along notch slits or inside random pinholes).
@@ -883,7 +1035,7 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
     }
 
     public func reflect(_ wFree: [Double]) -> [Double]? {
-        guard notchKind != .edgeNotch && notchKind != .randomPinholes && !hasHeterogeneousGc else { return nil }
+        guard notchKind != .edgeNotch && notchKind != .randomPinholes && !hasHeterogeneousGc && !hasPolycrystal else { return nil }
         return mesh.reflect(wFree)
     }
 
@@ -894,7 +1046,7 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
     /// - For a 45°-rotated 4-spot degeneracy (`{(k,k), (k,-k)}`), extracts `stripe +45°` and `square 0°/90°`.
     /// - For a 2-spot axial degeneracy (e.g. uniaxial loading on T²), centers the cosine phase cleanly.
     public func decomposeDegenerateKernel(_ kernelVectors: [[Double]]) -> [(tag: String, vector: [Double], pinDOFs: [Int])]? {
-        guard mesh.bcX == .periodic && mesh.bcY == .periodic && mesh.meshJitter == 0.0 && !hasHeterogeneousGc && notchKind == .none, kernelVectors.count >= 2 else {
+        guard mesh.bcX == .periodic && mesh.bcY == .periodic && mesh.meshJitter == 0.0 && !hasHeterogeneousGc && !hasPolycrystal && notchKind == .none, kernelVectors.count >= 2 else {
             return nil
         }
         let nNodes = mesh.nNodes
@@ -1401,7 +1553,7 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
                 let e22 = eBar22 + w2y
                 let g12 = eBarG12 + w1y + w2x
 
-                let ev = material.evaluate(e11: e11, e22: e22, g12: g12)
+                let ev = elementMaterial(ei).evaluate(e11: e11, e22: e22, g12: g12)
                 let oneMinusA = 1.0 - aVal
                 let gDeg = oneMinusA * oneMinusA + kRes
                 let dgDeg = -2.0 * oneMinusA
@@ -1667,7 +1819,7 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
                 let w2y = gp.dNdy.0 * lU2.0 + gp.dNdy.1 * lU2.1 + gp.dNdy.2 * lU2.2 + gp.dNdy.3 * lU2.3
                 let aVal = gp.n.0 * lA.0 + gp.n.1 * lA.1 + gp.n.2 * lA.2 + gp.n.3 * lA.3
 
-                let ev = material.evaluate(e11: eBar11 + w1x, e22: eBar22 + w2y, g12: eBarG12 + w1y + w2x)
+                let ev = elementMaterial(ei).evaluate(e11: eBar11 + w1x, e22: eBar22 + w2y, g12: eBarG12 + w1y + w2x)
                 let gDeg = (1.0 - aVal) * (1.0 - aVal) + kRes
                 let sig11 = gDeg * ev.sigPlus.0 + ev.sigMinus.0
                 let sig22 = gDeg * ev.sigPlus.1 + ev.sigMinus.1
@@ -1797,7 +1949,9 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
         let eBar22 = mu * e0_22
         let eBarG12 = mu * e0_g12
 
-        for elem in mesh.elements {
+        for ei in 0..<mesh.elements.count {
+            let elem = mesh.elements[ei]
+            let matE = elementMaterial(ei)
             let n0 = elem.nodes.0, n1 = elem.nodes.1, n2 = elem.nodes.2, n3 = elem.nodes.3
             let lU1 = (
                 mesh.u1SubDOF[n0] >= 0 ? uSub[mesh.u1SubDOF[n0]] : 0.0,
@@ -1819,7 +1973,7 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
                 let w2x = gp.dNdx.0 * lU2.0 + gp.dNdx.1 * lU2.1 + gp.dNdx.2 * lU2.2 + gp.dNdx.3 * lU2.3
                 let w2y = gp.dNdy.0 * lU2.0 + gp.dNdy.1 * lU2.1 + gp.dNdy.2 * lU2.2 + gp.dNdy.3 * lU2.3
 
-                let psiP = material.evaluate(e11: eBar11 + w1x, e22: eBar22 + w2y, g12: eBarG12 + w1y + w2x).psiPlus
+                let psiP = matE.evaluate(e11: eBar11 + w1x, e22: eBar22 + w2y, g12: eBarG12 + w1y + w2x).psiPlus
                 let twoPsiP = 2.0 * psiP
                 let nArr = [gp.n.0, gp.n.1, gp.n.2, gp.n.3]
 
@@ -1917,6 +2071,9 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
             let u2DOF = self.mesh.u2DOF
             let aDOF = self.mesh.alphaDOF
             let mat = self.material
+            let usePoly = self.hasPolycrystalElasticContrast
+            let grainMats = usePoly ? self.grainMaterials : [mat]
+            let elemGrains = self.elemGrain
             let pfK = self.pfKind
             let kR = self.kRes
             let alphaTh = self.intactAlphaThreshold
@@ -1926,6 +2083,7 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
             for ei in startIdx..<endIdx {
                 let elem = elems[ei]
                 let gcE = gcArr[ei]
+                let gId = usePoly ? elemGrains[ei] : 0
                 let n0 = elem.nodes.0, n1 = elem.nodes.1, n2 = elem.nodes.2, n3 = elem.nodes.3
                 let u10 = u1DOF[n0] >= 0 ? zFree[u1DOF[n0]] : 0.0
                 let u11 = u1DOF[n1] >= 0 ? zFree[u1DOF[n1]] : 0.0
@@ -1953,7 +2111,7 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
                     let ax = gp.dNdx.0 * a0 + gp.dNdx.1 * a1 + gp.dNdx.2 * a2 + gp.dNdx.3 * a3
                     let ay = gp.dNdy.0 * a0 + gp.dNdy.1 * a1 + gp.dNdy.2 * a2 + gp.dNdy.3 * a3
 
-                    let ev = mat.evaluate(e11: eBar11 + w1x, e22: eBar22 + w2y, g12: eBarG12 + w1y + w2x)
+                    let ev = grainMats[gId].evaluate(e11: eBar11 + w1x, e22: eBar22 + w2y, g12: eBarG12 + w1y + w2x)
                     let oneMinusA = 1.0 - aVal
                     let gDeg = oneMinusA * oneMinusA + kR
                     let dgDeg = -2.0 * oneMinusA
@@ -2297,7 +2455,9 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
         var psiNodeSum = [Double](repeating: 0.0, count: mesh.nNodes)
         var nodeCounts = [Double](repeating: 0.0, count: mesh.nNodes)
 
-        for elem in mesh.elements {
+        for ei in 0..<mesh.elements.count {
+            let elem = mesh.elements[ei]
+            let matE = elementMaterial(ei)
             let r0 = elem.ey * gnx
             let r1 = (elem.ey + 1) * gnx
             let i00 = r0 + elem.ex
@@ -2316,29 +2476,21 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
             let e11 = eBar11 + w1x
             let e22 = eBar22 + w2y
             let g12 = (2.0 * eBar12) + w1y + w2x
-            let ev = material.evaluate(e11: e11, e22: e22, g12: g12)
+            let ev = matE.evaluate(e11: e11, e22: e22, g12: g12)
             let gDeg = (1.0 - aC) * (1.0 - aC) + kRes
             let s11 = gDeg * ev.sigPlus.0 + ev.sigMinus.0
             let s22 = gDeg * ev.sigPlus.1 + ev.sigMinus.1
             let s12 = gDeg * ev.sigPlus.2 + ev.sigMinus.2
             let vm: Double
-            if material.planeKind == .planeStrain {
-                let s33: Double
-                if material.split == .cubic {
-                    // Out-of-plane cubic plane-strain stress: sigma_33 = g(a) * c12 * (e11 + e22)
-                    s33 = gDeg * material.cubicC12 * (e11 + e22)
-                } else if material.split == .cubicNoTension {
-                    let eMinus = material.cubicCompliance.matVec(ev.sigMinus.0, ev.sigMinus.1, ev.sigMinus.2)
-                    let trMinus = eMinus.0 + eMinus.1
-                    let trPlus = (e11 + e22) - trMinus
-                    s33 = material.cubicC12 * (gDeg * trPlus + trMinus)
-                } else {
-                    s33 = material.poissonNu * (s11 + s22)
-                }
+            if matE.planeKind == .planeStrain {
+                let (s33, s23, s13) = matE.planeStrainOutOfPlaneStress(
+                    e11: e11, e22: e22, g12: g12,
+                    gDeg: gDeg, ev: ev, s11: s11, s22: s22
+                )
                 let d12 = s11 - s22
                 let d23 = s22 - s33
                 let d31 = s33 - s11
-                vm = sqrt(max(0.0, 0.5 * (d12 * d12 + d23 * d23 + d31 * d31) + 3.0 * s12 * s12))
+                vm = sqrt(max(0.0, 0.5 * (d12 * d12 + d23 * d23 + d31 * d31) + 3.0 * (s12 * s12 + s23 * s23 + s13 * s13)))
             } else {
                 vm = sqrt(max(0.0, s11 * s11 - s11 * s22 + s22 * s22 + 3.0 * s12 * s12))
             }
@@ -2366,9 +2518,12 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
         let meshLabel = mesh.meshJitter > 0.0
             ? String(format: "C⁰ Q1 Jitter %.0f%%", mesh.meshJitter * 100.0)
             : "C⁰ Q1 FEM"
-        let geomTag = mesh.meshJitter > 0.0
+        var geomTag = mesh.meshJitter > 0.0
             ? String(format: "j%.4f_%llu", mesh.meshJitter, mesh.meshJitterSeed)
             : ""
+        if let pc = polycrystalStorage?.config {
+            geomTag += "_p\(pc.grainCount)_\(pc.seed)_\(pc.orientationMode.rawValue)_\(Int(round(pc.minMisorientationDeg)))"
+        }
 
         let slipGrid: [Double]?
         if hasNonlinearSubstrate {
@@ -2416,6 +2571,10 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
             vonMises: vmG,
             psiPlus: psiG,
             gcField: gcDisplayGrid,
+            grainOrientation: polycrystalAssignment?.elemOrientation,
+            grainOrientationMode: polycrystalStorage?.config.orientationMode,
+            grainModulus: polycrystalAssignment?.elemBiaxialModulus,
+            grainID: polycrystalAssignment?.elemGrainRowMajor,
             substrateSlip: slipGrid,
             vertexX: explicitVerts?.vertexX,
             vertexY: explicitVerts?.vertexY,
