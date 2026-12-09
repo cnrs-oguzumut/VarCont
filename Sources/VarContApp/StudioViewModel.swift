@@ -366,6 +366,7 @@ public final class StudioViewModel {
     public var pfLiveInnerPreview: Bool = false
     public var pfRecordInnerSteps: Bool = false
     public var pfInnerFrameStride: Int = 5
+    public var pfPDASConicStability: Bool = true
 
     // 1D Elastic L-BFGS parameters
     public var oneDSolverMode: PhaseFieldSolverMode = .continuation
@@ -907,6 +908,7 @@ public final class StudioViewModel {
                 params["noiseSeed"] = "\(pfLBFGSNoiseSeed)"
             } else if pfIrreversible || pfKind == .at1 || (useElasticFoundation && pfUseBilayerSubstrate) {
                 params["loadSteps"] = "\(pfLBFGSLoadSteps)"
+                params["pdasDiscreteConicQ1"] = "\(pfPDASConicStability)"
             }
             if let map = pfStabilityMap, map.isValid {
                 params["muThreshold_rate"] = String(format: "%.6g", map.muThreshold)
@@ -1435,6 +1437,7 @@ public final class StudioViewModel {
             pfLiveInnerPreview: pfLiveInnerPreview,
             pfRecordInnerSteps: pfRecordInnerSteps,
             pfInnerFrameStride: pfInnerFrameStride,
+            pfPDASConicStability: pfPDASConicStability,
             oneDSolverMode: oneDSolverMode,
             oneDSweepDirection: oneDSweepDirection,
             oneDLBFGSLoadSteps: oneDLBFGSLoadSteps,
@@ -1621,6 +1624,7 @@ public final class StudioViewModel {
         pfLiveInnerPreview = c.pfLiveInnerPreview
         pfRecordInnerSteps = c.pfRecordInnerSteps
         pfInnerFrameStride = c.pfInnerFrameStride
+        pfPDASConicStability = c.pfPDASConicStability ?? true
         oneDSolverMode = c.oneDSolverMode
         oneDSweepDirection = c.oneDSweepDirection
         oneDLBFGSLoadSteps = c.oneDLBFGSLoadSteps
@@ -2067,6 +2071,7 @@ public final class StudioViewModel {
         pfLBFGSGradTol = 1e-5
         pfLBFGSNoiseAmp = 0.01
         pfLBFGSComputeStability = false
+        pfPDASConicStability = true
         pfIntactAlphaThreshold = 0.10
         oneDSolverMode = .continuation
         oneDSweepDirection = .forward
@@ -3560,7 +3565,8 @@ public final class StudioViewModel {
             autoPinEvenInteriorModes: autoPinEvenInterior,
             continuation: cont,
             initialMuForNoTrivial: safeInitMu,
-            irreversibleLoadSteps: irrevSteps
+            irreversibleLoadSteps: irrevSteps,
+            enableDiscreteConicStability: pfPDASConicStability
         )
     }
 

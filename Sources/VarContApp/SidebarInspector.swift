@@ -181,6 +181,7 @@ public struct SidebarInspector: View {
         .onChange(of: vm.pfLBFGSComputeStability) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfLiveInnerPreview) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfRecordInnerSteps) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pfPDASConicStability) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfInnerFrameStride) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.twoWellA) { _, _ in
             if !vm.isSuppressingPresetEdits {
@@ -2092,17 +2093,26 @@ public struct SidebarInspector: View {
                         }
                     }
                 } else if isIrrevPDAS {
-                    let meshDesc = vm.isPhaseField1DMode
-                        ? "1D P1"
-                        : ((vm.useElasticFoundation && vm.pfUseBilayerSubstrate)
-                            ? "5-DOF Coupled Bilayer Conic Escape"
-                            : "Discrete Q1 Conic Escape")
+                    let meshDesc: String = {
+                        if vm.isPhaseField1DMode { return "1D P1" }
+                        let isBi = (vm.useElasticFoundation && vm.pfUseBilayerSubstrate)
+                        if vm.pfPDASConicStability {
+                            return isBi ? "5-DOF Coupled Bilayer Conic Escape" : "Discrete Q1 Conic Escape"
+                        }
+                        return isBi ? "5-DOF Coupled Bilayer" : "3-DOF Q1"
+                    }()
                     Text("Incremental AM + Exact Sparse PDAS · \(meshDesc)")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
 
                     pfBoundsAndLoadStepsControls
+
+                    if !vm.isPhaseField1DMode {
+                        Toggle("Discrete Q1 conic stability (F₂[δα≥0])", isOn: $vm.pfPDASConicStability)
+                            .font(.caption)
+                            .help("Evaluate the exact discrete Q1 second variation min_{δα ≥ 0} F₂[δα] at every load step for variational stability escape and unilateral stability classification (disable for faster notched/polycrystal runs; on-demand Check δα≥0 stays available)")
+                    }
 
                     Toggle("Compute generalized κ_H¹ (slower)", isOn: $vm.computeH1)
                         .font(.caption)

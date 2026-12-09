@@ -4009,6 +4009,61 @@ struct PhaseFieldFracture2DTests {
         #expect((revLast.substratePlasticStrain?.max() ?? 0.0) > 1e-4)
         #expect((revLast.substrateSlip?.max() ?? 0.0) >= 0.0)
     }
+
+    @Test("enableDiscreteConicStability toggle ON/OFF controls per-step Q1 conic escape on 3-DOF and 5-DOF PDAS")
+    func testPDASDiscreteConicToggleOffSkipsEscape() throws {
+        let mat = ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: .planeStress, split: .isotropic)
+        // 1. 3-DOF periodic T^2 AT2
+        let mesh3 = QuadMesh2D(nx: 12, ny: 6, lx: 1.8, ly: 0.9, bcX: .periodic, bcY: .periodic, pinRigidModes: false)
+        let m3 = PhaseFieldFracture2DModel(
+            material: mat, pfKind: .at2, gc: 0.35, ell: 0.08, kRes: 1e-6,
+            lam2: 0.85, irreversible: true, loadingKind: .uniaxialStrain, notchKind: .none, mesh: mesh3
+        )
+        let map3 = m3.stabilityMap(overdrive: 0.05, gridN: 25)
+        let muEnd3 = max(2.0, (map3.muUnilateral.isFinite ? map3.muUnilateral : map3.muThreshold) * 1.25)
+        var opts3Off = ExplorerOptions()
+        opts3Off.continuation.muMin = 0.0
+        opts3Off.continuation.muMax = muEnd3
+        opts3Off.irreversibleLoadSteps = 10
+        opts3Off.enableDiscreteConicStability = false
+        let tree3Off = PhaseFieldSolvers.explore(model: m3, options: opts3Off)
+        let last3Off = try #require(tree3Off.branches.first?.points.last)
+        #expect(last3Off.ampS < 1e-4, "3-DOF PDAS with conic stability OFF should stay on homogeneous branch (ampS=\(last3Off.ampS))")
+
+        var opts3On = opts3Off
+        opts3On.enableDiscreteConicStability = true
+        let tree3On = PhaseFieldSolvers.explore(model: m3, options: opts3On)
+        let last3On = try #require(tree3On.branches.first?.points.last)
+        #expect(last3On.ampS > 0.05 && (last3On.extra.maxField - last3On.extra.minField) > 0.35)
+
+        // 2. 5-DOF bilayer periodic T^2 AT2
+        let m5 = BilayerFracture2DModel(
+            material: mat, pfKind: .at2, gc: 0.35, ell: 0.08, kRes: 1e-6, lam2: 0.85,
+            interfacePlasticity: .linearElastic,
+            substrate: J2SubstrateMaterial2D(
+                law: .linearElastic, youngE: 0.25, poissonNu: 0.25, planeKind: .planeStress,
+                yieldStress: 1.0, hardeningH: 0.0, thicknessRatio: 1.5
+            ),
+            irreversible: true, loadingKind: .uniaxialStrain, notchKind: .none,
+            nx: 14, ny: 6, lx: 1.8, ly: 0.8, bcX: .periodic, bcY: .periodic
+        )
+        let map5 = m5.stabilityMap(overdrive: 0.05, gridN: 25)
+        let muEnd5 = max(2.0, (map5.muUnilateral.isFinite ? map5.muUnilateral : map5.muThreshold) * 1.25)
+        var opts5Off = ExplorerOptions()
+        opts5Off.continuation.muMin = 0.0
+        opts5Off.continuation.muMax = muEnd5
+        opts5Off.irreversibleLoadSteps = 10
+        opts5Off.enableDiscreteConicStability = false
+        let tree5Off = PhaseFieldSolvers.runBilayerPDAS(model: m5, options: opts5Off)
+        let last5Off = try #require(tree5Off.branches.first?.points.last)
+        #expect(last5Off.ampS < 1e-4, "5-DOF bilayer PDAS with conic stability OFF should stay homogeneous (ampS=\(last5Off.ampS))")
+
+        var opts5On = opts5Off
+        opts5On.enableDiscreteConicStability = true
+        let tree5On = PhaseFieldSolvers.runBilayerPDAS(model: m5, options: opts5On)
+        let last5On = try #require(tree5On.branches.first?.points.last)
+        #expect(last5On.ampS > 0.05 && (last5On.extra.maxField - last5On.extra.minField) > 0.35)
+    }
 }
 
 private final class SendableRecordsBox: @unchecked Sendable {

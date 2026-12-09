@@ -183,6 +183,7 @@ public struct ExplorerOptions: Sendable, Equatable {
     public var recordInnerHistory: Bool       // Record inner AM/PDAS iterations for playback & CSV export
     public var innerFrameStride: Int          // Save one DOF frame every N inner iterations
     public var emitLiveInnerStates: Bool      // Stream live intermediate AM/PDAS iterates while solving
+    public var enableDiscreteConicStability: Bool // Evaluate per-step exact discrete Q1 second variation (F_2[da >= 0]) in 2D PDAS
 
     public init(
         muScanMin: Double = 0.5,
@@ -201,7 +202,8 @@ public struct ExplorerOptions: Sendable, Equatable {
         irreversibleLoadSteps: Int? = nil,
         recordInnerHistory: Bool = false,
         innerFrameStride: Int = 2,
-        emitLiveInnerStates: Bool = false
+        emitLiveInnerStates: Bool = false,
+        enableDiscreteConicStability: Bool = true
     ) {
         self.muScanMin = muScanMin
         self.muScanMax = muScanMax
@@ -220,6 +222,7 @@ public struct ExplorerOptions: Sendable, Equatable {
         self.recordInnerHistory = recordInnerHistory
         self.innerFrameStride = max(1, innerFrameStride)
         self.emitLiveInnerStates = emitLiveInnerStates
+        self.enableDiscreteConicStability = enableDiscreteConicStability
     }
 }
 

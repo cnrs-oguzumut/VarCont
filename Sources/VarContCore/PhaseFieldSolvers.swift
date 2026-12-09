@@ -532,6 +532,7 @@ public enum PhaseFieldSolvers {
         alphaLower: [Double]? = nil,
         substrateHistory: SubstratePlasticHistory? = nil,
         substrateSlip: [Float]? = nil,
+        enableConicStability: Bool = true,
         tMu: Double,
         computeH1: Bool,
         trackedEigsCount: Int
@@ -605,7 +606,7 @@ public enum PhaseFieldSolvers {
 
         var kappaRaw = vals.first ?? .nan
         var overrideConicH1: Double? = nil
-        if model.irreversible && nNegExact > 0 {
+        if enableConicStability && model.irreversible && nNegExact > 0 {
             let conic = model.evalDiscreteConicStability(
                 zFree: z, mu: mu, state: state, alphaLower: alphaLower,
                 skipWhenUnconstrainedStable: false, substrateHistory: substrateHistory
@@ -781,7 +782,7 @@ public enum PhaseFieldSolvers {
             // Variational second-order unilateral conic stability escape:
             // check exact discrete Q1 conic form min_{da in C} F_2[da]; do not jump prematurely
             // in the metastable window [eps_b, eps_s) where unconstrained nNeg > 0 yet da >= 0 is still stable.
-            if stSol.valid {
+            if options.enableDiscreteConicStability && stSol.valid {
                 for _ in 0..<3 {
                     let conic = model.evalDiscreteConicStability(
                         zFree: zSol, mu: muCur, state: stSol, alphaLower: alphaLower,
@@ -896,6 +897,7 @@ public enum PhaseFieldSolvers {
                     model: model, z: zCur, mu: muCur, state: stSol, fixedMask: maskSol,
                     alphaLower: preStepAlphaLower, substrateHistory: preStepSubHistory,
                     substrateSlip: stepSlip,
+                    enableConicStability: options.enableDiscreteConicStability,
                     tMu: 1.0, computeH1: options.continuation.computeH1,
                     trackedEigsCount: options.continuation.trackedEigsCount
                 )
@@ -1679,6 +1681,7 @@ public enum PhaseFieldSolvers {
         substratePlasticStrain: [Float]?,
         substrateVonMises: [Float]?,
         precomputedConic: DiscreteConicStabilityResult?,
+        enableConicStability: Bool = true,
         tMu: Double,
         computeH1: Bool,
         trackedEigsCount: Int
@@ -1756,7 +1759,7 @@ public enum PhaseFieldSolvers {
 
         var kappaRaw = vals.first ?? .nan
         var overrideConicH1: Double? = nil
-        if model.film.irreversible && nNegExact > 0 {
+        if enableConicStability && model.film.irreversible && nNegExact > 0 {
             if precomputedConic == nil && eigSeed == nil && model.film.mesh.nNodes <= 2500 {
                 let (_, vecs) = AccelerateLA.smallestEigenpairs(.sparse(kRedEig), k: 1, computeVectors: true)
                 eigSeed = vecs.first
@@ -1935,7 +1938,7 @@ public enum PhaseFieldSolvers {
 
             // Variational 5-DOF Discrete Q1 Conic Stability Escape (evaluated strictly at pre-step histories)
             var acceptedConicForZSol: DiscreteConicStabilityResult? = nil
-            if stSol.valid {
+            if options.enableDiscreteConicStability && stSol.valid {
                 for _ in 0..<3 {
                     acceptedConicForZSol = nil
                     let conic = model.evalDiscreteConicStability(
@@ -2081,6 +2084,7 @@ public enum PhaseFieldSolvers {
                 alphaLower: preStepAlphaLower, subPlasticHistory: preStepSubHistory, intSlipHistory: preStepIntHistory,
                 substrateSlip: subFields.slip, substratePlasticStrain: subFields.plasticStrain, substrateVonMises: subFields.vonMises,
                 precomputedConic: acceptedConicForZSol,
+                enableConicStability: options.enableDiscreteConicStability,
                 tMu: 1.0, computeH1: options.continuation.computeH1,
                 trackedEigsCount: options.continuation.trackedEigsCount
             )
