@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # scripts/publish_friends_sparkle.sh
 # Builds, signs, notarizes, EdDSA-signs, and publishes a friend/collaborator
-# --unlimited Sparkle update (.zip + appcast.xml) to the private varcont-friends-releases R2 bucket.
+# --unlimited Sparkle update (.zip + .dmg + appcast.xml) to the private varcont-friends-releases R2 bucket.
 #
 # Usage:
 #   APP_VERSION=1.0.1 BUILD_NUMBER=2 RELEASE_NOTES="Added polycrystal studio" \
@@ -72,10 +72,15 @@ APP_VERSION="$VERSION" BUILD_NUMBER="$BUILD_NUMBER" \
 
 ZIP_NAME="${APP_NAME}-${VERSION}-b${BUILD_NUMBER}-Unlimited.zip"
 ZIP_PATH="$ROOT_DIR/dist/$ZIP_NAME"
-DMG_PATH="$ROOT_DIR/dist/${APP_NAME}-${VERSION}-Unlimited.dmg"
+DMG_NAME="${APP_NAME}-${VERSION}-Unlimited.dmg"
+DMG_PATH="$ROOT_DIR/dist/$DMG_NAME"
 
 if [[ ! -f "$ZIP_PATH" ]]; then
     echo "ERROR: Expected Sparkle update zip not found at $ZIP_PATH" >&2
+    exit 1
+fi
+if [[ ! -f "$DMG_PATH" ]]; then
+    echo "ERROR: Expected installer DMG not found at $DMG_PATH" >&2
     exit 1
 fi
 
@@ -205,6 +210,15 @@ echo "==> Uploading $ZIP_NAME to varcont-friends-releases..."
         --content-type "application/zip"
 )
 
+echo "==> Uploading $DMG_NAME to varcont-friends-releases..."
+(
+    cd "$WORKER_DIR"
+    npx --yes wrangler r2 object put "varcont-friends-releases/$DMG_NAME" \
+        --file "$DMG_PATH" \
+        --remote \
+        --content-type "application/x-apple-diskimage"
+)
+
 echo "==> Uploading appcast.xml to varcont-friends-releases..."
 (
     cd "$WORKER_DIR"
@@ -216,10 +230,21 @@ echo "==> Uploading appcast.xml to varcont-friends-releases..."
 
 echo "==> Verifying live endpoints (URLs redacted)..."
 APPCAST_URL="${SPARKLE_WORKER_URL}/friends/${SPARKLE_FRIENDS_TOKEN}/appcast.xml"
-curl -fsSI "$APPCAST_URL" >/dev/null
-curl -fsSI "$ENCLOSURE_URL" >/dev/null
+DMG_URL="${SPARKLE_WORKER_URL}/friends/${SPARKLE_FRIENDS_TOKEN}/releases/${DMG_NAME}"
+verify_endpoint() {
+    local label="$1" url="$2" http_code
+    http_code="$(curl -s --head --max-time 20 -o /dev/null -w '%{http_code}' -K - <<< "url = \"${url}\"" 2>/dev/null || echo "000")"
+    if [[ "$http_code" != "200" ]]; then
+        echo "ERROR: Live verification failed for ${label} (HTTP ${http_code})." >&2
+        exit 1
+    fi
+}
+verify_endpoint "appcast.xml" "$APPCAST_URL"
+verify_endpoint "releases/${ZIP_NAME}" "$ENCLOSURE_URL"
+verify_endpoint "releases/${DMG_NAME}" "$DMG_URL"
 
 echo "==> Published Sparkle release v$VERSION (build $BUILD_NUMBER)!"
 echo "    Sparkle ZIP : $ZIP_PATH ($ZIP_LENGTH bytes)"
 echo "    Installer DMG: $DMG_PATH"
 echo "    Appcast feed : ${SPARKLE_WORKER_URL}/friends/<redacted>/appcast.xml (HTTP 200 OK)"
+echo "    Direct DMG   : ${SPARKLE_WORKER_URL}/friends/<redacted>/releases/${DMG_NAME} (HTTP 200 OK)"

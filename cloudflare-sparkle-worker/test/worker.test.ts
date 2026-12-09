@@ -100,6 +100,8 @@ describe("varcont-sparkle-updates worker", () => {
     assert.equal(isValidReleaseFilename("VarCont-1.0.1/../secret.zip"), false);
     assert.equal(isValidReleaseFilename("other-file.zip"), false);
     assert.equal(isValidReleaseFilename("VarCont-1.0.1.exe"), false);
+    assert.equal(isValidReleaseFilename('VarCont-1.0.1";foo=bar.dmg'), false);
+    assert.equal(isValidReleaseFilename("VarCont-1.0.1\r\nX-Test:1.dmg"), false);
   });
 
   it("computes R2 byte ranges correctly", () => {
@@ -151,6 +153,10 @@ describe("varcont-sparkle-updates worker", () => {
     const headRes = await handleRequest(new Request(url, { method: "HEAD" }), env);
     assert.equal(headRes.status, 200);
     assert.equal(headRes.headers.get("Content-Type"), "application/zip");
+    assert.equal(
+      headRes.headers.get("Content-Disposition"),
+      'attachment; filename="VarCont-1.0.1-b1-Unlimited.zip"'
+    );
     assert.equal(headRes.headers.get("Content-Length"), "128");
     assert.equal(headRes.headers.get("Accept-Ranges"), "bytes");
 
@@ -161,6 +167,12 @@ describe("varcont-sparkle-updates worker", () => {
     assert.equal(rangeRes.status, 206);
     assert.equal(rangeRes.headers.get("Content-Range"), "bytes 10-19/128");
     assert.equal(rangeRes.headers.get("Content-Length"), "10");
+    assert.equal(
+      rangeRes.headers.get("Content-Disposition"),
+      'attachment; filename="VarCont-1.0.1-b1-Unlimited.zip"'
+    );
+    assert.equal(rangeRes.headers.get("X-Robots-Tag"), "noindex, nofollow");
+    assert.equal(rangeRes.headers.get("Referrer-Policy"), "no-referrer");
     const slice = new Uint8Array(await rangeRes.arrayBuffer());
     assert.deepEqual(Array.from(slice), Array.from(SAMPLE_ZIP.subarray(10, 20)));
 
@@ -170,6 +182,41 @@ describe("varcont-sparkle-updates worker", () => {
     );
     assert.equal(badRange.status, 416);
     assert.equal(badRange.headers.get("Content-Range"), "bytes */128");
+  });
+
+  it("serves unlisted DMG installers with attachment disposition and privacy headers", async () => {
+    const env = makeEnv();
+    const url = `https://varcont-updates.siliconsuite.app/friends/${VALID_TOKEN}/releases/VarCont-1.0.1-Unlimited.dmg`;
+
+    const headRes = await handleRequest(new Request(url, { method: "HEAD" }), env);
+    assert.equal(headRes.status, 200);
+    assert.equal(headRes.headers.get("Content-Type"), "application/x-apple-diskimage");
+    assert.equal(headRes.headers.get("Content-Length"), "128");
+    assert.equal(headRes.headers.get("Accept-Ranges"), "bytes");
+    assert.equal(headRes.headers.get("Cache-Control"), "private, no-cache");
+    assert.equal(headRes.headers.get("X-Content-Type-Options"), "nosniff");
+    assert.equal(
+      headRes.headers.get("Content-Disposition"),
+      'attachment; filename="VarCont-1.0.1-Unlimited.dmg"'
+    );
+    assert.equal(headRes.headers.get("X-Robots-Tag"), "noindex, nofollow");
+    assert.equal(headRes.headers.get("Referrer-Policy"), "no-referrer");
+
+    const getRes = await handleRequest(new Request(url), env);
+    assert.equal(getRes.status, 200);
+    assert.equal(getRes.headers.get("Content-Type"), "application/x-apple-diskimage");
+    assert.equal(getRes.headers.get("Content-Length"), "128");
+    assert.equal(getRes.headers.get("Accept-Ranges"), "bytes");
+    assert.equal(getRes.headers.get("Cache-Control"), "private, no-cache");
+    assert.equal(getRes.headers.get("X-Content-Type-Options"), "nosniff");
+    assert.equal(
+      getRes.headers.get("Content-Disposition"),
+      'attachment; filename="VarCont-1.0.1-Unlimited.dmg"'
+    );
+    assert.equal(getRes.headers.get("X-Robots-Tag"), "noindex, nofollow");
+    assert.equal(getRes.headers.get("Referrer-Policy"), "no-referrer");
+    const bytes = new Uint8Array(await getRes.arrayBuffer());
+    assert.deepEqual(Array.from(bytes), Array.from(SAMPLE_ZIP));
   });
 
   it("rejects path traversal, unknown files, and non-GET/HEAD methods", async () => {

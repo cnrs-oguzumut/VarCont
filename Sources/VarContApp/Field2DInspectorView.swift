@@ -630,8 +630,8 @@ private struct AlphaFourierSpectrumPanelView: View {
 
             if let spec = spectrum, spec.isValid {
                 Canvas { ctx, size in
-                    let padL: CGFloat = 26
-                    let padB: CGFloat = 22
+                    let padL: CGFloat = 34
+                    let padB: CGFloat = 26
                     let padT: CGFloat = 6
                     let padR: CGFloat = 8
                     let plotW = max(20, size.width - padL - padR)
@@ -789,9 +789,10 @@ private struct AlphaFourierSpectrumPanelView: View {
                     }
                     ctx.stroke(tickPath, with: .color(Color.secondary.opacity(0.6)), lineWidth: 0.7)
                     ctx.draw(Text("qx").font(.system(size: 8, weight: .medium, design: .monospaced)).foregroundStyle(.secondary),
-                             at: CGPoint(x: rect.midX, y: rect.maxY + 17))
+                             at: CGPoint(x: rect.midX, y: rect.maxY + 19))
                     ctx.draw(Text("qy").font(.system(size: 8, weight: .medium, design: .monospaced)).foregroundStyle(.secondary),
-                             at: CGPoint(x: 6, y: rect.midY))
+                             at: CGPoint(x: max(14, rect.minX - 15), y: rect.midY),
+                             anchor: .trailing)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 

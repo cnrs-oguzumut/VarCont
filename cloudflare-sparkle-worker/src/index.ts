@@ -118,6 +118,7 @@ async function serveReleaseObject(
   filename: string
 ): Promise<Response> {
   const ctype = contentTypeForRelease(filename);
+  const cacheControl = filename.endsWith(".dmg") ? "private, no-cache" : "private, max-age=3600";
 
   if (request.method === "HEAD") {
     const head = await bucket.head(filename);
@@ -127,9 +128,10 @@ async function serveReleaseObject(
       headers: {
         "Content-Type": ctype,
         "Content-Length": String(head.size),
+        "Content-Disposition": `attachment; filename="${filename}"`,
         "Accept-Ranges": "bytes",
         "ETag": head.httpEtag,
-        "Cache-Control": "private, max-age=3600",
+        "Cache-Control": cacheControl,
         "X-Robots-Tag": "noindex, nofollow",
         "Referrer-Policy": "no-referrer",
         "X-Content-Type-Options": "nosniff"
@@ -161,8 +163,9 @@ async function serveReleaseObject(
   const headers = new Headers();
   object.writeHttpMetadata(headers);
   headers.set("Content-Type", ctype);
+  headers.set("Content-Disposition", `attachment; filename="${filename}"`);
   headers.set("Accept-Ranges", "bytes");
-  headers.set("Cache-Control", "private, max-age=3600");
+  headers.set("Cache-Control", cacheControl);
   headers.set("X-Robots-Tag", "noindex, nofollow");
   headers.set("Referrer-Policy", "no-referrer");
   headers.set("X-Content-Type-Options", "nosniff");

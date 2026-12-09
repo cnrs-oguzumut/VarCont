@@ -2727,8 +2727,8 @@ private struct PhaseFieldGrowthRateMiniMapView: View {
                 }
 
                 ctx.stroke(Path(plotRect), with: .color(Color.primary.opacity(0.22)), lineWidth: 0.8)
-                ctx.draw(Text("qx").font(.system(size: 8, design: .monospaced)).foregroundStyle(.secondary), at: CGPoint(x: plotRect.midX, y: size.height - 6))
-                ctx.draw(Text("qy").font(.system(size: 8, design: .monospaced)).foregroundStyle(.secondary), at: CGPoint(x: 9, y: plotRect.midY))
+                ctx.draw(Text("qx").font(.system(size: 8, design: .monospaced)).foregroundStyle(.secondary), at: CGPoint(x: plotRect.midX, y: plotRect.maxY + 7))
+                ctx.draw(Text("qy").font(.system(size: 8, design: .monospaced)).foregroundStyle(.secondary), at: CGPoint(x: max(12, plotRect.minX - 4), y: plotRect.midY), anchor: .trailing)
             }
         }
         .background(Color(nsColor: .textBackgroundColor))
