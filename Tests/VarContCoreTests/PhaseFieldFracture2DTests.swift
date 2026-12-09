@@ -3612,6 +3612,403 @@ struct PhaseFieldFracture2DTests {
             }
         }
     }
+
+    @Test("Bilayer 5-DOF evalMechanicalSubproblem and evalState(needJac: true) match central finite differences")
+    func testBilayerMechanicalSubproblemAndCoupledTangentFD() throws {
+        struct CaseSpec {
+            let split: ElasticEnergySplit
+            let subLaw: ContinuumSubstrateLaw
+            let subPlane: PlaneElasticityKind
+            let subH: Double
+            let intLaw: SubstratePlasticityKind
+            let intH: Double
+            let bcX: EdgeBC2D
+            let bcY: EdgeBC2D
+            let jitter: Double
+            let usePoly: Bool
+        }
+        let cases: [CaseSpec] = [
+            CaseSpec(split: .isotropic, subLaw: .elastoplasticJ2, subPlane: .planeStress, subH: 0.04,
+                     intLaw: .linearElastic, intH: 0.0, bcX: .periodic, bcY: .periodic, jitter: 0.0, usePoly: false),
+            CaseSpec(split: .miehe, subLaw: .elastoplasticJ2, subPlane: .planeStrain, subH: 0.0,
+                     intLaw: .elastoplastic, intH: 0.0, bcX: .natural, bcY: .dirichlet, jitter: 0.08, usePoly: false),
+            CaseSpec(split: .isotropic, subLaw: .linearElastic, subPlane: .planeStress, subH: 0.0,
+                     intLaw: .huberNonlinear, intH: 0.02, bcX: .periodic, bcY: .natural, jitter: 0.0, usePoly: true)
+        ]
+
+        let eps = 1e-6
+        for c in cases {
+            let poly = c.usePoly ? PolycrystalConfig2D(enabled: true, orientationMode: .fiber2D, grainCount: 4, minMisorientationDeg: 10, gbToughnessRatio: 0.6, seed: 7) : nil
+            let mat = ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: c.subPlane, split: c.split)
+            let sub = J2SubstrateMaterial2D(
+                law: c.subLaw, youngE: 0.35, poissonNu: 0.32, planeKind: c.subPlane,
+                yieldStress: 0.08, hardeningH: c.subH, thicknessRatio: 2.5
+            )
+            let model = BilayerFracture2DModel(
+                material: mat, pfKind: .at2, gc: 0.35, ell: 0.14, kRes: 1e-5, lam2: 0.65,
+                interfacePlasticity: c.intLaw, interfaceYieldStress: 0.12, interfaceHardeningH: c.intH,
+                substrate: sub, irreversible: true, loadingKind: .uniaxialStrain,
+                polycrystal: poly, nx: 4, ny: 3, lx: 1.2, ly: 0.9,
+                bcX: c.bcX, bcY: c.bcY, meshJitter: c.jitter, meshJitterSeed: 13
+            )
+
+            let mu = 0.85
+            var z0 = model.homogeneousState(mu: mu)
+            for i in 0..<z0.count {
+                let d: Double = 0.015 * sin(Double(i + 1) * 0.73)
+                z0[i] = z0[i] + d
+            }
+            for nd in 0..<model.mesh.nNodes {
+                let da = model.mesh.alphaNodeToCoupled[nd]
+                let aVal: Double = 0.12 + 0.05 * cos(Double(nd + 1) * 0.61)
+                z0[da] = aVal
+            }
+
+            // Generate yielded plastic history prior to FD perturbation
+            let pHist0 = model.makeZeroSubstratePlasticHistory()
+            let iHist0 = model.usesPlasticSubstrateHistory ? model.makeZeroInterfaceSlipHistory() : nil
+            var zPrior = z0.map { $0 * 0.5 }
+            for nd in 0..<model.mesh.nNodes {
+                let da = model.mesh.alphaNodeToCoupled[nd]
+                zPrior[da] = z0[da] * 0.5
+            }
+            let committed = model.commitHistory(zFree: zPrior, mu: 0.45, subPlasticHistory: pHist0, intSlipHistory: iHist0)
+            let pHist = committed.substrate
+            let iHist = committed.interface
+
+            // 1. Check evalMechanicalSubproblem residual & K_UU against FD
+            let (uFilm, alphaNodes, uSub) = PhaseFieldSolvers.unpackBilayerCoupled(model: model, zFree: z0)
+            let (rU, kUU, _) = model.evalMechanicalSubproblem(
+                uFilm: uFilm, uSub: uSub, alphaNodes: alphaNodes, mu: mu,
+                subPlasticHistory: pHist, intSlipHistory: iHist
+            )
+            let nUf = model.film.mesh.nFreeU
+            let nUs = model.nSubDOFs
+            let nU = nUf + nUs
+            var vDirU = [Double](repeating: 0.0, count: nU)
+            for i in 0..<nU { vDirU[i] = sin(Double(i + 1) * 0.47) }
+            let kvU = kUU.matVec(vDirU)
+
+            for i in stride(from: 0, to: nU, by: max(1, nU / 8)) {
+                var uFp = uFilm, uSp = uSub, uFm = uFilm, uSm = uSub
+                if i < nUf { uFp[i] += eps; uFm[i] -= eps }
+                else { uSp[i - nUf] += eps; uSm[i - nUf] -= eps }
+                let (_, _, ep) = model.evalMechanicalSubproblem(
+                    uFilm: uFp, uSub: uSp, alphaNodes: alphaNodes, mu: mu,
+                    subPlasticHistory: pHist, intSlipHistory: iHist
+                )
+                let (_, _, em) = model.evalMechanicalSubproblem(
+                    uFilm: uFm, uSub: uSm, alphaNodes: alphaNodes, mu: mu,
+                    subPlasticHistory: pHist, intSlipHistory: iHist
+                )
+                let fdR = (ep - em) / (2.0 * eps)
+                let tolR = 1e-6 * max(1.0, abs(fdR))
+                let diffR = abs(rU[i] - fdR)
+                #expect(diffR < tolR, "Mechanical residual FD mismatch at \(i): \(rU[i]) vs \(fdR)")
+            }
+
+            let uFpDir = zip(uFilm, vDirU[0..<nUf]).map { $0 + eps * $1 }
+            let uFmDir = zip(uFilm, vDirU[0..<nUf]).map { $0 - eps * $1 }
+            let uSpDir = zip(uSub, vDirU[nUf..<nU]).map { $0 + eps * $1 }
+            let uSmDir = zip(uSub, vDirU[nUf..<nU]).map { $0 - eps * $1 }
+            let (rUp, _, _) = model.evalMechanicalSubproblem(
+                uFilm: uFpDir, uSub: uSpDir, alphaNodes: alphaNodes, mu: mu,
+                subPlasticHistory: pHist, intSlipHistory: iHist
+            )
+            let (rUm, _, _) = model.evalMechanicalSubproblem(
+                uFilm: uFmDir, uSub: uSmDir, alphaNodes: alphaNodes, mu: mu,
+                subPlasticHistory: pHist, intSlipHistory: iHist
+            )
+            for i in 0..<nU {
+                let fdK = (rUp[i] - rUm[i]) / (2.0 * eps)
+                let tolK = 1e-5 * max(1.0, abs(fdK))
+                let diffK = abs(kvU[i] - fdK)
+                #expect(diffK < tolK, "K_UU * v FD mismatch at \(i): \(kvU[i]) vs \(fdK)")
+            }
+
+            // 2. Check full 5-DOF evalState(needJac: true) vs FD & K_UU block equality
+            let stFull = model.evalState(wFree: z0, mu: mu, needJac: true, subPlasticHistory: pHist, intSlipHistory: iHist)
+            #expect(stFull.valid)
+            guard case .sparse(let kFull) = stFull.stiffness else {
+                Issue.record("Expected sparse tangent from BilayerFracture2DModel.evalState")
+                return
+            }
+            var vDirFull = [Double](repeating: 0.0, count: model.nFreeDOFs)
+            for i in 0..<vDirFull.count { vDirFull[i] = cos(Double(i + 1) * 0.59) }
+            let kvFull = kFull.matVec(vDirFull)
+            let zp = zip(z0, vDirFull).map { $0 + eps * $1 }
+            let zm = zip(z0, vDirFull).map { $0 - eps * $1 }
+            let stP = model.evalEnergyAndGradient(zFree: zp, mu: mu, subPlasticHistory: pHist, intSlipHistory: iHist)
+            let stM = model.evalEnergyAndGradient(zFree: zm, mu: mu, subPlasticHistory: pHist, intSlipHistory: iHist)
+            for i in 0..<model.nFreeDOFs {
+                let fdKF = (stP.gradient[i] - stM.gradient[i]) / (2.0 * eps)
+                let tolKF = 1e-5 * max(1.0, abs(fdKF))
+                let diffKF = abs(kvFull[i] - fdKF)
+                #expect(diffKF < tolKF, "K_full * v FD mismatch at \(i): \(kvFull[i]) vs \(fdKF)")
+            }
+            // Verify mechanical action on kFull matches kUU when delta_alpha == 0
+            let zMechDir = PhaseFieldSolvers.packBilayerCoupled(
+                model: model, uFilm: Array(vDirU[0..<nUf]),
+                alphaNodes: [Double](repeating: 0.0, count: model.mesh.nNodes),
+                uSub: Array(vDirU[nUf..<nU])
+            )
+            let kvFullU = kFull.matVec(zMechDir)
+            for i in 0..<nUf {
+                let cIdx = model.film.mesh.uSubToCoupled[i]
+                #expect(abs(kvFullU[cIdx] - kvU[i]) < 1e-12)
+            }
+            for j in 0..<nUs {
+                #expect(abs(kvFullU[model.nFilmDOFs + j] - kvU[nUf + j]) < 1e-12)
+            }
+        }
+    }
+
+    @Test("Bilayer 5-DOF Discrete Q1 Conic Stability: Schur identity, analytical map, history sensitivity & AT1 lock")
+    func testBilayerDiscreteConicStabilityAndHistorySensitivity() throws {
+        // 1. Exact Schur identity & unstable cracked mode on J2 bilayer
+        let mat = ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: .planeStress, split: .isotropic)
+        let sub = J2SubstrateMaterial2D(
+            law: .elastoplasticJ2, youngE: 0.35, poissonNu: 0.34, planeKind: .planeStress,
+            yieldStress: 0.12, hardeningH: 0.04, thicknessRatio: 1.8
+        )
+        let model = BilayerFracture2DModel(
+            material: mat, pfKind: .at1, gc: 0.35, ell: 0.14, kRes: 1e-5, lam2: 0.55,
+            interfacePlasticity: .elastoplastic, interfaceYieldStress: 0.18, interfaceHardeningH: 0.02,
+            substrate: sub, irreversible: true, loadingKind: .uniaxialStrain, notchKind: .centerNotch,
+            nx: 10, ny: 8, lx: 1.4, ly: 1.0, bcX: .periodic, bcY: .periodic
+        )
+
+        var expOpts = ExplorerOptions()
+        expOpts.continuation.muMin = 0.0
+        expOpts.continuation.muMax = 1.3
+        expOpts.irreversibleLoadSteps = 10
+        let tree = PhaseFieldSolvers.runBilayerPDAS(model: model, options: expOpts)
+        let pts = tree.branches.first?.points ?? []
+        #expect(pts.count == 11)
+
+        // Pick a step during fracture growth with interior free cone nodes
+        let midPt = pts[5]
+        var preSub = model.makeZeroSubstratePlasticHistory()
+        var preInt: SubstratePlasticHistory? = model.makeZeroInterfaceSlipHistory()
+        var preLB = model.film.initialNotchAlphaLowerBound()
+        for k in 0..<5 {
+            let pk = pts[k]
+            let com = model.commitHistory(zFree: pk.w, mu: pk.mu, subPlasticHistory: preSub, intSlipHistory: preInt)
+            preSub = com.substrate
+            preInt = com.interface
+            for nd in 0..<model.mesh.nNodes {
+                let da = model.mesh.alphaNodeToCoupled[nd]
+                preLB[nd] = min(1.0, max(preLB[nd], pk.w[da]))
+            }
+        }
+        let conic = model.evalDiscreteConicStability(
+            zFree: midPt.w, mu: midPt.mu, alphaLower: preLB,
+            skipWhenUnconstrainedStable: false,
+            subPlasticHistory: preSub, intSlipHistory: preInt
+        )
+        #expect(conic.lambdaCone.isFinite)
+        #expect(conic.modeCoupled.count == model.nFreeDOFs)
+        if conic.freeConeNodes > 0 {
+            let stFull = model.evalState(wFree: midPt.w, mu: midPt.mu, needJac: true, subPlasticHistory: preSub, intSlipHistory: preInt)
+            if case .sparse(let kFull) = stFull.stiffness {
+                let kv = kFull.matVec(conic.modeCoupled)
+                var num = 0.0
+                for i in 0..<kFull.n { num += conic.modeCoupled[i] * kv[i] }
+                var den = 0.0
+                for nd in 0..<model.mesh.nNodes {
+                    let da = conic.modeDeltaAlpha[nd]
+                    den += model.mesh.nodalAreaWeights[nd] * da * da
+                }
+                let ray = num / max(1e-24, den)
+                #expect(abs(ray - conic.lambdaCone) < 1e-6 * max(1.0, abs(conic.lambdaCone)), "5-DOF Schur identity mismatch: \(ray) vs \(conic.lambdaCone)")
+            } else {
+                Issue.record("Expected sparse tangent")
+            }
+        }
+
+        // 2. Yielded history sensitivity (pre-step yielded tangent is strictly softer than post-commit elastic tangent)
+        //    and H_s == 0, H_int == 0 finite conic stability check
+        let perfSub = J2SubstrateMaterial2D(
+            law: .elastoplasticJ2, youngE: 0.4, poissonNu: 0.30, planeKind: .planeStress,
+            yieldStress: 0.08, hardeningH: 0.0, thicknessRatio: 3.0
+        )
+        let perfModel = BilayerFracture2DModel(
+            material: mat, pfKind: .at2, gc: 0.4, ell: 0.14, kRes: 1e-6, lam2: 0.7,
+            interfacePlasticity: .elastoplastic, interfaceYieldStress: 0.10, interfaceHardeningH: 0.0,
+            substrate: perfSub, irreversible: true, loadingKind: .uniaxialStrain, notchKind: .none,
+            nx: 8, ny: 6, lx: 1.2, ly: 0.9, bcX: .periodic, bcY: .periodic
+        )
+        let mapPerf = perfModel.stabilityMap(overdrive: 0.05, gridN: 21)
+        #expect(mapPerf.isValid)
+        let muOver = (mapPerf.muUnilateral.isFinite ? mapPerf.muUnilateral : mapPerf.muThreshold) * 1.15
+        var zPert = perfModel.homogeneousState(mu: muOver)
+        for j in 0..<perfModel.nSubDOFs { zPert[perfModel.nFilmDOFs + j] += 0.02 * sin(Double(j + 1)) }
+        for iu in 0..<perfModel.film.mesh.nFreeU { zPert[perfModel.film.mesh.uSubToCoupled[iu]] += 0.025 * sin(Double(iu + 1)) }
+        let zeroSub = perfModel.makeZeroSubstratePlasticHistory()
+        let zeroInt = perfModel.makeZeroInterfaceSlipHistory()
+        let postCommit = perfModel.commitHistory(zFree: zPert, mu: muOver, subPlasticHistory: zeroSub, intSlipHistory: zeroInt)
+        let cPre = perfModel.evalDiscreteConicStability(
+            zFree: zPert, mu: muOver, skipWhenUnconstrainedStable: false,
+            subPlasticHistory: zeroSub, intSlipHistory: zeroInt
+        )
+        let cPost = perfModel.evalDiscreteConicStability(
+            zFree: zPert, mu: muOver, skipWhenUnconstrainedStable: false,
+            subPlasticHistory: postCommit.substrate, intSlipHistory: postCommit.interface
+        )
+        #expect(cPre.lambdaCone.isFinite && cPost.lambdaCone.isFinite)
+        #expect(!cPre.isUnilaterallyStable, "Above muUnilateral on periodic T2 (mu=\(muOver), mu_b=\(mapPerf.muThreshold), mu_s=\(mapPerf.muUnilateral)), discrete Q1 conic check must detect instability")
+        #expect(cPre.lambdaCone <= cPost.lambdaCone + 1e-7, "Pre-step yielded tangent should be <= post-commit elastic tangent: \(cPre.lambdaCone) vs \(cPost.lambdaCone)")
+
+        // 3. AT1 analytical lock on periodic mesh vs non-lock on natural edges with Poisson mismatch
+        let subEl = J2SubstrateMaterial2D(
+            law: .linearElastic, youngE: 0.4, poissonNu: 0.42, planeKind: .planeStress,
+            yieldStress: 1.0, hardeningH: 0.0, thicknessRatio: 2.0
+        )
+        let perAT1 = BilayerFracture2DModel(
+            material: mat, pfKind: .at1, gc: 0.5, ell: 0.14, kRes: 1e-6, lam2: 0.6,
+            substrate: subEl, irreversible: true, loadingKind: .uniaxialStress, notchKind: .none,
+            nx: 6, ny: 6, lx: 1.0, ly: 1.0, bcX: .periodic, bcY: .periodic
+        )
+        let muLowAT1 = perAT1.film.elasticThresholdMu * 0.5
+        let conicLock = perAT1.evalDiscreteConicStability(zFree: perAT1.homogeneousState(mu: muLowAT1), mu: muLowAT1)
+        #expect(conicLock.isUnilaterallyStable && conicLock.lambdaCone == .infinity)
+
+        let natAT1 = BilayerFracture2DModel(
+            material: mat, pfKind: .at1, gc: 0.5, ell: 0.14, kRes: 1e-6, lam2: 0.6,
+            substrate: subEl, irreversible: true, loadingKind: .uniaxialStress, notchKind: .none,
+            nx: 6, ny: 6, lx: 1.0, ly: 1.0, bcX: .periodic, bcY: .natural
+        )
+        let muNat = natAT1.film.elasticThresholdMu * 0.85
+        let zNatHom = natAT1.homogeneousState(mu: muNat)
+        let (uFNat, aNat, uSNat) = PhaseFieldSolvers.unpackBilayerCoupled(model: natAT1, zFree: zNatHom)
+        let (uFEq, uSEq) = PhaseFieldSolvers.solveBilayerMechanicalFixedAlpha(
+            model: natAT1, uFilmInit: uFNat, uSubInit: uSNat, alphaNodes: aNat, mu: muNat,
+            subPlasticHistory: J2PlasticHistory2D.zero(nGaussPoints: 0)
+        )
+        let zNatEq = PhaseFieldSolvers.packBilayerCoupled(model: natAT1, uFilm: uFEq, alphaNodes: aNat, uSub: uSEq)
+        let conicNat = natAT1.evalDiscreteConicStability(zFree: zNatEq, mu: muNat)
+        #expect(conicNat.isUnilaterallyStable)
+    }
+
+    @Test("Bilayer 5-DOF PDAS vs L-BFGS parity, defect-free T^2 conic escape, reversible AT2, and L-BFGS stability monitor")
+    func testBilayerPDASIrreversibleAndLBFGSParity() throws {
+        let mat = ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: .planeStress, split: .isotropic)
+        let sub = J2SubstrateMaterial2D(
+            law: .elastoplasticJ2, youngE: 0.35, poissonNu: 0.34, planeKind: .planeStress,
+            yieldStress: 0.10, hardeningH: 0.03, thicknessRatio: 1.8
+        )
+        // 1. Notched irreversible AT1 + J2 substrate + J2 interface: PDAS vs L-BFGS parity + inner records + substrate arrays
+        let model = BilayerFracture2DModel(
+            material: mat, pfKind: .at1, gc: 0.35, ell: 0.14, kRes: 1e-5, lam2: 0.55,
+            interfacePlasticity: .elastoplastic, interfaceYieldStress: 0.18, interfaceHardeningH: 0.02,
+            substrate: sub, irreversible: true, loadingKind: .uniaxialStrain, notchKind: .centerNotch,
+            nx: 10, ny: 8, lx: 1.4, ly: 1.0, bcX: .periodic, bcY: .periodic
+        )
+        var pdasOpts = ExplorerOptions()
+        pdasOpts.continuation.muMin = 0.0
+        pdasOpts.continuation.muMax = 1.25
+        pdasOpts.irreversibleLoadSteps = 10
+        pdasOpts.recordInnerHistory = true
+        pdasOpts.innerFrameStride = 4
+        let pdasRes = PhaseFieldSolvers.runBilayerPDASWithTrace(model: model, options: pdasOpts)
+        let pdasPts = pdasRes.tree.branches.first?.points ?? []
+        #expect(pdasPts.count == 11)
+        #expect(!pdasRes.innerRecords.isEmpty)
+        #expect(!pdasRes.innerFrames.isEmpty)
+        // Check irreversibility alpha_dot >= 0 and substrate field attachments
+        for step in 1..<pdasPts.count {
+            for nd in 0..<model.mesh.nNodes {
+                let da = model.mesh.alphaNodeToCoupled[nd]
+                #expect(pdasPts[step].w[da] + 1e-7 >= pdasPts[step - 1].w[da])
+            }
+        }
+        let pdasLast = try #require(pdasPts.last)
+        #expect(pdasLast.substratePlasticStrain?.count == model.mesh.nNodes)
+        #expect(pdasLast.substrateSlip?.count == model.mesh.nNodes)
+        #expect(pdasLast.substrateVonMises?.count == model.mesh.nNodes)
+        #expect((pdasLast.substratePlasticStrain?.max() ?? 0.0) > 1e-4)
+
+        let lbfgsOpts = PhaseFieldLBFGSOptions(
+            muMin: 0.0, muMax: 1.25, nLoadSteps: 10,
+            backend: .nativeSwift, preconditioner: .adaptiveBlockSPD,
+            historyM: 12, maxLBFGSIters: 300, gradTol: 1e-5, noiseAmplitude: 0.0, computeStability: false
+        )
+        let (lbfgsTree, lbfgsStats) = PhaseFieldLBFGSSolver.runBilayerQuasiStatic(model: model, options: lbfgsOpts)
+        let lbfgsLast = try #require(lbfgsTree.branches.first?.points.last)
+        #expect(lbfgsStats.unconvergedSteps == 0)
+        let relE = abs(pdasLast.energy - lbfgsLast.energy) / max(1e-6, abs(lbfgsLast.energy))
+        #expect(relE < 1.5e-2, "Bilayer PDAS energy \(pdasLast.energy) vs L-BFGS \(lbfgsLast.energy)")
+        #expect(abs(pdasLast.force - lbfgsLast.force) < 0.05, "Bilayer PDAS stress \(pdasLast.force) vs L-BFGS \(lbfgsLast.force)")
+
+        // 2. Defect-free periodic T^2 AT2 bilayer (Lx > lambda_th): stays homogeneous in [0, mu_c) and escapes past mu_c via conic check
+        let modelT2 = BilayerFracture2DModel(
+            material: mat, pfKind: .at2, gc: 0.35, ell: 0.08, kRes: 1e-6, lam2: 0.85,
+            interfacePlasticity: .linearElastic,
+            substrate: J2SubstrateMaterial2D(
+                law: .linearElastic, youngE: 0.25, poissonNu: 0.25, planeKind: .planeStress,
+                yieldStress: 1.0, hardeningH: 0.0, thicknessRatio: 1.5
+            ),
+            irreversible: true, loadingKind: .uniaxialStrain, notchKind: .none,
+            nx: 16, ny: 6, lx: 1.8, ly: 0.8, bcX: .periodic, bcY: .periodic
+        )
+        let mapT2 = modelT2.stabilityMap(overdrive: 0.05, gridN: 25)
+        #expect(mapT2.muThreshold.isFinite && mapT2.muUnilateral.isFinite)
+        let muEnd = max(2.0, mapT2.muUnilateral * 1.25)
+        var t2Opts = ExplorerOptions()
+        t2Opts.continuation.muMin = 0.0
+        t2Opts.continuation.muMax = muEnd
+        t2Opts.irreversibleLoadSteps = 12
+        let t2Tree = PhaseFieldSolvers.runBilayerPDAS(model: modelT2, options: t2Opts)
+        let t2Pts = t2Tree.branches.first?.points ?? []
+        #expect(t2Pts.count == 13)
+        if let early = t2Pts.first(where: { $0.mu > 0.2 && $0.mu < 0.8 * mapT2.muThreshold }) {
+            #expect(early.ampS < 1e-4 && early.nNeg == 0)
+        }
+        let t2Last = try #require(t2Pts.last)
+        let t2Contrast = t2Last.extra.maxField - t2Last.extra.minField
+        #expect(t2Contrast > 0.35 && t2Last.ampS > 0.05 && t2Last.extra.maxDamage > 0.70,
+                "Defect-free T2 bilayer PDAS should escape past instability threshold (lam_th=\(mapT2.lambdaThreshold), mu_b=\(mapT2.muThreshold), mu_s=\(mapT2.muUnilateral), muEnd=\(muEnd), maxAlpha=\(t2Last.extra.maxDamage), contrast=\(t2Contrast), ampS=\(t2Last.ampS))")
+
+        // 3. L-BFGS computeStability parity in the metastable window on irreversible AT1 bilayer
+        let monoAT1 = BilayerFracture2DModel(
+            material: mat, pfKind: .at1, gc: 0.45, ell: 0.14, kRes: 1e-6, lam2: 0.7,
+            interfacePlasticity: .linearElastic,
+            substrate: J2SubstrateMaterial2D(
+                law: .linearElastic, youngE: 0.25, poissonNu: 0.25, planeKind: .planeStress,
+                yieldStress: 1.0, hardeningH: 0.0, thicknessRatio: 1.5
+            ),
+            irreversible: true, loadingKind: .uniaxialStress, notchKind: .none,
+            nx: 8, ny: 6, lx: 1.2, ly: 0.9, bcX: .periodic, bcY: .periodic
+        )
+        let stabOpts = PhaseFieldLBFGSOptions(
+            muMin: 0.0, muMax: monoAT1.film.elasticThresholdMu * 1.15, nLoadSteps: 6,
+            backend: .nativeSwift, preconditioner: .adaptiveBlockSPD,
+            historyM: 10, maxLBFGSIters: 150, gradTol: 1e-5, noiseAmplitude: 0.0, computeStability: true
+        )
+        let (stabTree, _) = PhaseFieldLBFGSSolver.runBilayerQuasiStatic(model: monoAT1, options: stabOpts)
+        let stabPts = stabTree.branches.first?.points ?? []
+        #expect(!stabPts.isEmpty)
+        for pt in stabPts where pt.mu <= monoAT1.film.elasticThresholdMu * 1.05 && pt.ampS < 1e-4 && pt.nNeg >= 0 {
+            #expect(pt.nNeg == 0, "Irreversible AT1 metastable state should be unilaterally stable (nNeg==0) in L-BFGS bilayer monitor, got nNeg=\(pt.nNeg) at mu=\(pt.mu)")
+        }
+
+        // 4. Reversible AT2 bilayer PDAS with J2 substrate + center notch
+        let revModel = BilayerFracture2DModel(
+            material: mat, pfKind: .at2, gc: 0.35, ell: 0.14, kRes: 1e-5, lam2: 0.55,
+            interfacePlasticity: .elastoplastic, interfaceYieldStress: 0.16, interfaceHardeningH: 0.02,
+            substrate: sub, irreversible: false, loadingKind: .uniaxialStrain, notchKind: .centerNotch,
+            nx: 8, ny: 6, lx: 1.2, ly: 0.9, bcX: .periodic, bcY: .periodic
+        )
+        var revOpts = ExplorerOptions()
+        revOpts.continuation.muMin = 0.0
+        revOpts.continuation.muMax = 1.15
+        revOpts.irreversibleLoadSteps = 8
+        let revTree = PhaseFieldSolvers.runBilayerPDAS(model: revModel, options: revOpts)
+        let revLast = try #require(revTree.branches.first?.points.last)
+        #expect(revLast.energy.isFinite && revLast.extra.maxDamage > 0.35)
+        #expect((revLast.substratePlasticStrain?.max() ?? 0.0) > 1e-4)
+        #expect((revLast.substrateSlip?.max() ?? 0.0) >= 0.0)
+    }
 }
 
 private final class SendableRecordsBox: @unchecked Sendable {

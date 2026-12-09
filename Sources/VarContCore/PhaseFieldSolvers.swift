@@ -1275,4 +1275,824 @@ public enum PhaseFieldSolvers {
         tree.elapsedSeconds = Date().timeIntervalSince(t0)
         return tree
     }
+
+    // MARK: - 5. 5-DOF Coupled Bilayer PDAS Solver
+
+    /// Pack film `(uFilm, alphaNodes)` and substrate `uSub` vectors into a 5-DOF coupled vector `zFree`.
+    public static func packBilayerCoupled(
+        model: BilayerFracture2DModel,
+        uFilm: [Double],
+        alphaNodes: [Double],
+        uSub: [Double]
+    ) -> [Double] {
+        var z = [Double](repeating: 0.0, count: model.nFreeDOFs)
+        let fMesh = model.film.mesh
+        for i in 0..<fMesh.nFreeU {
+            z[fMesh.uSubToCoupled[i]] = uFilm[i]
+        }
+        for nd in 0..<fMesh.nNodes {
+            z[fMesh.alphaNodeToCoupled[nd]] = alphaNodes[nd]
+        }
+        let nf = model.nFilmDOFs
+        for j in 0..<model.nSubDOFs {
+            z[nf + j] = uSub[j]
+        }
+        return z
+    }
+
+    /// Unpack a 5-DOF coupled vector `zFree` into `(uFilm, alphaNodes, uSub)`.
+    public static func unpackBilayerCoupled(
+        model: BilayerFracture2DModel,
+        zFree: [Double]
+    ) -> (uFilm: [Double], alphaNodes: [Double], uSub: [Double]) {
+        let fMesh = model.film.mesh
+        var uFilm = [Double](repeating: 0.0, count: fMesh.nFreeU)
+        var alpha = [Double](repeating: 0.0, count: fMesh.nNodes)
+        var uSub = [Double](repeating: 0.0, count: model.nSubDOFs)
+        for i in 0..<fMesh.nFreeU {
+            uFilm[i] = zFree[fMesh.uSubToCoupled[i]]
+        }
+        for nd in 0..<fMesh.nNodes {
+            alpha[nd] = zFree[fMesh.alphaNodeToCoupled[nd]]
+        }
+        let nf = model.nFilmDOFs
+        for j in 0..<model.nSubDOFs {
+            uSub[j] = zFree[nf + j]
+        }
+        return (uFilm, alpha, uSub)
+    }
+
+    /// Solve the joint 4-DOF mechanical subproblem `(w^f, w^s)` at fixed `alphaNodes` via exact damped Newton
+    /// with escalating Levenberg-Marquardt regularization for `H_s == 0` / `H_int == 0` flat plastic modes.
+    public static func solveBilayerMechanicalFixedAlpha(
+        model: BilayerFracture2DModel,
+        uFilmInit: [Double],
+        uSubInit: [Double],
+        alphaNodes: [Double],
+        mu: Double,
+        subPlasticHistory: J2PlasticHistory2D,
+        intSlipHistory: SubstratePlasticHistory? = nil,
+        maxNewton: Int = 25,
+        tol: Double = 1e-10
+    ) -> (uFilm: [Double], uSub: [Double]) {
+        let nUf = model.film.mesh.nFreeU
+        let nUs = model.nSubDOFs
+        let nU = nUf + nUs
+        guard nU > 0 else { return (uFilmInit, uSubInit) }
+
+        var u = [Double](repeating: 0.0, count: nU)
+        for i in 0..<nUf { u[i] = uFilmInit[i] }
+        for j in 0..<nUs { u[nUf + j] = uSubInit[j] }
+
+        let isLinearU = (model.film.material.split == .isotropic
+            && !model.substrate.isPlastic
+            && model.interfacePlasticity == .linearElastic)
+        let maxIt = isLinearU ? 2 : max(maxNewton, 25)
+        let modulusScale = max(model.film.material.youngE, model.substrate.thicknessRatio * model.substrate.youngE)
+        let effTol = tol * max(1.0, min(1e4, modulusScale))
+
+        func dotVec(_ a: [Double], _ b: [Double]) -> Double {
+            var s = 0.0
+            for i in 0..<a.count { s += a[i] * b[i] }
+            return s
+        }
+
+        func solveRegularizedDirection(kUU: SparseSymmetricCSC, negR: [Double], shift: Double) -> [Double]? {
+            var kReg = kUU
+            if shift > 0.0 {
+                for iu in 0..<kReg.n {
+                    kReg.values[kReg.pattern.diagOffsets[iu]] += shift
+                }
+            }
+            guard let cand = AccelerateLA.solveSymmetric(.sparse(kReg), rhs: negR),
+                  cand.allSatisfy(\.isFinite) else { return nil }
+            return cand
+        }
+
+        for _ in 0..<maxIt {
+            let uF = Array(u[0..<nUf])
+            let uS = Array(u[nUf..<nU])
+            let (rU, kUU, e0) = model.evalMechanicalSubproblem(
+                uFilm: uF, uSub: uS, alphaNodes: alphaNodes, mu: mu,
+                subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory, preconditionerFloor: false
+            )
+            guard e0.isFinite, rU.allSatisfy(\.isFinite) else { break }
+            let maxR = rU.reduce(0.0) { max($0, abs($1)) }
+            if maxR < effTol { break }
+
+            let negR = rU.map { -$0 }
+            let diagScale = max(model.kInt, kUU.maxAbsDiagonal())
+            var usedReg = false
+            var duOpt = AccelerateLA.solveSymmetric(.sparse(kUU), rhs: negR)
+            if let cand = duOpt, cand.allSatisfy(\.isFinite), (isLinearU || dotVec(rU, cand) < 0.0) {
+                duOpt = cand
+            } else {
+                duOpt = nil
+                usedReg = true
+                for factor in [1e-6, 1e-3, 1e-1] {
+                    let reg = max(1e-10, factor * diagScale)
+                    if let cand = solveRegularizedDirection(kUU: kUU, negR: negR, shift: reg),
+                       dotVec(rU, cand) < 0.0 {
+                        duOpt = cand
+                        break
+                    }
+                }
+            }
+            guard let du = duOpt else { break }
+
+            if isLinearU && !usedReg {
+                for i in 0..<nU { u[i] += du[i] }
+                break
+            }
+
+            func backtrack(_ dir: [Double]) -> [Double]? {
+                var step = 1.0
+                for _ in 0..<10 {
+                    let uTry = zip(u, dir).map { $0 + step * $1 }
+                    let (_, _, eTry) = model.evalMechanicalSubproblem(
+                        uFilm: Array(uTry[0..<nUf]),
+                        uSub: Array(uTry[nUf..<nU]),
+                        alphaNodes: alphaNodes, mu: mu,
+                        subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory,
+                        preconditionerFloor: false, needJac: false
+                    )
+                    if eTry.isFinite && eTry <= e0 + 1e-12 * max(1e-12, abs(e0)) {
+                        return uTry
+                    }
+                    step *= 0.5
+                }
+                return nil
+            }
+
+            if let uNext = backtrack(du) {
+                u = uNext
+            } else if !usedReg {
+                var recovered: [Double]? = nil
+                for factor in [1e-6, 1e-3, 1e-1] {
+                    let reg = max(1e-10, factor * diagScale)
+                    if let regDir = solveRegularizedDirection(kUU: kUU, negR: negR, shift: reg),
+                       dotVec(rU, regDir) < 0.0,
+                       let uNext = backtrack(regDir) {
+                        recovered = uNext
+                        break
+                    }
+                }
+                guard let uNext = recovered else { break }
+                u = uNext
+            } else {
+                break
+            }
+        }
+        return (Array(u[0..<nUf]), Array(u[nUf..<nU]))
+    }
+
+    /// Monolithic 5-DOF PDAS polish at fixed `mu` with Jacobian-free energy-decreasing backtracking.
+    public static func polishMonolithicPDASBilayer(
+        model: BilayerFracture2DModel,
+        zInit: [Double],
+        alphaLower: [Double],
+        mu: Double,
+        subPlasticHistory: J2PlasticHistory2D,
+        intSlipHistory: SubstratePlasticHistory? = nil,
+        maxIter: Int = 8,
+        tol: Double = 1e-9
+    ) -> (z: [Double], state: EvalState, fixedMask: [Bool]) {
+        let fMesh = model.film.mesh
+        var z = zInit
+        for nd in 0..<fMesh.nNodes {
+            let da = fMesh.alphaNodeToCoupled[nd]
+            z[da] = min(1.0, max(alphaLower[nd], z[da]))
+        }
+
+        var st = model.evalState(
+            wFree: z, mu: mu, needJac: true,
+            subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory
+        )
+        guard st.valid, case .sparse = st.stiffness else {
+            return (z, st, [Bool](repeating: false, count: model.nFreeDOFs))
+        }
+        var lastMask = [Bool](repeating: false, count: model.nFreeDOFs)
+        let modulusScale = max(model.film.material.youngE, model.substrate.thicknessRatio * model.substrate.youngE)
+        let effTol = tol * max(1.0, min(1e4, modulusScale))
+
+        for _ in 0..<maxIter {
+            guard case .sparse(let kCur) = st.stiffness else { break }
+            let (mask, actL, actU, maxFreeR) = model.computeCoupledActiveMaskDetailed(
+                zFree: z, residual: st.residual, stiffness: kCur, alphaLower: alphaLower
+            )
+            lastMask = mask
+            var movedBound = false
+            for i in 0..<model.nFilmDOFs {
+                let nd = fMesh.coupledToAlphaNode[i]
+                if nd >= 0 {
+                    if actL[i] && abs(z[i] - alphaLower[nd]) > 1e-13 {
+                        z[i] = alphaLower[nd]; movedBound = true
+                    } else if actU[i] && abs(z[i] - 1.0) > 1e-13 {
+                        z[i] = 1.0; movedBound = true
+                    }
+                }
+            }
+            if movedBound {
+                st = model.evalState(
+                    wFree: z, mu: mu, needJac: true,
+                    subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory
+                )
+                guard st.valid else { break }
+            }
+            if maxFreeR < effTol && !movedBound {
+                return (z, st, lastMask)
+            }
+            guard case .sparse(let kSolve) = st.stiffness else { break }
+            let negR = st.residual.map { -$0 }
+            var dzOpt = AccelerateLA.solveSparseFixed(kSolve, rhs: negR, fixedMask: mask)
+            if dzOpt == nil || !(dzOpt!.allSatisfy(\.isFinite)) {
+                var kReg = kSolve
+                let regD = max(1e-10, 1e-8 * max(model.kInt, kSolve.maxAbsDiagonal()))
+                for i in 0..<kReg.n where !mask[i] {
+                    kReg.values[kReg.pattern.diagOffsets[i]] += regD
+                }
+                dzOpt = AccelerateLA.solveSparseFixed(kReg, rhs: negR, fixedMask: mask)
+            }
+            guard let dz = dzOpt, dz.allSatisfy(\.isFinite) else { break }
+
+            // Jacobian-free backtracking line search (only assemble coupled tangent once accepted)
+            var step = 1.0
+            var acceptedZ: [Double]? = nil
+            for _ in 0..<6 {
+                var zTry = zip(z, dz).map { $0 + step * $1 }
+                for nd in 0..<fMesh.nNodes {
+                    let da = fMesh.alphaNodeToCoupled[nd]
+                    zTry[da] = min(1.0, max(alphaLower[nd], zTry[da]))
+                }
+                let geTry = model.evalEnergyAndGradient(
+                    zFree: zTry, mu: mu,
+                    subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory
+                )
+                if geTry.valid && geTry.energy <= st.energy + 1e-12 * max(1e-12, abs(st.energy)) {
+                    acceptedZ = zTry
+                    break
+                }
+                step *= 0.5
+            }
+            guard let zNext = acceptedZ else { break }
+            z = zNext
+            st = model.evalState(
+                wFree: z, mu: mu, needJac: true,
+                subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory
+            )
+            guard st.valid else { break }
+        }
+        if st.valid, case .sparse(let kFin) = st.stiffness {
+            lastMask = model.computeCoupledActiveMaskDetailed(
+                zFree: z, residual: st.residual, stiffness: kFin, alphaLower: alphaLower
+            ).fixedMask
+        }
+        return (z, st, lastMask)
+    }
+
+    private static func solveBilayerFixedMuAMImpl(
+        model: BilayerFracture2DModel,
+        zInit: [Double],
+        alphaLower: [Double],
+        mu: Double,
+        subPlasticHistory: J2PlasticHistory2D,
+        intSlipHistory: SubstratePlasticHistory? = nil,
+        maxAMIter: Int = 120,
+        tol: Double = 1e-6,
+        loadStep: Int = 0,
+        outerPass: Int = 0,
+        trace: InnerTraceCollector? = nil
+    ) -> (z: [Double], state: EvalState, fixedMask: [Bool]) {
+        let fMesh = model.film.mesh
+        var (uFilm, alpha, uSub) = unpackBilayerCoupled(model: model, zFree: zInit)
+        for nd in 0..<fMesh.nNodes {
+            alpha[nd] = min(1.0, max(alphaLower[nd], alpha[nd]))
+        }
+
+        for iter in 0..<maxAMIter {
+            if Task.isCancelled { break }
+            let (uFilmNext, uSubNext) = solveBilayerMechanicalFixedAlpha(
+                model: model,
+                uFilmInit: uFilm, uSubInit: uSub, alphaNodes: alpha, mu: mu,
+                subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory
+            )
+            let (H, rhs) = model.film.assembleDamageQuadraticSubproblem(uSub: uFilmNext, mu: mu)
+            let aNext = solveDamagePDAS(H: H, rhs: rhs, aInit: alpha, lower: alphaLower, upper: 1.0)
+
+            var maxDA = 0.0
+            for nd in 0..<fMesh.nNodes {
+                let d = abs(aNext[nd] - alpha[nd])
+                if d > maxDA { maxDA = d }
+            }
+            var maxDUFilm = 0.0
+            for i in 0..<uFilmNext.count {
+                let d = abs(uFilmNext[i] - uFilm[i])
+                if d > maxDUFilm { maxDUFilm = d }
+            }
+            var maxDUSub = 0.0
+            for j in 0..<uSubNext.count {
+                let d = abs(uSubNext[j] - uSub[j])
+                if d > maxDUSub { maxDUSub = d }
+            }
+            uFilm = uFilmNext
+            uSub = uSubNext
+            alpha = aNext
+
+            let stepDiff = max(maxDA, max(maxDUFilm, maxDUSub))
+            let convergedAM = (stepDiff < tol && iter >= 1)
+            if let trace, trace.isActive {
+                trace.totalFEvalsCount += 1
+                let zStep = packBilayerCoupled(model: model, uFilm: uFilm, alphaNodes: alpha, uSub: uSub)
+                let geStep = model.evalEnergyAndGradient(
+                    zFree: zStep, mu: mu, subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory
+                )
+                trace.recordBilayerStep(
+                    model: model,
+                    loadStep: loadStep,
+                    mu: mu,
+                    outerPass: outerPass,
+                    innerIter: iter,
+                    funcEvals: trace.totalFEvalsCount,
+                    energy: geStep.valid ? geStep.energy : .nan,
+                    alEnergy: geStep.valid ? geStep.energy : .nan,
+                    gradNorm: stepDiff,
+                    gammaAL: 0.0,
+                    z: zStep,
+                    alphaLower: alphaLower,
+                    subPlasticHistory: subPlasticHistory,
+                    intSlipHistory: intSlipHistory,
+                    intactStress11: geStep.valid ? geStep.intactStress11 : .nan,
+                    intactStress22: geStep.valid ? geStep.intactStress22 : .nan,
+                    intactAreaFraction: geStep.valid ? geStep.intactAreaFraction : .nan,
+                    forceFrame: convergedAM
+                )
+            }
+            if convergedAM { break }
+        }
+
+        let zAM = packBilayerCoupled(model: model, uFilm: uFilm, alphaNodes: alpha, uSub: uSub)
+        let pol = polishMonolithicPDASBilayer(
+            model: model, zInit: zAM, alphaLower: alphaLower, mu: mu,
+            subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory
+        )
+        if let trace, trace.isActive, pol.state.valid {
+            trace.totalFEvalsCount += 1
+            var maxProjRes = 0.0
+            for i in 0..<min(pol.z.count, pol.state.residual.count) where i >= pol.fixedMask.count || !pol.fixedMask[i] {
+                let ar = abs(pol.state.residual[i])
+                if ar > maxProjRes { maxProjRes = ar }
+            }
+            trace.recordBilayerStep(
+                model: model,
+                loadStep: loadStep,
+                mu: mu,
+                outerPass: outerPass + 1,
+                innerIter: 0,
+                funcEvals: trace.totalFEvalsCount,
+                energy: pol.state.energy,
+                alEnergy: pol.state.energy,
+                gradNorm: maxProjRes,
+                gammaAL: 0.0,
+                z: pol.z,
+                alphaLower: alphaLower,
+                subPlasticHistory: subPlasticHistory,
+                intSlipHistory: intSlipHistory,
+                intactStress11: pol.state.extra.intactStress11,
+                intactStress22: pol.state.extra.intactStress22,
+                intactAreaFraction: pol.state.extra.intactAreaFraction,
+                forceFrame: true
+            )
+        }
+        return pol
+    }
+
+    static func makeBilayerActiveSetBranchPoint(
+        model: BilayerFracture2DModel,
+        z: [Double],
+        mu: Double,
+        state: EvalState,
+        fixedMask: [Bool],
+        alphaLower: [Double],
+        subPlasticHistory: J2PlasticHistory2D,
+        intSlipHistory: SubstratePlasticHistory?,
+        substrateSlip: [Float]?,
+        substratePlasticStrain: [Float]?,
+        substrateVonMises: [Float]?,
+        precomputedConic: DiscreteConicStabilityResult?,
+        tMu: Double,
+        computeH1: Bool,
+        trackedEigsCount: Int
+    ) -> BranchPoint {
+        let zHom = model.homogeneousState(mu: mu)
+        let fluct = zip(z, zHom).map(-)
+        let ampS = model.normS(fluct)
+        guard state.valid, case .sparse(let kFull) = state.stiffness else {
+            return BranchPoint(
+                mu: mu, w: z, energy: state.energy, force: state.force, ampS: ampS,
+                kappaRaw: .nan, kappaH1: .nan, nNeg: -1, tMu: tMu, isFold: false,
+                lowestEigs: [], extra: state.extra,
+                substrateSlip: substrateSlip, substratePlasticStrain: substratePlasticStrain, substrateVonMises: substrateVonMises
+            )
+        }
+        let kRedInertia = kFull.withFixedDOFs(fixedMask, diagonal: 1.0)
+        var nNegExact = AccelerateLA.countNegativeEigenvalues(.sparse(kRedInertia)) ?? -1
+        let freeCount = fixedMask.reduce(0) { $0 + ($1 ? 0 : 1) }
+        let kQuery = min(max(trackedEigsCount, 4), max(1, freeCount))
+        let fixedDiag = max(1e6, 1e3 * kFull.maxAbsDiagonal())
+        let kRedEig = kFull.withFixedDOFs(fixedMask, diagonal: fixedDiag)
+        let (valsRaw, _) = AccelerateLA.smallestEigenpairs(.sparse(kRedEig), k: kQuery, computeVectors: false)
+        let vals = valsRaw.filter { $0 < 0.5 * fixedDiag }
+        var eigSeed: [Double]? = nil
+
+        if nNegExact > 0, model.supportsGoldstoneTranslation, ampS > 1e-3, !vals.isEmpty {
+            let rawTrans = model.translationModes(of: z)
+            var qTrans: [[Double]] = []
+            for raw in rawTrans {
+                var g = raw
+                for i in 0..<g.count where fixedMask[i] { g[i] = 0.0 }
+                for q in qTrans {
+                    let c = model.dotS(g, q)
+                    for i in 0..<g.count { g[i] -= c * q[i] }
+                }
+                let ng = model.normS(g)
+                if ng > 1e-8 {
+                    let inv = 1.0 / ng
+                    for i in 0..<g.count { g[i] *= inv }
+                    qTrans.append(g)
+                }
+            }
+            if !qTrans.isEmpty {
+                let refPos = vals.first(where: { $0 > 1e-10 }) ?? 0.0
+                let tinyTol = max(1e-5, 1e-3 * refPos)
+                let checkCount = min(nNegExact, vals.count)
+                let hasTinyNeg = (0..<checkCount).contains { vals[$0] < 0.0 && abs(vals[$0]) < tinyTol }
+                if hasTinyNeg {
+                    let (_, vecs) = AccelerateLA.smallestEigenpairs(.sparse(kRedEig), k: checkCount, computeVectors: true)
+                    var neutralized = 0
+                    for j in 0..<min(checkCount, vecs.count) {
+                        guard vals[j] < 0.0 else { continue }
+                        if abs(vals[j]) < tinyTol, neutralized < qTrans.count {
+                            var vj = vecs[j]
+                            for i in 0..<vj.count where fixedMask[i] { vj[i] = 0.0 }
+                            let normV = model.normS(vj)
+                            if normV > 1e-12 {
+                                var projSq = 0.0
+                                for q in qTrans {
+                                    let c = model.dotS(vj, q)
+                                    projSq += c * c
+                                }
+                                if sqrt(max(0.0, projSq)) / normV > 0.85 {
+                                    neutralized += 1
+                                    continue
+                                }
+                            }
+                        }
+                        if eigSeed == nil { eigSeed = vecs[j] }
+                    }
+                    nNegExact = max(0, nNegExact - neutralized)
+                }
+            }
+        }
+
+        var kappaRaw = vals.first ?? .nan
+        var overrideConicH1: Double? = nil
+        if model.film.irreversible && nNegExact > 0 {
+            if precomputedConic == nil && eigSeed == nil && model.film.mesh.nNodes <= 2500 {
+                let (_, vecs) = AccelerateLA.smallestEigenpairs(.sparse(kRedEig), k: 1, computeVectors: true)
+                eigSeed = vecs.first
+            }
+            let conic = precomputedConic ?? model.evalDiscreteConicStability(
+                zFree: z, mu: mu, state: state, alphaLower: alphaLower,
+                skipWhenUnconstrainedStable: false,
+                subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory,
+                precomputedUnconstrainedNNeg: nNegExact, precomputedSeedMode: eigSeed
+            )
+            var conicKappaRaw = Double.nan
+            var conicKappaH1 = Double.nan
+            if conic.lambdaCone.isFinite, conic.modeCoupled.count == kFull.n {
+                let vC = conic.modeCoupled
+                let kv = kFull.matVec(vC)
+                var vKv = 0.0
+                var vNorm2Sq = 0.0
+                for i in 0..<vC.count {
+                    vKv += vC[i] * kv[i]
+                    vNorm2Sq += vC[i] * vC[i]
+                }
+                if vNorm2Sq > 1e-24 {
+                    conicKappaRaw = vKv / vNorm2Sq
+                }
+                let vNormS = model.normS(vC)
+                if vNormS > 1e-12 {
+                    conicKappaH1 = vKv / (vNormS * vNormS)
+                } else {
+                    conicKappaH1 = conicKappaRaw
+                }
+            }
+            if conic.isUnilaterallyStable {
+                nNegExact = 0
+                if conicKappaRaw.isFinite {
+                    kappaRaw = max(0.0, conicKappaRaw)
+                } else if kappaRaw.isFinite && kappaRaw < 0.0 {
+                    kappaRaw = 0.0
+                }
+                if conicKappaH1.isFinite {
+                    overrideConicH1 = max(0.0, conicKappaH1)
+                } else {
+                    overrideConicH1 = 0.0
+                }
+            } else if conicKappaRaw.isFinite {
+                kappaRaw = min(kappaRaw.isFinite ? kappaRaw : conicKappaRaw, conicKappaRaw)
+            }
+        }
+
+        let kappaH1: Double
+        if let ch1 = overrideConicH1 {
+            kappaH1 = ch1
+        } else if computeH1, case .sparse(let sFull) = model.metricMatrix {
+            let sRedEig = sFull.withFixedDOFs(fixedMask, diagonal: 1.0)
+            let h1Val = AccelerateLA.smallestGeneralizedEigenvalue(.sparse(kRedEig), metric: .sparse(sRedEig))
+            kappaH1 = (h1Val.isFinite && h1Val < 0.5 * fixedDiag) ? h1Val : kappaRaw
+        } else {
+            kappaH1 = kappaRaw
+        }
+        return BranchPoint(
+            mu: mu, w: z, energy: state.energy, force: state.force, ampS: ampS,
+            kappaRaw: kappaRaw, kappaH1: kappaH1, nNeg: nNegExact, tMu: tMu, isFold: false,
+            lowestEigs: vals, extra: state.extra,
+            substrateSlip: substrateSlip,
+            substratePlasticStrain: substratePlasticStrain,
+            substrateVonMises: substrateVonMises
+        )
+    }
+
+    /// Run a complete quasi-static PDAS evolution `muMin -> muMax` for the 5-DOF Coupled Bilayer model
+    /// (`BilayerFracture2DModel`) using joint `(w^f, w^s)` Newton + exact damage PDAS + 5-DOF Conic Stability Escape.
+    public static func runBilayerPDAS(
+        model: BilayerFracture2DModel,
+        options: ExplorerOptions,
+        onProgress: (@Sendable (ExplorationProgress) -> Void)? = nil
+    ) -> BifurcationTree {
+        runBilayerPDASWithTrace(model: model, options: options, onProgress: onProgress).tree
+    }
+
+    public static func runBilayerPDASWithTrace(
+        model: BilayerFracture2DModel,
+        options: ExplorerOptions,
+        onProgress: (@Sendable (ExplorationProgress) -> Void)? = nil,
+        onInnerEvent: (@Sendable (InnerStepLiveEvent) -> Void)? = nil
+    ) -> (tree: BifurcationTree, innerRecords: [InnerIterationRecord], innerFrames: [InnerMinimizationFrame]) {
+        let t0 = Date()
+        var tree = BifurcationTree()
+        let film = model.film
+        let fMesh = film.mesh
+
+        let muLo = max(0.0, min(options.continuation.muMin, options.continuation.muMax))
+        let muHi = max(muLo + 1e-3, max(options.continuation.muMin, options.continuation.muMax))
+
+        let notchLower = film.initialNotchAlphaLowerBound()
+        var alphaLower = notchLower
+        var zCur = model.homogeneousState(mu: muLo)
+        for nd in 0..<fMesh.nNodes {
+            let da = fMesh.alphaNodeToCoupled[nd]
+            zCur[da] = max(alphaLower[nd], zCur[da])
+        }
+
+        let pfTag = (film.pfKind == .at1) ? "AT1" : "AT2"
+        let irrevDesc: String
+        if !film.irreversible {
+            irrevDesc = "Reversible"
+        } else if film.irreversibilityMode == .crackSetThreshold {
+            irrevDesc = "Irreversible (α ≥ 0.95)"
+        } else {
+            irrevDesc = "Irreversible (α̇ ≥ 0)"
+        }
+        var branch = Branch(
+            label: "Bilayer5DOF \(pfTag) \(irrevDesc) PDAS",
+            depth: 1, modeN: 1, sign: 1, muStart: muLo
+        )
+
+        let nSteps: Int
+        if let explicitSteps = options.irreversibleLoadSteps {
+            nSteps = max(4, min(5000, explicitSteps))
+        } else {
+            let rawSteps = Int(round((muHi - muLo) / max(1e-5, options.continuation.dsInit)))
+            nSteps = max(4, min(max(4, options.continuation.maxSteps), min(5000, rawSteps)))
+        }
+        var muPrev = muLo
+        var subPlasticHistory = model.hasPlasticContinuumSubstrate
+            ? model.makeZeroSubstratePlasticHistory()
+            : J2PlasticHistory2D.zero(nGaussPoints: 0)
+        var intSlipHistory: SubstratePlasticHistory? = model.usesPlasticSubstrateHistory
+            ? model.makeZeroInterfaceSlipHistory()
+            : nil
+
+        let trace = (options.recordInnerHistory || (options.emitLiveInnerStates && onInnerEvent != nil))
+            ? InnerTraceCollector(
+                recordHistory: options.recordInnerHistory,
+                emitLive: options.emitLiveInnerStates && onInnerEvent != nil,
+                frameStride: options.innerFrameStride,
+                onLive: onInnerEvent
+            )
+            : nil
+
+        for stepIdx in 0...nSteps {
+            if Task.isCancelled {
+                branch.stopReason = "cancelled"
+                break
+            }
+            let muCur = (stepIdx == nSteps)
+                ? muHi
+                : (muLo + (muHi - muLo) * Double(stepIdx) / Double(nSteps))
+            let frac = Double(stepIdx) / Double(max(1, nSteps))
+            onProgress?(ExplorationProgress(
+                fraction: 0.05 + 0.90 * frac,
+                statusText: String(format: "Bilayer 5-DOF %@ PDAS step %d/%d (%@ = %.3f)...", pfTag, stepIdx, nSteps, model.parameterLabel, muCur),
+                branchesFound: 1,
+                secondaryBPsFound: 0
+            ))
+
+            var (zSol, stSol, maskSol) = solveBilayerFixedMuAMImpl(
+                model: model, zInit: zCur, alphaLower: alphaLower, mu: muCur,
+                subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory,
+                loadStep: stepIdx, outerPass: 0, trace: trace
+            )
+            // Warm-start midpoint retry (strictly WITHOUT committing history or alphaLower at muMid)
+            if !stSol.valid && stepIdx > 0 {
+                let muMid = 0.5 * (muPrev + muCur)
+                let (zMid, stMid, _) = solveBilayerFixedMuAMImpl(
+                    model: model, zInit: zCur, alphaLower: alphaLower, mu: muMid,
+                    subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory,
+                    loadStep: stepIdx, outerPass: 1, trace: trace
+                )
+                if stMid.valid {
+                    (zSol, stSol, maskSol) = solveBilayerFixedMuAMImpl(
+                        model: model, zInit: zMid, alphaLower: alphaLower, mu: muCur,
+                        subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory,
+                        loadStep: stepIdx, outerPass: 2, trace: trace
+                    )
+                }
+            }
+
+            // Variational 5-DOF Discrete Q1 Conic Stability Escape (evaluated strictly at pre-step histories)
+            var acceptedConicForZSol: DiscreteConicStabilityResult? = nil
+            if stSol.valid {
+                for _ in 0..<3 {
+                    acceptedConicForZSol = nil
+                    let conic = model.evalDiscreteConicStability(
+                        zFree: zSol, mu: muCur, state: stSol, alphaLower: alphaLower,
+                        skipWhenUnconstrainedStable: true,
+                        subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory
+                    )
+                    if conic.isUnilaterallyStable {
+                        if conic.lambdaCone.isFinite {
+                            acceptedConicForZSol = conic
+                        }
+                        break
+                    }
+
+                    var maxAlphaCur = 0.0
+                    for nd in 0..<fMesh.nNodes {
+                        let a = zSol[fMesh.alphaNodeToCoupled[nd]]
+                        if a > maxAlphaCur { maxAlphaCur = a }
+                    }
+                    let headroom = max(0.05, 1.0 - maxAlphaCur)
+                    let signs: [Double] = conic.isPurelyBilateral ? [1.0, -1.0] : [1.0]
+                    var escaped = false
+
+                    // 1. Feasible 5-DOF conic descent along (dw^f*, da*, dw^s*)
+                    for sgn in signs where !escaped {
+                        for scale in [0.25, 0.08, 0.02] {
+                            let eps = sgn * headroom * scale
+                            var zPert = zip(zSol, conic.modeCoupled).map { $0 + eps * $1 }
+                            for nd in 0..<fMesh.nNodes {
+                                let da = fMesh.alphaNodeToCoupled[nd]
+                                zPert[da] = min(1.0, max(alphaLower[nd], zPert[da]))
+                            }
+                            let (uF0, aP0, uS0) = unpackBilayerCoupled(model: model, zFree: zPert)
+                            let (uF1, uS1) = solveBilayerMechanicalFixedAlpha(
+                                model: model, uFilmInit: uF0, uSubInit: uS0, alphaNodes: aP0, mu: muCur,
+                                subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory
+                            )
+                            let zRelax = packBilayerCoupled(model: model, uFilm: uF1, alphaNodes: aP0, uSub: uS1)
+                            let geRelax = model.evalEnergyAndGradient(
+                                zFree: zRelax, mu: muCur,
+                                subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory
+                            )
+                            guard geRelax.valid && geRelax.energy < stSol.energy - 1e-11 else { continue }
+                            let (zCand, stCand, maskCand) = solveBilayerFixedMuAMImpl(
+                                model: model, zInit: zRelax, alphaLower: alphaLower, mu: muCur,
+                                subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory,
+                                loadStep: stepIdx, outerPass: 3, trace: trace
+                            )
+                            if stCand.valid && stCand.energy < stSol.energy - 1e-9 {
+                                zSol = zCand
+                                stSol = stCand
+                                maskSol = maskCand
+                                escaped = true
+                                break
+                            }
+                        }
+                    }
+                    if escaped { continue }
+
+                    // 2. Focused narrow crack-band seed along peak ridge of conic mode da*
+                    for sgn in signs where !escaped {
+                        var zNarrow = zSol
+                        for nd in 0..<fMesh.nNodes {
+                            let da = fMesh.alphaNodeToCoupled[nd]
+                            let posPart = max(0.0, sgn * conic.modeDeltaAlpha[nd])
+                            let ridge = posPart * posPart * posPart
+                            let aNew = zSol[da] + 0.9 * (1.0 - zSol[da]) * ridge
+                            zNarrow[da] = min(1.0, max(alphaLower[nd], aNew))
+                        }
+                        let (zCand, stCand, maskCand) = solveBilayerFixedMuAMImpl(
+                            model: model, zInit: zNarrow, alphaLower: alphaLower, mu: muCur,
+                            subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory,
+                            maxAMIter: 90, loadStep: stepIdx, outerPass: 4, trace: trace
+                        )
+                        if stCand.valid && stCand.energy < stSol.energy - 1e-9 {
+                            zSol = zCand
+                            stSol = stCand
+                            maskSol = maskCand
+                            escaped = true
+                        }
+                    }
+                    if !escaped {
+                        acceptedConicForZSol = conic
+                        break
+                    }
+                }
+            }
+
+            guard stSol.valid else {
+                branch.stopReason = "eval_failed"
+                break
+            }
+
+            // Accept step, snapshot pre-step histories, ratchet alphaLower if irreversible, and commit histories ONCE
+            let preStepAlphaLower = alphaLower
+            let preStepSubHistory = subPlasticHistory
+            let preStepIntHistory = intSlipHistory
+            muPrev = muCur
+            zCur = zSol
+            if film.irreversible {
+                switch film.irreversibilityMode {
+                case .monotoneEverywhere:
+                    for nd in 0..<fMesh.nNodes {
+                        let da = fMesh.alphaNodeToCoupled[nd]
+                        let aNew = min(1.0, max(alphaLower[nd], zCur[da]))
+                        alphaLower[nd] = aNew
+                        zCur[da] = aNew
+                    }
+                case .crackSetThreshold:
+                    for nd in 0..<fMesh.nNodes {
+                        let da = fMesh.alphaNodeToCoupled[nd]
+                        let aNew = min(1.0, max(alphaLower[nd], zCur[da]))
+                        zCur[da] = aNew
+                        if aNew >= film.crackLockThreshold {
+                            alphaLower[nd] = max(alphaLower[nd], aNew)
+                        }
+                    }
+                }
+            } else {
+                for nd in 0..<fMesh.nNodes {
+                    let da = fMesh.alphaNodeToCoupled[nd]
+                    zCur[da] = min(1.0, max(alphaLower[nd], zCur[da]))
+                }
+            }
+
+            let subFields = model.nodalSubstrateFields(
+                zFree: zCur, mu: muCur,
+                subPlasticHistory: preStepSubHistory,
+                intSlipHistory: preStepIntHistory
+            )
+            if model.hasPlasticContinuumSubstrate || model.usesPlasticSubstrateHistory {
+                let committed = model.commitHistory(
+                    zFree: zCur, mu: muCur,
+                    subPlasticHistory: preStepSubHistory,
+                    intSlipHistory: preStepIntHistory
+                )
+                subPlasticHistory = committed.substrate
+                intSlipHistory = committed.interface
+            }
+
+            let bp = makeBilayerActiveSetBranchPoint(
+                model: model, z: zCur, mu: muCur, state: stSol, fixedMask: maskSol,
+                alphaLower: preStepAlphaLower, subPlasticHistory: preStepSubHistory, intSlipHistory: preStepIntHistory,
+                substrateSlip: subFields.slip, substratePlasticStrain: subFields.plasticStrain, substrateVonMises: subFields.vonMises,
+                precomputedConic: acceptedConicForZSol,
+                tMu: 1.0, computeH1: options.continuation.computeH1,
+                trackedEigsCount: options.continuation.trackedEigsCount
+            )
+            branch.points.append(bp)
+            trace?.emitCompletedBranchPoint(bp, loadStep: stepIdx)
+        }
+
+        if branch.stopReason.isEmpty {
+            branch.stopReason = "mu_bounds"
+        }
+        tree.branches.append(branch)
+        tree.elapsedSeconds = Date().timeIntervalSince(t0)
+        return (tree, trace?.records ?? [], trace?.frames ?? [])
+    }
 }

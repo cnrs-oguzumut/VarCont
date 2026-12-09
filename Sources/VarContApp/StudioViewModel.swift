@@ -905,6 +905,8 @@ public final class StudioViewModel {
                 params["gradTol"] = String(format: "%.3e", pfLBFGSGradTol)
                 params["noiseAmp"] = String(format: "%.4g", pfLBFGSNoiseAmp)
                 params["noiseSeed"] = "\(pfLBFGSNoiseSeed)"
+            } else if pfIrreversible || pfKind == .at1 || (useElasticFoundation && pfUseBilayerSubstrate) {
+                params["loadSteps"] = "\(pfLBFGSLoadSteps)"
             }
             if let map = pfStabilityMap, map.isValid {
                 params["muThreshold_rate"] = String(format: "%.6g", map.muThreshold)
@@ -1153,41 +1155,52 @@ public final class StudioViewModel {
     }
 
     public func runOnDemandConicCheck() {
-        guard let target = inspection.active,
-              let pfModel = activeModel as? PhaseFieldFracture2DModel else { return }
+        guard let target = inspection.active else { return }
+        let singleModel = activeModel as? PhaseFieldFracture2DModel
+        let bilayerModel = activeModel as? BilayerFracture2DModel
+        guard singleModel != nil || bilayerModel != nil else { return }
+
         let ptID = target.point.id
         let muVal = target.point.mu
-        let nFree = pfModel.nFreeDOFs
+        let nFree = singleModel?.nFreeDOFs ?? bilayerModel!.nFreeDOFs
         let zUse: [Double]
         if target.point.w.count == nFree {
             zUse = target.point.w
         } else if target.point.w.isEmpty {
-            zUse = pfModel.homogeneousState(mu: muVal)
+            zUse = singleModel?.homogeneousState(mu: muVal) ?? bilayerModel!.homogeneousState(mu: muVal)
         } else {
             return
         }
+
+        let filmModel = singleModel ?? bilayerModel!.film
+        let needsHistoryReplay: Bool = {
+            if let sm = singleModel { return sm.usesPlasticSubstrateHistory }
+            if let bm = bilayerModel { return bm.hasPlasticContinuumSubstrate || bm.usesPlasticSubstrateHistory }
+            return false
+        }()
+
         var preStepLB: [Double]? = nil
-        var priorStatesForSubHistory: [[Double]] = []
+        var priorStatesForSubHistory: [(w: [Double], mu: Double)] = []
         if let brID = target.branchID,
            let br = tree.branches.first(where: { $0.id == brID }),
            let pIdx = br.points.firstIndex(where: { $0.id == ptID }),
            pIdx > 0 {
-            if pfModel.usesPlasticSubstrateHistory {
+            if needsHistoryReplay {
                 priorStatesForSubHistory.reserveCapacity(pIdx)
                 for j in 0..<pIdx {
-                    let wPrev = br.points[j].w
-                    if wPrev.count == nFree {
-                        priorStatesForSubHistory.append(wPrev)
+                    let ptPrev = br.points[j]
+                    if ptPrev.w.count == nFree {
+                        priorStatesForSubHistory.append((ptPrev.w, ptPrev.mu))
                     }
                 }
             }
-            if pfModel.irreversible {
-                var lb = pfModel.initialNotchAlphaLowerBound()
-                let mesh = pfModel.mesh
+            if filmModel.irreversible {
+                var lb = filmModel.initialNotchAlphaLowerBound()
+                let mesh = filmModel.mesh
                 for j in 0..<pIdx {
                     let wPrev = br.points[j].w
                     guard wPrev.count == nFree else { continue }
-                    switch pfModel.irreversibilityMode {
+                    switch filmModel.irreversibilityMode {
                     case .monotoneEverywhere:
                         for nd in 0..<mesh.nNodes {
                             let aPrev = min(1.0, max(lb[nd], wPrev[mesh.alphaNodeToCoupled[nd]]))
@@ -1196,7 +1209,7 @@ public final class StudioViewModel {
                     case .crackSetThreshold:
                         for nd in 0..<mesh.nNodes {
                             let aPrev = min(1.0, max(lb[nd], wPrev[mesh.alphaNodeToCoupled[nd]]))
-                            if aPrev >= pfModel.crackLockThreshold {
+                            if aPrev >= filmModel.crackLockThreshold {
                                 lb[nd] = max(lb[nd], aPrev)
                             }
                         }
@@ -1204,9 +1217,10 @@ public final class StudioViewModel {
                 }
                 preStepLB = lb
             }
-        } else if pfModel.irreversible {
-            preStepLB = pfModel.initialNotchAlphaLowerBound()
+        } else if filmModel.irreversible {
+            preStepLB = filmModel.initialNotchAlphaLowerBound()
         }
+
         cancelConicCheck()
         let sGen = solveGeneration
         let cGen = conicCheckGeneration
@@ -1214,22 +1228,53 @@ public final class StudioViewModel {
         let finalPreStepLB = preStepLB
         let replayStates = priorStatesForSubHistory
         conicCheckTask = Task.detached(priority: .userInitiated) {
-            var preStepSubHistory: SubstratePlasticHistory? = nil
-            if pfModel.usesPlasticSubstrateHistory {
-                var subHist = pfModel.makeZeroSubstrateHistory()
-                for wPrev in replayStates {
-                    subHist = pfModel.commitSubstrateHistory(zFree: wPrev, previous: subHist)
+            let res: DiscreteConicStabilityResult
+            let gridMode: [Double]
+            if let pfModel = singleModel {
+                var preStepSubHistory: SubstratePlasticHistory? = nil
+                if pfModel.usesPlasticSubstrateHistory {
+                    var subHist = pfModel.makeZeroSubstrateHistory()
+                    for item in replayStates {
+                        subHist = pfModel.commitSubstrateHistory(zFree: item.w, previous: subHist)
+                    }
+                    preStepSubHistory = subHist
                 }
-                preStepSubHistory = subHist
+                res = pfModel.evalDiscreteConicStability(
+                    zFree: zUse,
+                    mu: muVal,
+                    alphaLower: finalPreStepLB,
+                    skipWhenUnconstrainedStable: false,
+                    substrateHistory: preStepSubHistory
+                )
+                gridMode = pfModel.extractAlphaDisplayGrid(res.modeDeltaAlpha)
+            } else {
+                let bm = bilayerModel!
+                var preStepSubHistory = bm.hasPlasticContinuumSubstrate
+                    ? bm.makeZeroSubstratePlasticHistory()
+                    : J2PlasticHistory2D.zero(nGaussPoints: 0)
+                var preStepIntHistory: SubstratePlasticHistory? = bm.usesPlasticSubstrateHistory
+                    ? bm.makeZeroInterfaceSlipHistory()
+                    : nil
+                if bm.hasPlasticContinuumSubstrate || bm.usesPlasticSubstrateHistory {
+                    for item in replayStates {
+                        let committed = bm.commitHistory(
+                            zFree: item.w, mu: item.mu,
+                            subPlasticHistory: preStepSubHistory, intSlipHistory: preStepIntHistory
+                        )
+                        preStepSubHistory = committed.substrate
+                        preStepIntHistory = committed.interface
+                    }
+                }
+                res = bm.evalDiscreteConicStability(
+                    zFree: zUse,
+                    mu: muVal,
+                    alphaLower: finalPreStepLB,
+                    skipWhenUnconstrainedStable: false,
+                    subPlasticHistory: preStepSubHistory,
+                    intSlipHistory: preStepIntHistory
+                )
+                gridMode = bm.extractAlphaDisplayGrid(res.modeDeltaAlpha)
             }
-            let res = pfModel.evalDiscreteConicStability(
-                zFree: zUse,
-                mu: muVal,
-                alphaLower: finalPreStepLB,
-                skipWhenUnconstrainedStable: false,
-                substrateHistory: preStepSubHistory
-            )
-            let gridMode = pfModel.extractAlphaDisplayGrid(res.modeDeltaAlpha)
             await MainActor.run {
                 guard !Task.isCancelled,
                       self.solveGeneration == sGen,
@@ -3499,7 +3544,7 @@ public final class StudioViewModel {
         )
         let clampedLoadSteps = max(4, min(5000, pfLBFGSLoadSteps))
         if clampedLoadSteps != pfLBFGSLoadSteps { pfLBFGSLoadSteps = clampedLoadSteps }
-        let irrevSteps: Int? = ((formulation == .phaseField2D && (pfKind == .at1 || pfIrreversible))
+        let irrevSteps: Int? = ((formulation == .phaseField2D && (pfKind == .at1 || pfIrreversible || (useElasticFoundation && pfUseBilayerSubstrate)))
             || (formulation == .phaseField1D && (pf1DKind == .at1 || pf1DIrreversible || pf1DRequiresLBFGS))) ? clampedLoadSteps : nil
         return ExplorerOptions(
             muScanMin: scanLo,
@@ -3614,7 +3659,9 @@ public final class StudioViewModel {
                     if let buck = pfModel as? BucklingFracture2DModel {
                         return buck.bilayer != nil ? "Live 8-DOF FvK+MITC4" : "Live 6-DOF FvK+MITC4"
                     }
-                    if pfModel is BilayerFracture2DModel { return "Live 5-DOF Bilayer L-BFGS" }
+                    if pfModel is BilayerFracture2DModel {
+                        return isLBFGSMode ? "Live 5-DOF Bilayer L-BFGS" : "Live 5-DOF Bilayer PDAS"
+                    }
                     return isLBFGSMode ? "Live Quasi-Static L-BFGS" : "Live Irreversible Evolution"
                 }()
                 tree = BifurcationTree(branches: [Branch(label: liveLabel, depth: 1, modeN: 1, sign: 1, muStart: liveMuStart)])
@@ -3824,20 +3871,29 @@ public final class StudioViewModel {
                     Self.formatLBFGSConvergenceSuffix(st)
                 )
             } else if let bilayerModel = model as? BilayerFracture2DModel {
-                let (t, st) = PhaseFieldLBFGSSolver.runBilayerQuasiStatic(
-                    model: bilayerModel, options: lbfgsOpts, onProgress: progressCallback, onInnerEvent: innerCallback
-                )
-                resultTree = t
-                recordedRecs = st.innerRecords
-                recordedFrames = st.innerFrames
-                let usedBackend: PhaseFieldLBFGSBackend = (lbfgsOpts.backend == .wolfeMTM && !PhaseFieldLBFGSBackend.isWolfeBackendAvailable)
-                    ? .nativeSwift
-                    : lbfgsOpts.backend
-                lbfgsSummary = String(
-                    format: "5-DOF %@ · %d steps · %d iters · %d P-refreshes · %.2fs%@",
-                    usedBackend.rawValue, st.totalLoadSteps, st.totalLBFGSIters, st.preconditionerRefreshes, st.elapsedSeconds,
-                    Self.formatLBFGSConvergenceSuffix(st)
-                )
+                if isLBFGSMode {
+                    let (t, st) = PhaseFieldLBFGSSolver.runBilayerQuasiStatic(
+                        model: bilayerModel, options: lbfgsOpts, onProgress: progressCallback, onInnerEvent: innerCallback
+                    )
+                    resultTree = t
+                    recordedRecs = st.innerRecords
+                    recordedFrames = st.innerFrames
+                    let usedBackend: PhaseFieldLBFGSBackend = (lbfgsOpts.backend == .wolfeMTM && !PhaseFieldLBFGSBackend.isWolfeBackendAvailable)
+                        ? .nativeSwift
+                        : lbfgsOpts.backend
+                    lbfgsSummary = String(
+                        format: "5-DOF %@ · %d steps · %d iters · %d P-refreshes · %.2fs%@",
+                        usedBackend.rawValue, st.totalLoadSteps, st.totalLBFGSIters, st.preconditionerRefreshes, st.elapsedSeconds,
+                        Self.formatLBFGSConvergenceSuffix(st)
+                    )
+                } else {
+                    let tr = PhaseFieldSolvers.runBilayerPDASWithTrace(
+                        model: bilayerModel, options: expOpts, onProgress: progressCallback, onInnerEvent: innerCallback
+                    )
+                    resultTree = tr.tree
+                    recordedRecs = tr.innerRecords
+                    recordedFrames = tr.innerFrames
+                }
             } else if let pfModel = model as? PhaseFieldFracture2DModel {
                 if isLBFGSMode {
                     let (t, st) = PhaseFieldLBFGSSolver.runQuasiStatic(

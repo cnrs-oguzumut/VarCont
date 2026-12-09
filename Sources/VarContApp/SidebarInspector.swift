@@ -132,8 +132,7 @@ public struct SidebarInspector: View {
         .onChange(of: vm.pfSubstratePlasticity) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfSubstrateYieldStress) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfSubstrateHardeningH) { _, _ in vm.noteUserConfigEdit() }
-        .onChange(of: vm.pfUseBilayerSubstrate) { _, on in
-            if !vm.isSuppressingPresetEdits && on { vm.pfSolverMode = .quasiStaticLBFGS }
+        .onChange(of: vm.pfUseBilayerSubstrate) { _, _ in
             vm.noteUserConfigEdit()
             if vm.isPhaseField2DMode { vm.refreshPotentialPreview() }
         }
@@ -192,10 +191,7 @@ public struct SidebarInspector: View {
         }
         .onChange(of: vm.lam1) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.lam2) { _, _ in vm.noteUserConfigEdit(); if vm.isPhaseField2DMode { vm.refreshPotentialPreview() } }
-        .onChange(of: vm.useElasticFoundation) { _, enabled in
-            if !vm.isSuppressingPresetEdits && enabled && vm.pfUseBilayerSubstrate {
-                vm.pfSolverMode = .quasiStaticLBFGS
-            }
+        .onChange(of: vm.useElasticFoundation) { _, _ in
             vm.noteUserConfigEdit()
             if vm.isPhaseField2DMode { vm.refreshPotentialPreview() }
         }
@@ -1245,7 +1241,7 @@ public struct SidebarInspector: View {
                         .font(.caption2)
                         .foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
-                } else if vm.pfSolverMode == .continuation && nNodesEst > 10_000 {
+                } else if vm.pfSolverMode == .continuation && (nNodesEst * dofsPerNode) > 30_000 {
                     Text("Large mesh for direct sparse LDLᵀ — may take longer (cancel anytime with ⌘.).")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
@@ -1737,22 +1733,31 @@ public struct SidebarInspector: View {
     // MARK: - 4. Unified Solver / Continuation Engine
 
     private var recursionAndContinuationSection: some View {
+        let bilayerActive2D = vm.useElasticFoundation && vm.pfUseBilayerSubstrate
+        let is2DPDAS = vm.isPhaseField2DMode && !vm.pfUseOutOfPlane && vm.pfSolverMode == .continuation
+            && (vm.pfIrreversible || vm.pfKind == .at1 || bilayerActive2D)
+        let isReversibleBilayerPDAS = is2DPDAS && bilayerActive2D && !(vm.pfIrreversible || vm.pfKind == .at1)
         let is2DPFLBFGS = vm.isPhaseField2DMode && vm.pfSolverMode == .quasiStaticLBFGS
         let is1DPFLBFGS = vm.isPhaseField1DMode && vm.effectivePF1DSolverMode == .quasiStaticLBFGS
         let is1DElasticLBFGS = vm.is1DElasticMode && vm.oneDSolverMode == .quasiStaticLBFGS
         let isLBFGS = is2DPFLBFGS || is1DPFLBFGS || is1DElasticLBFGS
-        let isIrrevPDAS = (vm.isPhaseField2DMode && vm.pfSolverMode == .continuation && (vm.pfIrreversible || vm.pfKind == .at1))
+        let isIrrevPDAS = is2DPDAS
             || (vm.isPhaseField1DMode && vm.effectivePF1DSolverMode == .continuation && (vm.pf1DIrreversible || vm.pf1DKind == .at1))
-        let cardTitle = isLBFGS ? "Quasi-Static L-BFGS Solver" : (isIrrevPDAS ? "Irreversible PDAS Solver" : "Continuation Engine")
+        let cardTitle = isLBFGS
+            ? "Quasi-Static L-BFGS Solver"
+            : (isIrrevPDAS ? (isReversibleBilayerPDAS ? "Quasi-Static PDAS Solver" : "Irreversible PDAS Solver") : "Continuation Engine")
         let cardIcon = isLBFGS ? "bolt.fill" : (isIrrevPDAS ? "dial.medium.fill" : "point.3.connected.trianglepath.dotted")
 
         return SidebarCard(title: cardTitle, icon: cardIcon) {
             VStack(alignment: .leading, spacing: 8) {
                 if vm.isPhaseField2DMode {
                     let bilayerActive = vm.useElasticFoundation && vm.pfUseBilayerSubstrate
-                    let mustUseLBFGS = bilayerActive || vm.pfUseOutOfPlane
+                    let mustUseLBFGS = vm.pfUseOutOfPlane
+                    let leftSegmentLabel = (!vm.pfUseOutOfPlane && (vm.pfIrreversible || vm.pfKind == .at1 || bilayerActive))
+                        ? "PDAS"
+                        : "Continuation"
                     Picker("Solver Mode", selection: $vm.pfSolverMode) {
-                        Text("Continuation").tag(PhaseFieldSolverMode.continuation)
+                        Text(leftSegmentLabel).tag(PhaseFieldSolverMode.continuation)
                         Text("L-BFGS").tag(PhaseFieldSolverMode.quasiStaticLBFGS)
                     }
                     .labelsHidden()
@@ -1762,10 +1767,6 @@ public struct SidebarInspector: View {
                     if vm.pfUseOutOfPlane {
                         let dofLabel = bilayerActive ? "8-DOF Bilayer FvK+MITC4" : "6-DOF FvK+MITC4"
                         Text("\(dofLabel) uses Block-SPD Quasi-Static L-BFGS.")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    } else if bilayerActive {
-                        Text("5-DOF Bilayer uses 3-Block SPD Quasi-Static L-BFGS.")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -2091,7 +2092,11 @@ public struct SidebarInspector: View {
                         }
                     }
                 } else if isIrrevPDAS {
-                    let meshDesc = vm.isPhaseField1DMode ? "1D P1" : "Discrete Q1 Conic Escape"
+                    let meshDesc = vm.isPhaseField1DMode
+                        ? "1D P1"
+                        : ((vm.useElasticFoundation && vm.pfUseBilayerSubstrate)
+                            ? "5-DOF Coupled Bilayer Conic Escape"
+                            : "Discrete Q1 Conic Escape")
                     Text("Incremental AM + Exact Sparse PDAS · \(meshDesc)")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
@@ -2322,12 +2327,16 @@ private struct RunFooterBar: View {
                     HStack {
                         Image(systemName: vm.isSolving ? "stop.fill" : "play.fill")
                         let runLabel: String = {
+                            let bilayer2D = vm.useElasticFoundation && vm.pfUseBilayerSubstrate && !vm.pfUseOutOfPlane
                             if (vm.isPhaseField2DMode && vm.pfSolverMode == .quasiStaticLBFGS)
                                 || (vm.isPhaseField1DMode && vm.effectivePF1DSolverMode == .quasiStaticLBFGS)
                                 || (vm.is1DElasticMode && vm.oneDSolverMode == .quasiStaticLBFGS) {
                                 return "Run Quasi-Static L-BFGS"
-                            } else if (vm.isPhaseField2DMode && vm.pfSolverMode == .continuation && (vm.pfIrreversible || vm.pfKind == .at1))
-                                || (vm.isPhaseField1DMode && vm.effectivePF1DSolverMode == .continuation && (vm.pf1DIrreversible || vm.pf1DKind == .at1)) {
+                            } else if vm.isPhaseField2DMode && !vm.pfUseOutOfPlane && vm.pfSolverMode == .continuation
+                                && (vm.pfIrreversible || vm.pfKind == .at1 || bilayer2D) {
+                                return (vm.pfIrreversible || vm.pfKind == .at1) ? "Run Irreversible PDAS" : "Run Quasi-Static PDAS"
+                            } else if vm.isPhaseField1DMode && vm.effectivePF1DSolverMode == .continuation
+                                && (vm.pf1DIrreversible || vm.pf1DKind == .at1) {
                                 return "Run Irreversible PDAS"
                             } else {
                                 return "Run Continuation"

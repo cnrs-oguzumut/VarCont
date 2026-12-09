@@ -599,4 +599,69 @@ struct ProjectArchiveTests {
             #expect(snapOrig.vonMises == snapDec.vonMises)
         }
     }
+
+    @Test("End-to-end 5-DOF Bilayer PDAS trajectory, InnerHistory & substrate fields .vc archive round-trip")
+    func testBilayerPDASArchiveRoundTrip() throws {
+        let model = BilayerFracture2DModel(
+            material: ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: .planeStress, split: .isotropic),
+            pfKind: .at1, gc: 0.35, ell: 0.14, kRes: 1e-5, lam2: 0.55,
+            interfacePlasticity: .elastoplastic, interfaceYieldStress: 0.18, interfaceHardeningH: 0.02,
+            substrate: J2SubstrateMaterial2D(
+                law: .elastoplasticJ2, youngE: 0.35, poissonNu: 0.34, planeKind: .planeStress,
+                yieldStress: 0.10, hardeningH: 0.03, thicknessRatio: 1.8
+            ),
+            irreversible: true, loadingKind: .uniaxialStrain, notchKind: .centerNotch,
+            nx: 6, ny: 4, lx: 1.2, ly: 0.8, bcX: .periodic, bcY: .periodic
+        )
+        var opts = ExplorerOptions()
+        opts.continuation.muMin = 0.0
+        opts.continuation.muMax = 1.1
+        opts.irreversibleLoadSteps = 6
+        opts.recordInnerHistory = true
+        opts.innerFrameStride = 4
+
+        let res = PhaseFieldSolvers.runBilayerPDASWithTrace(model: model, options: opts)
+        #expect(res.tree.branches.count == 1)
+        #expect(!res.innerRecords.isEmpty)
+        #expect(!res.innerFrames.isEmpty)
+
+        struct BilayerPDASBundle: Codable {
+            let tree: BifurcationTree
+            let records: [InnerIterationRecord]
+            let frames: [InnerMinimizationFrame]
+        }
+        let packed = try VarContArchiveCodec.encode(
+            BilayerPDASBundle(tree: res.tree, records: res.innerRecords, frames: res.innerFrames),
+            compress: true
+        )
+        let decoded = try VarContArchiveCodec.decode(BilayerPDASBundle.self, from: packed)
+        try VarContArchiveCodec.validateDOFCounts(tree: decoded.tree, innerFrames: decoded.frames, expectedDOFs: model.nFreeDOFs)
+
+        let origLast = res.tree.branches[0].points.last!
+        let decLast = decoded.tree.branches[0].points.last!
+        #expect(decLast.w == origLast.w)
+        #expect(decLast.substrateSlip == origLast.substrateSlip)
+        #expect(decLast.substratePlasticStrain == origLast.substratePlasticStrain)
+        #expect(decLast.substrateVonMises == origLast.substrateVonMises)
+        #expect(decoded.records == res.innerRecords)
+        #expect(decoded.frames.last?.zFree == res.innerFrames.last?.zFree)
+        #expect(decoded.frames.last?.substratePlasticStrain == res.innerFrames.last?.substratePlasticStrain)
+
+        let snapOrig = model.fieldSnapshot2D(
+            zFree: origLast.w, mu: origLast.mu,
+            nodalSubstrateSlip: origLast.substrateSlip,
+            nodalSubstratePlasticStrain: origLast.substratePlasticStrain,
+            nodalSubstrateVonMises: origLast.substrateVonMises
+        )
+        let snapDec = model.fieldSnapshot2D(
+            zFree: decLast.w, mu: decLast.mu,
+            nodalSubstrateSlip: decLast.substrateSlip,
+            nodalSubstratePlasticStrain: decLast.substratePlasticStrain,
+            nodalSubstrateVonMises: decLast.substrateVonMises
+        )
+        #expect(snapOrig.alpha == snapDec.alpha)
+        #expect(snapOrig.substratePlasticStrain == snapDec.substratePlasticStrain)
+        #expect(snapOrig.substrateVonMises == snapDec.substrateVonMises)
+        #expect(snapOrig.substrateSlip == snapDec.substrateSlip)
+    }
 }

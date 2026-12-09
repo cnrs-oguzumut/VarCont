@@ -168,7 +168,7 @@ public struct ProfileInspectorView: View {
                         .toggleStyle(.checkbox)
                         .fixedSize()
                         .help("Overlay deformation gradient F(X) = 1/η on the profile plot")
-                } else if is2DPF, vm.activeModel is PhaseFieldFracture2DModel, !vm.isSolving, (vm.inspection.hovered != nil || !vm.inspectingInnerSteps), let target = vm.inspection.active {
+                } else if is2DPF, (vm.activeModel is PhaseFieldFracture2DModel || vm.activeModel is BilayerFracture2DModel), !vm.isSolving, (vm.inspection.hovered != nil || !vm.inspectingInnerSteps), let target = vm.inspection.active {
                     if let ci = vm.conicInspection, ci.pointID == target.point.id {
                         let statusTag = ci.isStable
                             ? (ci.isPurelyBilateral ? "C Stable" : "δα≥0 Stable")
@@ -200,7 +200,7 @@ public struct ProfileInspectorView: View {
                         .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                         .foregroundStyle(.secondary)
                         .fixedSize()
-                        .help("Discrete 3-DOF conic Rayleigh check applies to single-layer brittle film models")
+                        .help("5-DOF coupled brittle film + elastoplastic continuum substrate model")
                 }
 
                 if resolvedSpatial != nil || vm.hasExportableData {

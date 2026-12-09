@@ -4073,22 +4073,69 @@ public enum PhaseFieldLBFGSSolver {
         let fluct = zip(z, zHom).map(-)
         let ampS = model.normS(fluct)
         let needGoldstoneVecs = model.supportsGoldstoneTranslation && ampS > 1e-3
+        let needConic = model.film.irreversible
 
         let spec = AccelerateLA.lowestSparseEigenpairsCholeskyShift(
-            kRed, k: 6, fixedMask: fixedMask, fixedDiagCutoff: fixedDiag, computeVectors: needGoldstoneVecs
+            kRed, k: 6, fixedMask: fixedMask, fixedDiagCutoff: fixedDiag,
+            computeVectors: needGoldstoneVecs || needConic
         )
         if Task.isCancelled || spec.nNeg < 0 || (!spec.converged && spec.eigenvalues.isEmpty) {
             return (.nan, .nan, -1, [], freeCount)
         }
+        let vals = spec.eigenvalues
         var nNeg = spec.nNeg
-        if nNeg > 0, needGoldstoneVecs, !spec.eigenvalues.isEmpty, !spec.eigenvectors.isEmpty {
-            nNeg = neutralizePeriodicGoldstoneModes(
+        var seedMode: [Double]? = spec.eigenvectors.first
+        if nNeg > 0, needGoldstoneVecs, !vals.isEmpty, !spec.eigenvectors.isEmpty {
+            let gold = neutralizePeriodicGoldstoneModes(
                 model: model, z: z, fixedMask: fixedMask,
-                vals: spec.eigenvalues, vecs: spec.eigenvectors, nNeg: nNeg
-            ).nNeg
+                vals: vals, vecs: spec.eigenvectors, nNeg: nNeg
+            )
+            nNeg = gold.nNeg
+            seedMode = gold.seedMode
         }
-        let kappaRaw = spec.eigenvalues.first ?? .nan
-        return (kappaRaw, kappaRaw, nNeg, Array(spec.eigenvalues.prefix(4)), freeCount)
+
+        var kappaRaw = vals.first ?? .nan
+        var kappaH1 = kappaRaw
+        if needConic && nNeg > 0 {
+            let stFull = EvalState(
+                valid: true, energy: ge.energy, force: ge.force, residual: ge.gradient,
+                stiffness: .sparse(kFull), residualMu: nil,
+                extra: model.stateExtra(from: ge, zFree: z, mu: mu)
+            )
+            let conic = model.evalDiscreteConicStability(
+                zFree: z, mu: mu, state: stFull, alphaLower: preStepAlphaLower,
+                skipWhenUnconstrainedStable: false,
+                subPlasticHistory: preStepSubHistory, intSlipHistory: preStepIntHistory,
+                precomputedUnconstrainedNNeg: nNeg, precomputedSeedMode: seedMode
+            )
+            var conicKappaRaw = Double.nan
+            if conic.lambdaCone.isFinite, conic.modeCoupled.count == kFull.n {
+                let vC = conic.modeCoupled
+                let kv = kFull.matVec(vC)
+                var vKv = 0.0
+                var vNorm2Sq = 0.0
+                for i in 0..<vC.count {
+                    vKv += vC[i] * kv[i]
+                    vNorm2Sq += vC[i] * vC[i]
+                }
+                if vNorm2Sq > 1e-24 {
+                    conicKappaRaw = vKv / vNorm2Sq
+                }
+            }
+            if conic.isUnilaterallyStable {
+                nNeg = 0
+                if conicKappaRaw.isFinite {
+                    kappaRaw = max(0.0, conicKappaRaw)
+                } else if kappaRaw.isFinite && kappaRaw < 0.0 {
+                    kappaRaw = 0.0
+                }
+                kappaH1 = kappaRaw
+            } else if conicKappaRaw.isFinite {
+                kappaRaw = min(kappaRaw.isFinite ? kappaRaw : conicKappaRaw, conicKappaRaw)
+                kappaH1 = kappaRaw
+            }
+        }
+        return (kappaRaw, kappaH1, nNeg, Array(vals.prefix(4)), freeCount)
     }
 
     // MARK: - 2D Out-of-Plane Buckling + Phase-Field Fracture Solver (6-DOF & 8-DOF)

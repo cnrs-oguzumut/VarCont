@@ -286,7 +286,7 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
 
         if cfg.formulation == .phaseField2D {
             let oopEnabled = (cfg.pfOutOfPlane?.enabled == true)
-            if ((cfg.useElasticFoundation && cfg.pfUseBilayerSubstrate) || oopEnabled) && cfg.pfSolverMode != .quasiStaticLBFGS {
+            if oopEnabled && cfg.pfSolverMode != .quasiStaticLBFGS {
                 cfg.pfSolverMode = .quasiStaticLBFGS
             }
             let minNx = (cfg.pfBCX == .periodic) ? 3 : 4

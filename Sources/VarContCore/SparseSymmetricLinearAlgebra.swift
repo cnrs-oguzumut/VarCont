@@ -873,6 +873,38 @@ extension AccelerateLA {
         return (Int(nPos), Int(nZero), Int(nNeg))
     }
 
+    /// Reusable sparse symmetric `LDLᵀ` factorization handle (scoped for multi-solve Schur/SPG loops).
+    package final class SparseLDLTFactor: @unchecked Sendable {
+        package let n: Int
+        private let cache: SparseSymbolicCache
+        private let lock = NSLock()
+        private var factors: SparseOpaqueFactorization_Double
+
+        init?(matrix: SparseSymmetricCSC) {
+            guard let f = AccelerateLA.factorSparseLDLTTPP(matrix) else { return nil }
+            self.n = matrix.n
+            self.cache = matrix.pattern.symbolicCache
+            self.factors = f
+        }
+
+        deinit {
+            SparseCleanup(factors)
+        }
+
+        package func solve(_ rhs: [Double]) -> [Double]? {
+            guard rhs.count == n, n > 0, rhs.allSatisfy(\.isFinite) else { return nil }
+            lock.lock()
+            defer { lock.unlock() }
+            return withExtendedLifetime(cache) {
+                AccelerateLA.solveWithFactors(factors, rhs: rhs)
+            }
+        }
+    }
+
+    package static func makeLDLTFactor(_ S: SparseSymmetricCSC) -> SparseLDLTFactor? {
+        SparseLDLTFactor(matrix: S)
+    }
+
     /// Fast in-place fixed-DOF sparse symmetric solve reusing the cached symbolic factorization (zero re-ordering).
     /// Returns `x` with `x[i] = 0` for all `fixedMask[i] == true`.
     public static func solveSparseFixed(
