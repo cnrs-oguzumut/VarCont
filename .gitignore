@@ -20,4 +20,10 @@ DerivedData/
 cloudflare-license-worker/node_modules
 cloudflare-license-worker/.wrangler
 cloudflare-license-worker/.dev.vars
+/.build-direct-sparkle
+/.build-unlimited
+/build-unlimited
+cloudflare-sparkle-worker/node_modules
+cloudflare-sparkle-worker/.wrangler
+cloudflare-sparkle-worker/.dev.vars
 Sources/CAlglib/alglib/

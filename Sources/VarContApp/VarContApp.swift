@@ -59,14 +59,33 @@ final class VarContAppDelegate: NSObject, NSApplicationDelegate {
 struct VarContApp: App {
     @NSApplicationDelegateAdaptor(VarContAppDelegate.self) private var appDelegate
     @State private var vm = StudioViewModel()
+    #if VARCONT_USE_SPARKLE
+    @State private var updaterController = SparkleUpdaterController()
+    #endif
 
     var body: some Scene {
         Window("VarCont — Variational Continuation Studio", id: "main") {
             VarContRootView(vm: vm)
                 .frame(minWidth: 1120, minHeight: 720)
+                #if VARCONT_USE_SPARKLE
+                .onAppear {
+                    let viewModel = vm
+                    updaterController.isBusySolving = { [weak viewModel] in viewModel?.isSolving ?? false }
+                }
+                .onChange(of: vm.isSolving) { _, solving in
+                    if !solving {
+                        updaterController.notifySolveFinished()
+                    }
+                }
+                #endif
         }
         .defaultSize(width: 1440, height: 900)
         .commands {
+            #if VARCONT_USE_SPARKLE
+            CommandGroup(after: .appInfo) {
+                CheckForUpdatesCommandView(updater: updaterController)
+            }
+            #endif
             CommandGroup(replacing: .newItem) {
                 Button("Open Project (.vc)…") {
                     VarContProjectIO.openProjectPanel(vm: vm)

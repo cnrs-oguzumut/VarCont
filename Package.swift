@@ -6,6 +6,7 @@ let packageDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
 let hasLocalWolfeHeaders = FileManager.default.fileExists(
     atPath: packageDir.appendingPathComponent("Sources/CAlglib/alglib/optimization.h").path
 )
+let useSparkle = ProcessInfo.processInfo.environment["VARCONT_USE_SPARKLE"] == "1"
 
 let package = Package(
     name: "VarCont",
@@ -22,6 +23,11 @@ let package = Package(
             targets: ["VarContApp"]
         )
     ],
+    dependencies: useSparkle
+        ? [
+            .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.6.4")
+          ]
+        : [],
     targets: [
         .target(
             name: "CAccelerateLAPACK",
@@ -57,7 +63,15 @@ let package = Package(
         ),
         .executableTarget(
             name: "VarContApp",
-            dependencies: ["VarContCore"],
+            dependencies: useSparkle
+                ? [
+                    "VarContCore",
+                    .product(name: "Sparkle", package: "Sparkle")
+                  ]
+                : ["VarContCore"],
+            swiftSettings: useSparkle
+                ? [.define("VARCONT_USE_SPARKLE")]
+                : [],
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("SwiftUI"),
@@ -67,7 +81,9 @@ let package = Package(
                 .linkedFramework("CoreVideo"),
                 .linkedFramework("Metal"),
                 .linkedFramework("MetalKit")
-            ]
+            ] + (useSparkle
+                ? [.unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"])]
+                : [])
         ),
         .testTarget(
             name: "VarContCoreTests",

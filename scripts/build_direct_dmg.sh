@@ -7,18 +7,21 @@
 #   UPLOAD_R2=1 bash scripts/build_direct_dmg.sh      # Same + upload to Cloudflare R2 (varcont-releases)
 #   bash scripts/build_direct_dmg.sh --skip-notarize  # Local build + sign only (no Apple notarization)
 #   bash scripts/build_direct_dmg.sh --unlimited      # Developer-ID signed & notarized unlimited DMG (no trial/license gate)
+#   bash scripts/build_direct_dmg.sh --unlimited --sparkle # Same + embed Sparkle 2 framework & emit Sparkle .zip update archive
 
 set -euo pipefail
 export COPYFILE_DISABLE=1
 
 SKIP_NOTARIZE=false
 UNLIMITED_BUILD=false
+SPARKLE_BUILD=false
 for arg in "$@"; do
     case "$arg" in
         --skip-notarize) SKIP_NOTARIZE=true ;;
         --unlimited) UNLIMITED_BUILD=true ;;
+        --sparkle) SPARKLE_BUILD=true ;;
         --help|-h)
-            echo "Usage: [UPLOAD_R2=1] [APP_VERSION=1.0.0] $0 [--skip-notarize] [--unlimited]"
+            echo "Usage: [UPLOAD_R2=1] [APP_VERSION=1.0.0] [BUILD_NUMBER=1] $0 [--skip-notarize] [--unlimited] [--sparkle]"
             exit 0 ;;
         *) echo "ERROR: Unknown argument: $arg" >&2; exit 2 ;;
     esac
@@ -44,22 +47,36 @@ KEY_PATH="${ASC_API_KEY_PATH:-${ASC_KEY_PATH:-}}"
 KEY_ID="${ASC_API_KEY_ID:-${ASC_KEY_ID:-}}"
 ISSUER_ID="${ASC_API_ISSUER_ID:-${ASC_ISSUER_ID:-}}"
 
-if [[ "$UNLIMITED_BUILD" == true ]]; then
+if [[ "$UNLIMITED_BUILD" == true && "$SPARKLE_BUILD" == true ]]; then
+    SWIFT_BUILD_DIR="$ROOT_DIR/.build-unlimited"
+    BUILD_DIR="$ROOT_DIR/build-unlimited"
+    DMG_NAME="$APP_NAME-$VERSION-Unlimited.dmg"
+    UNLIMITED_SUFFIX="-Unlimited"
+elif [[ "$UNLIMITED_BUILD" == true ]]; then
     SWIFT_BUILD_DIR="$ROOT_DIR/.build"
     BUILD_DIR="$ROOT_DIR/build-unlimited"
     DMG_NAME="$APP_NAME-$VERSION-Unlimited.dmg"
+    UNLIMITED_SUFFIX="-Unlimited"
+elif [[ "$SPARKLE_BUILD" == true ]]; then
+    SWIFT_BUILD_DIR="$ROOT_DIR/.build-direct-sparkle"
+    BUILD_DIR="$ROOT_DIR/build-direct"
+    DMG_NAME="$APP_NAME-$VERSION.dmg"
+    UNLIMITED_SUFFIX=""
 else
     SWIFT_BUILD_DIR="$ROOT_DIR/.build-direct"
     BUILD_DIR="$ROOT_DIR/build-direct"
     DMG_NAME="$APP_NAME-$VERSION.dmg"
+    UNLIMITED_SUFFIX=""
 fi
 DIST_DIR="$ROOT_DIR/dist"
 APP_BUNDLE="$BUILD_DIR/$APP_NAME.app"
 CONTENTS="$APP_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS/MacOS"
+FRAMEWORKS_DIR="$CONTENTS/Frameworks"
 RES_DIR="$CONTENTS/Resources"
 DMG_STAGING="$BUILD_DIR/dmg-staging"
 DMG_PATH="$DIST_DIR/$DMG_NAME"
+SPARKLE_ZIP_PATH="$DIST_DIR/${APP_NAME}-${VERSION}-b${BUILD_NUMBER}${UNLIMITED_SUFFIX}.zip"
 
 echo "==> Checking Developer ID signing identity..."
 if ! security find-identity -v -p codesigning | grep -Fq "$SIGNING_IDENTITY"; then
@@ -84,21 +101,62 @@ if [[ "$SKIP_NOTARIZE" != true ]]; then
     fi
 fi
 
-SDK_VERSION="$(xcrun --sdk macosx --show-sdk-version)"
-if [[ "$UNLIMITED_BUILD" == true ]]; then
-    echo "==> Building $EXECUTABLE_NAME UNLIMITED (no license/trial gate; macOS SDK $SDK_VERSION)..."
-    swift build -c release \
-        --build-path "$SWIFT_BUILD_DIR" \
-        --product "$EXECUTABLE_NAME"
-else
-    echo "==> Building $EXECUTABLE_NAME with -DVARCONT_DIRECT_LICENSING (macOS SDK $SDK_VERSION)..."
-    swift build -c release \
-        --build-path "$SWIFT_BUILD_DIR" \
-        --product "$EXECUTABLE_NAME" \
-        -Xswiftc -DVARCONT_DIRECT_LICENSING
+if [[ "$SPARKLE_BUILD" == true ]]; then
+    SPARKLE_WORKER_URL="${SPARKLE_WORKER_URL:-}"
+    SPARKLE_WORKER_URL="${SPARKLE_WORKER_URL%/}"
+    SPARKLE_PUBLIC_ED_KEY="${SPARKLE_PUBLIC_ED_KEY:-}"
+    SPARKLE_FRIENDS_TOKEN="${SPARKLE_FRIENDS_TOKEN:-}"
+    if [[ -z "$SPARKLE_PUBLIC_ED_KEY" ]]; then
+        echo "ERROR: Missing SPARKLE_PUBLIC_ED_KEY (set in deploy.env or environment) for --sparkle build." >&2
+        exit 1
+    fi
+    if [[ -z "$SPARKLE_WORKER_URL" ]]; then
+        echo "ERROR: Missing SPARKLE_WORKER_URL (set in deploy.env or environment) for --sparkle build." >&2
+        exit 1
+    fi
+    if [[ "$UNLIMITED_BUILD" == true ]]; then
+        if [[ -z "$SPARKLE_FRIENDS_TOKEN" ]]; then
+            echo "ERROR: Missing SPARKLE_FRIENDS_TOKEN (set in deploy.env or environment) for --unlimited --sparkle build." >&2
+            exit 1
+        fi
+        SPARKLE_FEED_URL="${SPARKLE_WORKER_URL}/friends/${SPARKLE_FRIENDS_TOKEN}/appcast.xml"
+    else
+        SPARKLE_FEED_URL="${SPARKLE_WORKER_URL}/public/appcast.xml"
+    fi
 fi
 
-BIN_PATH="$(swift build -c release --build-path "$SWIFT_BUILD_DIR" --show-bin-path)/$EXECUTABLE_NAME"
+SDK_VERSION="$(xcrun --sdk macosx --show-sdk-version)"
+if [[ "$UNLIMITED_BUILD" == true ]]; then
+    echo "==> Building $EXECUTABLE_NAME UNLIMITED (sparkle=$SPARKLE_BUILD; no license/trial gate; macOS SDK $SDK_VERSION)..."
+    if [[ "$SPARKLE_BUILD" == true ]]; then
+        VARCONT_USE_SPARKLE=1 swift build -c release \
+            --build-path "$SWIFT_BUILD_DIR" \
+            --product "$EXECUTABLE_NAME"
+    else
+        swift build -c release \
+            --build-path "$SWIFT_BUILD_DIR" \
+            --product "$EXECUTABLE_NAME"
+    fi
+else
+    echo "==> Building $EXECUTABLE_NAME with -DVARCONT_DIRECT_LICENSING (sparkle=$SPARKLE_BUILD; macOS SDK $SDK_VERSION)..."
+    if [[ "$SPARKLE_BUILD" == true ]]; then
+        VARCONT_USE_SPARKLE=1 swift build -c release \
+            --build-path "$SWIFT_BUILD_DIR" \
+            --product "$EXECUTABLE_NAME" \
+            -Xswiftc -DVARCONT_DIRECT_LICENSING
+    else
+        swift build -c release \
+            --build-path "$SWIFT_BUILD_DIR" \
+            --product "$EXECUTABLE_NAME" \
+            -Xswiftc -DVARCONT_DIRECT_LICENSING
+    fi
+fi
+
+if [[ "$SPARKLE_BUILD" == true ]]; then
+    BIN_PATH="$(VARCONT_USE_SPARKLE=1 swift build -c release --build-path "$SWIFT_BUILD_DIR" --show-bin-path)/$EXECUTABLE_NAME"
+else
+    BIN_PATH="$(swift build -c release --build-path "$SWIFT_BUILD_DIR" --show-bin-path)/$EXECUTABLE_NAME"
+fi
 if [[ ! -f "$BIN_PATH" ]]; then
     echo "ERROR: Compiled binary not found at $BIN_PATH" >&2
     exit 1
@@ -110,6 +168,28 @@ mkdir -p "$MACOS_DIR" "$RES_DIR" "$DIST_DIR" "$DMG_STAGING"
 
 cp "$BIN_PATH" "$MACOS_DIR/$EXECUTABLE_NAME"
 chmod +x "$MACOS_DIR/$EXECUTABLE_NAME"
+
+if [[ "$SPARKLE_BUILD" == true ]]; then
+    SPARKLE_FW="$SWIFT_BUILD_DIR/artifacts/sparkle/Sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework"
+    if [[ ! -d "$SPARKLE_FW" ]]; then
+        SPARKLE_FW="$(find "$SWIFT_BUILD_DIR/artifacts" -name Sparkle.framework -type d | head -n 1 || true)"
+    fi
+    if [[ -z "$SPARKLE_FW" || ! -d "$SPARKLE_FW" ]]; then
+        echo "ERROR: Sparkle.framework not found under $SWIFT_BUILD_DIR/artifacts" >&2
+        exit 1
+    fi
+    mkdir -p "$FRAMEWORKS_DIR"
+    ditto "$SPARKLE_FW" "$FRAMEWORKS_DIR/Sparkle.framework"
+
+    if ! otool -L "$MACOS_DIR/$EXECUTABLE_NAME" | grep -Fq "@rpath/Sparkle.framework"; then
+        echo "ERROR: $EXECUTABLE_NAME does not link @rpath/Sparkle.framework" >&2
+        exit 1
+    fi
+    if ! otool -l "$MACOS_DIR/$EXECUTABLE_NAME" | grep -Fq "@executable_path/../Frameworks"; then
+        echo "ERROR: $EXECUTABLE_NAME LC_RPATH missing @executable_path/../Frameworks" >&2
+        exit 1
+    fi
+fi
 
 if [[ -f "$ROOT_DIR/build/VarCont.app/Contents/Resources/AppIcon.icns" ]]; then
     cp "$ROOT_DIR/build/VarCont.app/Contents/Resources/AppIcon.icns" "$RES_DIR/AppIcon.icns"
@@ -154,6 +234,7 @@ cat > "$CONTENTS/Info.plist" <<PLIST
     <string>NSApplication</string>
     <key>ITSAppUsesNonExemptEncryption</key>
     <false/>
+PLIST_SPARKLE_PLACEHOLDER
     <key>CFBundleDocumentTypes</key>
     <array>
         <dict>
@@ -193,9 +274,61 @@ cat > "$CONTENTS/Info.plist" <<PLIST
 </plist>
 PLIST
 
+if [[ "$SPARKLE_BUILD" == true ]]; then
+    python3 - "$CONTENTS/Info.plist" "$SPARKLE_FEED_URL" "$SPARKLE_PUBLIC_ED_KEY" <<'PY'
+import html
+import sys
+plist_path, feed_url, ed_key = sys.argv[1:4]
+with open(plist_path, "r", encoding="utf-8") as f:
+    text = f.read()
+sparkle_xml = (
+    f"    <key>SUFeedURL</key>\n"
+    f"    <string>{html.escape(feed_url)}</string>\n"
+    f"    <key>SUPublicEDKey</key>\n"
+    f"    <string>{html.escape(ed_key)}</string>\n"
+    f"    <key>SUEnableAutomaticChecks</key>\n"
+    f"    <true/>\n"
+    f"    <key>SUScheduledCheckInterval</key>\n"
+    f"    <integer>86400</integer>\n"
+    f"    <key>SUAllowsAutomaticUpdates</key>\n"
+    f"    <false/>"
+)
+text = text.replace("PLIST_SPARKLE_PLACEHOLDER", sparkle_xml)
+with open(plist_path, "w", encoding="utf-8") as f:
+    f.write(text)
+PY
+else
+    python3 - "$CONTENTS/Info.plist" <<'PY'
+import sys
+plist_path = sys.argv[1]
+with open(plist_path, "r", encoding="utf-8") as f:
+    text = f.read()
+text = text.replace("PLIST_SPARKLE_PLACEHOLDER\n", "")
+with open(plist_path, "w", encoding="utf-8") as f:
+    f.write(text)
+PY
+fi
+
 xattr -cr "$APP_BUNDLE"
 
 echo "==> Signing $APP_BUNDLE with Developer ID + Hardened Runtime..."
+if [[ "$SPARKLE_BUILD" == true ]]; then
+    SPARKLE_VER="$FRAMEWORKS_DIR/Sparkle.framework/Versions/Current"
+    if [[ ! -d "$SPARKLE_VER" ]]; then
+        SPARKLE_VER="$FRAMEWORKS_DIR/Sparkle.framework/Versions/B"
+    fi
+    for xpc in "$SPARKLE_VER/XPCServices/"*.xpc; do
+        [[ -d "$xpc" ]] && codesign --force --options runtime --timestamp --sign "$SIGNING_IDENTITY" "$xpc"
+    done
+    if [[ -f "$SPARKLE_VER/Autoupdate" ]]; then
+        codesign --force --options runtime --timestamp --sign "$SIGNING_IDENTITY" "$SPARKLE_VER/Autoupdate"
+    fi
+    if [[ -d "$SPARKLE_VER/Updater.app" ]]; then
+        codesign --force --options runtime --timestamp --sign "$SIGNING_IDENTITY" "$SPARKLE_VER/Updater.app"
+    fi
+    codesign --force --options runtime --timestamp --sign "$SIGNING_IDENTITY" "$FRAMEWORKS_DIR/Sparkle.framework"
+fi
+
 codesign --force --options runtime --timestamp \
     --sign "$SIGNING_IDENTITY" \
     "$MACOS_DIR/$EXECUTABLE_NAME"
@@ -222,6 +355,12 @@ if [[ "$SKIP_NOTARIZE" != true ]]; then
     echo "==> Stapling and validating $APP_NAME.app..."
     xcrun stapler staple "$APP_BUNDLE"
     xcrun stapler validate "$APP_BUNDLE"
+fi
+
+if [[ "$SPARKLE_BUILD" == true ]]; then
+    echo "==> Creating Sparkle update archive $SPARKLE_ZIP_PATH..."
+    rm -f "$SPARKLE_ZIP_PATH"
+    ditto -c -k --sequesterRsrc --keepParent "$APP_BUNDLE" "$SPARKLE_ZIP_PATH"
 fi
 
 echo "==> Creating DMG $DMG_PATH..."
