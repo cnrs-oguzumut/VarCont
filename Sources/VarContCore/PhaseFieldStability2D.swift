@@ -1797,7 +1797,7 @@ extension PhaseFieldFracture2DModel {
 
         var nNegUnconstrained = precomputedUnconstrainedNNeg ?? -1
         var eigSeedV0: [Double]? = precomputedSeedMode
-        if precomputedUnconstrainedNNeg == nil && nFree <= 20_000 {
+        if precomputedUnconstrainedNNeg == nil {
             let kRed = kFull.withFixedDOFs(fixedMask)
             nNegUnconstrained = AccelerateLA.countNegativeEigenvalues(.sparse(kRed)) ?? -1
 

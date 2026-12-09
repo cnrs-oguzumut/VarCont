@@ -3534,6 +3534,84 @@ struct PhaseFieldFracture2DTests {
         #expect(stabPoly.isValid)
         #expect(stabPoly.zenerRatio < 1.5)
     }
+
+    @Test("Polycrystal coarse-step brittle snap-through converges cleanly with Wolfe + Adaptive SPD")
+    func testPolycrystalCoarseLoadStepWolfeAdaptiveSPDConverges() throws {
+        let polyCfg = PolycrystalConfig2D(
+            enabled: true,
+            orientationMode: .random3D,
+            grainCount: 12,
+            minMisorientationDeg: 10.0,
+            gbToughnessRatio: 0.35,
+            seed: 42
+        )
+        let matCubic = ElasticMaterial2D(
+            youngE: 1.0, poissonNu: 0.28, planeKind: .planeStress,
+            split: .cubic, cubicTextureF: 1.0, cubicAngleDeg: 0.0,
+            cubicSingleCrystal: (247.0, 153.0, 122.0), normalizeCubicByYoungE: true
+        )
+        let mesh = QuadMesh2D(nx: 32, ny: 32, lx: 4.0, ly: 4.0, bcX: .periodic, bcY: .periodic)
+        let model = PhaseFieldFracture2DModel(
+            material: matCubic, pfKind: .at1, gc: 1.0, ell: 0.25, kRes: 1e-6, lam2: 1.0,
+            irreversible: true, irreversibilityMode: .monotoneEverywhere,
+            loadingKind: .uniaxialStress,
+            polycrystal: polyCfg, mesh: mesh
+        )
+        let backend: PhaseFieldLBFGSBackend = PhaseFieldLBFGSBackend.isWolfeBackendAvailable ? .wolfeMTM : .nativeSwift
+        let opts = PhaseFieldLBFGSOptions(
+            muMin: 0.0, muMax: 1.5, nLoadSteps: 8,
+            backend: backend, preconditioner: .adaptiveBlockSPD,
+            historyM: 15, maxLBFGSIters: 500, gradTol: 1e-5, alMaxOuter: 8, alConstraintTol: 1e-5,
+            noiseAmplitude: 0.0
+        )
+        let (tree, stats) = PhaseFieldLBFGSSolver.runQuasiStatic(model: model, options: opts)
+        let pts = tree.branches.first?.points ?? []
+        #expect(pts.count == 9)
+        #expect(stats.unconvergedSteps == 0, "Expected all coarse polycrystal steps to converge, got \(stats.unconvergedSteps) unconverged (maxG=\(stats.maxStepGradNorm))")
+        #expect(stats.maxStepGradNorm.isFinite && stats.maxStepGradNorm <= 1.5e-5, "maxStepGradNorm=\(stats.maxStepGradNorm)")
+        #expect((pts.last?.extra.maxDamage ?? 0.0) > 0.9, "Expected polycrystal crack nucleation & propagation by mu=1.5")
+        #expect(stats.preconditionerRefreshes < 60, "Excessive P refreshes: \(stats.preconditionerRefreshes)")
+    }
+
+    @Test("Element-centered periodic T^2 stripe avoids Peierls-Nabarro node-centered saddle on even and odd meshes")
+    func testElementCenteredPeriodicStripeAvoidsPeierlsNabarroSaddle() throws {
+        let mat = ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: .planeStress, split: .isotropic)
+        for nx in [24, 25] {
+            let mesh = QuadMesh2D(nx: nx, ny: 14, lx: 1.0, ly: 0.6, bcX: .periodic, bcY: .periodic, pinRigidModes: false)
+            let model = PhaseFieldFracture2DModel(
+                material: mat, pfKind: .at2, gc: 0.5, ell: 0.08, kRes: 1e-6,
+                lam2: 0.85, irreversible: false, loadingKind: .uniaxialStress, mesh: mesh
+            )
+            var opts = ExplorerOptions()
+            opts.muScanMin = 1.5
+            opts.muScanMax = 2.4
+            opts.nScanTrivial = 80
+            opts.maxPrimaryModes = 2
+            opts.maxDepth = 1
+            opts.maxTotalBranches = 4
+            opts.continuation.muMin = 0.0
+            opts.continuation.muMax = 2.0
+            opts.continuation.dsInit = 0.06
+            opts.continuation.dsMax = 0.06
+            opts.continuation.maxSteps = 130
+            opts.continuation.thetaMu = 0.5
+
+            let tree = PhaseFieldSolvers.explore(model: model, options: opts)
+            let stripeBr = try #require(tree.branches.first { $0.label.contains("stripe 0°") })
+            #expect(stripeBr.folds.count >= 1, "nx=\(nx): expected fold on stripe 0° branch")
+            let stableCracked = stripeBr.points.filter { $0.nNeg == 0 && $0.extra.maxDamage > 0.90 && $0.extra.dE < -0.10 }
+            #expect(!stableCracked.isEmpty, "nx=\(nx): expected genuinely stable (nNeg==0) post-fold cracked states on stripe 0°")
+            if nx == 24, let pt = stableCracked.first {
+                // Two adjacent columns must share the peak straddling an element center rather than a single node peak
+                let row0 = (0..<mesh.nNodes).filter { abs(mesh.nodeY[$0]) < 1e-9 }.sorted {
+                    pt.w[mesh.alphaNodeToCoupled[$0]] > pt.w[mesh.alphaNodeToCoupled[$1]]
+                }
+                let peak0 = pt.w[mesh.alphaNodeToCoupled[row0[0]]]
+                let peak1 = pt.w[mesh.alphaNodeToCoupled[row0[1]]]
+                #expect(abs(peak0 - peak1) < 1e-4, "Expected element-centered equal peak pair on nx=24, got \(peak0) vs \(peak1)")
+            }
+        }
+    }
 }
 
 private final class SendableRecordsBox: @unchecked Sendable {

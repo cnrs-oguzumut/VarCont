@@ -589,6 +589,11 @@ private struct CrosshairOverlayView: View {
                             Text(stabText)
                                 .fontWeight(.semibold)
                                 .foregroundStyle(stabColor)
+                            if pt.extra.solverConverged == 0.0 && pt.extra.solverGradNorm.isFinite {
+                                Text(String(format: "⚠ UNCONV ‖g‖_P=%.2e", pt.extra.solverGradNorm))
+                                    .fontWeight(.semibold)
+                                    .foregroundStyle(.orange)
+                            }
                         }
                         .font(.system(.caption2, design: .monospaced))
                         .lineLimit(1)

@@ -169,11 +169,7 @@ public struct SidebarInspector: View {
         .onChange(of: vm.pfLy) { _, _ in vm.noteUserConfigEdit(); if vm.isPhaseField2DMode && (!vm.useElasticFoundation || vm.pfUseBilayerSubstrate || vm.pfUsePolycrystal) { vm.refreshPotentialPreview() } }
         .onChange(of: vm.pfNx) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfNy) { _, _ in vm.noteUserConfigEdit() }
-        .onChange(of: vm.pfSolverMode) { _, newMode in
-            if !vm.isSuppressingPresetEdits && newMode == .continuation {
-                if vm.pfNx > 64 { vm.pfNx = 64 }
-                if vm.pfNy > 64 { vm.pfNy = 64 }
-            }
+        .onChange(of: vm.pfSolverMode) { _, _ in
             vm.noteUserConfigEdit()
         }
         .onChange(of: vm.pfLBFGSBackend) { _, _ in vm.noteUserConfigEdit() }
@@ -1072,7 +1068,7 @@ public struct SidebarInspector: View {
     private var phaseFieldDomainAndMeshSection: some View {
         let minNx = (vm.pfBCX == .periodic) ? 3 : 4
         let minNy = (vm.pfBCY == .periodic) ? 3 : 4
-        let maxMesh = (vm.pfSolverMode == .quasiStaticLBFGS) ? 1024 : 64
+        let maxMesh = 1024
         let cNx = max(minNx, min(maxMesh, vm.pfNx))
         let cNy = max(minNy, min(maxMesh, vm.pfNy))
         let hMax = max(max(0.1, vm.pfLx) / Double(cNx), max(0.1, vm.pfLy) / Double(cNy))
@@ -1243,6 +1239,18 @@ public struct SidebarInspector: View {
                 Text(String(format: "%@ · ~%d DOFs · ℓ/h = %.2f", meshTag, nNodesEst * dofsPerNode, ellOverH))
                     .font(.caption2)
                     .foregroundStyle(ellOverH < 1.5 ? Color.orange : Color.secondary)
+
+                if vm.pfNx > maxMesh || vm.pfNy > maxMesh {
+                    Text("Clamped to \(maxMesh)×\(maxMesh) maximum grid size.")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if vm.pfSolverMode == .continuation && nNodesEst > 10_000 {
+                    Text("Large mesh for direct sparse LDLᵀ — may take longer (cancel anytime with ⌘.).")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
 
                 if ellOverH < 1.5 {
                     Label("Under-resolved: increase Nx/Ny or ℓ so ℓ/h ≥ 2.", systemImage: "exclamationmark.triangle.fill")

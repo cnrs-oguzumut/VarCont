@@ -103,6 +103,12 @@ public struct ProfileInspectorView: View {
                             Text("\(vm.activeParamLabel) = \(String(format: "%.5f", pt.mu))")
                             Text("\(vm.activeFormulation == .eulerian ? "J_α" : "E") = \(pt.energy.isFinite ? String(format: "%.5f", pt.energy) : "—")")
                             Text("\(vm.activeFormulation == .eulerian ? "P" : "σ") = \(pt.extra.deviceForceP.isFinite ? String(format: "%.5f", pt.extra.deviceForceP) : "—")")
+                            if pt.extra.solverGradNorm.isFinite && pt.extra.solverConverged != 1.0 {
+                                let itStr = pt.extra.solverIters.isFinite ? String(format: " (%.0f it)", pt.extra.solverIters) : ""
+                                Text(String(format: "⚠ ‖g‖_P = %.2e%@", pt.extra.solverGradNorm, itStr))
+                                    .foregroundStyle(.orange)
+                                    .fontWeight(.semibold)
+                            }
                             if is2DPF || is1DPF {
                                 Text("max α = \(pt.extra.maxDamage.isFinite ? String(format: "%.3f", pt.extra.maxDamage) : "—")")
                                 Text("Γ = \(pt.extra.crackLength.isFinite ? String(format: "%.3f", pt.extra.crackLength) : "—")")
@@ -117,12 +123,10 @@ public struct ProfileInspectorView: View {
                                 Text("‖u_{,2}‖ = \(pt.extra.transverseNormL2.isFinite ? String(format: "%.3e", pt.extra.transverseNormL2) : "—")")
                             }
                             Text("κ = \(pt.kappaRaw.isFinite ? String(format: "%.3e", pt.kappaRaw) : "—")")
-                            if pt.extra.solverGradNorm.isFinite {
-                                let convOk = (pt.extra.solverConverged == 1.0)
-                                let sym = convOk ? "✓" : "⚠"
+                            if pt.extra.solverGradNorm.isFinite && pt.extra.solverConverged == 1.0 {
                                 let itStr = pt.extra.solverIters.isFinite ? String(format: " (%.0f it)", pt.extra.solverIters) : ""
-                                Text(String(format: "‖g‖_P = %.2e %@%@", pt.extra.solverGradNorm, sym, itStr))
-                                    .foregroundStyle(convOk ? Color.green : Color.orange)
+                                Text(String(format: "‖g‖_P = %.2e ✓%@", pt.extra.solverGradNorm, itStr))
+                                    .foregroundStyle(.green)
                                     .fontWeight(.semibold)
                             }
                             Text(pt.nNeg == 0 ? "Stable (0)" : (pt.nNeg < 0 ? "n₋ unchecked" : "Unstable (\(pt.nNeg))"))
@@ -182,9 +186,9 @@ public struct ProfileInspectorView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
-                    .disabled(vm.isCheckingConic || (vm.activeModel?.nFreeDOFs ?? 0) > 20_000)
+                    .disabled(vm.isCheckingConic)
                     .fixedSize()
-                    .help((vm.activeModel?.nFreeDOFs ?? 0) > 20_000 ? "Discrete conic check is limited to ≤ 20,000 DOFs" : "Solve exact discrete Q1 conic Rayleigh problem min_{δα ≥ 0} F₂[δα] on this FEM mesh state and preview δα*(x)")
+                    .help("Solve exact discrete Q1 conic Rayleigh problem min_{δα ≥ 0} F₂[δα] on this FEM mesh state and preview δα*(x)")
                 } else if let buckModel = vm.activeModel as? BucklingFracture2DModel, !vm.isSolving {
                     Text(buckModel.bilayer != nil ? "8-DOF FvK+MITC4" : "6-DOF FvK+MITC4")
                         .font(.system(size: 10.5, weight: .semibold, design: .monospaced))

@@ -1166,10 +1166,6 @@ public final class StudioViewModel {
         } else {
             return
         }
-        guard nFree <= 20_000 else {
-            statusText = "Discrete conic check disabled above 20,000 DOFs (\(nFree) DOFs)"
-            return
-        }
         var preStepLB: [Double]? = nil
         var priorStatesForSubHistory: [[Double]] = []
         if let brID = target.branchID,
@@ -3556,9 +3552,9 @@ public final class StudioViewModel {
             backend: pfLBFGSBackend,
             preconditioner: pfLBFGSPreconditioner,
             historyM: max(3, min(40, pfLBFGSHistoryM)),
-            maxLBFGSIters: 350,
+            maxLBFGSIters: 600,
             gradTol: max(1e-9, min(1e-2, pfLBFGSGradTol.isFinite ? pfLBFGSGradTol : 1e-5)),
-            alMaxOuter: 6,
+            alMaxOuter: 8,
             alConstraintTol: 1e-5,
             noiseAmplitude: max(0.0, min(0.25, pfLBFGSNoiseAmp.isFinite ? pfLBFGSNoiseAmp : 0.01)),
             noiseSeed: UInt64(max(0, pfLBFGSNoiseSeed)),

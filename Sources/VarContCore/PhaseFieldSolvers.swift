@@ -605,7 +605,7 @@ public enum PhaseFieldSolvers {
 
         var kappaRaw = vals.first ?? .nan
         var overrideConicH1: Double? = nil
-        if model.irreversible && nNegExact > 0 && model.mesh.nFree <= 20_000 {
+        if model.irreversible && nNegExact > 0 {
             let conic = model.evalDiscreteConicStability(
                 zFree: z, mu: mu, state: state, alphaLower: alphaLower,
                 skipWhenUnconstrainedStable: false, substrateHistory: substrateHistory

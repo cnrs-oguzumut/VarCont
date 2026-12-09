@@ -291,7 +291,7 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
             }
             let minNx = (cfg.pfBCX == .periodic) ? 3 : 4
             let minNy = (cfg.pfBCY == .periodic) ? 3 : 4
-            let maxMesh = (cfg.pfSolverMode == .quasiStaticLBFGS) ? 1024 : 64
+            let maxMesh = 1024
             let clampedNx = max(minNx, min(maxMesh, cfg.pfNx))
             if clampedNx != cfg.pfNx { cfg.pfNx = clampedNx }
             let clampedNy = max(minNy, min(maxMesh, cfg.pfNy))

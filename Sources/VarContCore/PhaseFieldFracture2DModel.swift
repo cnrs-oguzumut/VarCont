@@ -1040,11 +1040,11 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
     }
 
     /// Equivariant decomposition of a degenerate critical kernel on a Doubly-Periodic torus T²:
-    /// - For a D₄ 4-spot axial degeneracy (`{(k,0), (0,k)}`), extracts canonical cosine-centered
-    ///   `stripe 0°` (`cos(q_c x)`) and `square 45°` (`cos(q_c x) + cos(q_c y)`) nullvectors
-    ///   with exact symmetry-verified Goldstone pin DOFs so both branches trace cleanly without drift.
+    /// - For a D₄ 4-spot axial degeneracy (`{(k,0), (0,k)}`), extracts element-centered cosine
+    ///   `stripe 0°` (`cos(q_c (x - c_x))`) and `square 45°` (`cos(q_c (x - c_x)) + cos(q_c (y - c_y))`)
+    ///   with `c_x = (floor(nx/2) + 0.5) * hx` so even Q1 meshes avoid Peierls–Nabarro node-centered saddles.
     /// - For a 45°-rotated 4-spot degeneracy (`{(k,k), (k,-k)}`), extracts `stripe +45°` and `square 0°/90°`.
-    /// - For a 2-spot axial degeneracy (e.g. uniaxial loading on T²), centers the cosine phase cleanly.
+    /// - For a 2-spot axial degeneracy (e.g. uniaxial loading on T²), centers the cosine phase on an element center.
     public func decomposeDegenerateKernel(_ kernelVectors: [[Double]]) -> [(tag: String, vector: [Double], pinDOFs: [Int])]? {
         guard mesh.bcX == .periodic && mesh.bcY == .periodic && mesh.meshJitter == 0.0 && !hasHeterogeneousGc && !hasPolycrystal && notchKind == .none, kernelVectors.count >= 2 else {
             return nil
@@ -1099,11 +1099,10 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
             let overlap = sqrt(max(0.0, projSq / phiSq))
             guard overlap > 0.30 else { return nil }
 
-            // Orient positive peak at domain center (Lx/2, Ly/2) for canonical visualization
-            let cx = nx / 2
-            let cy = ny / 2
-            let centerNode = cx * mesh.nNodeY + cy
-            if out[aMap[centerNode]] < 0.0 {
+            // Orient positive peak to match the target pattern phi (handles both node- and element-centered peaks)
+            var align = 0.0
+            for nd in 0..<nNodes { align += out[aMap[nd]] * phi[nd] }
+            if align < 0.0 {
                 for i in 0..<nFree { out[i] = -out[i] }
             }
             let sNorm = normS(out)
@@ -1139,6 +1138,10 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
         let twoPi = 2.0 * Double.pi
         let halfLx = 0.5 * mesh.lx
         let halfLy = 0.5 * mesh.ly
+        let hx = mesh.lx / Double(nx)
+        let hy = mesh.ly / Double(ny)
+        let elemCenterX = (Double(nx / 2) + 0.5) * hx
+        let elemCenterY = (Double(ny / 2) + 0.5) * hy
 
         func modePower(kx: Int, ky: Int) -> Double {
             var p = 0.0
@@ -1212,11 +1215,13 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
         if bestAxialScore >= bestDiagScore && bestAxialPx > 0.20 * bestAxialScore && bestAxialPy > 0.20 * bestAxialScore {
             let qx = twoPi * Double(bestAxialK) / mesh.lx
             let qy = twoPi * Double(bestAxialK) / mesh.ly
+            let cx = (2 * bestAxialK < nx) ? elemCenterX : halfLx
+            let cy = (2 * bestAxialK < ny) ? elemCenterY : halfLy
             var phiX = [Double](repeating: 0.0, count: nNodes)
             var phiY = [Double](repeating: 0.0, count: nNodes)
             for nd in 0..<nNodes {
-                phiX[nd] = cos(qx * (mesh.nodeX[nd] - halfLx))
-                phiY[nd] = cos(qy * (mesh.nodeY[nd] - halfLy))
+                phiX[nd] = cos(qx * (mesh.nodeX[nd] - cx))
+                phiY[nd] = cos(qy * (mesh.nodeY[nd] - cy))
             }
             if let px = projectPattern(phiX), let py = projectPattern(phiY) {
                 var vSq = zip(px.vec, py.vec).map(+)
@@ -1268,10 +1273,12 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
             var phi = [Double](repeating: 0.0, count: nNodes)
             if isX {
                 let qx = twoPi * Double(bestAxialK) / mesh.lx
-                for nd in 0..<nNodes { phi[nd] = cos(qx * (mesh.nodeX[nd] - halfLx)) }
+                let cx = (2 * bestAxialK < nx) ? elemCenterX : halfLx
+                for nd in 0..<nNodes { phi[nd] = cos(qx * (mesh.nodeX[nd] - cx)) }
             } else {
                 let qy = twoPi * Double(bestAxialK) / mesh.ly
-                for nd in 0..<nNodes { phi[nd] = cos(qy * (mesh.nodeY[nd] - halfLy)) }
+                let cy = (2 * bestAxialK < ny) ? elemCenterY : halfLy
+                for nd in 0..<nNodes { phi[nd] = cos(qy * (mesh.nodeY[nd] - cy)) }
             }
             if let proj = projectPattern(phi) {
                 let pins = symmetryPins(for: proj.vec, needX: isX, needY: !isX)
