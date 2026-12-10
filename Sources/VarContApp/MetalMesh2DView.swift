@@ -128,6 +128,7 @@ public struct MeshValues: Sendable {
 public struct MeshQuiver: Sendable {
     public let version: Int
     public let arrowCount: Int
+    public let maxMagnitude: Double
     public let haloTriangles: [SIMD2<Float>]
     public let arrowTriangles: [SIMD2<Float>]
     public var arrowColor: SIMD4<Float>
@@ -136,6 +137,7 @@ public struct MeshQuiver: Sendable {
     public init(
         version: Int,
         arrowCount: Int,
+        maxMagnitude: Double = 0.0,
         haloTriangles: [SIMD2<Float>],
         arrowTriangles: [SIMD2<Float>],
         arrowColor: SIMD4<Float> = SIMD4(0.99, 0.99, 1.0, 0.94),
@@ -143,6 +145,7 @@ public struct MeshQuiver: Sendable {
     ) {
         self.version = version
         self.arrowCount = arrowCount
+        self.maxMagnitude = maxMagnitude
         self.haloTriangles = haloTriangles
         self.arrowTriangles = arrowTriangles
         self.arrowColor = arrowColor
@@ -703,10 +706,14 @@ public enum Field2DMeshBuilder {
         let u1Arr = snap.u1
         let u2Arr = snap.u2
 
+        var rawMaxMag: Double = 0.0
         var maxMag: Double = 1e-8
         for idx in 0..<snap.gradNorm.count {
             let m = snap.gradNorm[idx]
-            if m.isFinite && m > maxMag { maxMag = m }
+            if m.isFinite {
+                if m > rawMaxMag { rawMaxMag = m }
+                if m > maxMag { maxMag = m }
+            }
         }
         let maxArrowLen = Float(min(snap.lx / 14.0, snap.ly / 10.0)) * 0.85
 
@@ -783,7 +790,7 @@ public enum Field2DMeshBuilder {
                 count += 1
             }
         }
-        return MeshQuiver(version: version, arrowCount: count, haloTriangles: haloTris, arrowTriangles: arrowTris)
+        return MeshQuiver(version: version, arrowCount: count, maxMagnitude: rawMaxMag, haloTriangles: haloTris, arrowTriangles: arrowTris)
     }
 
     /// Bilinear / barycentric interpolation of any scalar field at hovered world coordinate `(wx, wy)`

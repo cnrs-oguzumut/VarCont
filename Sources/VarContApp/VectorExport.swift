@@ -704,6 +704,43 @@ public enum VectorExporter {
             cg.restoreGState()
         }
 
+        if showQuiver {
+            let sym = snapshot.quiverSymbol
+            let qCaption: String = {
+                if let qv = quiver, qv.arrowCount > 0 {
+                    return "→ \(sym) · max |\(sym)| = \(String(format: "%.3g", qv.maxMagnitude))"
+                } else if let qv = quiver, qv.maxMagnitude > 1e-12 {
+                    return "→ \(sym): off-grid · max = \(String(format: "%.3g", qv.maxMagnitude))"
+                } else {
+                    return snapshot.isPhaseField ? "→ \(sym) = 0" : "→ ∇u = 0"
+                }
+            }()
+            let qAttrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.monospacedSystemFont(ofSize: 8.5, weight: .medium),
+                .foregroundColor: NSColor.black
+            ]
+            let qStr = qCaption as NSString
+            let qSz = qStr.size(withAttributes: qAttrs)
+            let pillRect = CGRect(
+                x: plotRect.minX + 6,
+                y: plotRect.maxY - qSz.height - 10,
+                width: qSz.width + 10,
+                height: qSz.height + 4
+            )
+            cg.saveGState()
+            cg.clip(to: plotRect)
+            let pillPath = CGPath(roundedRect: pillRect, cornerWidth: 3.5, cornerHeight: 3.5, transform: nil)
+            cg.setFillColor(CGColor(gray: 1.0, alpha: 0.86))
+            cg.addPath(pillPath)
+            cg.fillPath()
+            cg.setStrokeColor(CGColor(gray: 0.35, alpha: 0.6))
+            cg.setLineWidth(0.6)
+            cg.addPath(pillPath)
+            cg.strokePath()
+            qStr.draw(at: CGPoint(x: pillRect.minX + 5, y: pillRect.minY + 2), withAttributes: qAttrs)
+            cg.restoreGState()
+        }
+
         // Outer axes frame + ticks
         cg.setStrokeColor(CGColor(gray: 0.25, alpha: 0.85))
         cg.setLineWidth(0.9)

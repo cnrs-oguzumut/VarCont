@@ -289,6 +289,14 @@ public struct FieldSnapshot2D: Sendable, Equatable {
 
     public var isPhaseField: Bool { alpha != nil }
 
+    public var isBilayer: Bool {
+        isPhaseField && (substratePlasticStrain != nil || substrateVonMises != nil)
+    }
+
+    public var quiverSymbol: String {
+        isPhaseField ? (isBilayer ? "wᶠ" : "w") : "∇u"
+    }
+
     public func withConicMode(_ mode: [Double]?) -> FieldSnapshot2D {
         var copy = self
         copy.conicMode = mode

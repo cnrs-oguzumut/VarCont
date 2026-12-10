@@ -273,10 +273,16 @@ public struct Field2DInspectorView: View {
                         .help("Overlay damage phase field α(X) directly onto the polycrystal grains")
                 }
 
-                Toggle(snapshot.isPhaseField ? "Quiver w" : "Quiver ∇u", isOn: $showQuiver)
+                let quiverHelp = snapshot.isPhaseField
+                    ? (snapshot.isBilayer
+                        ? "Overlay arrows for the film in-plane displacement fluctuation wᶠ = uᶠ − ε̄E₀(X − X_c), scaled to max |wᶠ|."
+                        : "Overlay arrows for the in-plane displacement fluctuation w = u − ε̄E₀(X − X_c), scaled to max |w|.")
+                    : "Overlay arrows for the 2D strain gradient ∇u = (u,₁, u,₂), scaled to max |∇u|."
+                Toggle("Quiver \(snapshot.quiverSymbol)", isOn: $showQuiver)
                     .toggleStyle(.checkbox)
                     .font(.caption)
                     .fixedSize()
+                    .help(quiverHelp)
 
                 if snapshot.isPhaseField {
                     Toggle("FFT(α)", isOn: $showFFT)
@@ -341,6 +347,15 @@ public struct Field2DInspectorView: View {
                         onBoxZoomChange: { hud.boxMarquee = $0 },
                         onBoxZoomComplete: { boxZoomActive = false }
                     )
+
+                    if showQuiver {
+                        Field2DQuiverLegendPill(
+                            snapshot: snapshot,
+                            quiver: quiver,
+                            deformScale: effDeform,
+                            hud: hud
+                        )
+                    }
 
                     Field2DBoxMarqueeOverlay(hud: hud)
                 }
@@ -475,6 +490,58 @@ public struct Field2DInspectorView: View {
         if forceReset {
             showWireframe = (snapshot.nx * snapshot.ny) <= 3600
         }
+    }
+}
+
+private struct Field2DQuiverLegendPill: View {
+    let snapshot: FieldSnapshot2D
+    let quiver: MeshQuiver?
+    let deformScale: Float
+    let hud: Field2DHUDState
+
+    var body: some View {
+        let sym = snapshot.quiverSymbol
+        let baseText: String = {
+            if let q = quiver, q.arrowCount > 0 {
+                let magStr = String(format: "%.3g", q.maxMagnitude)
+                if snapshot.isPhaseField {
+                    let desc = snapshot.isBilayer ? "wᶠ = uᶠ−ε̄E₀(X−X_c)" : "w = u−ε̄E₀(X−X_c)"
+                    return "\(desc) · max |\(sym)| = \(magStr)"
+                }
+                return "∇u = (u,₁, u,₂) · max |∇u| = \(magStr)"
+            } else if let q = quiver, q.maxMagnitude > 1e-12 {
+                return "Quiver \(sym): localized off-grid · max |\(sym)| = \(String(format: "%.3g", q.maxMagnitude))"
+            } else if snapshot.isPhaseField {
+                return "Quiver \(sym): zero fluctuation (homogeneous)"
+            } else {
+                return "Quiver ∇u: zero strain"
+            }
+        }()
+        let hoverSuffix: String = {
+            guard let pt = hud.hoveredWorld,
+                  let qxVal = Field2DMeshBuilder.sample(snap: snapshot, field: snapshot.gx, at: pt, deformScale: deformScale),
+                  let qyVal = Field2DMeshBuilder.sample(snap: snapshot, field: snapshot.gy, at: pt, deformScale: deformScale) else {
+                return ""
+            }
+            return " · \(sym)=\(String(format: "(%.3g, %.3g)", qxVal, qyVal))"
+        }()
+
+        HStack(spacing: 5) {
+            Image(systemName: "arrow.right")
+                .font(.system(size: 10, weight: .bold))
+            Text(baseText + hoverSuffix)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+        }
+        .font(.system(size: 10, design: .monospaced))
+        .foregroundStyle(.primary)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 5))
+        .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.primary.opacity(0.18), lineWidth: 0.6))
+        .padding(8)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+        .allowsHitTesting(false)
     }
 }
 
