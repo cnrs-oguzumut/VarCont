@@ -388,6 +388,10 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
         public let normW2: Double
         public let intactStress11: Double
         public let intactStress22: Double
+        public let intactVonMises: Double
+        public let intactStress11Std: Double
+        public let intactStress22Std: Double
+        public let intactVonMisesStd: Double
         public let intactAreaFraction: Double
     }
 
@@ -441,7 +445,9 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
                 valid: false, energy: .nan, force: .nan, filmStress: .nan, substrateStress: .nan, gradient: [],
                 elasticEnergy: .nan, fractureEnergy: .nan, substrateEnergy: .nan, interfaceEnergy: .nan,
                 geomCrackDensity: .nan, normW2: .nan,
-                intactStress11: .nan, intactStress22: .nan, intactAreaFraction: .nan
+                intactStress11: .nan, intactStress22: .nan,
+                intactVonMises: .nan, intactStress11Std: .nan, intactStress22Std: .nan, intactVonMisesStd: .nan,
+                intactAreaFraction: .nan
             )
         }
 
@@ -478,9 +484,7 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
             var sigmaFilm: Double = 0.0
             var sigmaSub: Double = 0.0
             var normW2: Double = 0.0
-            var wIntact: Double = 0.0
-            var s11Intact: Double = 0.0
-            var s22Intact: Double = 0.0
+            var intactAcc = IntactStressAccumulator()
         }
 
         let elems = film.mesh.elements
@@ -510,7 +514,7 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
             var gLoc = [Double](repeating: 0.0, count: nFree)
             var eElF = 0.0, eFr = 0.0, gCrk = 0.0, eSub = 0.0, eInt = 0.0
             var sFilm = 0.0, sSub = 0.0, nW2 = 0.0
-            var wInt = 0.0, s11Int = 0.0, s22Int = 0.0
+            var intactAcc = IntactStressAccumulator()
 
             for ei in startIdx..<endIdx {
                 let elem = elems[ei]
@@ -566,7 +570,11 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
                     let ax = gp.dNdx.0 * a0 + gp.dNdx.1 * a1 + gp.dNdx.2 * a2 + gp.dNdx.3 * a3
                     let ay = gp.dNdy.0 * a0 + gp.dNdy.1 * a1 + gp.dNdy.2 * a2 + gp.dNdy.3 * a3
 
-                    let evF = grainMats[gId].evaluate(e11: eBar11 + wf1x, e22: eBar22 + wf2y, g12: eBarG12 + wf1y + wf2x)
+                    let e11F = eBar11 + wf1x
+                    let e22F = eBar22 + wf2y
+                    let g12F = eBarG12 + wf1y + wf2x
+                    let matE = grainMats[gId]
+                    let evF = matE.evaluate(e11: e11F, e22: e22F, g12: g12F)
                     let oneMinusA = 1.0 - aVal
                     let gDeg = oneMinusA * oneMinusA + kR
                     let dgDeg = -2.0 * oneMinusA
@@ -583,9 +591,11 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
                     nW2 += wt * (wf1Val * wf1Val + wf2Val * wf2Val)
                     sFilm += wt * (sf11 * e011 + sf22 * e022 + sf12 * e0g12)
                     if aVal < alphaTh {
-                        wInt += wt
-                        s11Int += wt * sf11
-                        s22Int += wt * sf22
+                        let vmF = matE.vonMisesStress(
+                            e11: e11F, e22: e22F, g12: g12F,
+                            gDeg: gDeg, ev: evF, s11: sf11, s22: sf22, s12: sf12
+                        )
+                        intactAcc.add(weight: wt, s11: sf11, s22: sf22, vm: vmF)
                     }
 
                     // 2. Continuum J2 elastoplastic substrate kinematics & evaluation
@@ -677,15 +687,13 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
                 sigmaFilm: sFilm,
                 sigmaSub: sSub,
                 normW2: nW2,
-                wIntact: wInt,
-                s11Intact: s11Int,
-                s22Intact: s22Int
+                intactAcc: intactAcc
             )
         }
 
         var energyFilmEl = 0.0, energyFrac = 0.0, geomCrackDensity = 0.0
         var energySub = 0.0, energyInt = 0.0, sigmaFilm = 0.0, sigmaSub = 0.0, normW2 = 0.0
-        var wIntact = 0.0, s11Intact = 0.0, s22Intact = 0.0
+        var intactAcc = IntactStressAccumulator()
 
         if nChunks == 1 {
             let r = evalChunk(0, nElems)
@@ -698,9 +706,7 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
             sigmaFilm = r.sigmaFilm
             sigmaSub = r.sigmaSub
             normW2 = r.normW2
-            wIntact = r.wIntact
-            s11Intact = r.s11Intact
-            s22Intact = r.s22Intact
+            intactAcc = r.intactAcc
         } else {
             let chunkSize = (nElems + nChunks - 1) / nChunks
             let buf = UnsafeMutablePointer<ChunkResult>.allocate(capacity: nChunks)
@@ -730,23 +736,21 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
                 sigmaFilm += r.sigmaFilm
                 sigmaSub += r.sigmaSub
                 normW2 += r.normW2
-                wIntact += r.wIntact
-                s11Intact += r.s11Intact
-                s22Intact += r.s22Intact
+                intactAcc.merge(r.intactAcc)
             }
         }
 
         let totalEnergy = energyFilmEl + energyFrac + energySub + energyInt
         let totalForce = sigmaFilm + substrate.thicknessRatio * sigmaSub
-        let intactFrac = min(1.0, max(0.0, wIntact))
-        let intactS11 = (wIntact > 1e-12) ? (s11Intact / wIntact) : .nan
-        let intactS22 = (wIntact > 1e-12) ? (s22Intact / wIntact) : .nan
+        let intactStats = intactAcc.finalize()
         guard totalEnergy.isFinite, totalForce.isFinite, grad.allSatisfy(\.isFinite) else {
             return BilayerGradientEval(
                 valid: false, energy: .nan, force: .nan, filmStress: .nan, substrateStress: .nan, gradient: [],
                 elasticEnergy: .nan, fractureEnergy: .nan, substrateEnergy: .nan, interfaceEnergy: .nan,
                 geomCrackDensity: .nan, normW2: .nan,
-                intactStress11: .nan, intactStress22: .nan, intactAreaFraction: .nan
+                intactStress11: .nan, intactStress22: .nan,
+                intactVonMises: .nan, intactStress11Std: .nan, intactStress22Std: .nan, intactVonMisesStd: .nan,
+                intactAreaFraction: .nan
             )
         }
         return BilayerGradientEval(
@@ -762,9 +766,13 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
             interfaceEnergy: energyInt,
             geomCrackDensity: geomCrackDensity,
             normW2: normW2,
-            intactStress11: intactS11,
-            intactStress22: intactS22,
-            intactAreaFraction: intactFrac
+            intactStress11: intactStats.mean11,
+            intactStress22: intactStats.mean22,
+            intactVonMises: intactStats.meanVM,
+            intactStress11Std: intactStats.std11,
+            intactStress22Std: intactStats.std22,
+            intactVonMisesStd: intactStats.stdVM,
+            intactAreaFraction: intactStats.areaFraction
         )
     }
 
@@ -1938,6 +1946,10 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
             filmStress: eval.filmStress,
             intactStress11: eval.intactStress11,
             intactStress22: eval.intactStress22,
+            intactVonMises: eval.intactVonMises,
+            intactStress11Std: eval.intactStress11Std,
+            intactStress22Std: eval.intactStress22Std,
+            intactVonMisesStd: eval.intactVonMisesStd,
             intactAreaFraction: eval.intactAreaFraction
         )
     }

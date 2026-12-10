@@ -1,5 +1,67 @@
 import Foundation
 
+/// Numerically stable area-weighted Welford + Chan parallel accumulator for intact-film
+/// XRD stress statistics `(mean, std)` across `(sigma_11, sigma_22, sigma_vM)`.
+public struct IntactStressAccumulator: Sendable {
+    public var w: Double = 0.0
+    public var mean11: Double = 0.0
+    public var m2_11: Double = 0.0
+    public var mean22: Double = 0.0
+    public var m2_22: Double = 0.0
+    public var meanVM: Double = 0.0
+    public var m2_VM: Double = 0.0
+
+    @inlinable
+    public init() {}
+
+    @inlinable
+    public mutating func add(weight: Double, s11: Double, s22: Double, vm: Double) {
+        guard weight > 0.0 && weight.isFinite else { return }
+        let wNew = w + weight
+        let ratio = weight / wNew
+        let d11 = s11 - mean11; mean11 += d11 * ratio; m2_11 += weight * d11 * (s11 - mean11)
+        let d22 = s22 - mean22; mean22 += d22 * ratio; m2_22 += weight * d22 * (s22 - mean22)
+        let dVM = vm - meanVM;  meanVM += dVM * ratio; m2_VM += weight * dVM * (vm - meanVM)
+        w = wNew
+    }
+
+    @inlinable
+    public mutating func merge(_ other: IntactStressAccumulator) {
+        guard other.w > 0.0 && other.w.isFinite else { return }
+        if w <= 0.0 { self = other; return }
+        let wNew = w + other.w
+        let ratio = other.w / wNew
+        let prod = w * ratio
+        let d11 = other.mean11 - mean11; mean11 += d11 * ratio; m2_11 += other.m2_11 + d11 * d11 * prod
+        let d22 = other.mean22 - mean22; mean22 += d22 * ratio; m2_22 += other.m2_22 + d22 * d22 * prod
+        let dVM = other.meanVM - meanVM; meanVM += dVM * ratio; m2_VM += other.m2_VM + dVM * dVM * prod
+        w = wNew
+    }
+
+    @inlinable
+    public func finalize() -> (
+        mean11: Double,
+        mean22: Double,
+        meanVM: Double,
+        std11: Double,
+        std22: Double,
+        stdVM: Double,
+        areaFraction: Double
+    ) {
+        let frac = min(1.0, max(0.0, w))
+        guard w > 1e-12 && w.isFinite else { return (.nan, .nan, .nan, .nan, .nan, .nan, frac) }
+        return (
+            mean11,
+            mean22,
+            meanVM,
+            m2_11.isFinite ? sqrt(max(0.0, m2_11 / w)) : .nan,
+            m2_22.isFinite ? sqrt(max(0.0, m2_22 / w)) : .nan,
+            m2_VM.isFinite ? sqrt(max(0.0, m2_VM / w)) : .nan,
+            frac
+        )
+    }
+}
+
 /// Compact, strongly-typed scalar observables computed during `evalState`.
 public struct StateExtra: Sendable, Equatable, Codable {
     public var eHom: Double
@@ -24,6 +86,10 @@ public struct StateExtra: Sendable, Equatable, Codable {
     public var filmStress: Double
     public var intactStress11: Double
     public var intactStress22: Double
+    public var intactVonMises: Double
+    public var intactStress11Std: Double
+    public var intactStress22Std: Double
+    public var intactVonMisesStd: Double
     public var intactAreaFraction: Double
     public var solverGradNorm: Double
     public var solverKKTGradNorm: Double
@@ -38,7 +104,9 @@ public struct StateExtra: Sendable, Equatable, Codable {
         fieldLeft: 0, fieldRight: 0, fieldMid: 0, lam: 1, p: 0,
         deviceForceP: 0, betaS: .nan, nuS: .nan, transverseNormL2: 0.0,
         maxDamage: 0.0, crackLength: 0.0, elasticEnergy: 0.0, fractureEnergy: 0.0,
-        filmStress: .nan, intactStress11: .nan, intactStress22: .nan, intactAreaFraction: .nan,
+        filmStress: .nan, intactStress11: .nan, intactStress22: .nan,
+        intactVonMises: .nan, intactStress11Std: .nan, intactStress22Std: .nan, intactVonMisesStd: .nan,
+        intactAreaFraction: .nan,
         solverGradNorm: .nan, solverKKTGradNorm: .nan, solverMaxViol: .nan,
         solverIters: .nan, solverConverged: .nan,
         maxAbsWz: 0.0, bendingEnergy: 0.0
@@ -49,6 +117,7 @@ public struct StateExtra: Sendable, Equatable, Codable {
         case fieldLeft, fieldRight, fieldMid, lam, p, deviceForceP, betaS, nuS, transverseNormL2
         case maxDamage, crackLength, elasticEnergy, fractureEnergy, filmStress
         case intactStress11, intactStress22, intactAreaFraction
+        case intactVonMises, intactStress11Std, intactStress22Std, intactVonMisesStd
         case solverGradNorm, solverKKTGradNorm, solverMaxViol, solverIters, solverConverged
         case maxAbsWz, bendingEnergy
     }
@@ -62,6 +131,10 @@ public struct StateExtra: Sendable, Equatable, Codable {
         filmStress: Double = .nan,
         intactStress11: Double = .nan,
         intactStress22: Double = .nan,
+        intactVonMises: Double = .nan,
+        intactStress11Std: Double = .nan,
+        intactStress22Std: Double = .nan,
+        intactVonMisesStd: Double = .nan,
         intactAreaFraction: Double = .nan,
         solverGradNorm: Double = .nan,
         solverKKTGradNorm: Double = .nan,
@@ -93,6 +166,10 @@ public struct StateExtra: Sendable, Equatable, Codable {
         self.filmStress = filmStress
         self.intactStress11 = intactStress11
         self.intactStress22 = intactStress22
+        self.intactVonMises = intactVonMises
+        self.intactStress11Std = intactStress11Std
+        self.intactStress22Std = intactStress22Std
+        self.intactVonMisesStd = intactVonMisesStd
         self.intactAreaFraction = intactAreaFraction
         self.solverGradNorm = solverGradNorm
         self.solverKKTGradNorm = solverKKTGradNorm
@@ -127,6 +204,10 @@ public struct StateExtra: Sendable, Equatable, Codable {
         filmStress = try c.decodeIfPresent(Double.self, forKey: .filmStress) ?? .nan
         intactStress11 = try c.decodeIfPresent(Double.self, forKey: .intactStress11) ?? .nan
         intactStress22 = try c.decodeIfPresent(Double.self, forKey: .intactStress22) ?? .nan
+        intactVonMises = try c.decodeIfPresent(Double.self, forKey: .intactVonMises) ?? .nan
+        intactStress11Std = try c.decodeIfPresent(Double.self, forKey: .intactStress11Std) ?? .nan
+        intactStress22Std = try c.decodeIfPresent(Double.self, forKey: .intactStress22Std) ?? .nan
+        intactVonMisesStd = try c.decodeIfPresent(Double.self, forKey: .intactVonMisesStd) ?? .nan
         intactAreaFraction = try c.decodeIfPresent(Double.self, forKey: .intactAreaFraction) ?? .nan
         solverGradNorm = try c.decodeIfPresent(Double.self, forKey: .solverGradNorm) ?? .nan
         solverKKTGradNorm = try c.decodeIfPresent(Double.self, forKey: .solverKKTGradNorm) ?? .nan
@@ -161,6 +242,10 @@ public struct StateExtra: Sendable, Equatable, Codable {
         try c.encode(filmStress.isFinite ? filmStress : nil, forKey: .filmStress)
         try c.encode(intactStress11.isFinite ? intactStress11 : nil, forKey: .intactStress11)
         try c.encode(intactStress22.isFinite ? intactStress22 : nil, forKey: .intactStress22)
+        try c.encode(intactVonMises.isFinite ? intactVonMises : nil, forKey: .intactVonMises)
+        try c.encode(intactStress11Std.isFinite ? intactStress11Std : nil, forKey: .intactStress11Std)
+        try c.encode(intactStress22Std.isFinite ? intactStress22Std : nil, forKey: .intactStress22Std)
+        try c.encode(intactVonMisesStd.isFinite ? intactVonMisesStd : nil, forKey: .intactVonMisesStd)
         try c.encode(intactAreaFraction.isFinite ? intactAreaFraction : nil, forKey: .intactAreaFraction)
         try c.encode(solverGradNorm.isFinite ? solverGradNorm : nil, forKey: .solverGradNorm)
         try c.encode(solverKKTGradNorm.isFinite ? solverKKTGradNorm : nil, forKey: .solverKKTGradNorm)

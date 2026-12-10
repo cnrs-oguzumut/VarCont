@@ -477,6 +477,10 @@ public enum PhaseFieldSolvers {
                     substrateHistory: substrateHistory,
                     intactStress11: stStep.valid ? stStep.intactStress11 : .nan,
                     intactStress22: stStep.valid ? stStep.intactStress22 : .nan,
+                    intactVonMises: stStep.valid ? stStep.intactVonMises : .nan,
+                    intactStress11Std: stStep.valid ? stStep.intactStress11Std : .nan,
+                    intactStress22Std: stStep.valid ? stStep.intactStress22Std : .nan,
+                    intactVonMisesStd: stStep.valid ? stStep.intactVonMisesStd : .nan,
                     intactAreaFraction: stStep.valid ? stStep.intactAreaFraction : .nan,
                     forceFrame: convergedAM
                 )
@@ -514,6 +518,10 @@ public enum PhaseFieldSolvers {
                 substrateHistory: substrateHistory,
                 intactStress11: pol.state.extra.intactStress11,
                 intactStress22: pol.state.extra.intactStress22,
+                intactVonMises: pol.state.extra.intactVonMises,
+                intactStress11Std: pol.state.extra.intactStress11Std,
+                intactStress22Std: pol.state.extra.intactStress22Std,
+                intactVonMisesStd: pol.state.extra.intactVonMisesStd,
                 intactAreaFraction: pol.state.extra.intactAreaFraction,
                 forceFrame: true
             )
@@ -1625,6 +1633,10 @@ public enum PhaseFieldSolvers {
                     intSlipHistory: intSlipHistory,
                     intactStress11: geStep.valid ? geStep.intactStress11 : .nan,
                     intactStress22: geStep.valid ? geStep.intactStress22 : .nan,
+                    intactVonMises: geStep.valid ? geStep.intactVonMises : .nan,
+                    intactStress11Std: geStep.valid ? geStep.intactStress11Std : .nan,
+                    intactStress22Std: geStep.valid ? geStep.intactStress22Std : .nan,
+                    intactVonMisesStd: geStep.valid ? geStep.intactVonMisesStd : .nan,
                     intactAreaFraction: geStep.valid ? geStep.intactAreaFraction : .nan,
                     forceFrame: convergedAM
                 )
@@ -1661,6 +1673,10 @@ public enum PhaseFieldSolvers {
                 intSlipHistory: intSlipHistory,
                 intactStress11: pol.state.extra.intactStress11,
                 intactStress22: pol.state.extra.intactStress22,
+                intactVonMises: pol.state.extra.intactVonMises,
+                intactStress11Std: pol.state.extra.intactStress11Std,
+                intactStress22Std: pol.state.extra.intactStress22Std,
+                intactVonMisesStd: pol.state.extra.intactVonMisesStd,
                 intactAreaFraction: pol.state.extra.intactAreaFraction,
                 forceFrame: true
             )

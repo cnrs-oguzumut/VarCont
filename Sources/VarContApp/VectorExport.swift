@@ -2413,12 +2413,27 @@ public enum VectorExporter {
                             var curves: [(stem: String, x: BifurcationMeasure, y: BifurcationMeasure)] = [
                                 ("stress_vs_strain", .mu, .force)
                             ]
-                            let hasIntactStress = snap.tree.branches.contains {
-                                $0.points.contains { $0.extra.intactStress11.isFinite || $0.extra.intactStress22.isFinite }
+                            let all2DPts = snap.tree.branches.flatMap(\.points) + snap.tree.trivialSamples
+                            let hasS11 = all2DPts.contains { $0.extra.intactStress11.isFinite }
+                            let hasS11Std = all2DPts.contains { $0.extra.intactStress11Std.isFinite }
+                            let hasS22 = all2DPts.contains { $0.extra.intactStress22.isFinite }
+                            let hasS22Std = all2DPts.contains { $0.extra.intactStress22Std.isFinite }
+                            let hasVM = all2DPts.contains { $0.extra.intactVonMises.isFinite }
+                            let hasVMStd = all2DPts.contains { $0.extra.intactVonMisesStd.isFinite }
+                            if hasS11 { curves.append(("xrd_sigma11_vs_strain", .mu, .intactStress11)) }
+                            if hasS11Std {
+                                curves.append(("xrd_sigma11_std_vs_strain", .mu, .intactStress11Std))
+                                curves.append(("xrd_sigma11_var_vs_strain", .mu, .intactStress11Var))
                             }
-                            if hasIntactStress {
-                                curves.append(("xrd_sigma11_vs_strain", .mu, .intactStress11))
-                                curves.append(("xrd_sigma22_vs_strain", .mu, .intactStress22))
+                            if hasS22 { curves.append(("xrd_sigma22_vs_strain", .mu, .intactStress22)) }
+                            if hasS22Std {
+                                curves.append(("xrd_sigma22_std_vs_strain", .mu, .intactStress22Std))
+                                curves.append(("xrd_sigma22_var_vs_strain", .mu, .intactStress22Var))
+                            }
+                            if hasVM { curves.append(("xrd_sigma_vm_vs_strain", .mu, .intactVonMises)) }
+                            if hasVMStd {
+                                curves.append(("xrd_sigma_vm_std_vs_strain", .mu, .intactVonMisesStd))
+                                curves.append(("xrd_sigma_vm_var_vs_strain", .mu, .intactVonMisesVar))
                             }
                             curves.append(contentsOf: [
                                 ("energy_vs_strain", .mu, .energy),

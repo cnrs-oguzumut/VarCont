@@ -45,15 +45,20 @@ public struct ProfileInspectorView: View {
                                 .font(.caption.weight(.bold))
                                 .foregroundStyle(.red)
                             let intactText: String = {
-                                guard is2DPF, liveRec.intactStress11.isFinite || liveRec.intactStress22.isFinite else { return "" }
-                                let s11 = liveRec.intactStress11.isFinite ? String(format: "%.4g", liveRec.intactStress11) : "—"
-                                let s22 = liveRec.intactStress22.isFinite ? String(format: "%.4g", liveRec.intactStress22) : "—"
+                                guard is2DPF, liveRec.intactStress11.isFinite || liveRec.intactStress22.isFinite || liveRec.intactVonMises.isFinite else { return "" }
+                                func fmtMeanStd(_ m: Double, _ sd: Double) -> String {
+                                    guard m.isFinite else { return "—" }
+                                    return sd.isFinite ? String(format: "%.4g ± %.3g", m, sd) : String(format: "%.4g", m)
+                                }
+                                let s11 = fmtMeanStd(liveRec.intactStress11, liveRec.intactStress11Std)
+                                let s22 = fmtMeanStd(liveRec.intactStress22, liveRec.intactStress22Std)
+                                let vmPart = liveRec.intactVonMises.isFinite ? " · ⟨σ_vM⟩ = \(fmtMeanStd(liveRec.intactVonMises, liveRec.intactVonMisesStd))" : ""
                                 let fPct = liveRec.intactAreaFraction.isFinite ? String(format: " · f_int = %.0f%%", liveRec.intactAreaFraction * 100.0) : ""
-                                return " · ⟨σ₁₁⟩ = \(s11) · ⟨σ₂₂⟩ = \(s22)\(fPct)"
+                                return " · ⟨σ₁₁⟩ = \(s11) · ⟨σ₂₂⟩ = \(s22)\(vmPart)\(fPct)"
                             }()
                             Text(String(format: "step %d · %@ = %.4f · iter %d · E = %.5f · %@ = %.3f",
                                         liveRec.loadStep, vm.activeParamLabel, liveRec.mu, liveRec.innerIter,
-                                        liveRec.energy, innerMetricName, liveRec.maxAlpha) + intactText)
+                                        liveRec.energy, innerMetricName, liveRec.maxAlpha))
                             let is2DPFLBFGS = (is2DPF && vm.pfSolverMode == .quasiStaticLBFGS)
                             let is1DPFLBFGS = (is1DPF && vm.effectivePF1DSolverMode == .quasiStaticLBFGS)
                             let is1DElasticLBFGS = (vm.is1DElasticMode && vm.oneDSolverMode == .quasiStaticLBFGS)
@@ -73,6 +78,9 @@ public struct ProfileInspectorView: View {
                             } else {
                                 Text(String(format: "‖g‖ = %.2e", liveRec.gradNorm))
                                     .foregroundStyle(.secondary)
+                            }
+                            if !intactText.isEmpty {
+                                Text(intactText)
                             }
                         }
                         .font(.system(.caption, design: .monospaced))
@@ -112,13 +120,6 @@ public struct ProfileInspectorView: View {
                             if is2DPF || is1DPF {
                                 Text("max α = \(pt.extra.maxDamage.isFinite ? String(format: "%.3f", pt.extra.maxDamage) : "—")")
                                 Text("Γ = \(pt.extra.crackLength.isFinite ? String(format: "%.3f", pt.extra.crackLength) : "—")")
-                                if is2DPF && (pt.extra.intactStress11.isFinite || pt.extra.intactStress22.isFinite) {
-                                    Text("⟨σ₁₁⟩ = \(pt.extra.intactStress11.isFinite ? String(format: "%.4g", pt.extra.intactStress11) : "—")")
-                                    Text("⟨σ₂₂⟩ = \(pt.extra.intactStress22.isFinite ? String(format: "%.4g", pt.extra.intactStress22) : "—")")
-                                    if pt.extra.intactAreaFraction.isFinite {
-                                        Text(String(format: "f_int = %.0f%%", pt.extra.intactAreaFraction * 100.0))
-                                    }
-                                }
                             } else if is2DScalar {
                                 Text("‖u_{,2}‖ = \(pt.extra.transverseNormL2.isFinite ? String(format: "%.3e", pt.extra.transverseNormL2) : "—")")
                             }
@@ -132,6 +133,20 @@ public struct ProfileInspectorView: View {
                             Text(pt.nNeg == 0 ? "Stable (0)" : (pt.nNeg < 0 ? "n₋ unchecked" : "Unstable (\(pt.nNeg))"))
                                 .foregroundStyle(pt.nNeg == 0 ? Color.green : (pt.nNeg < 0 ? Color.secondary : Color.red))
                                 .fontWeight(.semibold)
+                            if is2DPF && (pt.extra.intactStress11.isFinite || pt.extra.intactStress22.isFinite || pt.extra.intactVonMises.isFinite) {
+                                let fmtMeanStd: (Double, Double) -> String = { m, sd in
+                                    guard m.isFinite else { return "—" }
+                                    return sd.isFinite ? String(format: "%.4g ± %.3g", m, sd) : String(format: "%.4g", m)
+                                }
+                                Text("⟨σ₁₁⟩ = \(fmtMeanStd(pt.extra.intactStress11, pt.extra.intactStress11Std))")
+                                Text("⟨σ₂₂⟩ = \(fmtMeanStd(pt.extra.intactStress22, pt.extra.intactStress22Std))")
+                                if pt.extra.intactVonMises.isFinite {
+                                    Text("⟨σ_vM⟩ = \(fmtMeanStd(pt.extra.intactVonMises, pt.extra.intactVonMisesStd))")
+                                }
+                                if pt.extra.intactAreaFraction.isFinite {
+                                    Text(String(format: "f_int = %.0f%%", pt.extra.intactAreaFraction * 100.0))
+                                }
+                            }
                         }
                         .font(.system(.caption, design: .monospaced))
                     }

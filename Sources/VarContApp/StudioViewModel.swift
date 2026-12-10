@@ -812,7 +812,13 @@ public final class StudioViewModel {
                 "bcY": pfBCY.rawValue,
                 "meshJitter": String(format: "%.4g", pfUseMeshJitter ? pfMeshJitter : 0.0)
             ]
-            let cubMat = resolvedCurrentCubicMaterial
+            let solvedCubicMat: ElasticMaterial2D? = {
+                if let m = activeModel as? PhaseFieldFracture2DModel, m.material.split.isCubicAnisotropic { return m.material }
+                if let m = activeModel as? BilayerFracture2DModel, m.film.material.split.isCubicAnisotropic { return m.film.material }
+                if let m = activeModel as? BucklingFracture2DModel, m.film.material.split.isCubicAnisotropic { return m.film.material }
+                return nil
+            }()
+            let cubMat = solvedCubicMat ?? resolvedCurrentCubicMaterial
             params = [
                 "damageModel": pfKind.rawValue,
                 "irreversible": "\((pfKind == .at1) ? true : pfIrreversible)",
@@ -890,9 +896,12 @@ public final class StudioViewModel {
                 if !pfUsePolycrystal {
                     params["cubicAngleDeg"] = String(format: "%.4g", cubMat.cubicAngleDeg)
                 }
-                params["scaleCijToYoungE"] = "\(pfNormalizeCubicByE)"
-                if pfNormalizeCubicByE {
-                    params["youngE"] = String(format: "%.6g", pfYoungE)
+                if cubMat.normalizeCubicByYoungE {
+                    params["normalizedByEiso_GPa"] = String(format: "%.4g", cubMat.cubicIsoYoungE)
+                    params["effectiveEiso"] = String(format: "%.6g", cubMat.youngE)
+                } else {
+                    params["normalizedByEiso_GPa"] = "none (legacy unnormalized)"
+                    params["effectiveEiso"] = String(format: "%.6g", cubMat.cubicIsoYoungE)
                 }
             } else {
                 params["isotropicPreset"] = pfIsotropicPreset.rawValue
@@ -1051,14 +1060,14 @@ public final class StudioViewModel {
         let sc44 = max(1e-6, pfCubicC44.isFinite ? pfCubicC44 : 122.0)
         let sc12 = min(0.995 * sc11, max(-0.495 * sc11, pfCubicC12.isFinite ? pfCubicC12 : 153.0))
         return ElasticMaterial2D(
-            youngE: safeE,
+            youngE: pfSplit.isCubicAnisotropic ? 1.0 : safeE,
             poissonNu: safeNu,
             planeKind: pfPlaneKind,
             split: pfSplit,
             cubicTextureF: safeF,
             cubicAngleDeg: safePhi,
             cubicSingleCrystal: (sc11, sc12, sc44),
-            normalizeCubicByYoungE: pfNormalizeCubicByE
+            normalizeCubicByYoungE: true
         )
     }
 
@@ -1370,13 +1379,13 @@ public final class StudioViewModel {
             pfSplit: pfSplit,
             pfIsotropicPreset: pfIsotropicPreset,
             pfNormalizeIsoE: pfNormalizeIsoE,
-            pfYoungE: pfYoungE,
+            pfYoungE: pfSplit.isCubicAnisotropic ? 1.0 : pfYoungE,
             pfPoissonNu: pfPoissonNu,
             pfCubicPreset: pfCubicPreset,
             pfCubicC11: pfCubicC11,
             pfCubicC12: pfCubicC12,
             pfCubicC44: pfCubicC44,
-            pfNormalizeCubicByE: pfNormalizeCubicByE,
+            pfNormalizeCubicByE: true,
             pfCubicTextureF: pfCubicTextureF,
             pfCubicAngleDeg: pfCubicAngleDeg,
             pfPolycrystal: currentPolycrystalConfig,
@@ -1531,7 +1540,7 @@ public final class StudioViewModel {
         pfCubicC11 = c.pfCubicC11
         pfCubicC12 = c.pfCubicC12
         pfCubicC44 = c.pfCubicC44
-        pfNormalizeCubicByE = c.pfNormalizeCubicByE
+        pfNormalizeCubicByE = true
         pfCubicTextureF = c.pfCubicTextureF
         pfCubicAngleDeg = c.pfCubicAngleDeg
         if let poly = c.pfPolycrystal {
@@ -3370,14 +3379,14 @@ public final class StudioViewModel {
             : nil
 
         let rawMat = ElasticMaterial2D(
-            youngE: safeE,
+            youngE: pfSplit.isCubicAnisotropic ? 1.0 : safeE,
             poissonNu: safeNu,
             planeKind: pfPlaneKind,
             split: pfSplit,
             cubicTextureF: safeF,
             cubicAngleDeg: safePhi,
             cubicSingleCrystal: (sc11, sc12, sc44),
-            normalizeCubicByYoungE: pfNormalizeCubicByE
+            normalizeCubicByYoungE: true
         )
         let safeLx = max(0.05, pfLx.isFinite ? pfLx : 1.0)
         let safeLy = max(0.05, pfLy.isFinite ? pfLy : 0.6)

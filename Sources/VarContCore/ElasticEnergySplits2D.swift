@@ -695,6 +695,28 @@ public struct ElasticMaterial2D: Sendable, Equatable {
         return (poissonNu * (s11 + s22), 0.0, 0.0)
     }
 
+    /// Evaluates exact 3D-consistent von Mises stress `sigma_vM` (handling both plane stress and plane strain).
+    @inlinable
+    public func vonMisesStress(
+        e11: Double, e22: Double, g12: Double,
+        gDeg: Double, ev: ElasticSplitEval,
+        s11: Double, s22: Double, s12: Double
+    ) -> Double {
+        if planeKind == .planeStrain {
+            let (s33, s23, s13) = planeStrainOutOfPlaneStress(
+                e11: e11, e22: e22, g12: g12,
+                gDeg: gDeg, ev: ev, s11: s11, s22: s22
+            )
+            let d12 = s11 - s22
+            let d23 = s22 - s33
+            let d31 = s33 - s11
+            let rad = 0.5 * (d12 * d12 + d23 * d23 + d31 * d31) + 3.0 * (s12 * s12 + s23 * s23 + s13 * s13)
+            return rad.isFinite ? sqrt(max(0.0, rad)) : .nan
+        }
+        let rad = s11 * s11 - s11 * s22 + s22 * s22 + 3.0 * s12 * s12
+        return rad.isFinite ? sqrt(max(0.0, rad)) : .nan
+    }
+
     /// Rotate a 2D Voigt stiffness matrix `C` by crystal angle `phi` (degrees):
     /// `C(phi) = R_eps(phi)^T * C(0) * R_eps(phi)` where `eps' = R_eps(phi) * eps` maps lab -> crystal frame.
     private static func rotateVoigt(_ c0: Voigt3x3, angleDeg: Double) -> Voigt3x3 {

@@ -29,6 +29,13 @@ public enum BifurcationMeasure: String, CaseIterable, Identifiable, Sendable, Co
     case filmStress = "Film Stress σ_film"
     case intactStress11 = "XRD Intact Stress ⟨σ₁₁⟩"
     case intactStress22 = "XRD Intact Stress ⟨σ₂₂⟩"
+    case intactVonMises = "XRD Intact Stress ⟨σ_vM⟩"
+    case intactStress11Std = "XRD Stress Std(σ₁₁)"
+    case intactStress22Std = "XRD Stress Std(σ₂₂)"
+    case intactVonMisesStd = "XRD Stress Std(σ_vM)"
+    case intactStress11Var = "XRD Stress Var(σ₁₁)"
+    case intactStress22Var = "XRD Stress Var(σ₂₂)"
+    case intactVonMisesVar = "XRD Stress Var(σ_vM)"
     case intactAreaFraction = "Intact Area Fraction f_intact"
     case solverGradNorm = "Solver Grad Norm ‖g‖_P"
     case maxAbsWz = "Peak Buckling max |w_z|"
@@ -68,6 +75,13 @@ public enum BifurcationMeasure: String, CaseIterable, Identifiable, Sendable, Co
         case .filmStress: return "σ_f"
         case .intactStress11: return "⟨σ₁₁⟩_intact"
         case .intactStress22: return "⟨σ₂₂⟩_intact"
+        case .intactVonMises: return "⟨σ_vM⟩_intact"
+        case .intactStress11Std: return "Std(σ₁₁)"
+        case .intactStress22Std: return "Std(σ₂₂)"
+        case .intactVonMisesStd: return "Std(σ_vM)"
+        case .intactStress11Var: return "Var(σ₁₁)"
+        case .intactStress22Var: return "Var(σ₂₂)"
+        case .intactVonMisesVar: return "Var(σ_vM)"
         case .intactAreaFraction: return "f_intact"
         case .solverGradNorm: return "‖g‖_P"
         case .maxAbsWz: return "max |w_z|"
@@ -104,6 +118,13 @@ public enum BifurcationMeasure: String, CaseIterable, Identifiable, Sendable, Co
         case .filmStress: return pt.extra.filmStress.isFinite ? pt.extra.filmStress : pt.extra.deviceForceP
         case .intactStress11: return pt.extra.intactStress11
         case .intactStress22: return pt.extra.intactStress22
+        case .intactVonMises: return pt.extra.intactVonMises
+        case .intactStress11Std: return pt.extra.intactStress11Std
+        case .intactStress22Std: return pt.extra.intactStress22Std
+        case .intactVonMisesStd: return pt.extra.intactVonMisesStd
+        case .intactStress11Var: return pt.extra.intactStress11Std.isFinite ? (pt.extra.intactStress11Std * pt.extra.intactStress11Std) : .nan
+        case .intactStress22Var: return pt.extra.intactStress22Std.isFinite ? (pt.extra.intactStress22Std * pt.extra.intactStress22Std) : .nan
+        case .intactVonMisesVar: return pt.extra.intactVonMisesStd.isFinite ? (pt.extra.intactVonMisesStd * pt.extra.intactVonMisesStd) : .nan
         case .intactAreaFraction: return pt.extra.intactAreaFraction
         case .solverGradNorm: return pt.extra.solverGradNorm
         case .maxAbsWz: return pt.extra.maxAbsWz
@@ -140,6 +161,13 @@ public enum BifurcationMeasure: String, CaseIterable, Identifiable, Sendable, Co
         case .filmStress: return bp.extra.filmStress.isFinite ? bp.extra.filmStress : bp.extra.deviceForceP
         case .intactStress11: return bp.extra.intactStress11
         case .intactStress22: return bp.extra.intactStress22
+        case .intactVonMises: return bp.extra.intactVonMises
+        case .intactStress11Std: return bp.extra.intactStress11Std
+        case .intactStress22Std: return bp.extra.intactStress22Std
+        case .intactVonMisesStd: return bp.extra.intactVonMisesStd
+        case .intactStress11Var: return bp.extra.intactStress11Std.isFinite ? (bp.extra.intactStress11Std * bp.extra.intactStress11Std) : .nan
+        case .intactStress22Var: return bp.extra.intactStress22Std.isFinite ? (bp.extra.intactStress22Std * bp.extra.intactStress22Std) : .nan
+        case .intactVonMisesVar: return bp.extra.intactVonMisesStd.isFinite ? (bp.extra.intactVonMisesStd * bp.extra.intactVonMisesStd) : .nan
         case .intactAreaFraction: return bp.extra.intactAreaFraction
         case .solverGradNorm: return bp.extra.solverGradNorm
         case .maxAbsWz: return bp.extra.maxAbsWz
@@ -201,8 +229,21 @@ public enum BranchExporter {
     public static func exportCSV(tree: BifurcationTree, ne: Int, includeTrivial: Bool = false, includeBuckling: Bool = false) -> String {
         let hasFilmStress = tree.branches.contains { $0.points.contains { $0.extra.filmStress.isFinite } }
             || tree.trivialSamples.contains { $0.extra.filmStress.isFinite }
-        let hasIntactStress = tree.branches.contains { $0.points.contains { $0.extra.intactStress11.isFinite || $0.extra.intactStress22.isFinite || $0.extra.intactAreaFraction.isFinite } }
-            || tree.trivialSamples.contains { $0.extra.intactStress11.isFinite || $0.extra.intactStress22.isFinite || $0.extra.intactAreaFraction.isFinite }
+        let hasIntactStress = tree.branches.contains {
+            $0.points.contains {
+                $0.extra.intactStress11.isFinite || $0.extra.intactStress22.isFinite
+                    || $0.extra.intactVonMises.isFinite
+                    || $0.extra.intactStress11Std.isFinite || $0.extra.intactStress22Std.isFinite
+                    || $0.extra.intactVonMisesStd.isFinite
+                    || $0.extra.intactAreaFraction.isFinite
+            }
+        } || tree.trivialSamples.contains {
+            $0.extra.intactStress11.isFinite || $0.extra.intactStress22.isFinite
+                || $0.extra.intactVonMises.isFinite
+                || $0.extra.intactStress11Std.isFinite || $0.extra.intactStress22Std.isFinite
+                || $0.extra.intactVonMisesStd.isFinite
+                || $0.extra.intactAreaFraction.isFinite
+        }
         let hasBuckling = includeBuckling
             || tree.branches.contains { $0.points.contains { $0.extra.maxAbsWz != 0.0 || $0.extra.bendingEnergy != 0.0 } }
             || tree.trivialSamples.contains { $0.extra.maxAbsWz != 0.0 || $0.extra.bendingEnergy != 0.0 }
@@ -210,7 +251,7 @@ public enum BranchExporter {
             || tree.trivialSamples.contains { $0.extra.solverGradNorm.isFinite || $0.extra.solverConverged.isFinite || $0.extra.solverIters.isFinite }
         var header = "branch_label,depth,mode_n,sign,mu,energy,dE,force,amp_S,phi_L1,norm_L2,kappa_raw,kappa_ST21,kappa_H1,n_neg,is_fold,max_field,min_field,field_left,field_right,field_mid,beta_S,nu_S,transverse_norm_L2,max_damage,crack_length,elastic_energy,fracture_energy"
         if hasFilmStress { header += ",film_stress" }
-        if hasIntactStress { header += ",sigma11_intact,sigma22_intact,intact_area_frac" }
+        if hasIntactStress { header += ",sigma11_intact,sigma22_intact,intact_area_frac,sigma_vm_intact,sigma11_intact_std,sigma22_intact_std,sigma_vm_intact_std,sigma11_intact_var,sigma22_intact_var,sigma_vm_intact_var" }
         if hasBuckling { header += ",max_abs_wz,bending_energy" }
         if hasSolverGradNorm { header += ",solver_grad_norm,solver_kkt_grad_norm,solver_max_viol,solver_iters,solver_converged" }
         var lines: [String] = [header]
@@ -255,6 +296,16 @@ public enum BranchExporter {
                 cols.append(fmtCSV(pt.extra.intactStress11))
                 cols.append(fmtCSV(pt.extra.intactStress22))
                 cols.append(fmtCSV(pt.extra.intactAreaFraction))
+                cols.append(fmtCSV(pt.extra.intactVonMises))
+                cols.append(fmtCSV(pt.extra.intactStress11Std))
+                cols.append(fmtCSV(pt.extra.intactStress22Std))
+                cols.append(fmtCSV(pt.extra.intactVonMisesStd))
+                let v11 = pt.extra.intactStress11Std.isFinite ? pt.extra.intactStress11Std * pt.extra.intactStress11Std : .nan
+                let v22 = pt.extra.intactStress22Std.isFinite ? pt.extra.intactStress22Std * pt.extra.intactStress22Std : .nan
+                let vVM = pt.extra.intactVonMisesStd.isFinite ? pt.extra.intactVonMisesStd * pt.extra.intactVonMisesStd : .nan
+                cols.append(fmtCSV(v11))
+                cols.append(fmtCSV(v22))
+                cols.append(fmtCSV(vVM))
             }
             if hasBuckling {
                 cols.append(fmtCSV(pt.extra.maxAbsWz))

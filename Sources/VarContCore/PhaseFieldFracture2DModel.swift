@@ -1498,9 +1498,7 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
         var energySub = 0.0
         var sigmaMac = 0.0
         var normW2 = 0.0
-        var wIntact = 0.0
-        var s11Intact = 0.0
-        var s22Intact = 0.0
+        var intactAcc = IntactStressAccumulator()
         let alphaTh = intactAlphaThreshold
 
         var localU1 = (0.0, 0.0, 0.0, 0.0)
@@ -1560,7 +1558,8 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
                 let e22 = eBar22 + w2y
                 let g12 = eBarG12 + w1y + w2x
 
-                let ev = elementMaterial(ei).evaluate(e11: e11, e22: e22, g12: g12)
+                let matE = elementMaterial(ei)
+                let ev = matE.evaluate(e11: e11, e22: e22, g12: g12)
                 let oneMinusA = 1.0 - aVal
                 let gDeg = oneMinusA * oneMinusA + kRes
                 let dgDeg = -2.0 * oneMinusA
@@ -1597,9 +1596,11 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
                 }
                 sigmaMac += wt * (sig11 * e0_11 + sig22 * e0_22 + sig12 * e0_g12)
                 if aVal < alphaTh {
-                    wIntact += wt
-                    s11Intact += wt * sig11
-                    s22Intact += wt * sig22
+                    let vm = matE.vonMisesStress(
+                        e11: e11, e22: e22, g12: g12,
+                        gDeg: gDeg, ev: ev, s11: sig11, s22: sig22, s12: sig12
+                    )
+                    intactAcc.add(weight: wt, s11: sig11, s22: sig22, vm: vm)
                 }
 
                 // Populate active slot shape helpers
@@ -1725,9 +1726,7 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
         }
         guard totalEnergy.isFinite, sigmaMac.isFinite, rFree.allSatisfy(\.isFinite) else { return .invalid }
 
-        let intactFrac = min(1.0, max(0.0, wIntact))
-        let intactS11 = (wIntact > 1e-12) ? (s11Intact / wIntact) : .nan
-        let intactS22 = (wIntact > 1e-12) ? (s22Intact / wIntact) : .nan
+        let intactStats = intactAcc.finalize()
 
         let extra = StateExtra(
             eHom: eHom,
@@ -1750,9 +1749,13 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
             elasticEnergy: energyElastic + energySub,
             fractureEnergy: energyFrac,
             filmStress: sigmaMac,
-            intactStress11: intactS11,
-            intactStress22: intactS22,
-            intactAreaFraction: intactFrac
+            intactStress11: intactStats.mean11,
+            intactStress22: intactStats.mean22,
+            intactVonMises: intactStats.meanVM,
+            intactStress11Std: intactStats.std11,
+            intactStress22Std: intactStats.std22,
+            intactVonMisesStd: intactStats.stdVM,
+            intactAreaFraction: intactStats.areaFraction
         )
         return EvalState(
             valid: true,
@@ -2015,6 +2018,10 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
         public let geomCrackDensity: Double
         public let intactStress11: Double
         public let intactStress22: Double
+        public let intactVonMises: Double
+        public let intactStress11Std: Double
+        public let intactStress22Std: Double
+        public let intactVonMisesStd: Double
         public let intactAreaFraction: Double
     }
 
@@ -2030,7 +2037,9 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
         guard mu.isFinite, zFree.count == nFree, zFree.allSatisfy(\.isFinite) else {
             return GradientEval(valid: false, energy: .nan, force: .nan, gradient: [],
                                 elasticEnergy: .nan, fractureEnergy: .nan, substrateEnergy: .nan, normW2: .nan, geomCrackDensity: .nan,
-                                intactStress11: .nan, intactStress22: .nan, intactAreaFraction: .nan)
+                                intactStress11: .nan, intactStress22: .nan,
+                                intactVonMises: .nan, intactStress11Std: .nan, intactStress22Std: .nan, intactVonMisesStd: .nan,
+                                intactAreaFraction: .nan)
         }
 
         let eBar11 = mu * e0_11
@@ -2063,15 +2072,13 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
             var energySub: Double = 0.0
             var sigmaMac: Double = 0.0
             var normW2: Double = 0.0
-            var wIntact: Double = 0.0
-            var s11Intact: Double = 0.0
-            var s22Intact: Double = 0.0
+            var intactAcc = IntactStressAccumulator()
         }
 
         let evalChunk: @Sendable (Int, Int) -> ChunkResult = { startIdx, endIdx in
             var gLoc = [Double](repeating: 0.0, count: nFree)
             var eEl = 0.0, eFr = 0.0, gCrk = 0.0, eSub = 0.0, sMac = 0.0, nW2 = 0.0
-            var wInt = 0.0, s11Int = 0.0, s22Int = 0.0
+            var intactAcc = IntactStressAccumulator()
             let elems = self.mesh.elements
             let gcArr = self.gcElem
             let u1DOF = self.mesh.u1DOF
@@ -2118,7 +2125,11 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
                     let ax = gp.dNdx.0 * a0 + gp.dNdx.1 * a1 + gp.dNdx.2 * a2 + gp.dNdx.3 * a3
                     let ay = gp.dNdy.0 * a0 + gp.dNdy.1 * a1 + gp.dNdy.2 * a2 + gp.dNdy.3 * a3
 
-                    let ev = grainMats[gId].evaluate(e11: eBar11 + w1x, e22: eBar22 + w2y, g12: eBarG12 + w1y + w2x)
+                    let e11 = eBar11 + w1x
+                    let e22 = eBar22 + w2y
+                    let g12 = eBarG12 + w1y + w2x
+                    let matE = grainMats[gId]
+                    let ev = matE.evaluate(e11: e11, e22: e22, g12: g12)
                     let oneMinusA = 1.0 - aVal
                     let gDeg = oneMinusA * oneMinusA + kR
                     let dgDeg = -2.0 * oneMinusA
@@ -2152,9 +2163,11 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
                     }
                     sMac += wt * (sig11 * e011 + sig22 * e022 + sig12 * e0g12)
                     if aVal < alphaTh {
-                        wInt += wt
-                        s11Int += wt * sig11
-                        s22Int += wt * sig22
+                        let vm = matE.vonMisesStress(
+                            e11: e11, e22: e22, g12: g12,
+                            gDeg: gDeg, ev: ev, s11: sig11, s22: sig22, s12: sig12
+                        )
+                        intactAcc.add(weight: wt, s11: sig11, s22: sig22, vm: vm)
                     }
 
                     let dPsiDa = dgDeg * ev.psiPlus
@@ -2189,7 +2202,7 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
             return ChunkResult(
                 grad: gLoc, energyElastic: eEl, energyFrac: eFr, geomCrackDensity: gCrk,
                 energySub: eSub, sigmaMac: sMac, normW2: nW2,
-                wIntact: wInt, s11Intact: s11Int, s22Intact: s22Int
+                intactAcc: intactAcc
             )
         }
 
@@ -2199,9 +2212,7 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
         var energySub = 0.0
         var sigmaMac = 0.0
         var normW2 = 0.0
-        var wIntact = 0.0
-        var s11Intact = 0.0
-        var s22Intact = 0.0
+        var intactAcc = IntactStressAccumulator()
 
         if nChunks == 1 {
             let r = evalChunk(0, nElems)
@@ -2212,9 +2223,7 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
             energySub = r.energySub
             sigmaMac = r.sigmaMac
             normW2 = r.normW2
-            wIntact = r.wIntact
-            s11Intact = r.s11Intact
-            s22Intact = r.s22Intact
+            intactAcc = r.intactAcc
         } else {
             let chunkSize = (nElems + nChunks - 1) / nChunks
             let buf = UnsafeMutablePointer<ChunkResult>.allocate(capacity: nChunks)
@@ -2242,20 +2251,18 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
                 energySub += r.energySub
                 sigmaMac += r.sigmaMac
                 normW2 += r.normW2
-                wIntact += r.wIntact
-                s11Intact += r.s11Intact
-                s22Intact += r.s22Intact
+                intactAcc.merge(r.intactAcc)
             }
         }
 
         let totalEnergy = energyElastic + energyFrac + energySub
-        let intactFrac = min(1.0, max(0.0, wIntact))
-        let intactS11 = (wIntact > 1e-12) ? (s11Intact / wIntact) : .nan
-        let intactS22 = (wIntact > 1e-12) ? (s22Intact / wIntact) : .nan
+        let intactStats = intactAcc.finalize()
         guard totalEnergy.isFinite && sigmaMac.isFinite && grad.allSatisfy(\.isFinite) else {
             return GradientEval(valid: false, energy: .nan, force: .nan, gradient: [],
                                 elasticEnergy: .nan, fractureEnergy: .nan, substrateEnergy: .nan, normW2: .nan, geomCrackDensity: .nan,
-                                intactStress11: .nan, intactStress22: .nan, intactAreaFraction: .nan)
+                                intactStress11: .nan, intactStress22: .nan,
+                                intactVonMises: .nan, intactStress11Std: .nan, intactStress22Std: .nan, intactVonMisesStd: .nan,
+                                intactAreaFraction: .nan)
         }
         return GradientEval(
             valid: true,
@@ -2267,9 +2274,13 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
             substrateEnergy: energySub,
             normW2: normW2,
             geomCrackDensity: geomCrackDensity,
-            intactStress11: intactS11,
-            intactStress22: intactS22,
-            intactAreaFraction: intactFrac
+            intactStress11: intactStats.mean11,
+            intactStress22: intactStats.mean22,
+            intactVonMises: intactStats.meanVM,
+            intactStress11Std: intactStats.std11,
+            intactStress22Std: intactStats.std22,
+            intactVonMisesStd: intactStats.stdVM,
+            intactAreaFraction: intactStats.areaFraction
         )
     }
 
@@ -2386,6 +2397,10 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
             filmStress: eval.force,
             intactStress11: eval.intactStress11,
             intactStress22: eval.intactStress22,
+            intactVonMises: eval.intactVonMises,
+            intactStress11Std: eval.intactStress11Std,
+            intactStress22Std: eval.intactStress22Std,
+            intactVonMisesStd: eval.intactVonMisesStd,
             intactAreaFraction: eval.intactAreaFraction
         )
     }
@@ -2488,19 +2503,10 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
             let s11 = gDeg * ev.sigPlus.0 + ev.sigMinus.0
             let s22 = gDeg * ev.sigPlus.1 + ev.sigMinus.1
             let s12 = gDeg * ev.sigPlus.2 + ev.sigMinus.2
-            let vm: Double
-            if matE.planeKind == .planeStrain {
-                let (s33, s23, s13) = matE.planeStrainOutOfPlaneStress(
-                    e11: e11, e22: e22, g12: g12,
-                    gDeg: gDeg, ev: ev, s11: s11, s22: s22
-                )
-                let d12 = s11 - s22
-                let d23 = s22 - s33
-                let d31 = s33 - s11
-                vm = sqrt(max(0.0, 0.5 * (d12 * d12 + d23 * d23 + d31 * d31) + 3.0 * (s12 * s12 + s23 * s23 + s13 * s13)))
-            } else {
-                vm = sqrt(max(0.0, s11 * s11 - s11 * s22 + s22 * s22 + 3.0 * s12 * s12))
-            }
+            let vm = matE.vonMisesStress(
+                e11: e11, e22: e22, g12: g12,
+                gDeg: gDeg, ev: ev, s11: s11, s22: s22, s12: s12
+            )
 
             let nds = elem.nodes
             vmNodeSum[nds.0] += vm; psiNodeSum[nds.0] += ev.psiPlus; nodeCounts[nds.0] += 1.0

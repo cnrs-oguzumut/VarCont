@@ -2501,12 +2501,17 @@ struct PhaseFieldFracture2DTests {
         let prefactor = (1.0 + pfModel.kRes) * youngE / (1.0 - nuF * nuF)
         let expS11 = prefactor * (1.0 - nuF * nuS) * muVal
         let expS22 = prefactor * (nuF - nuS) * muVal
+        let expVM = sqrt(expS11 * expS11 - expS11 * expS22 + expS22 * expS22)
         #expect(abs(geHom.intactAreaFraction - 1.0) < 1e-12)
         #expect(abs(geHom.intactStress11 - expS11) < 1e-12)
         #expect(abs(geHom.intactStress22 - expS22) < 1e-12)
+        #expect(abs(geHom.intactVonMises - expVM) < 1e-12)
+        #expect(geHom.intactStress11Std < 1e-12 && geHom.intactStress22Std < 1e-12 && geHom.intactVonMisesStd < 1e-12)
         #expect(abs(stHom.extra.intactAreaFraction - 1.0) < 1e-12)
         #expect(abs(stHom.extra.intactStress11 - expS11) < 1e-12)
         #expect(abs(stHom.extra.intactStress22 - expS22) < 1e-12)
+        #expect(abs(stHom.extra.intactVonMises - expVM) < 1e-12)
+        #expect(stHom.extra.intactStress11Std < 1e-12 && stHom.extra.intactStress22Std < 1e-12 && stHom.extra.intactVonMisesStd < 1e-12)
 
         // 2. Partially cracked state: set alpha = 1 along a vertical strip of nodes (ix in {3, 4}) -> all GPs in strips ex in {2,3,4} see aVal >= 0.25 > 0.10
         var zCrack = zZero
@@ -2528,7 +2533,29 @@ struct PhaseFieldFracture2DTests {
         #expect(abs(stCrk.extra.intactStress22 - expS22) < 1e-12)
         #expect(geCrk.intactStress11 > stCrk.force)
 
-        // 3. Bilayer (5-DOF) & Buckling (6-DOF) parity on the same cracked state
+        // 2b. Heterogeneous intact stress state -> non-zero Std / Var and exact parity across evalState, GE, Bilayer, and Buckling
+        var zHet = zCrack
+        for ix in 0..<mesh.nNodeX {
+            for iy in 0..<mesh.nNodeY {
+                let nd = ix * mesh.nNodeY + iy
+                let xVal = mesh.nodeX[nd]
+                let pert = 0.002 * sin(2.0 * .pi * xVal)
+                if mesh.u1DOF[nd] >= 0 {
+                    zHet[mesh.u1DOF[nd]] += pert
+                }
+            }
+        }
+        let geHet = pfModel.evalEnergyAndGradient(zFree: zHet, mu: muVal)
+        let stHet = pfModel.evalState(wFree: zHet, mu: muVal, needJac: false)
+        #expect(geHet.intactStress11Std > 1e-4)
+        #expect(geHet.intactStress22Std > 1e-5)
+        #expect(geHet.intactVonMisesStd > 1e-4)
+        #expect(abs(geHet.intactVonMises - stHet.extra.intactVonMises) < 1e-12)
+        #expect(abs(geHet.intactStress11Std - stHet.extra.intactStress11Std) < 1e-12)
+        #expect(abs(geHet.intactStress22Std - stHet.extra.intactStress22Std) < 1e-12)
+        #expect(abs(geHet.intactVonMisesStd - stHet.extra.intactVonMisesStd) < 1e-12)
+
+        // 3. Bilayer (5-DOF) & Buckling (6-DOF) parity on the same cracked & heterogeneous state
         let bilayer = BilayerFracture2DModel(
             material: ElasticMaterial2D(youngE: youngE, poissonNu: nuF, planeKind: .planeStress, split: .isotropic),
             pfKind: .at1, gc: 1e-4, ell: 0.08, kRes: 1e-6, intactAlphaThreshold: 0.10,
@@ -2538,31 +2565,45 @@ struct PhaseFieldFracture2DTests {
             nx: nx, ny: ny, lx: 1.0, ly: 0.5, bcX: .periodic, bcY: .periodic
         )
         var zBi = bilayer.homogeneousState(mu: muVal)
-        for ix in [3, 4] {
+        for ix in 0..<bilayer.film.mesh.nNodeX {
             for iy in 0..<bilayer.film.mesh.nNodeY {
                 let nd = ix * bilayer.film.mesh.nNodeY + iy
-                zBi[bilayer.film.mesh.alphaNodeToCoupled[nd]] = 1.0
+                zBi[bilayer.film.mesh.alphaNodeToCoupled[nd]] = zHet[mesh.alphaNodeToCoupled[nd]]
+                if bilayer.film.mesh.u1DOF[nd] >= 0 && mesh.u1DOF[nd] >= 0 {
+                    zBi[bilayer.film.mesh.u1DOF[nd]] = zHet[mesh.u1DOF[nd]]
+                }
             }
         }
         let geBi = bilayer.evalEnergyAndGradient(zFree: zBi, mu: muVal)
         let exBi = bilayer.stateExtra(from: geBi, zFree: zBi, mu: muVal)
-        #expect(abs(geBi.intactAreaFraction - geCrk.intactAreaFraction) < 1e-12)
-        #expect(abs(geBi.intactStress11 - expS11) < 1e-12)
-        #expect(abs(geBi.intactStress22 - expS22) < 1e-12)
+        #expect(abs(geBi.intactAreaFraction - geHet.intactAreaFraction) < 1e-12)
+        #expect(abs(geBi.intactStress11 - geHet.intactStress11) < 1e-12)
+        #expect(abs(geBi.intactStress22 - geHet.intactStress22) < 1e-12)
+        #expect(abs(geBi.intactVonMises - geHet.intactVonMises) < 1e-12)
+        #expect(abs(geBi.intactStress11Std - geHet.intactStress11Std) < 1e-12)
+        #expect(abs(geBi.intactStress22Std - geHet.intactStress22Std) < 1e-12)
+        #expect(abs(geBi.intactVonMisesStd - geHet.intactVonMisesStd) < 1e-12)
         #expect(exBi.intactStress11 == geBi.intactStress11)
+        #expect(exBi.intactVonMises == geBi.intactVonMises)
+        #expect(exBi.intactStress11Std == geBi.intactStress11Std)
 
         let buckModel = BucklingFracture2DModel(
             base: .singleLayer(pfModel),
             outOfPlane: OutOfPlanePlateConfig2D(enabled: true, thicknessHf: 0.05, foundationKind: .bilateralWinkler, kPerp: 1.0)
         )
         var zBuck = buckModel.homogeneousState(mu: muVal)
-        for i in 0..<zCrack.count { zBuck[i] = zCrack[i] }
+        for i in 0..<zHet.count { zBuck[i] = zHet[i] }
         let geBuck = buckModel.evalEnergyAndGradient(zFree: zBuck, mu: muVal)
         let exBuck = buckModel.stateExtra(from: geBuck, zFree: zBuck, mu: muVal)
-        #expect(abs(geBuck.intactAreaFraction - geCrk.intactAreaFraction) < 1e-12)
-        #expect(abs(geBuck.intactStress11 - expS11) < 1e-12)
-        #expect(abs(geBuck.intactStress22 - expS22) < 1e-12)
+        #expect(abs(geBuck.intactAreaFraction - geHet.intactAreaFraction) < 1e-12)
+        #expect(abs(geBuck.intactStress11 - geHet.intactStress11) < 1e-12)
+        #expect(abs(geBuck.intactStress22 - geHet.intactStress22) < 1e-12)
+        #expect(abs(geBuck.intactVonMises - geHet.intactVonMises) < 1e-12)
+        #expect(abs(geBuck.intactStress11Std - geHet.intactStress11Std) < 1e-12)
+        #expect(abs(geBuck.intactStress22Std - geHet.intactStress22Std) < 1e-12)
+        #expect(abs(geBuck.intactVonMisesStd - geHet.intactVonMisesStd) < 1e-12)
         #expect(exBuck.intactStress22 == geBuck.intactStress22)
+        #expect(exBuck.intactVonMisesStd == geBuck.intactVonMisesStd)
 
         // 4. Live inner events + CSV export + BifurcationMeasure + legacy Codable compatibility
         let box = SendableRecordsBox()
@@ -2577,11 +2618,22 @@ struct PhaseFieldFracture2DTests {
         )
         let liveRecords = box.snapshot()
         #expect(!liveRecords.isEmpty)
-        #expect(liveRecords.allSatisfy { $0.intactStress11.isFinite && $0.intactStress22.isFinite && $0.intactAreaFraction.isFinite })
+        #expect(liveRecords.allSatisfy {
+            $0.intactStress11.isFinite && $0.intactStress22.isFinite && $0.intactVonMises.isFinite
+                && $0.intactStress11Std.isFinite && $0.intactStress22Std.isFinite && $0.intactVonMisesStd.isFinite
+                && $0.intactAreaFraction.isFinite
+        })
 
         if let lastBP = tree.branches.first?.points.last {
             #expect(abs(BifurcationMeasure.intactStress11.value(for: lastBP, ne: nx) - lastBP.extra.intactStress11) < 1e-12)
             #expect(abs(BifurcationMeasure.intactStress22.value(for: lastBP, ne: nx) - lastBP.extra.intactStress22) < 1e-12)
+            #expect(abs(BifurcationMeasure.intactVonMises.value(for: lastBP, ne: nx) - lastBP.extra.intactVonMises) < 1e-12)
+            #expect(abs(BifurcationMeasure.intactStress11Std.value(for: lastBP, ne: nx) - lastBP.extra.intactStress11Std) < 1e-12)
+            #expect(abs(BifurcationMeasure.intactStress22Std.value(for: lastBP, ne: nx) - lastBP.extra.intactStress22Std) < 1e-12)
+            #expect(abs(BifurcationMeasure.intactVonMisesStd.value(for: lastBP, ne: nx) - lastBP.extra.intactVonMisesStd) < 1e-12)
+            #expect(abs(BifurcationMeasure.intactStress11Var.value(for: lastBP, ne: nx) - lastBP.extra.intactStress11Std * lastBP.extra.intactStress11Std) < 1e-12)
+            #expect(abs(BifurcationMeasure.intactStress22Var.value(for: lastBP, ne: nx) - lastBP.extra.intactStress22Std * lastBP.extra.intactStress22Std) < 1e-12)
+            #expect(abs(BifurcationMeasure.intactVonMisesVar.value(for: lastBP, ne: nx) - lastBP.extra.intactVonMisesStd * lastBP.extra.intactVonMisesStd) < 1e-12)
             #expect(abs(BifurcationMeasure.intactAreaFraction.value(for: lastBP, ne: nx) - lastBP.extra.intactAreaFraction) < 1e-12)
         } else {
             Issue.record("Expected non-empty live sweep branch")
@@ -2589,7 +2641,7 @@ struct PhaseFieldFracture2DTests {
 
         let csv = BranchExporter.exportCSV(tree: tree, ne: nx, includeTrivial: true)
         let hdr = csv.split(separator: "\n").first.map(String.init) ?? ""
-        #expect(hdr.contains("sigma11_intact,sigma22_intact,intact_area_frac"))
+        #expect(hdr.contains("sigma11_intact,sigma22_intact,intact_area_frac,sigma_vm_intact,sigma11_intact_std,sigma22_intact_std,sigma_vm_intact_std,sigma11_intact_var,sigma22_intact_var,sigma_vm_intact_var"))
 
         // Codable round-trip (including NaN -> nil handling) and decoding legacy JSON without the new keys
         let recWithNaN = InnerIterationRecord(
@@ -2599,14 +2651,154 @@ struct PhaseFieldFracture2DTests {
         )
         let encodedRec = try JSONEncoder().encode(recWithNaN)
         let decodedRec = try JSONDecoder().decode(InnerIterationRecord.self, from: encodedRec)
-        #expect(decodedRec.intactStress11.isNaN && decodedRec.intactStress22.isNaN && decodedRec.intactAreaFraction.isNaN)
+        #expect(decodedRec.intactStress11.isNaN && decodedRec.intactStress22.isNaN && decodedRec.intactVonMises.isNaN && decodedRec.intactAreaFraction.isNaN)
+        #expect(decodedRec.intactStress11Std.isNaN && decodedRec.intactStress22Std.isNaN && decodedRec.intactVonMisesStd.isNaN)
 
         let legacyExtraJSON = """
         {"eHom":0.1,"dE":0.0,"maxField":0.0,"minField":0.0,"phiL1":0.0,"normL2":0.0,"fieldLeft":0.0,"fieldRight":0.0,"fieldMid":0.0,"lam":1.0,"p":0.1,"deviceForceP":0.2}
         """.data(using: .utf8)!
         let decodedLegacyExtra = try JSONDecoder().decode(StateExtra.self, from: legacyExtraJSON)
-        #expect(decodedLegacyExtra.intactStress11.isNaN && decodedLegacyExtra.intactStress22.isNaN && decodedLegacyExtra.intactAreaFraction.isNaN)
+        #expect(decodedLegacyExtra.intactStress11.isNaN && decodedLegacyExtra.intactStress22.isNaN && decodedLegacyExtra.intactVonMises.isNaN && decodedLegacyExtra.intactAreaFraction.isNaN)
+        #expect(decodedLegacyExtra.intactStress11Std.isNaN && decodedLegacyExtra.intactStress22Std.isNaN && decodedLegacyExtra.intactVonMisesStd.isNaN)
         #expect(decodedLegacyExtra.solverGradNorm.isNaN && decodedLegacyExtra.solverConverged.isNaN)
+
+        // 5. Direct IntactStressAccumulator weighted Welford, Chan parallel merge, single GP, zero weight & NaN preservation
+        let emptyAcc = IntactStressAccumulator()
+        let emptyFin = emptyAcc.finalize()
+        #expect(emptyFin.areaFraction == 0.0 && emptyFin.mean11.isNaN && emptyFin.std11.isNaN && emptyFin.stdVM.isNaN)
+
+        var singleAcc = IntactStressAccumulator()
+        singleAcc.add(weight: 0.25, s11: 0.3, s22: 0.1, vm: 0.2645751311)
+        let singleFin = singleAcc.finalize()
+        #expect(abs(singleFin.mean11 - 0.3) < 1e-12 && singleFin.std11 == 0.0 && abs(singleFin.areaFraction - 0.25) < 1e-12)
+
+        let weightedSamples: [(w: Double, s11: Double, s22: Double, vm: Double)] = [
+            (0.11, 0.42, -0.05, 0.4471),
+            (0.07, 0.18, 0.04, 0.1637),
+            (0.19, 0.65, 0.12, 0.5991),
+            (0.03, -0.08, -0.02, 0.0721),
+            (0.23, 0.51, 0.08, 0.4749),
+            (0.17, 0.33, 0.01, 0.3251)
+        ]
+        var refW = 0.0, refM11 = 0.0, refM22 = 0.0, refMVM = 0.0
+        for s in weightedSamples {
+            refW += s.w; refM11 += s.w * s.s11; refM22 += s.w * s.s22; refMVM += s.w * s.vm
+        }
+        refM11 /= refW; refM22 /= refW; refMVM /= refW
+        var refV11 = 0.0, refV22 = 0.0, refVVM = 0.0
+        for s in weightedSamples {
+            refV11 += s.w * (s.s11 - refM11) * (s.s11 - refM11)
+            refV22 += s.w * (s.s22 - refM22) * (s.s22 - refM22)
+            refVVM += s.w * (s.vm - refMVM) * (s.vm - refMVM)
+        }
+        let refS11Std = sqrt(refV11 / refW), refS22Std = sqrt(refV22 / refW), refVMStd = sqrt(refVVM / refW)
+        var accA = IntactStressAccumulator()
+        var accB = IntactStressAccumulator()
+        for (idx, s) in weightedSamples.enumerated() {
+            if idx < 2 { accA.add(weight: s.w, s11: s.s11, s22: s.s22, vm: s.vm) }
+            else { accB.add(weight: s.w, s11: s.s11, s22: s.s22, vm: s.vm) }
+        }
+        accA.merge(emptyAcc)
+        accA.merge(accB)
+        let mergedFin = accA.finalize()
+        #expect(abs(mergedFin.mean11 - refM11) < 1e-14 && abs(mergedFin.std11 - refS11Std) < 1e-14)
+        #expect(abs(mergedFin.mean22 - refM22) < 1e-14 && abs(mergedFin.std22 - refS22Std) < 1e-14)
+        #expect(abs(mergedFin.meanVM - refMVM) < 1e-14 && abs(mergedFin.stdVM - refVMStd) < 1e-14)
+        #expect(abs(mergedFin.areaFraction - refW) < 1e-14)
+
+        var nanAcc = IntactStressAccumulator()
+        nanAcc.add(weight: 0.5, s11: .nan, s22: 0.1, vm: 0.2)
+        let nanFin = nanAcc.finalize()
+        #expect(nanFin.mean11.isNaN && nanFin.std11.isNaN)
+
+        // 6. Parallel vs serial FEM parity (nElems = 512 >= 512) + fully fractured film (f_int = 0 -> NaN)
+        let meshPar = QuadMesh2D(nx: 32, ny: 16, lx: 1.0, ly: 0.5, bcX: .periodic, bcY: .periodic)
+        let matPStrain = ElasticMaterial2D(
+            youngE: 1.0, poissonNu: 0.30, planeKind: .planeStrain,
+            split: .cubic, cubicTextureF: 1.0, cubicAngleDeg: 18.0,
+            cubicSingleCrystal: (c11: 247.0, c12: 153.0, c44: 122.0),
+            normalizeCubicByYoungE: true
+        )
+        let pfPar = PhaseFieldFracture2DModel(
+            material: matPStrain, pfKind: .at1, gc: 1e-4, ell: 0.08, kRes: 1e-6,
+            intactAlphaThreshold: 0.10, lam2: .infinity, irreversible: true,
+            loadingKind: .uniaxialStress, mesh: meshPar
+        )
+        var zPar = pfPar.homogeneousState(mu: muVal)
+        for ix in 0..<meshPar.nNodeX {
+            for iy in 0..<meshPar.nNodeY {
+                let nd = ix * meshPar.nNodeY + iy
+                if ix == 6 || ix == 7 { zPar[meshPar.alphaNodeToCoupled[nd]] = 1.0 }
+                if meshPar.u1DOF[nd] >= 0 {
+                    zPar[meshPar.u1DOF[nd]] += 0.0015 * sin(2.0 * .pi * meshPar.nodeX[nd])
+                }
+            }
+        }
+        let gePar = pfPar.evalEnergyAndGradient(zFree: zPar, mu: muVal)
+        let stPar = pfPar.evalState(wFree: zPar, mu: muVal, needJac: false)
+        #expect(gePar.intactStress11Std > 1e-4 && gePar.intactVonMisesStd > 1e-4)
+        #expect(abs(gePar.intactStress11 - stPar.extra.intactStress11) < 1e-12)
+        #expect(abs(gePar.intactStress22 - stPar.extra.intactStress22) < 1e-12)
+        #expect(abs(gePar.intactVonMises - stPar.extra.intactVonMises) < 1e-12)
+        #expect(abs(gePar.intactStress11Std - stPar.extra.intactStress11Std) < 1e-12)
+        #expect(abs(gePar.intactStress22Std - stPar.extra.intactStress22Std) < 1e-12)
+        #expect(abs(gePar.intactVonMisesStd - stPar.extra.intactVonMisesStd) < 1e-12)
+        #expect(abs(gePar.intactAreaFraction - stPar.extra.intactAreaFraction) < 1e-12)
+
+        // Exact planeStrain isotropic von Mises analytic check (s33 = nu * (s11 + s22))
+        let matIsoPS = ElasticMaterial2D(youngE: 1.0, poissonNu: 0.30, planeKind: .planeStrain, split: .isotropic)
+        let eTest11 = 0.02, eTest22 = -0.006, gTest12 = 0.004
+        let evPS = matIsoPS.evaluate(e11: eTest11, e22: eTest22, g12: gTest12)
+        let vmPS = matIsoPS.vonMisesStress(
+            e11: eTest11, e22: eTest22, g12: gTest12, gDeg: 1.0, ev: evPS,
+            s11: evPS.sigPlus.0, s22: evPS.sigPlus.1, s12: evPS.sigPlus.2
+        )
+        let s33Exp = 0.30 * (evPS.sigPlus.0 + evPS.sigPlus.1)
+        let d12 = evPS.sigPlus.0 - evPS.sigPlus.1, d23 = evPS.sigPlus.1 - s33Exp, d31 = s33Exp - evPS.sigPlus.0
+        let vmPSExp = sqrt(0.5 * (d12 * d12 + d23 * d23 + d31 * d31) + 3.0 * evPS.sigPlus.2 * evPS.sigPlus.2)
+        #expect(abs(vmPS - vmPSExp) < 1e-14)
+        #expect(matIsoPS.vonMisesStress(e11: 0, e22: 0, g12: 0, gDeg: 1, ev: evPS, s11: .nan, s22: 0, s12: 0).isNaN)
+
+        // Fully fractured domain -> intactAreaFraction == 0, all means & stds are .nan
+        var zFullFrac = zZero
+        for nd in 0..<mesh.nNodes { zFullFrac[mesh.alphaNodeToCoupled[nd]] = 1.0 }
+        let stFullFrac = pfModel.evalState(wFree: zFullFrac, mu: muVal, needJac: false)
+        #expect(stFullFrac.extra.intactAreaFraction == 0.0)
+        #expect(stFullFrac.extra.intactStress11.isNaN && stFullFrac.extra.intactVonMises.isNaN && stFullFrac.extra.intactStress11Std.isNaN && stFullFrac.extra.intactVonMisesStd.isNaN)
+
+        // 7. Wolfe MTM + Bilayer 5-DOF + AM-PDAS live InnerIterationRecord propagation
+        let biBox = SendableRecordsBox()
+        let optsBiWolfe = PhaseFieldLBFGSOptions(
+            muMin: 0.005, muMax: 0.015, nLoadSteps: 2, backend: .wolfeMTM, preconditioner: .fixedUndamagedMTM,
+            historyM: 8, maxLBFGSIters: 30, gradTol: 1e-6, recordInnerHistory: true, emitLiveInnerStates: true
+        )
+        let (treeBi, _) = PhaseFieldLBFGSSolver.runBilayerQuasiStatic(
+            model: bilayer, options: optsBiWolfe, onInnerEvent: { biBox.append($0.record) }
+        )
+        let biRecs = biBox.snapshot()
+        #expect(!biRecs.isEmpty)
+        #expect(biRecs.allSatisfy { $0.intactVonMises.isFinite && $0.intactStress11Std.isFinite && $0.intactVonMisesStd.isFinite })
+        if let ptBi = treeBi.branches.first?.points.last {
+            #expect(ptBi.extra.intactVonMises.isFinite && ptBi.extra.intactStress11Std.isFinite && ptBi.extra.intactVonMisesStd.isFinite)
+        }
+
+        let pdasBox = SendableRecordsBox()
+        var pdasOpts = ExplorerOptions()
+        pdasOpts.continuation.muMin = 0.005
+        pdasOpts.continuation.muMax = 0.015
+        pdasOpts.irreversibleLoadSteps = 2
+        pdasOpts.recordInnerHistory = true
+        pdasOpts.emitLiveInnerStates = true
+        let pdasRes = PhaseFieldSolvers.runIrreversibleEvolutionWithTrace(
+            model: pfModel, options: pdasOpts,
+            onInnerEvent: { pdasBox.append($0.record) }
+        )
+        let pdasRecs = pdasBox.snapshot()
+        #expect(!pdasRecs.isEmpty)
+        #expect(pdasRecs.allSatisfy { $0.intactVonMises.isFinite && $0.intactStress11Std.isFinite && $0.intactVonMisesStd.isFinite })
+        if let ptPDAS = pdasRes.tree.branches.first?.points.last {
+            #expect(ptPDAS.extra.intactVonMises.isFinite && ptPDAS.extra.intactStress11Std.isFinite)
+        }
     }
 
     @Test func testSmallGcScaleInvariantConvergenceAndDiagnostics() throws {

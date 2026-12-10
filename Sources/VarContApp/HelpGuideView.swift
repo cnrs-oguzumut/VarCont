@@ -485,7 +485,7 @@ public struct HelpGuideSheetView: View {
             }
 
             guideBox(title: "Export Formats") {
-                Text("• Vector PDF: publication-ready print layout matching your active 1×1, 1×2, or 2×2 panel grid.\n• High-Res PNG (3×): crisp raster figure for slides and posters.\n• CSV Data: all branch points with all 19 measures and fold/stability flags.\n• JSON Receipt: structured summary of trivial BPs, folds, Maxwell points, and secondary BPs.\n• LaTeX Table: ready-to-paste tabular summary of critical points.")
+                Text("• Vector PDF: publication-ready print layout matching your active 1×1, 1×2, or 2×2 panel grid.\n• High-Res PNG (3×): crisp raster figure for slides and posters.\n• CSV Data: all branch points with all measures and fold/stability flags.\n• JSON Receipt: structured summary of trivial BPs, folds, Maxwell points, and secondary BPs.\n• LaTeX Table: ready-to-paste tabular summary of critical points.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

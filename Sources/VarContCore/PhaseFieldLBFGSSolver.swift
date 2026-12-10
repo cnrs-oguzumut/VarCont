@@ -53,12 +53,17 @@ public struct InnerIterationRecord: Sendable, Codable, Identifiable, Equatable {
     public let meanAlpha: Double
     public let intactStress11: Double
     public let intactStress22: Double
+    public let intactVonMises: Double
+    public let intactStress11Std: Double
+    public let intactStress22Std: Double
+    public let intactVonMisesStd: Double
     public let intactAreaFraction: Double
 
     private enum CodingKeys: String, CodingKey {
         case id, loadStep, mu, outerPass, innerIter, cumulIter, funcEvals
         case energy, alEnergy, gradNorm, maxViolation, gammaAL, maxAlpha, meanAlpha
         case intactStress11, intactStress22, intactAreaFraction
+        case intactVonMises, intactStress11Std, intactStress22Std, intactVonMisesStd
     }
 
     public init(
@@ -78,6 +83,10 @@ public struct InnerIterationRecord: Sendable, Codable, Identifiable, Equatable {
         meanAlpha: Double,
         intactStress11: Double = .nan,
         intactStress22: Double = .nan,
+        intactVonMises: Double = .nan,
+        intactStress11Std: Double = .nan,
+        intactStress22Std: Double = .nan,
+        intactVonMisesStd: Double = .nan,
         intactAreaFraction: Double = .nan
     ) {
         self.id = id
@@ -96,6 +105,10 @@ public struct InnerIterationRecord: Sendable, Codable, Identifiable, Equatable {
         self.meanAlpha = meanAlpha
         self.intactStress11 = intactStress11
         self.intactStress22 = intactStress22
+        self.intactVonMises = intactVonMises
+        self.intactStress11Std = intactStress11Std
+        self.intactStress22Std = intactStress22Std
+        self.intactVonMisesStd = intactVonMisesStd
         self.intactAreaFraction = intactAreaFraction
     }
 
@@ -117,6 +130,10 @@ public struct InnerIterationRecord: Sendable, Codable, Identifiable, Equatable {
         meanAlpha = try c.decodeIfPresent(Double.self, forKey: .meanAlpha) ?? .nan
         intactStress11 = try c.decodeIfPresent(Double.self, forKey: .intactStress11) ?? .nan
         intactStress22 = try c.decodeIfPresent(Double.self, forKey: .intactStress22) ?? .nan
+        intactVonMises = try c.decodeIfPresent(Double.self, forKey: .intactVonMises) ?? .nan
+        intactStress11Std = try c.decodeIfPresent(Double.self, forKey: .intactStress11Std) ?? .nan
+        intactStress22Std = try c.decodeIfPresent(Double.self, forKey: .intactStress22Std) ?? .nan
+        intactVonMisesStd = try c.decodeIfPresent(Double.self, forKey: .intactVonMisesStd) ?? .nan
         intactAreaFraction = try c.decodeIfPresent(Double.self, forKey: .intactAreaFraction) ?? .nan
     }
 
@@ -138,6 +155,10 @@ public struct InnerIterationRecord: Sendable, Codable, Identifiable, Equatable {
         try c.encode(meanAlpha.isFinite ? meanAlpha : nil, forKey: .meanAlpha)
         try c.encode(intactStress11.isFinite ? intactStress11 : nil, forKey: .intactStress11)
         try c.encode(intactStress22.isFinite ? intactStress22 : nil, forKey: .intactStress22)
+        try c.encode(intactVonMises.isFinite ? intactVonMises : nil, forKey: .intactVonMises)
+        try c.encode(intactStress11Std.isFinite ? intactStress11Std : nil, forKey: .intactStress11Std)
+        try c.encode(intactStress22Std.isFinite ? intactStress22Std : nil, forKey: .intactStress22Std)
+        try c.encode(intactVonMisesStd.isFinite ? intactVonMisesStd : nil, forKey: .intactVonMisesStd)
         try c.encode(intactAreaFraction.isFinite ? intactAreaFraction : nil, forKey: .intactAreaFraction)
     }
 
@@ -161,6 +182,10 @@ public struct InnerIterationRecord: Sendable, Codable, Identifiable, Equatable {
             eqD(lhs.meanAlpha, rhs.meanAlpha) &&
             eqD(lhs.intactStress11, rhs.intactStress11) &&
             eqD(lhs.intactStress22, rhs.intactStress22) &&
+            eqD(lhs.intactVonMises, rhs.intactVonMises) &&
+            eqD(lhs.intactStress11Std, rhs.intactStress11Std) &&
+            eqD(lhs.intactStress22Std, rhs.intactStress22Std) &&
+            eqD(lhs.intactVonMisesStd, rhs.intactVonMisesStd) &&
             eqD(lhs.intactAreaFraction, rhs.intactAreaFraction)
     }
 }
@@ -385,6 +410,10 @@ package final class InnerTraceCollector: @unchecked Sendable {
         alphaLower: [Double],
         intactStress11: Double = .nan,
         intactStress22: Double = .nan,
+        intactVonMises: Double = .nan,
+        intactStress11Std: Double = .nan,
+        intactStress22Std: Double = .nan,
+        intactVonMisesStd: Double = .nan,
         intactAreaFraction: Double = .nan,
         forceFrame: Bool,
         resolveSubstrate: () -> (slip: [Float]?, plasticStrain: [Float]?, vonMises: [Float]?)
@@ -409,6 +438,10 @@ package final class InnerTraceCollector: @unchecked Sendable {
             meanAlpha: stats.meanAlpha,
             intactStress11: intactStress11,
             intactStress22: intactStress22,
+            intactVonMises: intactVonMises,
+            intactStress11Std: intactStress11Std,
+            intactStress22Std: intactStress22Std,
+            intactVonMisesStd: intactVonMisesStd,
             intactAreaFraction: intactAreaFraction
         )
         nextRecordID += 1
@@ -506,6 +539,10 @@ package final class InnerTraceCollector: @unchecked Sendable {
         substrateHistory: SubstratePlasticHistory? = nil,
         intactStress11: Double = .nan,
         intactStress22: Double = .nan,
+        intactVonMises: Double = .nan,
+        intactStress11Std: Double = .nan,
+        intactStress22Std: Double = .nan,
+        intactVonMisesStd: Double = .nan,
         intactAreaFraction: Double = .nan,
         forceFrame: Bool = false
     ) {
@@ -524,6 +561,10 @@ package final class InnerTraceCollector: @unchecked Sendable {
             alphaLower: alphaLower,
             intactStress11: intactStress11,
             intactStress22: intactStress22,
+            intactVonMises: intactVonMises,
+            intactStress11Std: intactStress11Std,
+            intactStress22Std: intactStress22Std,
+            intactVonMisesStd: intactVonMisesStd,
             intactAreaFraction: intactAreaFraction,
             forceFrame: forceFrame
         ) {
@@ -551,6 +592,10 @@ package final class InnerTraceCollector: @unchecked Sendable {
         intSlipHistory: SubstratePlasticHistory? = nil,
         intactStress11: Double = .nan,
         intactStress22: Double = .nan,
+        intactVonMises: Double = .nan,
+        intactStress11Std: Double = .nan,
+        intactStress22Std: Double = .nan,
+        intactVonMisesStd: Double = .nan,
         intactAreaFraction: Double = .nan,
         forceFrame: Bool = false
     ) {
@@ -569,6 +614,10 @@ package final class InnerTraceCollector: @unchecked Sendable {
             alphaLower: alphaLower,
             intactStress11: intactStress11,
             intactStress22: intactStress22,
+            intactVonMises: intactVonMises,
+            intactStress11Std: intactStress11Std,
+            intactStress22Std: intactStress22Std,
+            intactVonMisesStd: intactVonMisesStd,
             intactAreaFraction: intactAreaFraction,
             forceFrame: forceFrame
         ) {
@@ -598,6 +647,10 @@ package final class InnerTraceCollector: @unchecked Sendable {
         intSlipHistory: SubstratePlasticHistory? = nil,
         intactStress11: Double = .nan,
         intactStress22: Double = .nan,
+        intactVonMises: Double = .nan,
+        intactStress11Std: Double = .nan,
+        intactStress22Std: Double = .nan,
+        intactVonMisesStd: Double = .nan,
         intactAreaFraction: Double = .nan,
         forceFrame: Bool = false
     ) {
@@ -616,6 +669,10 @@ package final class InnerTraceCollector: @unchecked Sendable {
             alphaLower: alphaLower,
             intactStress11: intactStress11,
             intactStress22: intactStress22,
+            intactVonMises: intactVonMises,
+            intactStress11Std: intactStress11Std,
+            intactStress22Std: intactStress22Std,
+            intactVonMisesStd: intactVonMisesStd,
             intactAreaFraction: intactAreaFraction,
             forceFrame: forceFrame
         ) {
@@ -654,6 +711,10 @@ package final class InnerTraceCollector: @unchecked Sendable {
             meanAlpha: bp.extra.phiL1,
             intactStress11: bp.extra.intactStress11,
             intactStress22: bp.extra.intactStress22,
+            intactVonMises: bp.extra.intactVonMises,
+            intactStress11Std: bp.extra.intactStress11Std,
+            intactStress22Std: bp.extra.intactStress22Std,
+            intactVonMisesStd: bp.extra.intactVonMisesStd,
             intactAreaFraction: bp.extra.intactAreaFraction
         )
         nextRecordID += 1
@@ -686,6 +747,10 @@ package final class InnerTraceCollector: @unchecked Sendable {
             meanAlpha: bp.extra.phiL1,
             intactStress11: bp.extra.intactStress11,
             intactStress22: bp.extra.intactStress22,
+            intactVonMises: bp.extra.intactVonMises,
+            intactStress11Std: bp.extra.intactStress11Std,
+            intactStress22Std: bp.extra.intactStress22Std,
+            intactVonMisesStd: bp.extra.intactVonMisesStd,
             intactAreaFraction: bp.extra.intactAreaFraction
         )
         nextRecordID += 1
@@ -1149,6 +1214,10 @@ public enum PhaseFieldLBFGSSolver {
             substrateHistory: substrateHistory,
             intactStress11: ev.baseEval.intactStress11,
             intactStress22: ev.baseEval.intactStress22,
+            intactVonMises: ev.baseEval.intactVonMises,
+            intactStress11Std: ev.baseEval.intactStress11Std,
+            intactStress22Std: ev.baseEval.intactStress22Std,
+            intactVonMisesStd: ev.baseEval.intactVonMisesStd,
             intactAreaFraction: ev.baseEval.intactAreaFraction,
             forceFrame: false
         )
@@ -1310,6 +1379,10 @@ public enum PhaseFieldLBFGSSolver {
                 substrateHistory: substrateHistory,
                 intactStress11: ev.baseEval.intactStress11,
                 intactStress22: ev.baseEval.intactStress22,
+                intactVonMises: ev.baseEval.intactVonMises,
+                intactStress11Std: ev.baseEval.intactStress11Std,
+                intactStress22Std: ev.baseEval.intactStress22Std,
+                intactVonMisesStd: ev.baseEval.intactVonMisesStd,
                 intactAreaFraction: ev.baseEval.intactAreaFraction,
                 forceFrame: (gNormP <= gradTol || iters >= maxIters)
             )
@@ -1341,6 +1414,10 @@ public enum PhaseFieldLBFGSSolver {
         var lastEvalNormP: Double = .nan
         var lastEvalIntactS11: Double = .nan
         var lastEvalIntactS22: Double = .nan
+        var lastEvalIntactVM: Double = .nan
+        var lastEvalIntactS11Std: Double = .nan
+        var lastEvalIntactS22Std: Double = .nan
+        var lastEvalIntactVMStd: Double = .nan
         var lastEvalIntactFrac: Double = .nan
 
         init(
@@ -1465,6 +1542,10 @@ public enum PhaseFieldLBFGSSolver {
                 ctx.lastEvalNormP = sqrt(max(0.0, normSq))
                 ctx.lastEvalIntactS11 = ev.baseEval.intactStress11
                 ctx.lastEvalIntactS22 = ev.baseEval.intactStress22
+                ctx.lastEvalIntactVM = ev.baseEval.intactVonMises
+                ctx.lastEvalIntactS11Std = ev.baseEval.intactStress11Std
+                ctx.lastEvalIntactS22Std = ev.baseEval.intactStress22Std
+                ctx.lastEvalIntactVMStd = ev.baseEval.intactVonMisesStd
                 ctx.lastEvalIntactFrac = ev.baseEval.intactAreaFraction
             }
 
@@ -1493,6 +1574,10 @@ public enum PhaseFieldLBFGSSolver {
             let gNormVal: Double
             let s11IntVal: Double
             let s22IntVal: Double
+            let vmIntVal: Double
+            let s11StdVal: Double
+            let s22StdVal: Double
+            let vmStdVal: Double
             let fracIntVal: Double
             if matched {
                 xArr = ctx.lastEvalX
@@ -1501,6 +1586,10 @@ public enum PhaseFieldLBFGSSolver {
                 gNormVal = ctx.lastEvalNormP
                 s11IntVal = ctx.lastEvalIntactS11
                 s22IntVal = ctx.lastEvalIntactS22
+                vmIntVal = ctx.lastEvalIntactVM
+                s11StdVal = ctx.lastEvalIntactS11Std
+                s22StdVal = ctx.lastEvalIntactS22Std
+                vmStdVal = ctx.lastEvalIntactVMStd
                 fracIntVal = ctx.lastEvalIntactFrac
             } else {
                 var zArr = [Double](repeating: 0.0, count: nInt)
@@ -1529,6 +1618,10 @@ public enum PhaseFieldLBFGSSolver {
                     gNormVal = sqrt(max(0.0, normSq))
                     s11IntVal = ev.baseEval.intactStress11
                     s22IntVal = ev.baseEval.intactStress22
+                    vmIntVal = ev.baseEval.intactVonMises
+                    s11StdVal = ev.baseEval.intactStress11Std
+                    s22StdVal = ev.baseEval.intactStress22Std
+                    vmStdVal = ev.baseEval.intactVonMisesStd
                     fracIntVal = ev.baseEval.intactAreaFraction
                 } else {
                     energyVal = fVal
@@ -1536,6 +1629,10 @@ public enum PhaseFieldLBFGSSolver {
                     gNormVal = .nan
                     s11IntVal = .nan
                     s22IntVal = .nan
+                    vmIntVal = .nan
+                    s11StdVal = .nan
+                    s22StdVal = .nan
+                    vmStdVal = .nan
                     fracIntVal = .nan
                 }
             }
@@ -1557,6 +1654,10 @@ public enum PhaseFieldLBFGSSolver {
                 substrateHistory: ctx.substrateHistory,
                 intactStress11: s11IntVal,
                 intactStress22: s22IntVal,
+                intactVonMises: vmIntVal,
+                intactStress11Std: s11StdVal,
+                intactStress22Std: s22StdVal,
+                intactVonMisesStd: vmStdVal,
                 intactAreaFraction: fracIntVal,
                 forceFrame: false
             )
@@ -1952,6 +2053,10 @@ public enum PhaseFieldLBFGSSolver {
                 substrateHistory: substrateHistory,
                 intactStress11: lastBase.intactStress11,
                 intactStress22: lastBase.intactStress22,
+                intactVonMises: lastBase.intactVonMises,
+                intactStress11Std: lastBase.intactStress11Std,
+                intactStress22Std: lastBase.intactStress22Std,
+                intactVonMisesStd: lastBase.intactVonMisesStd,
                 intactAreaFraction: lastBase.intactAreaFraction,
                 forceFrame: true
             )
@@ -1992,6 +2097,11 @@ public enum PhaseFieldLBFGSSolver {
                          + (gH * evH.sigPlus.2 + evH.sigMinus.2) * model.e0_g12
                 let sig11H = gH * evH.sigPlus.0 + evH.sigMinus.0
                 let sig22H = gH * evH.sigPlus.1 + evH.sigMinus.1
+                let sig12H = gH * evH.sigPlus.2 + evH.sigMinus.2
+                let vmH = model.material.vonMisesStress(
+                    e11: mu * model.e0_11, e22: mu * model.e0_22, g12: mu * model.e0_g12,
+                    gDeg: gH, ev: evH, s11: sig11H, s22: sig22H, s12: sig12H
+                )
                 let isIntactH = (aH < model.intactAlphaThreshold)
                 let wLoc = (model.pfKind == .at2) ? (aH * aH) : aH
                 let eFrac = (model.gc / (model.pfKind.cw * model.ell)) * wLoc
@@ -2004,6 +2114,10 @@ public enum PhaseFieldLBFGSSolver {
                     filmStress: sigH,
                     intactStress11: isIntactH ? sig11H : .nan,
                     intactStress22: isIntactH ? sig22H : .nan,
+                    intactVonMises: isIntactH ? vmH : .nan,
+                    intactStress11Std: isIntactH ? 0.0 : .nan,
+                    intactStress22Std: isIntactH ? 0.0 : .nan,
+                    intactVonMisesStd: isIntactH ? 0.0 : .nan,
                     intactAreaFraction: isIntactH ? 1.0 : 0.0
                 )
                 tree.trivialSamples.append(BranchPoint(
@@ -2603,6 +2717,9 @@ public enum PhaseFieldLBFGSSolver {
             energy: ev.baseEval.energy, alEnergy: ev.alEnergy, gradNorm: gNormP, gammaAL: gammaAL,
             z: z, alphaLower: alphaLower, subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory,
             intactStress11: ev.baseEval.intactStress11, intactStress22: ev.baseEval.intactStress22,
+            intactVonMises: ev.baseEval.intactVonMises,
+            intactStress11Std: ev.baseEval.intactStress11Std, intactStress22Std: ev.baseEval.intactStress22Std,
+            intactVonMisesStd: ev.baseEval.intactVonMisesStd,
             intactAreaFraction: ev.baseEval.intactAreaFraction,
             forceFrame: false
         )
@@ -2752,6 +2869,9 @@ public enum PhaseFieldLBFGSSolver {
                 energy: ev.baseEval.energy, alEnergy: ev.alEnergy, gradNorm: gNormP, gammaAL: gammaAL,
                 z: z, alphaLower: alphaLower, subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory,
                 intactStress11: ev.baseEval.intactStress11, intactStress22: ev.baseEval.intactStress22,
+                intactVonMises: ev.baseEval.intactVonMises,
+                intactStress11Std: ev.baseEval.intactStress11Std, intactStress22Std: ev.baseEval.intactStress22Std,
+                intactVonMisesStd: ev.baseEval.intactVonMisesStd,
                 intactAreaFraction: ev.baseEval.intactAreaFraction,
                 forceFrame: (gNormP <= gradTol || iters >= maxIters)
             )
@@ -2784,6 +2904,10 @@ public enum PhaseFieldLBFGSSolver {
         var lastEvalNormP: Double = .nan
         var lastEvalIntactS11: Double = .nan
         var lastEvalIntactS22: Double = .nan
+        var lastEvalIntactVM: Double = .nan
+        var lastEvalIntactS11Std: Double = .nan
+        var lastEvalIntactS22Std: Double = .nan
+        var lastEvalIntactVMStd: Double = .nan
         var lastEvalIntactFrac: Double = .nan
 
         init(
@@ -2909,6 +3033,10 @@ public enum PhaseFieldLBFGSSolver {
                 ctx.lastEvalNormP = sqrt(max(0.0, normSq))
                 ctx.lastEvalIntactS11 = ev.baseEval.intactStress11
                 ctx.lastEvalIntactS22 = ev.baseEval.intactStress22
+                ctx.lastEvalIntactVM = ev.baseEval.intactVonMises
+                ctx.lastEvalIntactS11Std = ev.baseEval.intactStress11Std
+                ctx.lastEvalIntactS22Std = ev.baseEval.intactStress22Std
+                ctx.lastEvalIntactVMStd = ev.baseEval.intactVonMisesStd
                 ctx.lastEvalIntactFrac = ev.baseEval.intactAreaFraction
             }
 
@@ -2937,6 +3065,10 @@ public enum PhaseFieldLBFGSSolver {
             let gNormVal: Double
             let s11IntVal: Double
             let s22IntVal: Double
+            let vmIntVal: Double
+            let s11StdVal: Double
+            let s22StdVal: Double
+            let vmStdVal: Double
             let fracIntVal: Double
             if matched {
                 xArr = ctx.lastEvalX
@@ -2945,6 +3077,10 @@ public enum PhaseFieldLBFGSSolver {
                 gNormVal = ctx.lastEvalNormP
                 s11IntVal = ctx.lastEvalIntactS11
                 s22IntVal = ctx.lastEvalIntactS22
+                vmIntVal = ctx.lastEvalIntactVM
+                s11StdVal = ctx.lastEvalIntactS11Std
+                s22StdVal = ctx.lastEvalIntactS22Std
+                vmStdVal = ctx.lastEvalIntactVMStd
                 fracIntVal = ctx.lastEvalIntactFrac
             } else {
                 var zArr = [Double](repeating: 0.0, count: nInt)
@@ -2974,6 +3110,10 @@ public enum PhaseFieldLBFGSSolver {
                     gNormVal = sqrt(max(0.0, normSq))
                     s11IntVal = ev.baseEval.intactStress11
                     s22IntVal = ev.baseEval.intactStress22
+                    vmIntVal = ev.baseEval.intactVonMises
+                    s11StdVal = ev.baseEval.intactStress11Std
+                    s22StdVal = ev.baseEval.intactStress22Std
+                    vmStdVal = ev.baseEval.intactVonMisesStd
                     fracIntVal = ev.baseEval.intactAreaFraction
                 } else {
                     energyVal = fVal
@@ -2981,6 +3121,10 @@ public enum PhaseFieldLBFGSSolver {
                     gNormVal = .nan
                     s11IntVal = .nan
                     s22IntVal = .nan
+                    vmIntVal = .nan
+                    s11StdVal = .nan
+                    s22StdVal = .nan
+                    vmStdVal = .nan
                     fracIntVal = .nan
                 }
             }
@@ -3003,6 +3147,10 @@ public enum PhaseFieldLBFGSSolver {
                 intSlipHistory: ctx.intSlipHistory,
                 intactStress11: s11IntVal,
                 intactStress22: s22IntVal,
+                intactVonMises: vmIntVal,
+                intactStress11Std: s11StdVal,
+                intactStress22Std: s22StdVal,
+                intactVonMisesStd: vmStdVal,
                 intactAreaFraction: fracIntVal,
                 forceFrame: false
             )
@@ -3320,6 +3468,10 @@ public enum PhaseFieldLBFGSSolver {
                 intSlipHistory: intSlipHistory,
                 intactStress11: lastBase.intactStress11,
                 intactStress22: lastBase.intactStress22,
+                intactVonMises: lastBase.intactVonMises,
+                intactStress11Std: lastBase.intactStress11Std,
+                intactStress22Std: lastBase.intactStress22Std,
+                intactVonMisesStd: lastBase.intactVonMisesStd,
                 intactAreaFraction: lastBase.intactAreaFraction,
                 forceFrame: true
             )
@@ -4286,6 +4438,10 @@ public enum PhaseFieldLBFGSSolver {
         var lastEvalNormP: Double = .nan
         var lastEvalIntactS11: Double = .nan
         var lastEvalIntactS22: Double = .nan
+        var lastEvalIntactVM: Double = .nan
+        var lastEvalIntactS11Std: Double = .nan
+        var lastEvalIntactS22Std: Double = .nan
+        var lastEvalIntactVMStd: Double = .nan
         var lastEvalIntactFrac: Double = .nan
 
         init(
@@ -4381,6 +4537,9 @@ public enum PhaseFieldLBFGSSolver {
             energy: ev.baseEval.energy, alEnergy: ev.alEnergy, gradNorm: gNormP, gammaAL: gammaAL,
             z: z, alphaLower: alphaLower, subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory,
             intactStress11: ev.baseEval.intactStress11, intactStress22: ev.baseEval.intactStress22,
+            intactVonMises: ev.baseEval.intactVonMises,
+            intactStress11Std: ev.baseEval.intactStress11Std, intactStress22Std: ev.baseEval.intactStress22Std,
+            intactVonMisesStd: ev.baseEval.intactVonMisesStd,
             intactAreaFraction: ev.baseEval.intactAreaFraction,
             forceFrame: false
         )
@@ -4527,6 +4686,9 @@ public enum PhaseFieldLBFGSSolver {
                 energy: ev.baseEval.energy, alEnergy: ev.alEnergy, gradNorm: gNormP, gammaAL: gammaAL,
                 z: z, alphaLower: alphaLower, subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory,
                 intactStress11: ev.baseEval.intactStress11, intactStress22: ev.baseEval.intactStress22,
+                intactVonMises: ev.baseEval.intactVonMises,
+                intactStress11Std: ev.baseEval.intactStress11Std, intactStress22Std: ev.baseEval.intactStress22Std,
+                intactVonMisesStd: ev.baseEval.intactVonMisesStd,
                 intactAreaFraction: ev.baseEval.intactAreaFraction,
                 forceFrame: false
             )
@@ -4613,6 +4775,10 @@ public enum PhaseFieldLBFGSSolver {
             ctx.lastEvalNormP = sqrt(max(0.0, normSq))
             ctx.lastEvalIntactS11 = ev.baseEval.intactStress11
             ctx.lastEvalIntactS22 = ev.baseEval.intactStress22
+            ctx.lastEvalIntactVM = ev.baseEval.intactVonMises
+            ctx.lastEvalIntactS11Std = ev.baseEval.intactStress11Std
+            ctx.lastEvalIntactS22Std = ev.baseEval.intactStress22Std
+            ctx.lastEvalIntactVMStd = ev.baseEval.intactVonMisesStd
             ctx.lastEvalIntactFrac = ev.baseEval.intactAreaFraction
             if Task.isCancelled { shouldStop.pointee = 1 }
         }
@@ -4624,10 +4790,13 @@ public enum PhaseFieldLBFGSSolver {
             let nInt = Int(nCount)
             let matched = (ctx.lastEvalZ.count == nInt && zip(0..<nInt, ctx.lastEvalZ).allSatisfy { zPtr[$0.0] == $0.1 })
             let xArr: [Double]; let energyVal: Double; let alVal: Double; let gNormVal: Double
-            let s11IntVal: Double; let s22IntVal: Double; let fracIntVal: Double
+            let s11IntVal: Double; let s22IntVal: Double; let vmIntVal: Double
+            let s11StdVal: Double; let s22StdVal: Double; let vmStdVal: Double; let fracIntVal: Double
             if matched {
                 xArr = ctx.lastEvalX; energyVal = ctx.lastEvalEnergy; alVal = ctx.lastEvalAlEnergy; gNormVal = ctx.lastEvalNormP
-                s11IntVal = ctx.lastEvalIntactS11; s22IntVal = ctx.lastEvalIntactS22; fracIntVal = ctx.lastEvalIntactFrac
+                s11IntVal = ctx.lastEvalIntactS11; s22IntVal = ctx.lastEvalIntactS22; vmIntVal = ctx.lastEvalIntactVM
+                s11StdVal = ctx.lastEvalIntactS11Std; s22StdVal = ctx.lastEvalIntactS22Std; vmStdVal = ctx.lastEvalIntactVMStd
+                fracIntVal = ctx.lastEvalIntactFrac
             } else {
                 var zArr = [Double](repeating: 0.0, count: nInt)
                 for i in 0..<nInt { zArr[i] = zPtr[i] }
@@ -4650,10 +4819,15 @@ public enum PhaseFieldLBFGSSolver {
                     gNormVal = sqrt(max(0.0, n2))
                     s11IntVal = evStep.baseEval.intactStress11
                     s22IntVal = evStep.baseEval.intactStress22
+                    vmIntVal = evStep.baseEval.intactVonMises
+                    s11StdVal = evStep.baseEval.intactStress11Std
+                    s22StdVal = evStep.baseEval.intactStress22Std
+                    vmStdVal = evStep.baseEval.intactVonMisesStd
                     fracIntVal = evStep.baseEval.intactAreaFraction
                 } else {
                     energyVal = fVal; alVal = fVal; gNormVal = .nan
-                    s11IntVal = .nan; s22IntVal = .nan; fracIntVal = .nan
+                    s11IntVal = .nan; s22IntVal = .nan; vmIntVal = .nan
+                    s11StdVal = .nan; s22StdVal = .nan; vmStdVal = .nan; fracIntVal = .nan
                 }
             }
             let iterIdx = ctx.runIter; ctx.runIter += 1
@@ -4662,7 +4836,9 @@ public enum PhaseFieldLBFGSSolver {
                 funcEvals: ctx.baseFEvalCount + ctx.runFEvals, energy: energyVal, alEnergy: alVal, gradNorm: gNormVal,
                 gammaAL: ctx.gammaAL, z: xArr, alphaLower: ctx.alphaLower,
                 subPlasticHistory: ctx.subPlasticHistory, intSlipHistory: ctx.intSlipHistory,
-                intactStress11: s11IntVal, intactStress22: s22IntVal, intactAreaFraction: fracIntVal,
+                intactStress11: s11IntVal, intactStress22: s22IntVal, intactVonMises: vmIntVal,
+                intactStress11Std: s11StdVal, intactStress22Std: s22StdVal, intactVonMisesStd: vmStdVal,
+                intactAreaFraction: fracIntVal,
                 forceFrame: false
             )
         }
@@ -4945,6 +5121,10 @@ public enum PhaseFieldLBFGSSolver {
                 intSlipHistory: intSlipHistory,
                 intactStress11: lastBase.intactStress11,
                 intactStress22: lastBase.intactStress22,
+                intactVonMises: lastBase.intactVonMises,
+                intactStress11Std: lastBase.intactStress11Std,
+                intactStress22Std: lastBase.intactStress22Std,
+                intactVonMisesStd: lastBase.intactVonMisesStd,
                 intactAreaFraction: lastBase.intactAreaFraction,
                 forceFrame: true
             )

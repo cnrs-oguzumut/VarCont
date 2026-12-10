@@ -196,11 +196,21 @@ public enum DiagramRenderer {
         }
 
         let dx = max(1e-6, max(xMax - xMin, max(abs(xMin), abs(xMax)) * 1e-9))
-        let dyFloor = (ym == .solverGradNorm) ? 1e-12 : 1e-6
+        let isTightPosMeasure: Bool
+        switch ym {
+        case .solverGradNorm,
+             .intactStress11Std, .intactStress22Std, .intactVonMisesStd,
+             .intactStress11Var, .intactStress22Var, .intactVonMisesVar:
+            isTightPosMeasure = true
+        default:
+            isTightPosMeasure = false
+        }
+        let isNonNegMeasure = isTightPosMeasure || ym == .intactVonMises || ym == .intactAreaFraction
+        let dyFloor = isTightPosMeasure ? 1e-12 : 1e-6
         let dy = max(dyFloor, max(yMax - yMin, max(abs(yMin), abs(yMax)) * 1e-9))
         let autoXMin = xMin - 0.045 * dx
         let autoXMax = xMax + 0.045 * dx
-        let autoYMin = (ym == .solverGradNorm && yMin >= 0.0) ? max(0.0, yMin - 0.08 * dy) : (yMin - 0.08 * dy)
+        let autoYMin = (isNonNegMeasure && yMin >= 0.0) ? max(0.0, yMin - 0.08 * dy) : (yMin - 0.08 * dy)
         let autoYMax = yMax + 0.08 * dy
 
         return PlotBounds(

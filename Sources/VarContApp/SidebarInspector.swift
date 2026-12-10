@@ -95,7 +95,6 @@ public struct SidebarInspector: View {
         .onChange(of: vm.pfCubicC11) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
         .onChange(of: vm.pfCubicC12) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
         .onChange(of: vm.pfCubicC44) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
-        .onChange(of: vm.pfNormalizeCubicByE) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
         .onChange(of: vm.pfCubicTextureF) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
         .onChange(of: vm.pfCubicAngleDeg) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
         .onChange(of: vm.pfUsePolycrystal) { _, _ in
@@ -694,23 +693,20 @@ public struct SidebarInspector: View {
                             .help("Single-crystal elastic constant C₄₄ (GPa)")
                     }
 
-                    Toggle("Scale C_ij to Young's E", isOn: $vm.pfNormalizeCubicByE)
-                        .font(.caption)
-                        .help("When enabled, normalizes the Voigt isotropic aggregate modulus E_iso to Young's E (typically 1.0); disable to simulate in raw GPa.")
-
-                    if vm.pfNormalizeCubicByE {
-                        LabeledNumberRow(label: "Young's modulus E", value: $vm.pfYoungE)
-                    } else {
-                        HStack {
-                            Text("E_iso (from C_ij)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Text(String(format: "%.3f GPa", cubicMat.cubicIsoYoungE))
-                                .font(.system(.caption, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                        }
+                    HStack(spacing: 4) {
+                        Text("Normalized by E_iso")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                        Spacer()
+                        Text(String(format: "%.1f GPa (Ẽ_iso = 1)", cubicMat.cubicIsoYoungE))
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                     }
+                    .help("Cubic stiffnesses (C₁₁, C₁₂, C₄₄) are always normalized by the Voigt isotropic aggregate modulus E_iso so Ẽ_iso = 1, preserving exact anisotropy ratios while keeping all inputs dimensionless.")
 
                     VStack(alignment: .leading, spacing: 3) {
                         HStack {
@@ -833,7 +829,7 @@ public struct SidebarInspector: View {
                 LabeledNumberRow(label: "Length scale ℓ", value: $vm.pfEll)
                 LabeledNumberRow(label: "Residual stiffness k", value: $vm.pfKRes)
                 LabeledNumberRow(label: "XRD intact α_th", value: $vm.pfIntactAlphaThreshold)
-                    .help("Damage threshold α < α_th defining the undamaged metal region for XRD-style intact-film stress averages ⟨σ₁₁⟩ and ⟨σ₂₂⟩ (and intact area fraction f_intact).")
+                    .help("Damage threshold α < α_th defining the undamaged metal region for XRD-style intact-film stress statistics ⟨σ₁₁⟩, ⟨σ₂₂⟩, ⟨σ_vM⟩, their spatial Std/Var, and intact area fraction f_intact.")
 
                 Toggle("Winkler substrate (λ₂ < ∞)", isOn: $vm.useElasticFoundation)
                     .font(.callout)
