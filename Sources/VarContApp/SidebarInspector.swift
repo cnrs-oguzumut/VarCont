@@ -170,6 +170,7 @@ public struct SidebarInspector: View {
         .onChange(of: vm.pfLBFGSBackend) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfLBFGSPreconditioner) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfUseGPUAcceleration) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pfAdaptiveLoadStepping) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfLBFGSLoadSteps) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfLBFGSHistoryM) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfLBFGSNoiseAmp) { _, _ in vm.noteUserConfigEdit() }
@@ -1921,20 +1922,40 @@ public struct SidebarInspector: View {
                         Picker("Preconditioner", selection: $vm.pfLBFGSPreconditioner) {
                             Text("Fixed MTM").tag(PhaseFieldPreconditionerKind.fixedUndamagedMTM)
                             Text("Adaptive SPD").tag(PhaseFieldPreconditionerKind.adaptiveBlockSPD)
+                            Text("Geometric MG").tag(PhaseFieldPreconditionerKind.geometricMultigrid)
                         }
                         .labelsHidden()
                         .pickerStyle(.segmented)
                         .controlSize(.small)
+                        if vm.pfLBFGSPreconditioner == .geometricMultigrid {
+                            let isMultiBlock = (vm.useElasticFoundation && vm.pfUseBilayerSubstrate) || vm.pfUseOutOfPlane
+                            let gmgThresh = isMultiBlock ? 8_192 : 16_384
+                            let estNodes = (vm.pfNx + (vm.pfBCX == .periodic ? 0 : 1)) * (vm.pfNy + (vm.pfBCY == .periodic ? 0 : 1))
+                            let wolfeNote = vm.pfLBFGSBackend == .wolfeMTM ? " · uses Native L-BFGS when active" : ""
+                            let gmgNote: String = {
+                                if vm.pfGeometry.enabled {
+                                    return "Custom geometry mesh (unstructured) — auto-fallback to Adaptive SPD"
+                                } else if estNodes < gmgThresh {
+                                    return "Mesh ~\(estNodes) < \(gmgThresh) nodes — auto-fallback to Adaptive SPD (exact O(N) GMG above threshold)\(wolfeNote)"
+                                } else {
+                                    return "O(N) 9-pt Galerkin V-cycle active (≥ \(gmgThresh) nodes)\(wolfeNote)"
+                                }
+                            }()
+                            Text(gmgNote)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
 
                     let gpuIsBilayer2D = (vm.useElasticFoundation && vm.pfUseBilayerSubstrate)
                     let gpuCarved = vm.pfGeometry.enabled && (!vm.pfGeometry.cutouts.isEmpty || vm.pfGeometry.shape != .rectangle)
                     let gpuPatternedBilayer = (gpuCarved && gpuIsBilayer2D && vm.pfGeometry.bilayerMode == .patternedFilmOnContinuousSubstrate)
                     let gpuEstElems = vm.pfNx * vm.pfNy
-                    Toggle("Metal GPU Acceleration (3/5-DOF)", isOn: vm.pfUseOutOfPlane ? .constant(false) : $vm.pfUseGPUAcceleration)
+                    Toggle("Metal GPU Acceleration (3/5/6/8-DOF)", isOn: $vm.pfUseGPUAcceleration)
                         .font(.caption)
-                        .disabled(!MetalComputeSupport.isAvailable || vm.pfUseOutOfPlane)
-                        .help("Offload 3-DOF and 5-DOF Gauss-point element evaluation and gradient gather to Metal GPU using double-float arithmetic (≥ \(MetalComputeSupport.defaultMinElements) elements)")
+                        .disabled(!MetalComputeSupport.isAvailable)
+                        .help("Offload 3-DOF, 5-DOF, and 6/8-DOF FvK+MITC4 Gauss-point element evaluation and gradient gather to Metal GPU using double-float arithmetic (≥ \(MetalComputeSupport.defaultMinElements) elements)")
 
                     if !MetalComputeSupport.isAvailable {
                         Text("Metal GPU unavailable — using multi-core CPU")
@@ -1942,9 +1963,7 @@ public struct SidebarInspector: View {
                             .foregroundStyle(.secondary)
                     } else if vm.pfUseGPUAcceleration {
                         let gpuStatusText: String = {
-                            if vm.pfUseOutOfPlane {
-                                return "6/8-DOF FvK+MITC4 buckling — auto CPU"
-                            } else if vm.pfLiveInnerPreview || vm.pfRecordInnerSteps {
+                            if vm.pfLiveInnerPreview || vm.pfRecordInnerSteps {
                                 return "Inner-step preview/recording — auto CPU"
                             } else if vm.pfSplit == .cubicNoTension {
                                 return "Cubic No-Tension split — auto CPU"
@@ -2067,6 +2086,12 @@ public struct SidebarInspector: View {
                         .labelsHidden()
                         .pickerStyle(.segmented)
                         .controlSize(.small)
+                        if vm.pfLBFGSPreconditioner == .geometricMultigrid {
+                            Text("Geometric MG applies to 2D meshes — 1D uses exact O(N) banded Adaptive SPD")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
 
                     Picker("Sweep", selection: $vm.pf1DSweepDirection) {
@@ -2402,6 +2427,12 @@ public struct SidebarInspector: View {
                 .labelsHidden()
         }
 
+        if vm.isPhaseField2DMode {
+            Toggle("Adaptive Δμ load stepping", isOn: $vm.pfAdaptiveLoadStepping)
+                .font(.caption)
+                .help("Automatically grow Δμ during smooth elastic ramps and cut back & retry cleanly on crack nucleation or convergence difficulty (always enabled around unstable jumps).")
+        }
+
         let safeSteps = max(4, min(5000, vm.pfLBFGSLoadSteps))
         let allowNegativeMu = (vm.isPhaseField1DMode && vm.effectivePF1DSolverMode == .quasiStaticLBFGS)
             || (vm.isPhaseField2DMode && vm.pfUseOutOfPlane)
@@ -2410,9 +2441,13 @@ public struct SidebarInspector: View {
         let isCyclic1D = vm.isPhaseField1DMode && vm.effectivePF1DSolverMode == .quasiStaticLBFGS && vm.pf1DSweepDirection == .cyclic
         let effIncrements = isCyclic1D ? max(2, safeSteps / 2) : safeSteps
         let dEps = (hi - lo) / Double(effIncrements)
+        let dMin = max(1e-6 * (hi - lo), dEps / 32.0)
+        let dMax = max(dEps, min(0.10 * (hi - lo), dEps * 4.0))
         Text(isCyclic1D
             ? String(format: "Δε̄ = %.4g per leg (%d steps cyclic)", dEps, 2 * effIncrements)
-            : String(format: "Δε̄ = %.4g per step (%d uniform increments)", dEps, safeSteps))
+            : (vm.isPhaseField2DMode && vm.pfAdaptiveLoadStepping
+                ? String(format: "Δε̄₀ = %.4g (adaptive ∈ [%.3g, %.3g])", dEps, dMin, dMax)
+                : String(format: "Δε̄ = %.4g per step (%d uniform increments)", dEps, safeSteps)))
             .font(.system(size: 9.5, design: .monospaced))
             .foregroundStyle(.secondary)
     }

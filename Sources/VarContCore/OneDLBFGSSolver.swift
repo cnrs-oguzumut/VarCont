@@ -284,7 +284,7 @@ public enum OneDLBFGSSolver {
             (options.backend == .wolfeMTM && PhaseFieldLBFGSBackend.isWolfeBackendAvailable)
             ? .wolfeMTM : .nativeSwift
 
-        let allowRefresh = (options.preconditioner == .adaptiveBlockSPD)
+        let allowRefresh = options.preconditioner.allowsAdaptiveRefresh
         let maxRestarts = allowRefresh ? 3 : 0
         let budgetPerRun = max(25, options.maxItersPerStep / (maxRestarts + 1))
 
@@ -555,7 +555,7 @@ public enum OneDLBFGSSolver {
                 wCur = recovered
             }
 
-            if options.preconditioner == .adaptiveBlockSPD || model is EulerianAntiCrackModel {
+            if options.preconditioner.allowsAdaptiveRefresh || model is EulerianAntiCrackModel {
                 precond = buildElastic1DSPDPreconditioner(model: model, wRef: wCur, mu: muCur, undamaged: false)
                 totalRefreshes += 1
             }
@@ -920,7 +920,7 @@ public enum OneDLBFGSSolver {
         var records: [InnerIterationRecord] = []
         var frames: [InnerMinimizationFrame] = []
 
-        let allowRefresh = (options.preconditioner == .adaptiveBlockSPD)
+        let allowRefresh = options.preconditioner.allowsAdaptiveRefresh
         let effectiveBackend: PhaseFieldLBFGSBackend =
             (options.backend == .wolfeMTM && PhaseFieldLBFGSBackend.isWolfeBackendAvailable)
             ? .wolfeMTM : .nativeSwift

@@ -372,6 +372,7 @@ public final class StudioViewModel {
     public var pfInnerFrameStride: Int = 5
     public var pfPDASConicStability: Bool = true
     public var pfUseGPUAcceleration: Bool = false
+    public var pfAdaptiveLoadStepping: Bool = false
 
     // 1D Elastic L-BFGS parameters
     public var oneDSolverMode: PhaseFieldSolverMode = .continuation
@@ -951,6 +952,7 @@ public final class StudioViewModel {
                 params["lbfgsBackend"] = pfLBFGSBackend.rawValue
                 params["preconditioner"] = pfLBFGSPreconditioner.rawValue
                 params["gpuAcceleration"] = "\(pfUseGPUAcceleration)"
+                params["adaptiveLoadStepping"] = "\(pfAdaptiveLoadStepping)"
                 params["loadSteps"] = "\(pfLBFGSLoadSteps)"
                 params["gradTol"] = String(format: "%.3e", pfLBFGSGradTol)
                 params["noiseAmp"] = String(format: "%.4g", pfLBFGSNoiseAmp)
@@ -1391,10 +1393,12 @@ public final class StudioViewModel {
     }
 
     private nonisolated static func formatLBFGSConvergenceSuffix(_ st: PhaseFieldLBFGSStats) -> String {
-        guard st.maxStepGradNorm.isFinite else { return "" }
+        let gmgTag = st.usedGeometricMultigrid ? " · GMG" : ""
+        let cutbackTag = st.rejectedLoadSteps > 0 ? " · \(st.rejectedLoadSteps) cutbacks" : ""
+        guard st.maxStepGradNorm.isFinite else { return gmgTag + cutbackTag }
         let nPts = st.totalLoadSteps + 1
         let convTag = st.unconvergedSteps == 0 ? "all conv ✓" : "⚠ \(st.unconvergedSteps)/\(nPts) unconv"
-        return String(format: " · max ‖g‖_P=%.2e (%@)", st.maxStepGradNorm, convTag)
+        return String(format: "%@%@ · max ‖g‖_P=%.2e (%@)", gmgTag, cutbackTag, st.maxStepGradNorm, convTag)
     }
 
     public func noteUserConfigEdit() {
@@ -1520,6 +1524,7 @@ public final class StudioViewModel {
             pfInnerFrameStride: pfInnerFrameStride,
             pfPDASConicStability: pfPDASConicStability,
             pfUseGPUAcceleration: pfUseGPUAcceleration,
+            pfAdaptiveLoadStepping: pfAdaptiveLoadStepping,
             oneDSolverMode: oneDSolverMode,
             oneDSweepDirection: oneDSweepDirection,
             oneDLBFGSLoadSteps: oneDLBFGSLoadSteps,
@@ -1709,6 +1714,7 @@ public final class StudioViewModel {
         pfInnerFrameStride = c.pfInnerFrameStride
         pfPDASConicStability = c.pfPDASConicStability ?? true
         pfUseGPUAcceleration = c.pfUseGPUAcceleration ?? false
+        pfAdaptiveLoadStepping = c.pfAdaptiveLoadStepping ?? false
         oneDSolverMode = c.oneDSolverMode
         oneDSweepDirection = c.oneDSweepDirection
         oneDLBFGSLoadSteps = c.oneDLBFGSLoadSteps
@@ -3724,7 +3730,8 @@ public final class StudioViewModel {
             recordInnerHistory: pfRecordInnerSteps,
             innerFrameStride: strideVal,
             emitLiveInnerStates: pfLiveInnerPreview,
-            useGPUAcceleration: pfUseGPUAcceleration
+            useGPUAcceleration: pfUseGPUAcceleration,
+            adaptiveLoadStepping: pfAdaptiveLoadStepping
         )
         let oneDLBFGSOpts = OneDLBFGSOptions(
             backend: pfLBFGSBackend,
@@ -3979,14 +3986,16 @@ public final class StudioViewModel {
                 resultTree = t
                 recordedRecs = st.innerRecords
                 recordedFrames = st.innerFrames
-                let usedBackend: PhaseFieldLBFGSBackend = (lbfgsOpts.backend == .wolfeMTM && !PhaseFieldLBFGSBackend.isWolfeBackendAvailable)
+                let usedBackend: PhaseFieldLBFGSBackend =
+                    (lbfgsOpts.backend == .wolfeMTM && (!PhaseFieldLBFGSBackend.isWolfeBackendAvailable || st.usedGeometricMultigrid))
                     ? .nativeSwift
                     : lbfgsOpts.backend
                 let dofTag = (buckModel.bilayer != nil) ? "8-DOF FvK+MITC4" : "6-DOF FvK+MITC4"
+                let gpuSuffix = st.usedGPUAcceleration ? " · Metal GPU" : ""
                 lbfgsSummary = String(
-                    format: "%@ %@ · %d steps · %d iters · %d P-refreshes · %.2fs%@",
+                    format: "%@ %@ · %d steps · %d iters · %d P-refreshes · %.2fs%@%@",
                     dofTag, usedBackend.rawValue, st.totalLoadSteps, st.totalLBFGSIters, st.preconditionerRefreshes, st.elapsedSeconds,
-                    Self.formatLBFGSConvergenceSuffix(st)
+                    gpuSuffix, Self.formatLBFGSConvergenceSuffix(st)
                 )
             } else if let bilayerModel = model as? BilayerFracture2DModel {
                 if isLBFGSMode {
@@ -3996,7 +4005,8 @@ public final class StudioViewModel {
                     resultTree = t
                     recordedRecs = st.innerRecords
                     recordedFrames = st.innerFrames
-                    let usedBackend: PhaseFieldLBFGSBackend = (lbfgsOpts.backend == .wolfeMTM && !PhaseFieldLBFGSBackend.isWolfeBackendAvailable)
+                    let usedBackend: PhaseFieldLBFGSBackend =
+                        (lbfgsOpts.backend == .wolfeMTM && (!PhaseFieldLBFGSBackend.isWolfeBackendAvailable || st.usedGeometricMultigrid))
                         ? .nativeSwift
                         : lbfgsOpts.backend
                     let gpuSuffix = st.usedGPUAcceleration ? " · Metal GPU" : ""
@@ -4021,7 +4031,8 @@ public final class StudioViewModel {
                     resultTree = t
                     recordedRecs = st.innerRecords
                     recordedFrames = st.innerFrames
-                    let usedBackend: PhaseFieldLBFGSBackend = (lbfgsOpts.backend == .wolfeMTM && !PhaseFieldLBFGSBackend.isWolfeBackendAvailable)
+                    let usedBackend: PhaseFieldLBFGSBackend =
+                        (lbfgsOpts.backend == .wolfeMTM && (!PhaseFieldLBFGSBackend.isWolfeBackendAvailable || st.usedGeometricMultigrid))
                         ? .nativeSwift
                         : lbfgsOpts.backend
                     let gpuSuffix = st.usedGPUAcceleration ? " · Metal GPU" : ""

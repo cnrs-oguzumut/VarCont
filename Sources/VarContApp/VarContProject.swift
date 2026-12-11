@@ -102,6 +102,7 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
     public var pfInnerFrameStride: Int
     public var pfPDASConicStability: Bool? = true
     public var pfUseGPUAcceleration: Bool? = false
+    public var pfAdaptiveLoadStepping: Bool? = false
 
     // 1D Elastic L-BFGS
     public var oneDSolverMode: PhaseFieldSolverMode

@@ -5212,6 +5212,359 @@ struct PhaseFieldFracture2DTests {
             #expect(abs(pWG.extra.maxDamage - pWC.extra.maxDamage) < 1e-6)
         }
     }
+
+    @Test("Milestone 4A Adaptive Δμ load stepping: elastic growth, crack cutback without history leak & muMax hit")
+    func testMilestone4AAdaptiveDeltaMu3DOFAnd5DOF() throws {
+        // 1. 3-DOF AT1 + EP Winkler with center notch + disorder (coarse nLoadSteps=8 triggers adaptive cutback on crack advance)
+        let m3 = PhaseFieldFracture2DModel(
+            material: ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: .planeStress, split: .miehe),
+            pfKind: .at1, gc: 0.25, ell: 0.08, kRes: 1e-6, lam2: 0.5,
+            substratePlasticity: .elastoplastic, substrateYieldStress: 0.06, substrateHardeningH: 0.015,
+            irreversible: true, loadingKind: .uniaxialStrain, notchKind: .centerNotch,
+            gcDisorderSigma: 0.12, gcCorrelationLength: 0.25, gcDisorderSeed: 42,
+            mesh: QuadMesh2D(nx: 18, ny: 12, lx: 1.5, ly: 1.0, bcX: .dirichlet, bcY: .periodic)
+        )
+        let opt3Adapt = PhaseFieldLBFGSOptions(
+            muMin: 0.0, muMax: 0.85, nLoadSteps: 8,
+            backend: .nativeSwift, preconditioner: .adaptiveBlockSPD,
+            historyM: 12, maxLBFGSIters: 220, gradTol: 1e-5, alConstraintTol: 1e-5,
+            noiseAmplitude: 0.0, adaptiveLoadStepping: true, adaptiveMaxDeltaAlpha: 0.18
+        )
+        let opt3Fine = PhaseFieldLBFGSOptions(
+            muMin: 0.0, muMax: 0.85, nLoadSteps: 32,
+            backend: .nativeSwift, preconditioner: .adaptiveBlockSPD,
+            historyM: 12, maxLBFGSIters: 220, gradTol: 1e-5, alConstraintTol: 1e-5,
+            noiseAmplitude: 0.0, adaptiveLoadStepping: false
+        )
+        let (t3A, s3A) = PhaseFieldLBFGSSolver.runQuasiStatic(model: m3, options: opt3Adapt)
+        let (t3F, _) = PhaseFieldLBFGSSolver.runQuasiStatic(model: m3, options: opt3Fine)
+        let br3A = try #require(t3A.branches.first)
+        let last3A = try #require(br3A.points.last)
+        let last3F = try #require(t3F.branches.first?.points.last)
+        #expect(br3A.stopReason == "mu_bounds")
+        #expect(abs(last3A.mu - 0.85) < 1e-12)
+        #expect(s3A.unconvergedSteps == 0)
+        #expect(last3A.extra.maxDamage > 0.90)
+        #expect(s3A.rejectedLoadSteps >= 1, "Expected adaptive Δμ cutback on coarse crack jump")
+        #expect(abs(last3A.energy - last3F.energy) / max(1.0, abs(last3F.energy)) < 0.025)
+        for i in 1..<br3A.points.count {
+            #expect(br3A.points[i].mu > br3A.points[i - 1].mu)
+        }
+
+        // 2. 5-DOF Bilayer (AT1 + J2 PlaneStress + EP Interface + recordInnerHistory rollback safety)
+        let m5 = BilayerFracture2DModel(
+            material: ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: .planeStress, split: .miehe),
+            pfKind: .at1, gc: 0.22, ell: 0.08, kRes: 1e-6, lam2: 0.5,
+            interfacePlasticity: .elastoplastic, interfaceYieldStress: 0.04, interfaceHardeningH: 0.01,
+            substrate: J2SubstrateMaterial2D(law: .elastoplasticJ2, youngE: 0.25, poissonNu: 0.35, planeKind: .planeStress, yieldStress: 0.05, hardeningH: 0.01, thicknessRatio: 3.0),
+            irreversible: true, loadingKind: .uniaxialStrain, notchKind: .centerNotch,
+            gcDisorderSigma: 0.10, gcCorrelationLength: 0.25, gcDisorderSeed: 19,
+            nx: 16, ny: 10, lx: 1.6, ly: 1.0, bcX: .dirichlet, bcY: .periodic,
+            filmBCX: .natural, filmBCY: .periodic
+        )
+        let opt5Adapt = PhaseFieldLBFGSOptions(
+            muMin: 0.0, muMax: 0.80, nLoadSteps: 6,
+            backend: .nativeSwift, preconditioner: .adaptiveBlockSPD,
+            historyM: 12, maxLBFGSIters: 240, gradTol: 1e-5, alConstraintTol: 1e-5,
+            noiseAmplitude: 0.0, recordInnerHistory: true, innerFrameStride: 4,
+            adaptiveLoadStepping: true, adaptiveMaxDeltaAlpha: 0.18
+        )
+        let opt5Fine = PhaseFieldLBFGSOptions(
+            muMin: 0.0, muMax: 0.80, nLoadSteps: 28,
+            backend: .nativeSwift, preconditioner: .adaptiveBlockSPD,
+            historyM: 12, maxLBFGSIters: 240, gradTol: 1e-5, alConstraintTol: 1e-5,
+            noiseAmplitude: 0.0, adaptiveLoadStepping: false
+        )
+        let (t5A, s5A) = PhaseFieldLBFGSSolver.runBilayerQuasiStatic(model: m5, options: opt5Adapt)
+        let (t5F, _) = PhaseFieldLBFGSSolver.runBilayerQuasiStatic(model: m5, options: opt5Fine)
+        let br5A = try #require(t5A.branches.first)
+        let last5A = try #require(br5A.points.last)
+        let last5F = try #require(t5F.branches.first?.points.last)
+        #expect(br5A.stopReason == "mu_bounds")
+        #expect(abs(last5A.mu - 0.80) < 1e-12)
+        #expect(s5A.unconvergedSteps == 0)
+        #expect(last5A.extra.maxDamage > 0.85)
+        #expect(abs(last5A.energy - last5F.energy) / max(1.0, abs(last5F.energy)) < 0.03)
+        // Verify accepted loadSteps strictly cover trace records (zero orphaned rejected-step records)
+        let maxAcceptedStepIdx = br5A.points.count - 1
+        for rec in s5A.innerRecords {
+            #expect(rec.loadStep >= 0 && rec.loadStep <= maxAcceptedStepIdx)
+            #expect(rec.mu >= -1e-12 && rec.mu <= 0.80 + 1e-12)
+        }
+    }
+
+    // MARK: - Milestone 4C: Structured 9-Pt Galerkin GMG Parity, SPD Symmetry & Solver Convergence
+
+    @Test("Milestone 4C GMG: exact 9-pt stencil fineMatVec parity (<1e-12), SPD symmetry B=B^T>0 (d=1,2,4) & PCG residual contraction")
+    func testMilestone4CGMGStencilSymmetrySPDAndParity() throws {
+        func dotVec(_ a: [Double], _ b: [Double]) -> Double {
+            var s = 0.0
+            for i in 0..<a.count { s += a[i] * b[i] }
+            return s
+        }
+        func normVec(_ a: [Double]) -> Double { sqrt(max(0.0, dotVec(a, a))) }
+        func relMatVecErr(_ a: [Double], _ b: [Double]) -> Double {
+            var diff2 = 0.0, ref2 = 0.0
+            for i in 0..<a.count {
+                let d = a[i] - b[i]
+                diff2 += d * d
+                ref2 += b[i] * b[i]
+            }
+            return sqrt(diff2) / max(1e-30, sqrt(ref2))
+        }
+        func detVec(_ n: Int, seed: Double) -> [Double] {
+            (0..<n).map { i in
+                0.7 * sin(Double(i + 1) * (0.37 + seed)) + 0.3 * cos(Double(i + 2) * (0.83 - 0.5 * seed))
+            }
+        }
+        func verifySymmetrySPDAndPCG(_ gmg: StructuredBlockGMG, _ csc: SparseSymmetricCSC, maxPCGIters: Int = 18) {
+            let n = csc.n
+            let v1 = detVec(n, seed: 0.1)
+            let v2 = detVec(n, seed: 1.7)
+            let v3 = detVec(n, seed: -0.9)
+
+            // 1. Exact fineMatVec vs SparseSymmetricCSC.matVec parity
+            let mvGMG = gmg.fineMatVec(v1)
+            let mvCSC = csc.matVec(v1)
+            let rErr = relMatVecErr(mvGMG, mvCSC)
+            #expect(rErr < 1e-12)
+
+            // 2. Exact V-cycle symmetry x^T B y == y^T B x and strict positivity x^T B x > 0
+            let b1 = gmg.solve(v1)
+            let b2 = gmg.solve(v2)
+            let b3 = gmg.solve(v3)
+            let sym12 = abs(dotVec(v1, b2) - dotVec(v2, b1)) / max(1e-30, normVec(v1) * normVec(b2))
+            let sym23 = abs(dotVec(v2, b3) - dotVec(v3, b2)) / max(1e-30, normVec(v2) * normVec(b3))
+            #expect(sym12 < 1e-11)
+            #expect(sym23 < 1e-11)
+            #expect(dotVec(v1, b1) > 0.0)
+            #expect(dotVec(v2, b2) > 0.0)
+            #expect(dotVec(v3, b3) > 0.0)
+
+            // 3. Preconditioned CG convergence check confirms strong spectral conditioning
+            let rhs = v1
+            var x = [Double](repeating: 0.0, count: n)
+            var r = rhs
+            var z = gmg.solve(r)
+            var p = z
+            var rz = dotVec(r, z)
+            let r0Norm = normVec(r)
+            var rNorm = r0Norm
+            for _ in 0..<maxPCGIters {
+                if rNorm <= 1e-7 * r0Norm { break }
+                let ap = gmg.fineMatVec(p)
+                let pap = dotVec(p, ap)
+                guard pap > 1e-30 else { break }
+                let alpha = rz / pap
+                for i in 0..<n {
+                    x[i] += alpha * p[i]
+                    r[i] -= alpha * ap[i]
+                }
+                rNorm = normVec(r)
+                let zNext = gmg.solve(r)
+                let rzNext = dotVec(r, zNext)
+                let beta = rzNext / max(1e-30, rz)
+                for i in 0..<n { p[i] = zNext[i] + beta * p[i] }
+                z = zNext
+                rz = rzNext
+            }
+            #expect(rNorm < 1e-4 * r0Norm)
+        }
+
+        // (a1) 3-DOF periodic AT1 (24x24, damaged + AL penalty diagonal + jitter)
+        let mesh3Per = QuadMesh2D(nx: 24, ny: 24, lx: 2.0, ly: 2.0, bcX: .periodic, bcY: .periodic, meshJitter: 0.08)
+        let m3Per = PhaseFieldFracture2DModel(
+            material: ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: .planeStress, split: .miehe),
+            pfKind: .at1, gc: 0.3, ell: 0.10, kRes: 1e-6, lam2: 1.5,
+            substratePlasticity: .huberNonlinear, substrateYieldStress: 0.08,
+            irreversible: true, loadingKind: .uniaxialStrain, notchKind: .centerNotch,
+            mesh: mesh3Per
+        )
+        var z3Per = detVec(m3Per.nFreeDOFs, seed: 0.3).map { 0.02 * $0 }
+        for nd in 0..<m3Per.mesh.nNodes {
+            z3Per[m3Per.mesh.alphaNodeToCoupled[nd]] = 0.35 + 0.25 * sin(Double(nd) * 0.21)
+        }
+        let extra3Per = (0..<m3Per.mesh.nNodes).map { ($0 % 5 == 0) ? 12.5 : 0.0 }
+        let (kU3Per, hA3Per) = m3Per.assembleBlockSPDPreconditioner(zFree: z3Per, mu: 0.65, undamaged: false, alphaDiagExtra: extra3Per)
+        let gmgA3Per = try #require(StructuredBlockGMG.buildAlphaGMG(model: m3Per, zFilm: z3Per, mu: 0.65, undamaged: false, alphaDiagExtra: extra3Per))
+        let gmgU3Per = try #require(StructuredBlockGMG.buildDisplacement3DOFGMG(model: m3Per, zFree: z3Per, mu: 0.65, undamaged: false))
+        verifySymmetrySPDAndPCG(gmgA3Per, hA3Per)
+        verifySymmetrySPDAndPCG(gmgU3Per, kU3Per)
+
+        // (a2) 3-DOF odd-grid Dirichlet/Natural AT2 (27x21) + heterogeneous G_c(X)
+        let mesh3Odd = QuadMesh2D(nx: 27, ny: 21, lx: 2.7, ly: 2.1, bcX: .dirichlet, bcY: .natural)
+        let m3Odd = PhaseFieldFracture2DModel(
+            material: ElasticMaterial2D(youngE: 1.0, poissonNu: 0.28, planeKind: .planeStrain, split: .amor),
+            pfKind: .at2, gc: 0.45, ell: 0.12, kRes: 1e-6,
+            irreversible: true, loadingKind: .uniaxialStrain, notchKind: .edgeNotch,
+            gcDisorderSigma: 0.15, gcCorrelationLength: 0.25, gcDisorderSeed: 9,
+            mesh: mesh3Odd
+        )
+        var z3Odd = detVec(m3Odd.nFreeDOFs, seed: -0.4).map { 0.015 * $0 }
+        for nd in 0..<m3Odd.mesh.nNodes {
+            z3Odd[m3Odd.mesh.alphaNodeToCoupled[nd]] = 0.28 + 0.18 * cos(Double(nd) * 0.17)
+        }
+        let (kU3Odd, hA3Odd) = m3Odd.assembleBlockSPDPreconditioner(zFree: z3Odd, mu: 0.72, undamaged: false)
+        let gmgA3Odd = try #require(StructuredBlockGMG.buildAlphaGMG(model: m3Odd, zFilm: z3Odd, mu: 0.72, undamaged: false))
+        let gmgU3Odd = try #require(StructuredBlockGMG.buildDisplacement3DOFGMG(model: m3Odd, zFree: z3Odd, mu: 0.72, undamaged: false))
+        verifySymmetrySPDAndPCG(gmgA3Odd, hA3Odd)
+        verifySymmetrySPDAndPCG(gmgU3Odd, kU3Odd)
+
+        // (b) 5-DOF matched conformal bilayer K_mech (d = 4) with J2 PlaneStrain substrate + Huber interface
+        let m5Match = BilayerFracture2DModel(
+            material: ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: .planeStress, split: .miehe),
+            pfKind: .at1, gc: 0.35, ell: 0.12, kRes: 1e-6, lam2: 0.55,
+            interfacePlasticity: .huberNonlinear, interfaceYieldStress: 0.08, interfaceHardeningH: 0.02,
+            substrate: J2SubstrateMaterial2D(law: .elastoplasticJ2, youngE: 0.35, poissonNu: 0.34, planeKind: .planeStrain, yieldStress: 0.06, hardeningH: 0.02, thicknessRatio: 3.0),
+            irreversible: true, loadingKind: .uniaxialStrain, notchKind: .centerNotch,
+            nx: 18, ny: 18, lx: 1.8, ly: 1.8, bcX: .periodic, bcY: .periodic
+        )
+        var z5 = detVec(m5Match.nFreeDOFs, seed: 0.5).map { 0.01 * $0 }
+        for nd in 0..<m5Match.film.mesh.nNodes {
+            z5[m5Match.film.mesh.alphaNodeToCoupled[nd]] = 0.25 + 0.2 * sin(Double(nd) * 0.29)
+        }
+        let (kMech5, hA5) = m5Match.assembleCoupled2BlockSPDPreconditioner(zFree: z5, mu: 0.55, undamaged: false)
+        let gmgMech5 = try #require(StructuredBlockGMG.buildMechBilayerGMG(model: m5Match, zFree: z5, mu: 0.55, undamaged: false))
+        let gmgA5 = try #require(StructuredBlockGMG.buildAlphaGMG(model: m5Match.film, zFilm: Array(z5[0..<m5Match.nFilmDOFs]), mu: 0.55, undamaged: false))
+        verifySymmetrySPDAndPCG(gmgMech5, kMech5, maxPCGIters: 24)
+        verifySymmetrySPDAndPCG(gmgA5, hA5)
+
+        // (c) 6-DOF FvK+MITC4 buckling H_alpha with degradeBending == true (folded bending+shear energy parity)
+        let f6Mesh = QuadMesh2D(nx: 24, ny: 18, lx: 2.4, ly: 1.8, bcX: .dirichlet, bcY: .natural)
+        let f6 = PhaseFieldFracture2DModel(
+            material: ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: .planeStress, split: .miehe),
+            pfKind: .at1, gc: 0.4, ell: 0.12, kRes: 1e-6,
+            irreversible: true, loadingKind: .uniaxialStrain, notchKind: .centerNotch,
+            mesh: f6Mesh
+        )
+        let oopCfg = OutOfPlanePlateConfig2D(enabled: true, thicknessHf: 0.06, foundationKind: .bilateralWinkler, kPerp: 2.0, degradeBending: true)
+        let m6 = BucklingFracture2DModel(base: .singleLayer(f6), outOfPlane: oopCfg)
+        var z6 = detVec(m6.nFreeDOFs, seed: 0.9).map { 0.03 * $0 }
+        for nd in 0..<f6.mesh.nNodes {
+            z6[f6.mesh.alphaNodeToCoupled[nd]] = 0.2 + 0.15 * sin(Double(nd) * 0.31)
+        }
+        let extra6 = (0..<f6.mesh.nNodes).map { ($0 % 7 == 0) ? 8.0 : 0.0 }
+        let hA6 = m6.assembleDamagePreconditionerOnly(zFree: z6, mu: -0.45, undamaged: false, alphaDiagExtra: extra6)
+        let gmgA6 = try #require(StructuredBlockGMG.buildAlphaGMG(
+            model: f6, zFilm: Array(z6[0..<m6.nFilmDOFs]), mu: -0.45, undamaged: false, alphaDiagExtra: extra6, buckling: m6, zFull: z6
+        ))
+        verifySymmetrySPDAndPCG(gmgA6, hA6)
+    }
+
+    @Test("Milestone 4C GMG L-BFGS: 3/5/6-DOF trajectory parity, Wolfe->Native routing & small/unstructured auto-fallback")
+    func testMilestone4CGMGLBFGSConvergenceAndFallback() throws {
+        // 1. 3-DOF periodic AT1 with Wolfe request -> routes to Native + GMG cleanly and matches Adaptive SPD
+        let m3Mesh = QuadMesh2D(nx: 20, ny: 20, lx: 2.0, ly: 2.0, bcX: .periodic, bcY: .periodic)
+        let m3 = PhaseFieldFracture2DModel(
+            material: ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: .planeStress, split: .miehe),
+            pfKind: .at1, gc: 0.30, ell: 0.10, kRes: 1e-6, lam2: 1.8,
+            irreversible: true, loadingKind: .uniaxialStrain, notchKind: .centerNotch,
+            mesh: m3Mesh
+        )
+        let opt3Ref = PhaseFieldLBFGSOptions(
+            muMin: 0.0, muMax: 1.0, nLoadSteps: 10, backend: .nativeSwift, preconditioner: .adaptiveBlockSPD,
+            historyM: 12, maxLBFGSIters: 250, gradTol: 1e-5, alConstraintTol: 1e-5, noiseAmplitude: 0.0
+        )
+        let opt3GMG = PhaseFieldLBFGSOptions(
+            muMin: 0.0, muMax: 1.0, nLoadSteps: 10, backend: .wolfeMTM, preconditioner: .geometricMultigrid,
+            historyM: 12, maxLBFGSIters: 250, gradTol: 1e-5, alConstraintTol: 1e-5, noiseAmplitude: 0.0, gmgMinNodes: 1
+        )
+        let (t3Ref, _) = PhaseFieldLBFGSSolver.runQuasiStatic(model: m3, options: opt3Ref)
+        let (t3GMG, s3GMG) = PhaseFieldLBFGSSolver.runQuasiStatic(model: m3, options: opt3GMG)
+        #expect(s3GMG.usedGeometricMultigrid == true)
+        #expect(s3GMG.unconvergedSteps == 0)
+        let last3R = try #require(t3Ref.branches.first?.points.last)
+        let last3G = try #require(t3GMG.branches.first?.points.last)
+        let eRel3 = abs(last3G.energy - last3R.energy) / max(1.0, abs(last3R.energy))
+        let aDiff3 = abs(last3G.extra.maxDamage - last3R.extra.maxDamage)
+        #expect(eRel3 < 5e-3)
+        #expect(aDiff3 < 5e-3)
+
+        // 2. 5-DOF matched conformal bilayer GMG run
+        let m5 = BilayerFracture2DModel(
+            material: ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: .planeStress, split: .miehe),
+            pfKind: .at1, gc: 0.28, ell: 0.12, kRes: 1e-6, lam2: 0.6,
+            interfacePlasticity: .elastoplastic, interfaceYieldStress: 0.05, interfaceHardeningH: 0.01,
+            substrate: J2SubstrateMaterial2D(law: .elastoplasticJ2, youngE: 0.3, poissonNu: 0.35, planeKind: .planeStress, yieldStress: 0.06, hardeningH: 0.02, thicknessRatio: 3.0),
+            irreversible: true, loadingKind: .uniaxialStrain, notchKind: .centerNotch,
+            nx: 18, ny: 14, lx: 1.8, ly: 1.4, bcX: .dirichlet, bcY: .periodic
+        )
+        let opt5Ref = PhaseFieldLBFGSOptions(
+            muMin: 0.0, muMax: 0.90, nLoadSteps: 14, backend: .nativeSwift, preconditioner: .adaptiveBlockSPD,
+            historyM: 12, maxLBFGSIters: 280, gradTol: 1e-6, alConstraintTol: 1e-6, noiseAmplitude: 0.0
+        )
+        var opt5GMG = opt5Ref
+        opt5GMG.preconditioner = .geometricMultigrid
+        opt5GMG.gmgMinNodes = 1
+        let (t5Ref, _) = PhaseFieldLBFGSSolver.runBilayerQuasiStatic(model: m5, options: opt5Ref)
+        let (t5GMG, s5GMG) = PhaseFieldLBFGSSolver.runBilayerQuasiStatic(model: m5, options: opt5GMG)
+        #expect(s5GMG.usedGeometricMultigrid == true)
+        #expect(s5GMG.unconvergedSteps == 0)
+        let last5R = try #require(t5Ref.branches.first?.points.last)
+        let last5G = try #require(t5GMG.branches.first?.points.last)
+        let eRel5 = abs(last5G.energy - last5R.energy) / max(1.0, abs(last5R.energy))
+        let aDiff5 = abs(last5G.extra.maxDamage - last5R.extra.maxDamage)
+        #expect(eRel5 < 2e-2)
+        #expect(aDiff5 < 5e-3)
+
+        // 3. 6-DOF FvK+MITC4 hybrid (GMG + Cholesky) buckling run
+        let f6Mesh = QuadMesh2D(nx: 18, ny: 14, lx: 1.8, ly: 1.4, bcX: .dirichlet, bcY: .natural)
+        let f6 = PhaseFieldFracture2DModel(
+            material: ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: .planeStress, split: .miehe),
+            pfKind: .at1, gc: 0.35, ell: 0.14, kRes: 1e-6,
+            irreversible: true, loadingKind: .uniaxialStrain, notchKind: .centerNotch,
+            mesh: f6Mesh
+        )
+        let m6 = BucklingFracture2DModel(
+            base: .singleLayer(f6),
+            outOfPlane: OutOfPlanePlateConfig2D(enabled: true, thicknessHf: 0.06, foundationKind: .bilateralWinkler, kPerp: 2.5, degradeBending: true)
+        )
+        let opt6GMG = PhaseFieldLBFGSOptions(
+            muMin: 0.0, muMax: 0.65, nLoadSteps: 6, backend: .nativeSwift, preconditioner: .geometricMultigrid,
+            historyM: 12, maxLBFGSIters: 280, gradTol: 1e-5, alConstraintTol: 1e-5, noiseAmplitude: 0.0, gmgMinNodes: 1
+        )
+        var opt6Ref = opt6GMG
+        opt6Ref.preconditioner = .adaptiveBlockSPD
+        let (t6Ref, _) = PhaseFieldLBFGSSolver.runBucklingQuasiStatic(model: m6, options: opt6Ref)
+        let (t6GMG, s6GMG) = PhaseFieldLBFGSSolver.runBucklingQuasiStatic(model: m6, options: opt6GMG)
+        #expect(s6GMG.usedGeometricMultigrid == true)
+        #expect(s6GMG.unconvergedSteps == 0)
+        let last6R = try #require(t6Ref.branches.first?.points.last)
+        let last6G = try #require(t6GMG.branches.first?.points.last)
+        let eRel6 = abs(last6G.energy - last6R.energy) / max(1.0, abs(last6R.energy))
+        #expect(eRel6 < 5e-3)
+
+        // 4a. Automatic fallback when below default threshold (gmgMinNodes == nil)
+        let smallMesh = QuadMesh2D(nx: 10, ny: 8, lx: 1.0, ly: 0.8, bcX: .dirichlet, bcY: .natural)
+        let mSmall = PhaseFieldFracture2DModel(
+            material: ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: .planeStress, split: .miehe),
+            pfKind: .at2, gc: 0.5, ell: 0.14, kRes: 1e-6,
+            irreversible: true, loadingKind: .uniaxialStrain, notchKind: .centerNotch,
+            mesh: smallMesh
+        )
+        let optDefaultThresh = PhaseFieldLBFGSOptions(
+            muMin: 0.0, muMax: 0.5, nLoadSteps: 4, backend: .nativeSwift, preconditioner: .geometricMultigrid,
+            historyM: 10, maxLBFGSIters: 160, gradTol: 1e-5, alConstraintTol: 1e-5, noiseAmplitude: 0.0, gmgMinNodes: nil
+        )
+        let (_, sSmall) = PhaseFieldLBFGSSolver.runQuasiStatic(model: mSmall, options: optDefaultThresh)
+        #expect(sSmall.usedGeometricMultigrid == false)
+        #expect(sSmall.unconvergedSteps == 0)
+
+        // 4b. Automatic fallback on unstructured carved geometry (isStructured == false)
+        let holeCfg = MacroscopicGeometryConfig2D.preset(.plateWithHole, lx: 1.4, enabled: true)
+        let holeBuilt = MacroscopicQuadMesher2D.buildSingleLayer(config: holeCfg, nx: 12, ny: 10, lx: 1.4, ly: 1.0)
+        let mHole = PhaseFieldFracture2DModel(
+            material: ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: .planeStress, split: .miehe),
+            pfKind: .at2, gc: 0.45, ell: 0.14, kRes: 1e-6, mesh: holeBuilt.mesh
+        )
+        let optHole = PhaseFieldLBFGSOptions(
+            muMin: 0.0, muMax: 0.4, nLoadSteps: 4, backend: .nativeSwift, preconditioner: .geometricMultigrid,
+            historyM: 10, maxLBFGSIters: 160, gradTol: 1e-5, alConstraintTol: 1e-5, noiseAmplitude: 0.0, gmgMinNodes: 1
+        )
+        let (_, sHole) = PhaseFieldLBFGSSolver.runQuasiStatic(model: mHole, options: optHole)
+        #expect(sHole.usedGeometricMultigrid == false)
+        #expect(sHole.unconvergedSteps == 0)
+    }
 }
 
 private final class SendableRecordsBox: @unchecked Sendable {

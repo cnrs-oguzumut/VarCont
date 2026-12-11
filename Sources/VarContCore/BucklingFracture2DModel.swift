@@ -43,6 +43,8 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
     private let metricS: SparseSymmetricCSC
     private let kPlateConstUncracked: SparseSymmetricCSC
     private let gradScratchPool = GradientScratchPool()
+    private let gpu6DCache = MetalLazyCache<MetalBuckling6DEvaluator?>()
+    private let gpu8DCache = MetalLazyCache<MetalBuckling8DEvaluator?>()
 
     // MARK: - PhaseField2DInspectable / VariationalModel Conformance
 
@@ -407,12 +409,36 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
         public let intactAreaFraction: Double
     }
 
+    /// Runtime eligibility status for Metal double-float GPU acceleration on 6-DOF / 8-DOF buckling models.
+    public func gpuAccelerationStatus(
+        minElements: Int = MetalComputeSupport.defaultMinElements
+    ) -> (supported: Bool, reason: String) {
+        if !MetalComputeSupport.isAvailable {
+            return (false, "Metal device unavailable — auto CPU")
+        }
+        if film.mesh.elements.isEmpty || nFreeDOFs <= 0 || plateMesh.nFree <= 0 {
+            return (false, "Empty mesh or zero plate DOFs — auto CPU")
+        }
+        if film.material.split == .cubicNoTension {
+            return (false, "Cubic No-Tension split — auto CPU")
+        }
+        if let bi = bilayer, (!bi.isMatchedConformal || bi.subMesh.elements.count != film.mesh.elements.count) {
+            return (false, "Patterned / non-conformal island — auto CPU")
+        }
+        if film.mesh.elements.count < minElements {
+            return (false, "Mesh \(film.mesh.elements.count) < \(minElements) elems — auto CPU")
+        }
+        return (true, "Metal GPU active (\(MetalComputeSupport.deviceName))")
+    }
+
     public func evalEnergyAndGradient(
         zFree: [Double],
         mu: Double,
         subPlasticHistory: J2PlasticHistory2D? = nil,
         intSlipHistory: SubstratePlasticHistory? = nil,
-        computeDiagnostics: Bool = true
+        computeDiagnostics: Bool = true,
+        useGPU: Bool = false,
+        gpuMinElements: Int = MetalComputeSupport.defaultMinElements
     ) -> GradientEval {
         let nTot = nFreeDOFs
         guard mu.isFinite, zFree.count == nTot, zFree.allSatisfy(\.isFinite) else {
@@ -425,6 +451,140 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
                 intactVonMises: .nan, intactStress11Std: .nan, intactStress22Std: .nan, intactVonMisesStd: .nan,
                 intactAreaFraction: .nan
             )
+        }
+
+        let fMesh = film.mesh
+        let pMesh = plateMesh
+        let nElems = fMesh.elements.count
+        let nGP = 4 * nElems
+
+        let isBilayer = (bilayer != nil)
+        let fusedSub = (bilayer?.isMatchedConformal == true)
+        let subMat = bilayer?.substrate
+        let nSubGP = 4 * (bilayer?.subMesh.elements.count ?? 0)
+        let pHist: J2PlasticHistory2D? = (isBilayer && subMat?.isPlastic == true && subPlasticHistory?.count == nSubGP)
+            ? subPlasticHistory : nil
+        let iHist: SubstratePlasticHistory? = (usesPlasticSubstrateHistory && intSlipHistory?.count == nGP)
+            ? intSlipHistory : nil
+
+        if useGPU && !computeDiagnostics && nElems >= gpuMinElements && film.material.split != .cubicNoTension && pMesh.nFree > 0 && (!isBilayer || fusedSub) && MetalComputeSupport.isAvailable {
+            var gpuGrad = [Double](repeating: 0.0, count: nTot)
+            var linShiftE = 0.0
+            var linShiftSig = 0.0
+            var maxAbsWGPU = 0.0
+            let cpuWork: (inout [Double]) -> Void = { gAccum in
+                let zFilm = Array(zFree[0..<self.nFilmDOFs])
+                let gConst = self.film.kConstCoupled.matVec(zFilm)
+                gAccum.withUnsafeMutableBufferPointer { dst in
+                    if let dPtr = dst.baseAddress, self.nFilmDOFs > 0 {
+                        gConst.withUnsafeBufferPointer { src in
+                            if let sPtr = src.baseAddress {
+                                vDSP_vaddD(dPtr, 1, sPtr, 1, dPtr, 1, vDSP_Length(self.nFilmDOFs))
+                            }
+                        }
+                    }
+                }
+                if self.film.pfKind == .at1 {
+                    for nd in 0..<fMesh.nNodes {
+                        gAccum[fMesh.alphaNodeToCoupled[nd]] += self.film.at1LinearAlphaForce[nd]
+                    }
+                }
+                if self.bilayer == nil && self.film.hasLinearWinklerShift {
+                    var shiftDot = 0.0
+                    let shiftF = self.film.winklerShiftForceCoupled
+                    for i in 0..<self.nFilmDOFs where shiftF[i] != 0.0 {
+                        let f = shiftF[i]
+                        gAccum[i] += mu * f
+                        shiftDot += zFilm[i] * f
+                    }
+                    linShiftE = mu * shiftDot + 0.5 * mu * mu * self.film.winklerShiftQuadCoeff
+                    linShiftSig = shiftDot + mu * self.film.winklerShiftQuadCoeff
+                }
+                var maxW = 0.0
+                for nd in 0..<pMesh.nNodes {
+                    let dw = pMesh.wDOF[nd]
+                    if dw >= 0 {
+                        let v = abs(zFree[self.nPlanarDOFs + dw])
+                        if v > maxW { maxW = v }
+                    }
+                }
+                maxAbsWGPU = maxW
+            }
+
+            if let bi = bilayer {
+                if let gpuEval = gpu8DCache.getOrCreate({ MetalBuckling8DEvaluator(model: self) }),
+                   let r = gpuEval.evaluate(
+                       zFree: zFree, mu: mu, subPlasticHistory: pHist, intSlipHistory: iHist,
+                       gradAccum: &gpuGrad, cpuOverlap: cpuWork
+                   ) {
+                    let elasticTot = r.eMem + r.eBend + r.ePerp
+                    let totalE = elasticTot + r.eFrac + r.eSub + r.eInt
+                    let forceVal = r.sigFilm + bi.substrate.thicknessRatio * r.sigSub
+                    if totalE.isFinite && forceVal.isFinite && gpuGrad.allSatisfy(\.isFinite) {
+                        return GradientEval(
+                            valid: true,
+                            energy: totalE,
+                            force: forceVal,
+                            filmStress: r.sigFilm,
+                            gradient: gpuGrad,
+                            elasticEnergy: elasticTot,
+                            membraneEnergy: r.eMem,
+                            bendingEnergy: r.eBend,
+                            foundationPerpEnergy: r.ePerp,
+                            fractureEnergy: r.eFrac,
+                            substrateEnergy: r.eSub,
+                            interfaceEnergy: r.eInt,
+                            geomCrackDensity: 0.0,
+                            normW2: 0.0,
+                            maxAbsWz: maxAbsWGPU,
+                            minPrincipalStress: 0.0,
+                            intactStress11: 0.0,
+                            intactStress22: 0.0,
+                            intactVonMises: 0.0,
+                            intactStress11Std: 0.0,
+                            intactStress22Std: 0.0,
+                            intactVonMisesStd: 0.0,
+                            intactAreaFraction: 0.0
+                        )
+                    }
+                }
+            } else if let gpuEval = gpu6DCache.getOrCreate({ MetalBuckling6DEvaluator(model: self) }),
+                      let r = gpuEval.evaluate(
+                          zFree: zFree, mu: mu, intSlipHistory: iHist,
+                          gradAccum: &gpuGrad, cpuOverlap: cpuWork
+                      ) {
+                let elasticTot = r.eMem + r.eBend + r.ePerp
+                let eSubTot = r.eSub + linShiftE
+                let sigFTot = r.sigFilm + linShiftSig
+                let totalE = elasticTot + r.eFrac + eSubTot
+                if totalE.isFinite && sigFTot.isFinite && gpuGrad.allSatisfy(\.isFinite) {
+                    return GradientEval(
+                        valid: true,
+                        energy: totalE,
+                        force: sigFTot,
+                        filmStress: sigFTot,
+                        gradient: gpuGrad,
+                        elasticEnergy: elasticTot,
+                        membraneEnergy: r.eMem,
+                        bendingEnergy: r.eBend,
+                        foundationPerpEnergy: r.ePerp,
+                        fractureEnergy: r.eFrac,
+                        substrateEnergy: eSubTot,
+                        interfaceEnergy: 0.0,
+                        geomCrackDensity: 0.0,
+                        normW2: 0.0,
+                        maxAbsWz: maxAbsWGPU,
+                        minPrincipalStress: 0.0,
+                        intactStress11: 0.0,
+                        intactStress22: 0.0,
+                        intactVonMises: 0.0,
+                        intactStress11Std: 0.0,
+                        intactStress22Std: 0.0,
+                        intactVonMisesStd: 0.0,
+                        intactAreaFraction: 0.0
+                    )
+                }
+            }
         }
 
         let zFilm = Array(zFree[0..<nFilmDOFs])
@@ -451,20 +611,6 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
             linearShiftEnergy = mu * shiftDot + 0.5 * mu * mu * film.winklerShiftQuadCoeff
             linearShiftSigma = shiftDot + mu * film.winklerShiftQuadCoeff
         }
-
-        let fMesh = film.mesh
-        let pMesh = plateMesh
-        let nElems = fMesh.elements.count
-        let nGP = 4 * nElems
-
-        let isBilayer = (bilayer != nil)
-        let fusedSub = (bilayer?.isMatchedConformal == true)
-        let subMat = bilayer?.substrate
-        let nSubGP = 4 * (bilayer?.subMesh.elements.count ?? 0)
-        let pHist: J2PlasticHistory2D? = (isBilayer && subMat?.isPlastic == true && subPlasticHistory?.count == nSubGP)
-            ? subPlasticHistory : nil
-        let iHist: SubstratePlasticHistory? = (usesPlasticSubstrateHistory && intSlipHistory?.count == nGP)
-            ? intSlipHistory : nil
 
         let useParallel = nElems >= 512
         let nChunks = useParallel ? min(max(2, ProcessInfo.processInfo.activeProcessorCount), max(2, nElems / 128)) : 1
@@ -1308,13 +1454,25 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
         return (kMechU, hOut, kPlate)
     }
 
+    /// Assemble strictly the MITC4 out-of-plane `K_plate` SPD preconditioner block without assembling planar CSC blocks.
+    func assemblePlateBlockOnly(
+        zFree: [Double],
+        mu: Double,
+        undamaged: Bool
+    ) -> SparseSymmetricCSC {
+        let zUse = (zFree.count == nFreeDOFs) ? zFree : homogeneousState(mu: mu)
+        return assemblePlatePreconditionerAndFoldDamage(
+            zUse: zUse, mu: mu, undamaged: undamaged, baseHAlpha: nil
+        ).kPlate
+    }
+
     private func assemblePlatePreconditionerAndFoldDamage(
         zUse: [Double],
         mu: Double,
         undamaged: Bool,
-        baseHAlpha: SparseSymmetricCSC
+        baseHAlpha: SparseSymmetricCSC?
     ) -> (hAlpha: SparseSymmetricCSC, kPlate: SparseSymmetricCSC) {
-        var hAlpha = baseHAlpha
+        var hAlpha = baseHAlpha ?? SparseSymmetricCSC(pattern: film.mesh.patternAlpha)
 
         // Build strictly SPD K_plate = K_bend(gb_eff) + K_shear(gb_eff) + kPerpEff * M_z
         // (and fold positive 2*(psiBend + psiShear) into H_alpha when degradeBending == true)
@@ -1421,7 +1579,7 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
                     }
                 }
 
-                if degradeB {
+                if degradeB && baseHAlpha != nil {
                     let kap0 = gp.dNdx.0 * dtx[0] + gp.dNdx.1 * dtx[1] + gp.dNdx.2 * dtx[2] + gp.dNdx.3 * dtx[3]
                     let kap1 = gp.dNdy.0 * dty[0] + gp.dNdy.1 * dty[1] + gp.dNdy.2 * dty[2] + gp.dNdy.3 * dty[3]
                     let kap2 = gp.dNdy.0 * dtx[0] + gp.dNdy.1 * dtx[1] + gp.dNdy.2 * dtx[2] + gp.dNdy.3 * dtx[3]

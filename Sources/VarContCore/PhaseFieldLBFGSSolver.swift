@@ -31,8 +31,10 @@ public enum PhaseFieldSolverMode: String, CaseIterable, Identifiable, Sendable, 
 public enum PhaseFieldPreconditionerKind: String, CaseIterable, Identifiable, Sendable, Codable {
     case fixedUndamagedMTM = "Fixed MTM"
     case adaptiveBlockSPD = "Adaptive SPD"
+    case geometricMultigrid = "Geometric MG"
 
     public var id: String { rawValue }
+    public var allowsAdaptiveRefresh: Bool { self != .fixedUndamagedMTM }
 }
 
 /// Single recorded inner minimization iteration record (shared by Preconditioned L-BFGS and AM + PDAS).
@@ -764,6 +766,23 @@ package final class InnerTraceCollector: @unchecked Sendable {
             patchedPointIndex: pointIndex
         ))
     }
+
+    func rollbackLoadStep(_ loadStep: Int) {
+        if !records.isEmpty {
+            records.removeAll { $0.loadStep == loadStep }
+        }
+        if !frames.isEmpty {
+            frames.removeAll { $0.loadStep == loadStep }
+            var bytes = 0
+            for fr in frames {
+                let fl = (fr.substrateSlip?.count ?? 0)
+                    + (fr.substratePlasticStrain?.count ?? 0)
+                    + (fr.substrateVonMises?.count ?? 0)
+                bytes += fr.zFree.count * MemoryLayout<Double>.stride + fl * MemoryLayout<Float>.stride
+            }
+            storedBytes = bytes
+        }
+    }
 }
 
 /// Configuration for the Quasi-Static Augmented-Lagrangian Hessian-Preconditioned L-BFGS solver.
@@ -799,6 +818,16 @@ public struct PhaseFieldLBFGSOptions: Sendable, Equatable {
     public var useGPUAcceleration: Bool
     /// Minimum element count threshold before offloading to Metal GPU.
     public var gpuMinElements: Int
+    /// Enable adaptive Δμ load stepping (auto-grow on smooth elastic ramps; cut back & retry on crack jumps or unconverged steps).
+    public var adaptiveLoadStepping: Bool
+    /// Minimum step size as a fraction of the initial step Δμ₀ (default `1/32`).
+    public var adaptiveMinStepFactor: Double
+    /// Maximum step size as a multiple of the initial step Δμ₀ (default `4.0`, also capped at 10% of `|muMax - muMin|`).
+    public var adaptiveMaxStepFactor: Double
+    /// Maximum tolerated single-node Δα jump before cutting back Δμ (default `0.35`).
+    public var adaptiveMaxDeltaAlpha: Double
+    /// Optional minimum node threshold override before activating Geometric MG (default `nil` -> 16384 for 3-DOF, 8192 for 5/6/8-DOF).
+    public var gmgMinNodes: Int?
 
     public init(
         muMin: Double = 0.0,
@@ -821,7 +850,12 @@ public struct PhaseFieldLBFGSOptions: Sendable, Equatable {
         maxInnerFrameBytes: Int = 384 * 1024 * 1024,
         emitLiveInnerStates: Bool = false,
         useGPUAcceleration: Bool = false,
-        gpuMinElements: Int = MetalComputeSupport.defaultMinElements
+        gpuMinElements: Int = MetalComputeSupport.defaultMinElements,
+        adaptiveLoadStepping: Bool = false,
+        adaptiveMinStepFactor: Double = 1.0 / 32.0,
+        adaptiveMaxStepFactor: Double = 4.0,
+        adaptiveMaxDeltaAlpha: Double = 0.35,
+        gmgMinNodes: Int? = nil
     ) {
         self.muMin = muMin
         self.muMax = muMax
@@ -844,6 +878,11 @@ public struct PhaseFieldLBFGSOptions: Sendable, Equatable {
         self.emitLiveInnerStates = emitLiveInnerStates
         self.useGPUAcceleration = useGPUAcceleration
         self.gpuMinElements = max(1, gpuMinElements)
+        self.adaptiveLoadStepping = adaptiveLoadStepping
+        self.adaptiveMinStepFactor = max(1e-4, min(1.0, adaptiveMinStepFactor.isFinite ? adaptiveMinStepFactor : (1.0 / 32.0)))
+        self.adaptiveMaxStepFactor = max(1.0, min(32.0, adaptiveMaxStepFactor.isFinite ? adaptiveMaxStepFactor : 4.0))
+        self.adaptiveMaxDeltaAlpha = max(0.05, min(1.0, adaptiveMaxDeltaAlpha.isFinite ? adaptiveMaxDeltaAlpha : 0.35))
+        self.gmgMinNodes = gmgMinNodes.map { max(1, $0) }
     }
 }
 
@@ -860,6 +899,8 @@ public struct PhaseFieldLBFGSStats: Sendable {
     public let unconvergedSteps: Int
     public let maxStepGradNorm: Double
     public let usedGPUAcceleration: Bool
+    public let rejectedLoadSteps: Int
+    public let usedGeometricMultigrid: Bool
 
     public init(
         totalLoadSteps: Int,
@@ -872,7 +913,9 @@ public struct PhaseFieldLBFGSStats: Sendable {
         innerFrames: [InnerMinimizationFrame] = [],
         unconvergedSteps: Int = 0,
         maxStepGradNorm: Double = .nan,
-        usedGPUAcceleration: Bool = false
+        usedGPUAcceleration: Bool = false,
+        rejectedLoadSteps: Int = 0,
+        usedGeometricMultigrid: Bool = false
     ) {
         self.totalLoadSteps = totalLoadSteps
         self.totalLBFGSIters = totalLBFGSIters
@@ -885,7 +928,178 @@ public struct PhaseFieldLBFGSStats: Sendable {
         self.unconvergedSteps = unconvergedSteps
         self.maxStepGradNorm = maxStepGradNorm
         self.usedGPUAcceleration = usedGPUAcceleration
+        self.rejectedLoadSteps = rejectedLoadSteps
+        self.usedGeometricMultigrid = usedGeometricMultigrid
     }
+}
+
+private struct AdaptiveLoadStepper {
+    let enabled: Bool
+    let isBuckling: Bool
+    let thicknessHf: Double
+    let muStart: Double
+    let muEnd: Double
+    let muDir: Double
+    let span: Double
+    let dMu0: Double
+    let dMuMin: Double
+    let dMuMax: Double
+    let maxAcceptedSteps: Int
+    let maxTotalAttempts: Int
+    let maxDeltaAlphaLimit: Double
+
+    var dMu: Double
+    var acceptedCount: Int = 0
+    var rejectedCount: Int = 0
+    var totalAttempts: Int = 0
+    var cutbacksAtCurrentMu: Int = 0
+    var consecutiveEasySteps: Int = 0
+
+    init(
+        muStart: Double,
+        muEnd: Double,
+        nBaseSteps: Int,
+        options: PhaseFieldLBFGSOptions,
+        isBuckling: Bool = false,
+        thicknessHf: Double = 1.0
+    ) {
+        self.enabled = options.adaptiveLoadStepping
+        self.isBuckling = isBuckling
+        self.thicknessHf = max(1e-8, thicknessHf)
+        self.muStart = muStart
+        self.muEnd = muEnd
+        let rawSpan = muEnd - muStart
+        self.muDir = rawSpan >= 0.0 ? 1.0 : -1.0
+        self.span = abs(rawSpan)
+        let safeN = max(1, nBaseSteps)
+        let base = self.span / Double(safeN)
+        self.dMu0 = base
+        self.dMuMin = max(1e-6 * self.span, base * options.adaptiveMinStepFactor)
+        self.dMuMax = max(base, min(0.10 * self.span, base * options.adaptiveMaxStepFactor))
+        self.maxAcceptedSteps = min(10_000, max(500, safeN * 8))
+        self.maxTotalAttempts = self.maxAcceptedSteps * 3
+        self.maxDeltaAlphaLimit = options.adaptiveMaxDeltaAlpha
+        self.dMu = base
+    }
+
+    func isFinished(muPrev: Double, nBaseSteps: Int) -> Bool {
+        if !enabled {
+            return acceptedCount > nBaseSteps
+        }
+        return acceptedCount > 0 && abs(muEnd - muPrev) <= 1e-12 * max(1.0, span)
+    }
+
+    func canProceed() -> Bool {
+        !enabled || (acceptedCount <= maxAcceptedSteps && totalAttempts < maxTotalAttempts)
+    }
+
+    func nextTrialMu(muPrev: Double, nBaseSteps: Int) -> Double {
+        let stepIdx = acceptedCount
+        if !enabled {
+            return (stepIdx == nBaseSteps)
+                ? muEnd
+                : (muStart + (muEnd - muStart) * Double(stepIdx) / Double(nBaseSteps))
+        }
+        if stepIdx == 0 { return muStart }
+        let rem = abs(muEnd - muPrev)
+        if (rem <= 1.25 * dMu && rem <= dMuMax) || rem <= dMu {
+            return muEnd
+        }
+        let cand = muPrev + muDir * dMu
+        if (muDir > 0.0 && cand >= muEnd) || (muDir < 0.0 && cand <= muEnd) {
+            return muEnd
+        }
+        return cand
+    }
+
+    func canCutBack(trialDeltaMu: Double) -> Bool {
+        enabled && acceptedCount > 0 && trialDeltaMu > dMuMin * 1.01 && cutbacksAtCurrentMu < 6
+    }
+
+    mutating func shouldRejectAndCutBack(
+        valid: Bool,
+        converged: Bool,
+        didConicKick: Bool,
+        trialDeltaMu: Double,
+        trialMaxDeltaAlpha: Double,
+        trialDeltaMeanAlpha: Double,
+        trialMaxDeltaWz: Double
+    ) -> Bool {
+        guard canCutBack(trialDeltaMu: trialDeltaMu) else { return false }
+        let baseStep = min(dMu, trialDeltaMu)
+        if !valid {
+            dMu = max(dMuMin, 0.25 * baseStep)
+            rejectedCount += 1
+            cutbacksAtCurrentMu += 1
+            consecutiveEasySteps = 0
+            return true
+        }
+        if !converged {
+            dMu = max(dMuMin, 0.5 * baseStep)
+            rejectedCount += 1
+            cutbacksAtCurrentMu += 1
+            consecutiveEasySteps = 0
+            return true
+        }
+        if !(didConicKick && converged) {
+            let tooBigAlpha = trialMaxDeltaAlpha > maxDeltaAlphaLimit
+            let tooBigMeanAlpha = trialDeltaMeanAlpha > 0.04
+            let tooBigWz = isBuckling && (trialMaxDeltaWz > 1.5 * thicknessHf)
+            if tooBigAlpha || tooBigMeanAlpha || tooBigWz {
+                dMu = max(dMuMin, 0.5 * baseStep)
+                rejectedCount += 1
+                cutbacksAtCurrentMu += 1
+                consecutiveEasySteps = 0
+                return true
+            }
+        }
+        return false
+    }
+
+    mutating func recordAcceptedAndAdjust(
+        converged: Bool,
+        iters: Int,
+        maxDeltaAlpha: Double,
+        didJumpOrKick: Bool,
+        maxDeltaWz: Double
+    ) {
+        acceptedCount += 1
+        cutbacksAtCurrentMu = 0
+        guard enabled && acceptedCount > 1 else { return }
+        let dW = isBuckling ? (maxDeltaWz / thicknessHf) : 0.0
+        if !converged || iters > 180 || maxDeltaAlpha > 0.20 || didJumpOrKick || (isBuckling && dW > 0.5) {
+            dMu = max(dMuMin, 0.5 * dMu)
+            consecutiveEasySteps = 0
+        } else if converged && iters <= 30 && maxDeltaAlpha < 0.02 && (!isBuckling || dW < 0.05) {
+            consecutiveEasySteps += 1
+            if consecutiveEasySteps >= 2 {
+                let factor = (iters <= 12 && maxDeltaAlpha < 1e-3) ? 1.8 : 1.4
+                dMu = min(dMuMax, dMu * factor)
+            }
+        } else {
+            consecutiveEasySteps = 0
+        }
+    }
+}
+
+@inline(__always)
+private func trialAlphaJumps(
+    zTrial: [Double],
+    prevAlphaNodes: [Double],
+    mesh: QuadMesh2D
+) -> (maxDeltaAlpha: Double, deltaMeanAlpha: Double) {
+    var maxD = 0.0
+    var weightedSum = 0.0
+    var totalWeight = 0.0
+    let weights = mesh.nodalAreaWeights
+    for nd in 0..<mesh.nNodes {
+        let d = abs(zTrial[mesh.alphaNodeToCoupled[nd]] - prevAlphaNodes[nd])
+        if d > maxD { maxD = d }
+        let w = nd < weights.count ? weights[nd] : 1.0
+        weightedSum += w * d
+        totalWeight += w
+    }
+    return (maxD, totalWeight > 0.0 ? weightedSum / totalWeight : maxD)
 }
 
 /// Quasi-Static Monolithic Variational Fracture Solver using:
@@ -903,22 +1117,56 @@ public enum PhaseFieldLBFGSSolver {
 
     private final class BlockSPDPreconditioner {
         let mesh: QuadMesh2D
-        var cholU: SparseCholeskyFactor
-        var cholA: SparseCholeskyFactor
+        let useGMGU: Bool
+        let useGMGA: Bool
+        var cholU: SparseCholeskyFactor?
+        var cholA: SparseCholeskyFactor?
+        var gmgU: StructuredBlockGMG?
+        var gmgA: StructuredBlockGMG?
+        var usesGMG: Bool { gmgU != nil || gmgA != nil }
         var refreshCount: Int = 1
         private(set) var lastBakedALDiag: [Double]? = nil
         private(set) var lastMechAlpha: [Double]
         private(set) var lastMechSubP: [Double] = []
         var hasALDiagBaked: Bool { lastBakedALDiag != nil }
 
-        init(model: PhaseFieldFracture2DModel, zRef: [Double], muRef: Double, undamaged: Bool, alphaDiagExtra: [Double]? = nil) {
+        init(
+            model: PhaseFieldFracture2DModel,
+            zRef: [Double],
+            muRef: Double,
+            undamaged: Bool,
+            kind: PhaseFieldPreconditionerKind = .adaptiveBlockSPD,
+            gmgMinNodes: Int? = nil,
+            alphaDiagExtra: [Double]? = nil
+        ) {
             self.mesh = model.mesh
-            let (kU, hA) = model.assembleBlockSPDPreconditioner(
-                zFree: zRef, mu: muRef, undamaged: undamaged, alphaDiagExtra: alphaDiagExtra
-            )
-            let (fU, fA) = PhaseFieldLBFGSSolver.factor2Blocks(kU, hA, parallel: mesh.nFree >= 8192)
-            self.cholU = fU
-            self.cholA = fA
+            let gmgMin = gmgMinNodes ?? 16_384
+            let eligible = (kind == .geometricMultigrid) && StructuredBlockGMG.isEligible(mesh: mesh, minNodes: gmgMin)
+            self.useGMGU = eligible && mesh.nFreeU > 0
+            self.useGMGA = eligible
+
+            if useGMGU || useGMGA {
+                let (builtU, builtA) = PhaseFieldLBFGSSolver.run2Parallel(parallel: mesh.nFree >= 8192) {
+                    StructuredBlockGMG.buildDisplacement3DOFGMG(model: model, zFree: zRef, mu: muRef, undamaged: undamaged)
+                } _: {
+                    StructuredBlockGMG.buildAlphaGMG(model: model, zFilm: zRef, mu: muRef, undamaged: undamaged, alphaDiagExtra: alphaDiagExtra)
+                }
+                self.gmgU = builtU
+                self.gmgA = builtA
+                if builtU == nil || builtA == nil {
+                    let (kU, hA) = model.assembleBlockSPDPreconditioner(zFree: zRef, mu: muRef, undamaged: undamaged, alphaDiagExtra: alphaDiagExtra)
+                    if builtU == nil { self.cholU = SparseCholeskyFactor(matrix: kU) }
+                    if builtA == nil { self.cholA = SparseCholeskyFactor(matrix: hA) }
+                }
+            } else {
+                let (kU, hA) = model.assembleBlockSPDPreconditioner(
+                    zFree: zRef, mu: muRef, undamaged: undamaged, alphaDiagExtra: alphaDiagExtra
+                )
+                let (fU, fA) = PhaseFieldLBFGSSolver.factor2Blocks(kU, hA, parallel: mesh.nFree >= 8192)
+                self.cholU = fU
+                self.cholA = fA
+            }
+
             self.lastBakedALDiag = alphaDiagExtra
             var aRef = [Double](repeating: 0.0, count: mesh.nNodes)
             if !undamaged && zRef.count == mesh.nFree {
@@ -936,13 +1184,38 @@ public enum PhaseFieldLBFGSSolver {
             alphaDiagExtra: [Double]? = nil,
             substrateHistory: SubstratePlasticHistory? = nil
         ) {
-            let (kU, hA) = model.assembleBlockSPDPreconditioner(
-                zFree: zRef, mu: muRef, undamaged: false,
-                alphaDiagExtra: alphaDiagExtra, substrateHistory: substrateHistory
-            )
-            let (fU, fA) = PhaseFieldLBFGSSolver.factor2Blocks(kU, hA, parallel: mesh.nFree >= 8192)
-            self.cholU = fU
-            self.cholA = fA
+            if useGMGU || useGMGA {
+                let uFlag = self.useGMGU
+                let aFlag = self.useGMGA
+                let (builtU, builtA) = PhaseFieldLBFGSSolver.run2Parallel(parallel: mesh.nFree >= 8192) {
+                    uFlag
+                        ? StructuredBlockGMG.buildDisplacement3DOFGMG(
+                            model: model, zFree: zRef, mu: muRef, undamaged: false, substrateHistory: substrateHistory
+                        ) : nil
+                } _: {
+                    aFlag
+                        ? StructuredBlockGMG.buildAlphaGMG(
+                            model: model, zFilm: zRef, mu: muRef, undamaged: false, alphaDiagExtra: alphaDiagExtra
+                        ) : nil
+                }
+                self.gmgU = builtU
+                self.gmgA = builtA
+                if builtU == nil || builtA == nil {
+                    let (kU, hA) = model.assembleBlockSPDPreconditioner(
+                        zFree: zRef, mu: muRef, undamaged: false, alphaDiagExtra: alphaDiagExtra, substrateHistory: substrateHistory
+                    )
+                    if builtU == nil { self.cholU = SparseCholeskyFactor(matrix: kU) }
+                    if builtA == nil { self.cholA = SparseCholeskyFactor(matrix: hA) }
+                }
+            } else {
+                let (kU, hA) = model.assembleBlockSPDPreconditioner(
+                    zFree: zRef, mu: muRef, undamaged: false,
+                    alphaDiagExtra: alphaDiagExtra, substrateHistory: substrateHistory
+                )
+                let (fU, fA) = PhaseFieldLBFGSSolver.factor2Blocks(kU, hA, parallel: mesh.nFree >= 8192)
+                self.cholU = fU
+                self.cholA = fA
+            }
             self.lastBakedALDiag = alphaDiagExtra
             for nd in 0..<mesh.nNodes {
                 lastMechAlpha[nd] = min(1.0, max(0.0, zRef[mesh.alphaNodeToCoupled[nd]]))
@@ -979,24 +1252,36 @@ public enum PhaseFieldLBFGSSolver {
             muRef: Double,
             alphaDiagExtra: [Double]? = nil
         ) {
-            let hA = model.assembleDamagePreconditionerOnly(
-                zFree: zRef, mu: muRef, undamaged: false, alphaDiagExtra: alphaDiagExtra
-            )
-            self.cholA = SparseCholeskyFactor(matrix: hA)
+            if useGMGA, let gA = StructuredBlockGMG.buildAlphaGMG(
+                model: model, zFilm: zRef, mu: muRef, undamaged: false, alphaDiagExtra: alphaDiagExtra
+            ) {
+                self.gmgA = gA
+            } else {
+                let hA = model.assembleDamagePreconditionerOnly(
+                    zFree: zRef, mu: muRef, undamaged: false, alphaDiagExtra: alphaDiagExtra
+                )
+                self.cholA = SparseCholeskyFactor(matrix: hA)
+            }
             self.lastBakedALDiag = alphaDiagExtra
         }
 
-        private func mapBlocks(_ v: [Double], _ fn: @Sendable (SparseCholeskyFactor, [Double]) -> [Double]) -> [Double] {
+        private func mapCholeskyBlocks(_ v: [Double], _ fn: @Sendable (SparseCholeskyFactor, [Double]) -> [Double]) -> [Double] {
             let nU = mesh.nFreeU
             let nA = mesh.nNodes
-            var bU = [Double](repeating: 0.0, count: nU)
-            for iu in 0..<nU { bU[iu] = v[mesh.uSubToCoupled[iu]] }
-            var bA = [Double](repeating: 0.0, count: nA)
-            for nd in 0..<nA { bA[nd] = v[mesh.alphaNodeToCoupled[nd]] }
+            var bUMut = [Double](repeating: 0.0, count: nU)
+            for iu in 0..<nU { bUMut[iu] = v[mesh.uSubToCoupled[iu]] }
+            var bAMut = [Double](repeating: 0.0, count: nA)
+            for nd in 0..<nA { bAMut[nd] = v[mesh.alphaNodeToCoupled[nd]] }
+            let bU = bUMut
+            let bA = bAMut
 
-            let (yU, yA) = PhaseFieldLBFGSSolver.apply2Blocks(
-                cholU, bU, cholA, bA, parallel: mesh.nFree >= 16384, fn
-            )
+            let cU = cholU!
+            let cA = cholA!
+            let (yU, yA) = PhaseFieldLBFGSSolver.run2Parallel(parallel: mesh.nFree >= 16384) {
+                fn(cU, bU)
+            } _: {
+                fn(cA, bA)
+            }
 
             var out = [Double](repeating: 0.0, count: mesh.nFree)
             for iu in 0..<nU { out[mesh.uSubToCoupled[iu]] = yU[iu] }
@@ -1004,20 +1289,101 @@ public enum PhaseFieldLBFGSSolver {
             return out
         }
 
-        /// Apply `x = P^(-1) * b` in O(nnz(L_u) + nnz(L_a)) using the cached Cholesky factors.
+        /// Apply `x = P^(-1) * b` using either cached Cholesky factors or O(N) GMG V-cycles.
         func applyInverse(_ b: [Double]) -> [Double] {
-            mapBlocks(b) { $0.solve($1) }
+            if !usesGMG {
+                return mapCholeskyBlocks(b) { $0.solve($1) }
+            }
+            let nU = mesh.nFreeU
+            let nA = mesh.nNodes
+            var bUMut = [Double](repeating: 0.0, count: nU)
+            for iu in 0..<nU { bUMut[iu] = b[mesh.uSubToCoupled[iu]] }
+            var bAMut = [Double](repeating: 0.0, count: nA)
+            for nd in 0..<nA { bAMut[nd] = b[mesh.alphaNodeToCoupled[nd]] }
+            let bU = bUMut
+            let bA = bAMut
+
+            let gu = gmgU, ga = gmgA, cu = cholU, ca = cholA
+            let (yU, yA) = PhaseFieldLBFGSSolver.run2Parallel(parallel: mesh.nFree >= 16384) {
+                if let gu { return gu.solve(bU) }
+                return cu!.solve(bU)
+            } _: {
+                if let ga { return ga.solve(bA) }
+                return ca!.solve(bA)
+            }
+
+            var out = [Double](repeating: 0.0, count: mesh.nFree)
+            for iu in 0..<nU { out[mesh.uSubToCoupled[iu]] = yU[iu] }
+            for nd in 0..<nA { out[mesh.alphaNodeToCoupled[nd]] = yA[nd] }
+            return out
+        }
+
+        func preconditionedNorm(_ v: [Double]) -> Double {
+            if usesGMG {
+                let pv = applyInverse(v)
+                return sqrt(max(0.0, PhaseFieldLBFGSSolver.dot(v, pv)))
+            }
+            let gz = applyHalfInverse(v)
+            return sqrt(max(0.0, PhaseFieldLBFGSSolver.dot(gz, gz)))
         }
 
         /// MTM Cholesky half-factor gradient map `g_z = M^(-1) g_x` where `P = M M^T`.
         func applyHalfInverse(_ g: [Double]) -> [Double] {
-            mapBlocks(g) { $0.applyHalfInverse($1) }
+            mapCholeskyBlocks(g) { $0.applyHalfInverse($1) }
         }
 
         /// MTM Cholesky half-factor displacement map `dx = M^(-T) z` (exact adjoint of `applyHalfInverse`).
         func applyHalfInverseTranspose(_ z: [Double]) -> [Double] {
-            mapBlocks(z) { $0.applyHalfInverseTranspose($1) }
+            mapCholeskyBlocks(z) { $0.applyHalfInverseTranspose($1) }
         }
+    }
+
+    private static func run2Parallel<A: Sendable, B: Sendable>(
+        parallel: Bool,
+        _ task0: @Sendable () -> A,
+        _ task1: @Sendable () -> B
+    ) -> (A, B) {
+        if !parallel { return (task0(), task1()) }
+        let p0 = UnsafeMutablePointer<A?>.allocate(capacity: 1)
+        let p1 = UnsafeMutablePointer<B?>.allocate(capacity: 1)
+        p0.initialize(to: nil)
+        p1.initialize(to: nil)
+        defer { p0.deinitialize(count: 1); p0.deallocate(); p1.deinitialize(count: 1); p1.deallocate() }
+        nonisolated(unsafe) let u0 = p0
+        nonisolated(unsafe) let u1 = p1
+        DispatchQueue.concurrentPerform(iterations: 2) { idx in
+            if idx == 0 { u0.pointee = task0() } else { u1.pointee = task1() }
+        }
+        return (p0.pointee!, p1.pointee!)
+    }
+
+    private static func run3Parallel<A: Sendable, B: Sendable, C: Sendable>(
+        parallel: Bool,
+        _ task0: @Sendable () -> A,
+        _ task1: @Sendable () -> B,
+        _ task2: @Sendable () -> C
+    ) -> (A, B, C) {
+        if !parallel { return (task0(), task1(), task2()) }
+        let p0 = UnsafeMutablePointer<A?>.allocate(capacity: 1)
+        let p1 = UnsafeMutablePointer<B?>.allocate(capacity: 1)
+        let p2 = UnsafeMutablePointer<C?>.allocate(capacity: 1)
+        p0.initialize(to: nil); p1.initialize(to: nil); p2.initialize(to: nil)
+        defer {
+            p0.deinitialize(count: 1); p0.deallocate()
+            p1.deinitialize(count: 1); p1.deallocate()
+            p2.deinitialize(count: 1); p2.deallocate()
+        }
+        nonisolated(unsafe) let u0 = p0
+        nonisolated(unsafe) let u1 = p1
+        nonisolated(unsafe) let u2 = p2
+        DispatchQueue.concurrentPerform(iterations: 3) { idx in
+            switch idx {
+            case 0: u0.pointee = task0()
+            case 1: u1.pointee = task1()
+            default: u2.pointee = task2()
+            }
+        }
+        return (p0.pointee!, p1.pointee!, p2.pointee!)
     }
 
     private static func factor2Blocks(
@@ -1025,21 +1391,11 @@ public enum PhaseFieldLBFGSSolver {
         _ m1: SparseSymmetricCSC,
         parallel: Bool
     ) -> (SparseCholeskyFactor, SparseCholeskyFactor) {
-        if !parallel {
-            return (SparseCholeskyFactor(matrix: m0), SparseCholeskyFactor(matrix: m1))
+        run2Parallel(parallel: parallel) {
+            SparseCholeskyFactor(matrix: m0)
+        } _: {
+            SparseCholeskyFactor(matrix: m1)
         }
-        let ptr = UnsafeMutablePointer<SparseCholeskyFactor?>.allocate(capacity: 2)
-        ptr.initialize(repeating: nil, count: 2)
-        defer { ptr.deinitialize(count: 2); ptr.deallocate() }
-        nonisolated(unsafe) let base = ptr
-        DispatchQueue.concurrentPerform(iterations: 2) { idx in
-            if idx == 0 {
-                (base + 0).pointee = SparseCholeskyFactor(matrix: m0)
-            } else {
-                (base + 1).pointee = SparseCholeskyFactor(matrix: m1)
-            }
-        }
-        return (ptr[0]!, ptr[1]!)
     }
 
     private static func factor3Blocks(
@@ -1048,21 +1404,13 @@ public enum PhaseFieldLBFGSSolver {
         _ m2: SparseSymmetricCSC,
         parallel: Bool
     ) -> (SparseCholeskyFactor, SparseCholeskyFactor, SparseCholeskyFactor) {
-        if !parallel {
-            return (SparseCholeskyFactor(matrix: m0), SparseCholeskyFactor(matrix: m1), SparseCholeskyFactor(matrix: m2))
+        run3Parallel(parallel: parallel) {
+            SparseCholeskyFactor(matrix: m0)
+        } _: {
+            SparseCholeskyFactor(matrix: m1)
+        } _: {
+            SparseCholeskyFactor(matrix: m2)
         }
-        let ptr = UnsafeMutablePointer<SparseCholeskyFactor?>.allocate(capacity: 3)
-        ptr.initialize(repeating: nil, count: 3)
-        defer { ptr.deinitialize(count: 3); ptr.deallocate() }
-        nonisolated(unsafe) let base = ptr
-        DispatchQueue.concurrentPerform(iterations: 3) { idx in
-            switch idx {
-            case 0: (base + 0).pointee = SparseCholeskyFactor(matrix: m0)
-            case 1: (base + 1).pointee = SparseCholeskyFactor(matrix: m1)
-            default: (base + 2).pointee = SparseCholeskyFactor(matrix: m2)
-            }
-        }
-        return (ptr[0]!, ptr[1]!, ptr[2]!)
     }
 
     private static func apply2Blocks(
@@ -1073,21 +1421,7 @@ public enum PhaseFieldLBFGSSolver {
         parallel: Bool,
         _ fn: @Sendable (SparseCholeskyFactor, [Double]) -> [Double]
     ) -> ([Double], [Double]) {
-        if !parallel {
-            return (fn(c0, b0), fn(c1, b1))
-        }
-        let ptr = UnsafeMutablePointer<[Double]>.allocate(capacity: 2)
-        ptr.initialize(repeating: [], count: 2)
-        defer { ptr.deinitialize(count: 2); ptr.deallocate() }
-        nonisolated(unsafe) let base = ptr
-        DispatchQueue.concurrentPerform(iterations: 2) { idx in
-            if idx == 0 {
-                (base + 0).pointee = fn(c0, b0)
-            } else {
-                (base + 1).pointee = fn(c1, b1)
-            }
-        }
-        return (ptr[0], ptr[1])
+        run2Parallel(parallel: parallel) { fn(c0, b0) } _: { fn(c1, b1) }
     }
 
     private static func apply3Blocks(
@@ -1100,21 +1434,7 @@ public enum PhaseFieldLBFGSSolver {
         parallel: Bool,
         _ fn: @Sendable (SparseCholeskyFactor, [Double]) -> [Double]
     ) -> ([Double], [Double], [Double]) {
-        if !parallel {
-            return (fn(c0, b0), fn(c1, b1), fn(c2, b2))
-        }
-        let ptr = UnsafeMutablePointer<[Double]>.allocate(capacity: 3)
-        ptr.initialize(repeating: [], count: 3)
-        defer { ptr.deinitialize(count: 3); ptr.deallocate() }
-        nonisolated(unsafe) let base = ptr
-        DispatchQueue.concurrentPerform(iterations: 3) { idx in
-            switch idx {
-            case 0: (base + 0).pointee = fn(c0, b0)
-            case 1: (base + 1).pointee = fn(c1, b1)
-            default: (base + 2).pointee = fn(c2, b2)
-            }
-        }
-        return (ptr[0], ptr[1], ptr[2])
+        run3Parallel(parallel: parallel) { fn(c0, b0) } _: { fn(c1, b1) } _: { fn(c2, b2) }
     }
 
     private static func alphaDiagWeightsDiffer(_ a: [Double]?, _ b: [Double]?) -> Bool {
@@ -2062,7 +2382,7 @@ public enum PhaseFieldLBFGSSolver {
     ) -> (z: [Double], baseEval: PhaseFieldFracture2DModel.GradientEval, iters: Int, fEvals: Int, maxViolation: Double, finalGradNorm: Double, kktGradNorm: Double, converged: Bool) {
         let mesh = model.mesh
         let nA = mesh.nNodes
-        let allowRefresh = (options.preconditioner == .adaptiveBlockSPD)
+        let allowRefresh = options.preconditioner.allowsAdaptiveRefresh
 
         // Mesh-independent initial AL penalty scaled to Gc / ell (no 1.0 clamp!)
         let gammaBase = 80.0 * max(1e-12, model.gc / max(1e-5, model.ell))
@@ -2125,7 +2445,10 @@ public enum PhaseFieldLBFGSSolver {
             let innerBudget = min(remainingStepIters, max(60, options.maxLBFGSIters))
 
             var res: LBFGSResult
-            switch options.backend {
+            let effectiveALBackend: PhaseFieldLBFGSBackend =
+                (options.backend == .wolfeMTM && PhaseFieldLBFGSBackend.isWolfeBackendAvailable && !precond.usesGMG)
+                ? .wolfeMTM : .nativeSwift
+            switch effectiveALBackend {
             case .nativeSwift:
                 res = minimizePreconditionedLBFGS(
                     model: model,
@@ -2341,8 +2664,7 @@ public enum PhaseFieldLBFGSSolver {
                     gProj[da] = 0.0
                 }
             }
-            let gzFin = precond.applyHalfInverse(gProj)
-            kktFinNorm = sqrt(max(0.0, dot(gzFin, gzFin)))
+            kktFinNorm = precond.preconditionedNorm(gProj)
         }
         if let trace, trace.isActive, lastBase.valid, (totalIters > 0 || loadStep == 0) {
             trace.recordStep(
@@ -2443,7 +2765,8 @@ public enum PhaseFieldLBFGSSolver {
         ))
         let zZero = [Double](repeating: 0.0, count: mesh.nFree)
         let precond = BlockSPDPreconditioner(
-            model: model, zRef: zZero, muRef: max(0.5, 0.5 * (muLo + muHi)), undamaged: true
+            model: model, zRef: zZero, muRef: max(0.5, 0.5 * (muLo + muHi)), undamaged: true,
+            kind: options.preconditioner, gmgMinNodes: options.gmgMinNodes
         )
 
         let notchLower = model.initialNotchAlphaLowerBound()
@@ -2454,7 +2777,8 @@ public enum PhaseFieldLBFGSSolver {
             zCur[da] = max(alphaLower[nd], zCur[da])
         }
 
-        let effectiveBackend: PhaseFieldLBFGSBackend = (options.backend == .wolfeMTM && !PhaseFieldLBFGSBackend.isWolfeBackendAvailable)
+        let effectiveBackend: PhaseFieldLBFGSBackend =
+            (options.backend == .wolfeMTM && (!PhaseFieldLBFGSBackend.isWolfeBackendAvailable || precond.usesGMG))
             ? .nativeSwift
             : options.backend
 
@@ -2499,19 +2823,28 @@ public enum PhaseFieldLBFGSSolver {
             )
             : nil
 
-        for stepIdx in 0...nSteps {
+        var stepper = AdaptiveLoadStepper(
+            muStart: muLo, muEnd: muHi, nBaseSteps: nSteps, options: options, isBuckling: false
+        )
+
+        while !stepper.isFinished(muPrev: muPrev, nBaseSteps: nSteps) && stepper.canProceed() {
             if Task.isCancelled {
                 branch.stopReason = "cancelled"
                 break
             }
 
-            let muCur = (stepIdx == nSteps)
-                ? muHi
-                : (muLo + (muHi - muLo) * Double(stepIdx) / Double(nSteps))
-            let frac = 0.06 + 0.90 * (Double(stepIdx) / Double(max(1, nSteps)))
+            let stepIdx = stepper.acceptedCount
+            stepper.totalAttempts += 1
+            let muCur = stepper.nextTrialMu(muPrev: muPrev, nBaseSteps: nSteps)
+            let frac = stepper.enabled
+                ? (0.06 + 0.90 * min(1.0, abs(muCur - stepper.muStart) / max(1e-12, stepper.span)))
+                : (0.06 + 0.90 * (Double(stepIdx) / Double(max(1, nSteps))))
+            let progressLabel = stepper.enabled
+                ? String(format: "L-BFGS step %d (Δ%@=%.3g, rej=%d) · %@ = %.3f (iters=%d)%@...", stepIdx, model.parameterLabel, stepper.dMu, stepper.rejectedCount, model.parameterLabel, muCur, totalIters, lastStepGradText)
+                : String(format: "L-BFGS step %d/%d · %@ = %.3f (iters=%d)%@...", stepIdx, nSteps, model.parameterLabel, muCur, totalIters, lastStepGradText)
             onProgress?(ExplorationProgress(
                 fraction: frac,
-                statusText: String(format: "L-BFGS step %d/%d · %@ = %.3f (iters=%d)%@...", stepIdx, nSteps, model.parameterLabel, muCur, totalIters, lastStepGradText),
+                statusText: progressLabel,
                 branchesFound: 1, secondaryBPsFound: 0
             ))
 
@@ -2581,14 +2914,14 @@ public enum PhaseFieldLBFGSSolver {
             )
             totalIters += stepRes.iters
             totalFEvals += stepRes.fEvals
-            if stepRes.maxViolation > worstViol { worstViol = stepRes.maxViolation }
             if Task.isCancelled {
                 branch.stopReason = "cancelled"
                 break
             }
 
-            // Rescue midpoint bridge only if numerical evaluation actually failed (never discard converged snap-throughs)
-            if !stepRes.baseEval.valid && stepIdx > 0 {
+            // Rescue midpoint bridge only if numerical evaluation actually failed and we are not cutting back adaptively
+            let trialDeltaMu = abs(muCur - muPrev)
+            if !stepRes.baseEval.valid && stepIdx > 0 && !stepper.canCutBack(trialDeltaMu: trialDeltaMu) {
                 let muMid = 0.5 * (muPrev + muCur)
                 let midRes = solveLoadStepAL(
                     model: model,
@@ -2601,7 +2934,6 @@ public enum PhaseFieldLBFGSSolver {
                 )
                 totalIters += midRes.iters
                 totalFEvals += midRes.fEvals
-                if midRes.maxViolation > worstViol { worstViol = midRes.maxViolation }
                 if midRes.baseEval.valid {
                     let retryRes = solveLoadStepAL(
                         model: model,
@@ -2614,19 +2946,13 @@ public enum PhaseFieldLBFGSSolver {
                     )
                     totalIters += retryRes.iters
                     totalFEvals += retryRes.fEvals
-                    if retryRes.maxViolation > worstViol { worstViol = retryRes.maxViolation }
                     stepRes = retryRes
                 }
             }
 
-            guard stepRes.baseEval.valid else {
-                branch.stopReason = "eval_failed"
-                break
-            }
-
             // Conic snap-through kick if L-BFGS stayed on a near-homogeneous branch past unilateral loss
             var didConicKick = false
-            if model.irreversible && !model.hasNotch && muCur > model.elasticThresholdMu {
+            if stepRes.baseEval.valid && model.irreversible && !model.hasNotch && muCur > model.elasticThresholdMu {
                 var rMinA = Double.infinity
                 var rMaxA = -Double.infinity
                 for nd in 0..<mesh.nNodes {
@@ -2648,7 +2974,7 @@ public enum PhaseFieldLBFGSSolver {
                                 let da = mesh.alphaNodeToCoupled[nd]
                                 zKick[da] = min(1.0, max(alphaLower[nd], zKick[da]))
                             }
-                            if options.preconditioner == .adaptiveBlockSPD {
+                            if options.preconditioner.allowsAdaptiveRefresh {
                                 precond.refresh(model: model, zRef: zKick, muRef: max(1e-3, muCur), substrateHistory: subHistory)
                             }
                             let candRes = solveLoadStepAL(
@@ -2664,7 +2990,6 @@ public enum PhaseFieldLBFGSSolver {
                             )
                             totalIters += candRes.iters
                             totalFEvals += candRes.fEvals
-                            if candRes.maxViolation > worstViol { worstViol = candRes.maxViolation }
                             if candRes.baseEval.valid && stepRes.baseEval.valid && candRes.baseEval.energy < stepRes.baseEval.energy - 1e-9 {
                                 stepRes = candRes
                                 didConicKick = true
@@ -2674,6 +2999,28 @@ public enum PhaseFieldLBFGSSolver {
                     }
                 }
             }
+
+            let trialJumps = hasPrevAlpha
+                ? trialAlphaJumps(zTrial: stepRes.z, prevAlphaNodes: prevAlphaNodes, mesh: mesh)
+                : (maxDeltaAlpha: 0.0, deltaMeanAlpha: 0.0)
+            if stepper.shouldRejectAndCutBack(
+                valid: stepRes.baseEval.valid,
+                converged: stepRes.converged,
+                didConicKick: didConicKick,
+                trialDeltaMu: trialDeltaMu,
+                trialMaxDeltaAlpha: trialJumps.maxDeltaAlpha,
+                trialDeltaMeanAlpha: trialJumps.deltaMeanAlpha,
+                trialMaxDeltaWz: 0.0
+            ) {
+                trace?.rollbackLoadStep(stepIdx)
+                continue
+            }
+
+            guard stepRes.baseEval.valid else {
+                branch.stopReason = "eval_failed"
+                break
+            }
+            if stepRes.maxViolation > worstViol { worstViol = stepRes.maxViolation }
 
             // Accept step and update irreversible lower bound & elastoplastic substrate slip history
             let preStepAlphaLower = alphaLower
@@ -2718,13 +3065,7 @@ public enum PhaseFieldLBFGSSolver {
             }
 
             if stepRes.baseEval.valid {
-                var maxDeltaAlpha = 0.0
-                if hasPrevAlpha {
-                    for nd in 0..<mesh.nNodes {
-                        let d = abs(zCur[mesh.alphaNodeToCoupled[nd]] - prevAlphaNodes[nd])
-                        if d > maxDeltaAlpha { maxDeltaAlpha = d }
-                    }
-                }
+                let maxDeltaAlpha = trialJumps.maxDeltaAlpha
                 for nd in 0..<mesh.nNodes {
                     prevAlphaNodes[nd] = zCur[mesh.alphaNodeToCoupled[nd]]
                 }
@@ -2739,7 +3080,8 @@ public enum PhaseFieldLBFGSSolver {
 
                 if var mon = stabMonitor, !Task.isCancelled {
                     let jumped = mon.recordStepDeltaAndCheckJump(
-                        stepIdx: stepIdx, mu: muCur, stress: stepRes.baseEval.force, maxDeltaAlpha: maxDeltaAlpha
+                        stepIdx: stepIdx, mu: muCur, stress: stepRes.baseEval.force, maxDeltaAlpha: maxDeltaAlpha,
+                        normalizeByDeltaMu: stepper.enabled
                     )
                     if jumped {
                         let retroList = mon.uncomputedRetroEntries(beforeStep: stepIdx)
@@ -2779,7 +3121,9 @@ public enum PhaseFieldLBFGSSolver {
                         mon.startNewBranch(at: stepIdx)
                     }
 
-                    let isFinal = (stepIdx == nSteps)
+                    let isFinal = stepper.enabled
+                        ? (abs(muCur - muHi) <= 1e-12 * max(1.0, stepper.span))
+                        : (stepIdx == nSteps)
                     if mon.shouldEvaluateCurrent(stepIdx: stepIdx, isFinalStep: isFinal, jumped: jumped) && !Task.isCancelled {
                         let res = evaluateLBFGSStability3DOF(
                             model: model,
@@ -2847,11 +3191,18 @@ public enum PhaseFieldLBFGSSolver {
                 )
                 branch.points.append(bp)
                 trace?.emitCompletedBranchPoint(bp, loadStep: stepIdx)
+                stepper.recordAcceptedAndAdjust(
+                    converged: stepRes.converged,
+                    iters: stepRes.iters,
+                    maxDeltaAlpha: maxDeltaAlpha,
+                    didJumpOrKick: didConicKick,
+                    maxDeltaWz: 0.0
+                )
             }
         }
 
         if branch.stopReason.isEmpty {
-            branch.stopReason = "mu_bounds"
+            branch.stopReason = stepper.isFinished(muPrev: muPrev, nBaseSteps: nSteps) ? "mu_bounds" : "max_steps"
         }
         tree.branches.append(branch)
         let elapsed = Date().timeIntervalSince(t0)
@@ -2871,7 +3222,9 @@ public enum PhaseFieldLBFGSSolver {
             innerFrames: trace?.frames ?? [],
             unconvergedSteps: unconvergedSteps,
             maxStepGradNorm: branch.points.isEmpty ? .nan : maxStepGradNorm,
-            usedGPUAcceleration: gpuWasActive
+            usedGPUAcceleration: gpuWasActive,
+            rejectedLoadSteps: stepper.rejectedCount,
+            usedGeometricMultigrid: precond.usesGMG
         )
         return (tree, stats)
     }
@@ -2884,8 +3237,13 @@ public enum PhaseFieldLBFGSSolver {
         let nFilm: Int
         let nMech: Int
         let nFree: Int
-        var cholMech: SparseCholeskyFactor
-        var cholA: SparseCholeskyFactor
+        let useGMGMech: Bool
+        let useGMGA: Bool
+        var cholMech: SparseCholeskyFactor?
+        var cholA: SparseCholeskyFactor?
+        var gmgMech: StructuredBlockGMG?
+        var gmgA: StructuredBlockGMG?
+        var usesGMG: Bool { gmgMech != nil || gmgA != nil }
         var refreshCount: Int = 1
         private(set) var lastBakedALDiag: [Double]? = nil
         private(set) var lastMechAlpha: [Double]
@@ -2898,6 +3256,8 @@ public enum PhaseFieldLBFGSSolver {
             zRef: [Double],
             muRef: Double,
             undamaged: Bool,
+            kind: PhaseFieldPreconditionerKind = .adaptiveBlockSPD,
+            gmgMinNodes: Int? = nil,
             alphaDiagExtra: [Double]? = nil,
             subPlasticHistory: J2PlasticHistory2D? = nil,
             intSlipHistory: SubstratePlasticHistory? = nil
@@ -2907,13 +3267,20 @@ public enum PhaseFieldLBFGSSolver {
             self.nFilm = model.nFilmDOFs
             self.nMech = model.film.mesh.nFreeU + model.subMesh.nFreeU
             self.nFree = model.nFreeDOFs
-            let (kMechU, hA) = model.assembleCoupled2BlockSPDPreconditioner(
-                zFree: zRef, mu: muRef, undamaged: undamaged, alphaDiagExtra: alphaDiagExtra,
+            let gmgMin = gmgMinNodes ?? 8_192
+            self.useGMGA = (kind == .geometricMultigrid) && StructuredBlockGMG.isEligible(mesh: filmMesh, minNodes: gmgMin)
+            self.useGMGMech = (kind == .geometricMultigrid) && StructuredBlockGMG.isEligibleBilayerMech(model: model, minNodes: gmgMin) && (nMech > 0)
+
+            let built = Self.buildBlocks(
+                model: model, zRef: zRef, muRef: muRef, undamaged: undamaged,
+                useGMGMech: useGMGMech, useGMGA: useGMGA, alphaDiagExtra: alphaDiagExtra,
                 subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory
             )
-            let (fMech, fA) = PhaseFieldLBFGSSolver.factor2Blocks(kMechU, hA, parallel: nFree >= 8192)
-            self.cholMech = fMech
-            self.cholA = fA
+            self.gmgMech = built.gmgM
+            self.gmgA = built.gmgA
+            self.cholMech = built.cholM
+            self.cholA = built.cholA
+
             self.lastBakedALDiag = alphaDiagExtra
             var aRef = [Double](repeating: 0.0, count: filmMesh.nNodes)
             if !undamaged && zRef.count == nFree {
@@ -2928,6 +3295,53 @@ public enum PhaseFieldLBFGSSolver {
             }
         }
 
+        private static func buildBlocks(
+            model: BilayerFracture2DModel,
+            zRef: [Double],
+            muRef: Double,
+            undamaged: Bool,
+            useGMGMech: Bool,
+            useGMGA: Bool,
+            alphaDiagExtra: [Double]?,
+            subPlasticHistory: J2PlasticHistory2D?,
+            intSlipHistory: SubstratePlasticHistory?
+        ) -> (gmgM: StructuredBlockGMG?, gmgA: StructuredBlockGMG?, cholM: SparseCholeskyFactor?, cholA: SparseCholeskyFactor?) {
+            let nFree = model.nFreeDOFs
+            if useGMGMech || useGMGA {
+                let zFilm: [Double] = zRef.count >= model.nFilmDOFs ? Array(zRef[0..<model.nFilmDOFs]) : []
+                let (builtM, builtA) = PhaseFieldLBFGSSolver.run2Parallel(parallel: nFree >= 8192) {
+                    useGMGMech
+                        ? StructuredBlockGMG.buildMechBilayerGMG(
+                            model: model, zFree: zRef, mu: muRef, undamaged: undamaged,
+                            subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory
+                        ) : nil
+                } _: {
+                    useGMGA
+                        ? StructuredBlockGMG.buildAlphaGMG(
+                            model: model.film, zFilm: zFilm, mu: muRef, undamaged: undamaged, alphaDiagExtra: alphaDiagExtra
+                        ) : nil
+                }
+                var cM: SparseCholeskyFactor? = nil
+                var cA: SparseCholeskyFactor? = nil
+                if builtM == nil || builtA == nil {
+                    let (kMechU, hA) = model.assembleCoupled2BlockSPDPreconditioner(
+                        zFree: zRef, mu: muRef, undamaged: undamaged, alphaDiagExtra: alphaDiagExtra,
+                        subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory
+                    )
+                    if builtM == nil { cM = SparseCholeskyFactor(matrix: kMechU) }
+                    if builtA == nil { cA = SparseCholeskyFactor(matrix: hA) }
+                }
+                return (builtM, builtA, cM, cA)
+            } else {
+                let (kMechU, hA) = model.assembleCoupled2BlockSPDPreconditioner(
+                    zFree: zRef, mu: muRef, undamaged: undamaged, alphaDiagExtra: alphaDiagExtra,
+                    subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory
+                )
+                let (fMech, fA) = PhaseFieldLBFGSSolver.factor2Blocks(kMechU, hA, parallel: nFree >= 8192)
+                return (nil, nil, fMech, fA)
+            }
+        }
+
         func refresh(
             model: BilayerFracture2DModel,
             zRef: [Double],
@@ -2936,13 +3350,15 @@ public enum PhaseFieldLBFGSSolver {
             subPlasticHistory: J2PlasticHistory2D? = nil,
             intSlipHistory: SubstratePlasticHistory? = nil
         ) {
-            let (kMechU, hA) = model.assembleCoupled2BlockSPDPreconditioner(
-                zFree: zRef, mu: muRef, undamaged: false, alphaDiagExtra: alphaDiagExtra,
+            let built = Self.buildBlocks(
+                model: model, zRef: zRef, muRef: muRef, undamaged: false,
+                useGMGMech: useGMGMech, useGMGA: useGMGA, alphaDiagExtra: alphaDiagExtra,
                 subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory
             )
-            let (fMech, fA) = PhaseFieldLBFGSSolver.factor2Blocks(kMechU, hA, parallel: nFree >= 8192)
-            self.cholMech = fMech
-            self.cholA = fA
+            self.gmgMech = built.gmgM
+            self.gmgA = built.gmgA
+            self.cholMech = built.cholM
+            self.cholA = built.cholA
             self.lastBakedALDiag = alphaDiagExtra
             for nd in 0..<filmMesh.nNodes {
                 lastMechAlpha[nd] = min(1.0, max(0.0, zRef[filmMesh.alphaNodeToCoupled[nd]]))
@@ -2986,14 +3402,21 @@ public enum PhaseFieldLBFGSSolver {
             muRef: Double,
             alphaDiagExtra: [Double]? = nil
         ) {
-            let hA = model.assembleDamagePreconditionerOnly(
-                zFree: zRef, mu: muRef, undamaged: false, alphaDiagExtra: alphaDiagExtra
-            )
-            self.cholA = SparseCholeskyFactor(matrix: hA)
+            let zFilm: [Double] = zRef.count >= nFilm ? Array(zRef[0..<nFilm]) : []
+            if useGMGA, let gA = StructuredBlockGMG.buildAlphaGMG(
+                model: model.film, zFilm: zFilm, mu: muRef, undamaged: false, alphaDiagExtra: alphaDiagExtra
+            ) {
+                self.gmgA = gA
+            } else {
+                let hA = model.assembleDamagePreconditionerOnly(
+                    zFree: zRef, mu: muRef, undamaged: false, alphaDiagExtra: alphaDiagExtra
+                )
+                self.cholA = SparseCholeskyFactor(matrix: hA)
+            }
             self.lastBakedALDiag = alphaDiagExtra
         }
 
-        private func mapBlocks(_ v: [Double], _ fn: @Sendable (SparseCholeskyFactor, [Double]) -> [Double]) -> [Double] {
+        private func mapCholeskyBlocks(_ v: [Double], _ fn: @Sendable (SparseCholeskyFactor, [Double]) -> [Double]) -> [Double] {
             let nUf = filmMesh.nFreeU
             let nUs = subMesh.nFreeU
             let nA = filmMesh.nNodes
@@ -3003,8 +3426,9 @@ public enum PhaseFieldLBFGSSolver {
             var bA = [Double](repeating: 0.0, count: nA)
             for nd in 0..<nA { bA[nd] = v[filmMesh.alphaNodeToCoupled[nd]] }
 
+            let cM = cholMech!, cA = cholA!
             let (yMech, yA) = PhaseFieldLBFGSSolver.apply2Blocks(
-                cholMech, bMech, cholA, bA, parallel: nFree >= 16384, fn
+                cM, bMech, cA, bA, parallel: nFree >= 16384, fn
             )
 
             var out = [Double](repeating: 0.0, count: nFree)
@@ -3015,15 +3439,51 @@ public enum PhaseFieldLBFGSSolver {
         }
 
         func applyInverse(_ b: [Double]) -> [Double] {
-            mapBlocks(b) { $0.solve($1) }
+            if !usesGMG {
+                return mapCholeskyBlocks(b) { $0.solve($1) }
+            }
+            let nUf = filmMesh.nFreeU
+            let nUs = subMesh.nFreeU
+            let nA = filmMesh.nNodes
+            var bMechMut = [Double](repeating: 0.0, count: nMech)
+            for iu in 0..<nUf { bMechMut[iu] = b[filmMesh.uSubToCoupled[iu]] }
+            for iu in 0..<nUs { bMechMut[nUf + iu] = b[nFilm + iu] }
+            var bAMut = [Double](repeating: 0.0, count: nA)
+            for nd in 0..<nA { bAMut[nd] = b[filmMesh.alphaNodeToCoupled[nd]] }
+            let bMech = bMechMut
+            let bA = bAMut
+
+            let gm = gmgMech, ga = gmgA, cm = cholMech, ca = cholA
+            let (yMech, yA) = PhaseFieldLBFGSSolver.run2Parallel(parallel: nFree >= 16384) {
+                if let gm { return gm.solve(bMech) }
+                return cm!.solve(bMech)
+            } _: {
+                if let ga { return ga.solve(bA) }
+                return ca!.solve(bA)
+            }
+
+            var out = [Double](repeating: 0.0, count: nFree)
+            for iu in 0..<nUf { out[filmMesh.uSubToCoupled[iu]] = yMech[iu] }
+            for iu in 0..<nUs { out[nFilm + iu] = yMech[nUf + iu] }
+            for nd in 0..<nA { out[filmMesh.alphaNodeToCoupled[nd]] = yA[nd] }
+            return out
+        }
+
+        func preconditionedNorm(_ v: [Double]) -> Double {
+            if usesGMG {
+                let pv = applyInverse(v)
+                return sqrt(max(0.0, PhaseFieldLBFGSSolver.dot(v, pv)))
+            }
+            let gz = applyHalfInverse(v)
+            return sqrt(max(0.0, PhaseFieldLBFGSSolver.dot(gz, gz)))
         }
 
         func applyHalfInverse(_ g: [Double]) -> [Double] {
-            mapBlocks(g) { $0.applyHalfInverse($1) }
+            mapCholeskyBlocks(g) { $0.applyHalfInverse($1) }
         }
 
         func applyHalfInverseTranspose(_ z: [Double]) -> [Double] {
-            mapBlocks(z) { $0.applyHalfInverseTranspose($1) }
+            mapCholeskyBlocks(z) { $0.applyHalfInverseTranspose($1) }
         }
     }
 
@@ -3689,7 +4149,7 @@ public enum PhaseFieldLBFGSSolver {
     ) -> (z: [Double], baseEval: BilayerFracture2DModel.BilayerGradientEval, iters: Int, fEvals: Int, maxViolation: Double, finalGradNorm: Double, kktGradNorm: Double, converged: Bool) {
         let fMesh = model.film.mesh
         let nA = fMesh.nNodes
-        let allowRefresh = (options.preconditioner == .adaptiveBlockSPD)
+        let allowRefresh = options.preconditioner.allowsAdaptiveRefresh
 
         let gammaBase = 80.0 * max(1e-12, model.film.gc / max(1e-5, model.film.ell))
         var gamma = gammaBase
@@ -3753,7 +4213,10 @@ public enum PhaseFieldLBFGSSolver {
             let innerBudget = min(remainingStepIters, max(60, options.maxLBFGSIters))
 
             var res: BilayerLBFGSResult
-            switch options.backend {
+            let effectiveALBackend: PhaseFieldLBFGSBackend =
+                (options.backend == .wolfeMTM && PhaseFieldLBFGSBackend.isWolfeBackendAvailable && !precond.usesGMG)
+                ? .wolfeMTM : .nativeSwift
+            switch effectiveALBackend {
             case .nativeSwift:
                 res = minimizeBilayerPreconditionedLBFGS(
                     model: model, zInit: z, mu: mu, alphaLower: alphaLower, lamLo: lamLo, lamHi: lamHi,
@@ -3918,8 +4381,7 @@ public enum PhaseFieldLBFGSSolver {
                     gProj[da] = 0.0
                 }
             }
-            let gzFin = precond.applyHalfInverse(gProj)
-            kktFinNorm = sqrt(max(0.0, dot(gzFin, gzFin)))
+            kktFinNorm = precond.preconditionedNorm(gProj)
         }
         if let trace, trace.isActive, lastBase.valid, (totalIters > 0 || loadStep == 0) {
             trace.recordBilayerStep(
@@ -3975,7 +4437,8 @@ public enum PhaseFieldLBFGSSolver {
         ))
         let zZero = [Double](repeating: 0.0, count: model.nFreeDOFs)
         let precond = Block3SPDPreconditioner(
-            model: model, zRef: zZero, muRef: max(0.5, 0.5 * (muLo + muHi)), undamaged: true
+            model: model, zRef: zZero, muRef: max(0.5, 0.5 * (muLo + muHi)), undamaged: true,
+            kind: options.preconditioner, gmgMinNodes: options.gmgMinNodes
         )
 
         var alphaLower = film.initialNotchAlphaLowerBound()
@@ -3985,7 +4448,8 @@ public enum PhaseFieldLBFGSSolver {
             zCur[da] = max(alphaLower[nd], zCur[da])
         }
 
-        let effectiveBackend: PhaseFieldLBFGSBackend = (options.backend == .wolfeMTM && !PhaseFieldLBFGSBackend.isWolfeBackendAvailable)
+        let effectiveBackend: PhaseFieldLBFGSBackend =
+            (options.backend == .wolfeMTM && (!PhaseFieldLBFGSBackend.isWolfeBackendAvailable || precond.usesGMG))
             ? .nativeSwift
             : options.backend
 
@@ -4035,19 +4499,28 @@ public enum PhaseFieldLBFGSSolver {
             )
             : nil
 
-        for stepIdx in 0...nSteps {
+        var stepper = AdaptiveLoadStepper(
+            muStart: muLo, muEnd: muHi, nBaseSteps: nSteps, options: options, isBuckling: false
+        )
+
+        while !stepper.isFinished(muPrev: muPrev, nBaseSteps: nSteps) && stepper.canProceed() {
             if Task.isCancelled {
                 branch.stopReason = "cancelled"
                 break
             }
 
-            let muCur = (stepIdx == nSteps)
-                ? muHi
-                : (muLo + (muHi - muLo) * Double(stepIdx) / Double(nSteps))
-            let frac = 0.06 + 0.90 * (Double(stepIdx) / Double(max(1, nSteps)))
+            let stepIdx = stepper.acceptedCount
+            stepper.totalAttempts += 1
+            let muCur = stepper.nextTrialMu(muPrev: muPrev, nBaseSteps: nSteps)
+            let frac = stepper.enabled
+                ? (0.06 + 0.90 * min(1.0, abs(muCur - stepper.muStart) / max(1e-12, stepper.span)))
+                : (0.06 + 0.90 * (Double(stepIdx) / Double(max(1, nSteps))))
+            let progressLabel = stepper.enabled
+                ? String(format: "Bilayer 5-DOF L-BFGS step %d (Δ%@=%.3g, rej=%d) · %@ = %.3f (iters=%d)%@...", stepIdx, model.parameterLabel, stepper.dMu, stepper.rejectedCount, model.parameterLabel, muCur, totalIters, lastStepGradText)
+                : String(format: "Bilayer 5-DOF L-BFGS step %d/%d · %@ = %.3f (iters=%d)%@...", stepIdx, nSteps, model.parameterLabel, muCur, totalIters, lastStepGradText)
             onProgress?(ExplorationProgress(
                 fraction: frac,
-                statusText: String(format: "Bilayer 5-DOF L-BFGS step %d/%d · %@ = %.3f (iters=%d)%@...", stepIdx, nSteps, model.parameterLabel, muCur, totalIters, lastStepGradText),
+                statusText: progressLabel,
                 branchesFound: 1, secondaryBPsFound: 0
             ))
 
@@ -4122,13 +4595,13 @@ public enum PhaseFieldLBFGSSolver {
             )
             totalIters += stepRes.iters
             totalFEvals += stepRes.fEvals
-            if stepRes.maxViolation > worstViol { worstViol = stepRes.maxViolation }
             if Task.isCancelled {
                 branch.stopReason = "cancelled"
                 break
             }
 
-            if !stepRes.baseEval.valid && stepIdx > 0 {
+            let trialDeltaMu = abs(muCur - muPrev)
+            if !stepRes.baseEval.valid && stepIdx > 0 && !stepper.canCutBack(trialDeltaMu: trialDeltaMu) {
                 let muMid = 0.5 * (muPrev + muCur)
                 let midRes = solveBilayerLoadStepAL(
                     model: model, zInit: zCur, mu: muMid, alphaLower: alphaLower, precond: precond,
@@ -4136,7 +4609,6 @@ public enum PhaseFieldLBFGSSolver {
                 )
                 totalIters += midRes.iters
                 totalFEvals += midRes.fEvals
-                if midRes.maxViolation > worstViol { worstViol = midRes.maxViolation }
                 if midRes.baseEval.valid {
                     let retryRes = solveBilayerLoadStepAL(
                         model: model, zInit: midRes.z, mu: muCur, alphaLower: alphaLower, precond: precond,
@@ -4144,15 +4616,31 @@ public enum PhaseFieldLBFGSSolver {
                     )
                     totalIters += retryRes.iters
                     totalFEvals += retryRes.fEvals
-                    if retryRes.maxViolation > worstViol { worstViol = retryRes.maxViolation }
                     stepRes = retryRes
                 }
+            }
+
+            let trialJumps = hasPrevAlpha
+                ? trialAlphaJumps(zTrial: stepRes.z, prevAlphaNodes: prevAlphaNodes, mesh: fMesh)
+                : (maxDeltaAlpha: 0.0, deltaMeanAlpha: 0.0)
+            if stepper.shouldRejectAndCutBack(
+                valid: stepRes.baseEval.valid,
+                converged: stepRes.converged,
+                didConicKick: false,
+                trialDeltaMu: trialDeltaMu,
+                trialMaxDeltaAlpha: trialJumps.maxDeltaAlpha,
+                trialDeltaMeanAlpha: trialJumps.deltaMeanAlpha,
+                trialMaxDeltaWz: 0.0
+            ) {
+                trace?.rollbackLoadStep(stepIdx)
+                continue
             }
 
             guard stepRes.baseEval.valid else {
                 branch.stopReason = "eval_failed"
                 break
             }
+            if stepRes.maxViolation > worstViol { worstViol = stepRes.maxViolation }
 
             let preStepAlphaLower = alphaLower
             let preStepSubHistory = subPlasticHistory
@@ -4209,13 +4697,7 @@ public enum PhaseFieldLBFGSSolver {
             }
 
             if stepRes.baseEval.valid {
-                var maxDeltaAlpha = 0.0
-                if hasPrevAlpha {
-                    for nd in 0..<fMesh.nNodes {
-                        let d = abs(zCur[fMesh.alphaNodeToCoupled[nd]] - prevAlphaNodes[nd])
-                        if d > maxDeltaAlpha { maxDeltaAlpha = d }
-                    }
-                }
+                let maxDeltaAlpha = trialJumps.maxDeltaAlpha
                 for nd in 0..<fMesh.nNodes {
                     prevAlphaNodes[nd] = zCur[fMesh.alphaNodeToCoupled[nd]]
                 }
@@ -4230,7 +4712,8 @@ public enum PhaseFieldLBFGSSolver {
 
                 if var mon = stabMonitor, !Task.isCancelled {
                     let jumped = mon.recordStepDeltaAndCheckJump(
-                        stepIdx: stepIdx, mu: muCur, stress: stepRes.baseEval.force, maxDeltaAlpha: maxDeltaAlpha
+                        stepIdx: stepIdx, mu: muCur, stress: stepRes.baseEval.force, maxDeltaAlpha: maxDeltaAlpha,
+                        normalizeByDeltaMu: stepper.enabled
                     )
                     if jumped {
                         let retroList = mon.uncomputedRetroEntries(beforeStep: stepIdx)
@@ -4271,7 +4754,9 @@ public enum PhaseFieldLBFGSSolver {
                         mon.startNewBranch(at: stepIdx)
                     }
 
-                    let isFinal = (stepIdx == nSteps)
+                    let isFinal = stepper.enabled
+                        ? (abs(muCur - muHi) <= 1e-12 * max(1.0, stepper.span))
+                        : (stepIdx == nSteps)
                     if mon.shouldEvaluateCurrent(stepIdx: stepIdx, isFinalStep: isFinal, jumped: jumped) && !Task.isCancelled {
                         let res = evaluateLBFGSStabilityBilayer(
                             model: model,
@@ -4343,11 +4828,18 @@ public enum PhaseFieldLBFGSSolver {
                 )
                 branch.points.append(bp)
                 trace?.emitCompletedBranchPoint(bp, loadStep: stepIdx)
+                stepper.recordAcceptedAndAdjust(
+                    converged: stepRes.converged,
+                    iters: stepRes.iters,
+                    maxDeltaAlpha: maxDeltaAlpha,
+                    didJumpOrKick: false,
+                    maxDeltaWz: 0.0
+                )
             }
         }
 
         if branch.stopReason.isEmpty {
-            branch.stopReason = "mu_bounds"
+            branch.stopReason = stepper.isFinished(muPrev: muPrev, nBaseSteps: nSteps) ? "mu_bounds" : "max_steps"
         }
         tree.branches.append(branch)
         let elapsed = Date().timeIntervalSince(t0)
@@ -4367,7 +4859,9 @@ public enum PhaseFieldLBFGSSolver {
             innerFrames: trace?.frames ?? [],
             unconvergedSteps: unconvergedSteps,
             maxStepGradNorm: branch.points.isEmpty ? .nan : maxStepGradNorm,
-            usedGPUAcceleration: gpuWasActive
+            usedGPUAcceleration: gpuWasActive,
+            rejectedLoadSteps: stepper.rejectedCount,
+            usedGeometricMultigrid: precond.usesGMG
         )
         return (tree, stats)
     }
@@ -4443,12 +4937,14 @@ public enum PhaseFieldLBFGSSolver {
             stepIdx: Int,
             mu: Double,
             stress: Double,
-            maxDeltaAlpha: Double
+            maxDeltaAlpha: Double,
+            normalizeByDeltaMu: Bool = false
         ) -> Bool {
             var stressJumpDetected = false
             if havePrevStress && mu != prevMu && stress.isFinite && prevStress.isFinite {
                 let dir = (mu > prevMu) ? 1.0 : -1.0
-                let increment = dir * (stress - prevStress)
+                let rawInc = dir * (stress - prevStress)
+                let increment = normalizeByDeltaMu ? (rawInc / max(1e-12, abs(mu - prevMu))) : rawInc
                 var median = 0.0
                 if !positiveIncrements.isEmpty {
                     let sorted = positiveIncrements.sorted()
@@ -4804,9 +5300,14 @@ public enum PhaseFieldLBFGSSolver {
         let isUnilateralOOP: Bool
         let degradeBending: Bool
         let thicknessHf: Double
-        var cholMech: SparseCholeskyFactor
-        var cholA: SparseCholeskyFactor
+        let useGMGMech: Bool
+        let useGMGA: Bool
+        var cholMech: SparseCholeskyFactor?
+        var cholA: SparseCholeskyFactor?
         var cholPlate: SparseCholeskyFactor
+        var gmgMech: StructuredBlockGMG?
+        var gmgA: StructuredBlockGMG?
+        var usesGMG: Bool { gmgMech != nil || gmgA != nil }
         var refreshCount: Int = 1
         private(set) var lastBakedALDiag: [Double]? = nil
         private(set) var lastMechAlpha: [Double]
@@ -4821,6 +5322,8 @@ public enum PhaseFieldLBFGSSolver {
             zRef: [Double],
             muRef: Double,
             undamaged: Bool,
+            kind: PhaseFieldPreconditionerKind = .adaptiveBlockSPD,
+            gmgMinNodes: Int? = nil,
             alphaDiagExtra: [Double]? = nil,
             subPlasticHistory: J2PlasticHistory2D? = nil,
             intSlipHistory: SubstratePlasticHistory? = nil
@@ -4837,17 +5340,24 @@ public enum PhaseFieldLBFGSSolver {
             self.isUnilateralOOP = (fOOP == .unilateralContact || fOOP == .unilateralCohesiveDelam)
             self.degradeBending = model.outOfPlane.degradeBending
             self.thicknessHf = model.thicknessHf
+            let gmgMin = gmgMinNodes ?? 8_192
+            self.useGMGA = (kind == .geometricMultigrid) && StructuredBlockGMG.isEligible(mesh: filmMesh, minNodes: gmgMin)
+            if let bi = model.bilayer {
+                self.useGMGMech = (kind == .geometricMultigrid) && StructuredBlockGMG.isEligibleBilayerMech(model: bi, minNodes: gmgMin) && (nMech > 0)
+            } else {
+                self.useGMGMech = (kind == .geometricMultigrid) && StructuredBlockGMG.isEligible(mesh: filmMesh, minNodes: gmgMin) && (nMech > 0)
+            }
 
-            let blocks = model.assembleCoupledPlateSPDPreconditioner(
-                zFree: zRef, mu: muRef, undamaged: undamaged, alphaDiagExtra: alphaDiagExtra,
+            let built = Self.buildBlocks(
+                model: model, zRef: zRef, muRef: muRef, undamaged: undamaged,
+                useGMGMech: useGMGMech, useGMGA: useGMGA, alphaDiagExtra: alphaDiagExtra,
                 subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory
             )
-            let (fMech, fA, fP) = PhaseFieldLBFGSSolver.factor3Blocks(
-                blocks.kMechU, blocks.hAlpha, blocks.kPlate, parallel: nFree >= 8192
-            )
-            self.cholMech = fMech
-            self.cholA = fA
-            self.cholPlate = fP
+            self.gmgMech = built.gmgM
+            self.gmgA = built.gmgA
+            self.cholMech = built.cholM
+            self.cholA = built.cholA
+            self.cholPlate = built.cholP
             self.lastBakedALDiag = alphaDiagExtra
 
             var aRef = [Double](repeating: 0.0, count: filmMesh.nNodes)
@@ -4874,6 +5384,65 @@ public enum PhaseFieldLBFGSSolver {
             self.lastMechWz = wRef
         }
 
+        private static func buildBlocks(
+            model: BucklingFracture2DModel,
+            zRef: [Double],
+            muRef: Double,
+            undamaged: Bool,
+            useGMGMech: Bool,
+            useGMGA: Bool,
+            alphaDiagExtra: [Double]?,
+            subPlasticHistory: J2PlasticHistory2D?,
+            intSlipHistory: SubstratePlasticHistory?
+        ) -> (gmgM: StructuredBlockGMG?, gmgA: StructuredBlockGMG?, cholM: SparseCholeskyFactor?, cholA: SparseCholeskyFactor?, cholP: SparseCholeskyFactor) {
+            let nFree = model.nFreeDOFs
+            if useGMGMech || useGMGA {
+                let zPlanar: [Double] = zRef.count >= model.nPlanarDOFs ? Array(zRef[0..<model.nPlanarDOFs]) : []
+                let zFilm: [Double] = zPlanar.count >= model.nFilmDOFs ? Array(zPlanar[0..<model.nFilmDOFs]) : []
+                let (builtM, builtA, fP) = PhaseFieldLBFGSSolver.run3Parallel(parallel: nFree >= 8192) { () -> StructuredBlockGMG? in
+                    guard useGMGMech else { return nil }
+                    if let bi = model.bilayer {
+                        return StructuredBlockGMG.buildMechBilayerGMG(
+                            model: bi, zFree: zPlanar, mu: muRef, undamaged: undamaged,
+                            subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory
+                        )
+                    } else {
+                        let sHist = (intSlipHistory?.count == 4 * model.film.mesh.elements.count) ? intSlipHistory : nil
+                        return StructuredBlockGMG.buildDisplacement3DOFGMG(
+                            model: model.film, zFree: zPlanar, mu: muRef, undamaged: undamaged, substrateHistory: sHist
+                        )
+                    }
+                } _: { () -> StructuredBlockGMG? in
+                    guard useGMGA else { return nil }
+                    return StructuredBlockGMG.buildAlphaGMG(
+                        model: model.film, zFilm: zFilm, mu: muRef, undamaged: undamaged,
+                        alphaDiagExtra: alphaDiagExtra, buckling: model, zFull: undamaged ? nil : zRef
+                    )
+                } _: {
+                    SparseCholeskyFactor(matrix: model.assemblePlateBlockOnly(zFree: zRef, mu: muRef, undamaged: undamaged))
+                }
+                if builtM != nil && builtA != nil {
+                    return (builtM, builtA, nil, nil, fP)
+                }
+                let blocks = model.assembleCoupledPlateSPDPreconditioner(
+                    zFree: zRef, mu: muRef, undamaged: undamaged, alphaDiagExtra: alphaDiagExtra,
+                    subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory
+                )
+                let cM = builtM == nil ? SparseCholeskyFactor(matrix: blocks.kMechU) : nil
+                let cA = builtA == nil ? SparseCholeskyFactor(matrix: blocks.hAlpha) : nil
+                return (builtM, builtA, cM, cA, fP)
+            } else {
+                let blocks = model.assembleCoupledPlateSPDPreconditioner(
+                    zFree: zRef, mu: muRef, undamaged: undamaged, alphaDiagExtra: alphaDiagExtra,
+                    subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory
+                )
+                let (fMech, fA, fP) = PhaseFieldLBFGSSolver.factor3Blocks(
+                    blocks.kMechU, blocks.hAlpha, blocks.kPlate, parallel: nFree >= 8192
+                )
+                return (nil, nil, fMech, fA, fP)
+            }
+        }
+
         func refresh(
             model: BucklingFracture2DModel,
             zRef: [Double],
@@ -4882,16 +5451,16 @@ public enum PhaseFieldLBFGSSolver {
             subPlasticHistory: J2PlasticHistory2D? = nil,
             intSlipHistory: SubstratePlasticHistory? = nil
         ) {
-            let blocks = model.assembleCoupledPlateSPDPreconditioner(
-                zFree: zRef, mu: muRef, undamaged: false, alphaDiagExtra: alphaDiagExtra,
+            let built = Self.buildBlocks(
+                model: model, zRef: zRef, muRef: muRef, undamaged: false,
+                useGMGMech: useGMGMech, useGMGA: useGMGA, alphaDiagExtra: alphaDiagExtra,
                 subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory
             )
-            let (fMech, fA, fP) = PhaseFieldLBFGSSolver.factor3Blocks(
-                blocks.kMechU, blocks.hAlpha, blocks.kPlate, parallel: nFree >= 8192
-            )
-            self.cholMech = fMech
-            self.cholA = fA
-            self.cholPlate = fP
+            self.gmgMech = built.gmgM
+            self.gmgA = built.gmgA
+            self.cholMech = built.cholM
+            self.cholA = built.cholA
+            self.cholPlate = built.cholP
             self.lastBakedALDiag = alphaDiagExtra
             var maxA = 0.0
             for nd in 0..<filmMesh.nNodes {
@@ -4962,14 +5531,22 @@ public enum PhaseFieldLBFGSSolver {
             muRef: Double,
             alphaDiagExtra: [Double]? = nil
         ) {
-            let hA = model.assembleDamagePreconditionerOnly(
-                zFree: zRef, mu: muRef, undamaged: false, alphaDiagExtra: alphaDiagExtra
-            )
-            self.cholA = SparseCholeskyFactor(matrix: hA)
+            let zFilm: [Double] = zRef.count >= nFilm ? Array(zRef[0..<nFilm]) : []
+            if useGMGA, let gA = StructuredBlockGMG.buildAlphaGMG(
+                model: model.film, zFilm: zFilm, mu: muRef, undamaged: false,
+                alphaDiagExtra: alphaDiagExtra, buckling: model, zFull: zRef
+            ) {
+                self.gmgA = gA
+            } else {
+                let hA = model.assembleDamagePreconditionerOnly(
+                    zFree: zRef, mu: muRef, undamaged: false, alphaDiagExtra: alphaDiagExtra
+                )
+                self.cholA = SparseCholeskyFactor(matrix: hA)
+            }
             self.lastBakedALDiag = alphaDiagExtra
         }
 
-        private func mapBlocks(_ v: [Double], _ fn: @Sendable (SparseCholeskyFactor, [Double]) -> [Double]) -> [Double] {
+        private func mapCholeskyBlocks(_ v: [Double], _ fn: @Sendable (SparseCholeskyFactor, [Double]) -> [Double]) -> [Double] {
             let nUf = filmMesh.nFreeU
             let nA = filmMesh.nNodes
             var bMech = [Double](repeating: 0.0, count: nMech)
@@ -4982,7 +5559,7 @@ public enum PhaseFieldLBFGSSolver {
             for nd in 0..<nA { bA[nd] = v[filmMesh.alphaNodeToCoupled[nd]] }
 
             let (yMech, yA, yP) = PhaseFieldLBFGSSolver.apply3Blocks(
-                cholMech, bMech, cholA, bA, cholPlate, Array(v[nPlanar..<(nPlanar + nPlate)]),
+                cholMech!, bMech, cholA!, bA, cholPlate, Array(v[nPlanar..<(nPlanar + nPlate)]),
                 parallel: nFree >= 16384, fn
             )
 
@@ -4997,9 +5574,57 @@ public enum PhaseFieldLBFGSSolver {
             return out
         }
 
-        func applyInverse(_ b: [Double]) -> [Double] { mapBlocks(b) { $0.solve($1) } }
-        func applyHalfInverse(_ g: [Double]) -> [Double] { mapBlocks(g) { $0.applyHalfInverse($1) } }
-        func applyHalfInverseTranspose(_ z: [Double]) -> [Double] { mapBlocks(z) { $0.applyHalfInverseTranspose($1) } }
+        func applyInverse(_ b: [Double]) -> [Double] {
+            if !usesGMG {
+                return mapCholeskyBlocks(b) { $0.solve($1) }
+            }
+            let nUf = filmMesh.nFreeU
+            let nA = filmMesh.nNodes
+            var bMechMut = [Double](repeating: 0.0, count: nMech)
+            for iu in 0..<nUf { bMechMut[iu] = b[filmMesh.uSubToCoupled[iu]] }
+            if let sm = subMesh {
+                let nUs = sm.nFreeU
+                for iu in 0..<nUs { bMechMut[nUf + iu] = b[nFilm + iu] }
+            }
+            var bAMut = [Double](repeating: 0.0, count: nA)
+            for nd in 0..<nA { bAMut[nd] = b[filmMesh.alphaNodeToCoupled[nd]] }
+            let bMech = bMechMut
+            let bA = bAMut
+            let bP = Array(b[nPlanar..<(nPlanar + nPlate)])
+
+            let gm = gmgMech, ga = gmgA, cm = cholMech, ca = cholA, cp = cholPlate
+            let (yMech, yA, yP) = PhaseFieldLBFGSSolver.run3Parallel(parallel: nFree >= 16384) {
+                if let gm { return gm.solve(bMech) }
+                return cm!.solve(bMech)
+            } _: {
+                if let ga { return ga.solve(bA) }
+                return ca!.solve(bA)
+            } _: {
+                cp.solve(bP)
+            }
+
+            var out = [Double](repeating: 0.0, count: nFree)
+            for iu in 0..<nUf { out[filmMesh.uSubToCoupled[iu]] = yMech[iu] }
+            if let sm = subMesh {
+                let nUs = sm.nFreeU
+                for iu in 0..<nUs { out[nFilm + iu] = yMech[nUf + iu] }
+            }
+            for nd in 0..<nA { out[filmMesh.alphaNodeToCoupled[nd]] = yA[nd] }
+            for i in 0..<nPlate { out[nPlanar + i] = yP[i] }
+            return out
+        }
+
+        func preconditionedNorm(_ v: [Double]) -> Double {
+            if usesGMG {
+                let pv = applyInverse(v)
+                return sqrt(max(0.0, PhaseFieldLBFGSSolver.dot(v, pv)))
+            }
+            let gz = applyHalfInverse(v)
+            return sqrt(max(0.0, PhaseFieldLBFGSSolver.dot(gz, gz)))
+        }
+
+        func applyHalfInverse(_ g: [Double]) -> [Double] { mapCholeskyBlocks(g) { $0.applyHalfInverse($1) } }
+        func applyHalfInverseTranspose(_ z: [Double]) -> [Double] { mapCholeskyBlocks(z) { $0.applyHalfInverseTranspose($1) } }
     }
 
     private struct BucklingLBFGSResult {
@@ -5020,11 +5645,14 @@ public enum PhaseFieldLBFGSSolver {
         gamma: Double,
         subPlasticHistory: J2PlasticHistory2D,
         intSlipHistory: SubstratePlasticHistory?,
-        computeDiagnostics: Bool = false
+        computeDiagnostics: Bool = false,
+        useGPU: Bool = false,
+        gpuMinElements: Int = MetalComputeSupport.defaultMinElements
     ) -> (valid: Bool, alEnergy: Double, grad: [Double], baseEval: BucklingFracture2DModel.GradientEval) {
         let base = model.evalEnergyAndGradient(
             zFree: z, mu: mu, subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory,
-            computeDiagnostics: computeDiagnostics
+            computeDiagnostics: computeDiagnostics,
+            useGPU: useGPU, gpuMinElements: gpuMinElements
         )
         guard base.valid else { return (false, .nan, [], base) }
 
@@ -5052,6 +5680,8 @@ public enum PhaseFieldLBFGSSolver {
         let outerPass: Int
         let trace: InnerTraceCollector?
         let baseFEvalCount: Int
+        let useGPU: Bool
+        let gpuMinElements: Int
         var runIter: Int = 0
         var runFEvals: Int = 0
         var lastEvalZ: [Double] = []
@@ -5081,7 +5711,9 @@ public enum PhaseFieldLBFGSSolver {
             loadStep: Int,
             outerPass: Int,
             trace: InnerTraceCollector?,
-            baseFEvalCount: Int
+            baseFEvalCount: Int,
+            useGPU: Bool,
+            gpuMinElements: Int
         ) {
             self.model = model
             self.mu = mu
@@ -5097,6 +5729,8 @@ public enum PhaseFieldLBFGSSolver {
             self.outerPass = outerPass
             self.trace = trace
             self.baseFEvalCount = baseFEvalCount
+            self.useGPU = useGPU
+            self.gpuMinElements = gpuMinElements
         }
     }
 
@@ -5119,7 +5753,9 @@ public enum PhaseFieldLBFGSSolver {
         loadStep: Int = 0,
         outerPass: Int = 0,
         innerIterOffset: Int = 0,
-        trace: InnerTraceCollector? = nil
+        trace: InnerTraceCollector? = nil,
+        useGPU: Bool = false,
+        gpuMinElements: Int = MetalComputeSupport.defaultMinElements
     ) -> BucklingLBFGSResult {
         let fMesh = model.film.mesh
         let pMesh = model.plateMesh
@@ -5129,7 +5765,8 @@ public enum PhaseFieldLBFGSSolver {
         var ev = evalBucklingAugmentedLagrangian(
             model: model, z: z, mu: mu, alphaLower: alphaLower, lamLo: lamLo, lamHi: lamHi, gamma: gammaAL,
             subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory,
-            computeDiagnostics: (trace?.isActive == true)
+            computeDiagnostics: (trace?.isActive == true),
+            useGPU: useGPU, gpuMinElements: gpuMinElements
         )
         var fEvals = 1
         guard ev.valid else {
@@ -5218,7 +5855,8 @@ public enum PhaseFieldLBFGSSolver {
                 let cand = evalBucklingAugmentedLagrangian(
                     model: model, z: zNext, mu: mu, alphaLower: alphaLower, lamLo: lamLo, lamHi: lamHi, gamma: gammaAL,
                     subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory,
-                    computeDiagnostics: (trace?.isActive == true)
+                    computeDiagnostics: (trace?.isActive == true),
+                    useGPU: useGPU, gpuMinElements: gpuMinElements
                 )
                 fEvals += 1
                 if cand.valid && cand.alEnergy <= ev.alEnergy + c1 * tau * gDotD + 1e-13 * max(abs(ev.alEnergy), abs(ev.baseEval.energy)) {
@@ -5339,7 +5977,9 @@ public enum PhaseFieldLBFGSSolver {
         intSlipHistory: SubstratePlasticHistory?,
         loadStep: Int = 0,
         outerPass: Int = 0,
-        trace: InnerTraceCollector? = nil
+        trace: InnerTraceCollector? = nil,
+        useGPU: Bool = false,
+        gpuMinElements: Int = MetalComputeSupport.defaultMinElements
     ) -> BucklingLBFGSResult {
         let fMesh = model.film.mesh
         let n = model.nFreeDOFs
@@ -5350,7 +5990,8 @@ public enum PhaseFieldLBFGSSolver {
 
         let ev0 = evalBucklingAugmentedLagrangian(
             model: model, z: xCur, mu: mu, alphaLower: alphaLower, lamLo: lamLo, lamHi: lamHi, gamma: gammaAL,
-            subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory
+            subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory,
+            useGPU: useGPU, gpuMinElements: gpuMinElements
         )
         totalFEvals += 1
         guard ev0.valid else {
@@ -5382,7 +6023,8 @@ public enum PhaseFieldLBFGSSolver {
                 model: ctx.model, z: xArr, mu: ctx.mu,
                 alphaLower: ctx.alphaLower, lamLo: ctx.lamLo, lamHi: ctx.lamHi, gamma: ctx.gammaAL,
                 subPlasticHistory: ctx.subPlasticHistory, intSlipHistory: ctx.intSlipHistory,
-                computeDiagnostics: (ctx.trace?.isActive == true)
+                computeDiagnostics: (ctx.trace?.isActive == true),
+                useGPU: ctx.useGPU, gpuMinElements: ctx.gpuMinElements
             )
             ctx.runFEvals += 1
             guard ev.valid else {
@@ -5480,7 +6122,8 @@ public enum PhaseFieldLBFGSSolver {
                 model: model, mu: mu, alphaLower: alphaLower, lamLo: lamLo, lamHi: lamHi, gammaAL: gammaAL,
                 precond: precond, subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory,
                 x0: xCur, loadStep: loadStep, outerPass: outerPass, trace: trace,
-                baseFEvalCount: (trace?.totalFEvalsCount ?? 0) + totalFEvals
+                baseFEvalCount: (trace?.totalFEvalsCount ?? 0) + totalFEvals,
+                useGPU: useGPU, gpuMinElements: gpuMinElements
             )
             ctx.runIter = runIterBase
             var zTrans = [Double](repeating: 0.0, count: n)
@@ -5502,7 +6145,8 @@ public enum PhaseFieldLBFGSSolver {
 
             let evAcc = evalBucklingAugmentedLagrangian(
                 model: model, z: xCur, mu: mu, alphaLower: alphaLower, lamLo: lamLo, lamHi: lamHi, gamma: gammaAL,
-                subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory
+                subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory,
+                useGPU: useGPU, gpuMinElements: gpuMinElements
             )
             totalFEvals += 1
             guard evAcc.valid else {
@@ -5559,7 +6203,7 @@ public enum PhaseFieldLBFGSSolver {
     ) -> (z: [Double], baseEval: BucklingFracture2DModel.GradientEval, iters: Int, fEvals: Int, maxViolation: Double, finalGradNorm: Double, kktGradNorm: Double, converged: Bool) {
         let fMesh = model.film.mesh
         let nA = fMesh.nNodes
-        let allowRefresh = (options.preconditioner == .adaptiveBlockSPD)
+        let allowRefresh = options.preconditioner.allowsAdaptiveRefresh
         let gammaBase = 80.0 * max(1e-12, model.film.gc / max(1e-5, model.film.ell))
         var gamma = gammaBase
         var lamLo = [Double](repeating: 0.0, count: nA)
@@ -5569,7 +6213,8 @@ public enum PhaseFieldLBFGSSolver {
         var totalFEvals = 0
         var lastBase = model.evalEnergyAndGradient(
             zFree: z, mu: mu, subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory,
-            computeDiagnostics: false
+            computeDiagnostics: false,
+            useGPU: options.useGPUAcceleration, gpuMinElements: options.gpuMinElements
         )
         totalFEvals += 1
         trace?.totalFEvalsCount += 1
@@ -5607,7 +6252,8 @@ public enum PhaseFieldLBFGSSolver {
             : Double.infinity
         var prevPrecondNorm = Double.infinity
 
-        let effectiveBackend: PhaseFieldLBFGSBackend = (options.backend == .wolfeMTM && !PhaseFieldLBFGSBackend.isWolfeBackendAvailable)
+        let effectiveBackend: PhaseFieldLBFGSBackend =
+            (options.backend == .wolfeMTM && (!PhaseFieldLBFGSBackend.isWolfeBackendAvailable || precond.usesGMG))
             ? .nativeSwift : options.backend
 
         let maxOuter = max(1, options.alMaxOuter)
@@ -5632,7 +6278,8 @@ public enum PhaseFieldLBFGSSolver {
                     precond: precond, allowAdaptiveRefresh: allowRefresh, historyM: options.historyM,
                     maxIters: innerBudget, gradTol: tolInner,
                     subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory,
-                    loadStep: loadStep, outerPass: outerPass, trace: trace
+                    loadStep: loadStep, outerPass: outerPass, trace: trace,
+                    useGPU: options.useGPUAcceleration, gpuMinElements: options.gpuMinElements
                 )
                 totalIters += res.iters
                 totalFEvals += res.funcEvals
@@ -5653,7 +6300,8 @@ public enum PhaseFieldLBFGSSolver {
                         maxIters: min(80, max(30, innerBudget / 3)), gradTol: tolInner,
                         forceDownhillIters: (didSeedBuckling && outerPass == 0) ? 5 : 0,
                         subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory,
-                        loadStep: loadStep, outerPass: outerPass, innerIterOffset: res.iters, trace: trace
+                        loadStep: loadStep, outerPass: outerPass, innerIterOffset: res.iters, trace: trace,
+                        useGPU: options.useGPUAcceleration, gpuMinElements: options.gpuMinElements
                     )
                     res.z = natRes.z; res.baseEval = natRes.baseEval
                     res.iters += natRes.iters; res.funcEvals += natRes.funcEvals; res.precondNorm = natRes.precondNorm
@@ -5668,7 +6316,8 @@ public enum PhaseFieldLBFGSSolver {
                     maxIters: innerBudget, gradTol: tolInner,
                     forceDownhillIters: (didSeedBuckling && outerPass == 0) ? 5 : 0,
                     subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory,
-                    loadStep: loadStep, outerPass: outerPass, trace: trace
+                    loadStep: loadStep, outerPass: outerPass, trace: trace,
+                    useGPU: options.useGPUAcceleration, gpuMinElements: options.gpuMinElements
                 )
                 totalIters += res.iters
                 totalFEvals += res.funcEvals
@@ -5767,8 +6416,7 @@ public enum PhaseFieldLBFGSSolver {
                     gProj[da] = 0.0
                 }
             }
-            let gzFin = precond.applyHalfInverse(gProj)
-            kktFinNorm = sqrt(max(0.0, dot(gzFin, gzFin)))
+            kktFinNorm = precond.preconditionedNorm(gProj)
         }
         if let trace, trace.isActive, lastBase.valid, (totalIters > 0 || loadStep == 0) {
             trace.recordBuckling2DStep(
@@ -5829,7 +6477,8 @@ public enum PhaseFieldLBFGSSolver {
 
         let zZero = [Double](repeating: 0.0, count: model.nFreeDOFs)
         let precond = BlockPlateSPDPreconditioner(
-            model: model, zRef: zZero, muRef: max(0.5, 0.5 * (abs(muLo) + abs(muHi))), undamaged: true
+            model: model, zRef: zZero, muRef: max(0.5, 0.5 * (abs(muLo) + abs(muHi))), undamaged: true,
+            kind: options.preconditioner, gmgMinNodes: options.gmgMinNodes
         )
 
         var alphaLower = model.initialNotchAlphaLowerBound()
@@ -5842,14 +6491,15 @@ public enum PhaseFieldLBFGSSolver {
             model.addSmoothPlateImperfection(to: &zCur)
         }
 
-        let effectiveBackend: PhaseFieldLBFGSBackend = (options.backend == .wolfeMTM && !PhaseFieldLBFGSBackend.isWolfeBackendAvailable)
+        let effectiveBackend: PhaseFieldLBFGSBackend =
+            (options.backend == .wolfeMTM && (!PhaseFieldLBFGSBackend.isWolfeBackendAvailable || precond.usesGMG))
             ? .nativeSwift : options.backend
         let noise = makeZeroMeanNoise(count: fMesh.nNodes, seed: options.noiseSeed, areaWeights: fMesh.nodalAreaWeights)
         let noiseAmp = max(0.0, min(0.25, options.noiseAmplitude.isFinite ? options.noiseAmplitude : 0.0))
 
         let dofTag = (model.bilayer != nil) ? "8-DOF Bilayer FvK+MITC4" : "6-DOF FvK+MITC4"
         let irrevTag = film.irreversible ? (film.irreversibilityMode == .crackSetThreshold ? "Irrev(α≥0.95)" : "Irrev") : "Rev"
-        let modeTag = "\(dofTag) \(film.pfKind == .at1 ? "AT1" : "AT2") \(irrevTag) \(effectiveBackend.rawValue)"
+        let modeTag = "\(dofTag) \(film.pfKind == .at1 ? "AT1" : "AT2") \(irrevTag) \(effectiveBackend.rawValue) (\(options.preconditioner.rawValue))"
         var branch = Branch(label: modeTag, depth: 1, modeN: 1, sign: 1, muStart: muStartVal)
 
         var muPrev = muStartVal
@@ -5881,16 +6531,26 @@ public enum PhaseFieldLBFGSSolver {
                 onLive: onInnerEvent
             ) : nil
 
-        for stepIdx in 0...nSteps {
+        var stepper = AdaptiveLoadStepper(
+            muStart: muStartVal, muEnd: muEndVal, nBaseSteps: nSteps, options: options,
+            isBuckling: true, thicknessHf: model.thicknessHf
+        )
+
+        while !stepper.isFinished(muPrev: muPrev, nBaseSteps: nSteps) && stepper.canProceed() {
             if Task.isCancelled { branch.stopReason = "cancelled"; break }
 
-            let muCur = (stepIdx == nSteps)
-                ? muEndVal
-                : (muStartVal + (muEndVal - muStartVal) * Double(stepIdx) / Double(nSteps))
-            let frac = 0.06 + 0.90 * (Double(stepIdx) / Double(max(1, nSteps)))
+            let stepIdx = stepper.acceptedCount
+            stepper.totalAttempts += 1
+            let muCur = stepper.nextTrialMu(muPrev: muPrev, nBaseSteps: nSteps)
+            let frac = stepper.enabled
+                ? (0.06 + 0.90 * min(1.0, abs(muCur - stepper.muStart) / max(1e-12, stepper.span)))
+                : (0.06 + 0.90 * (Double(stepIdx) / Double(max(1, nSteps))))
+            let progressLabel = stepper.enabled
+                ? String(format: "%@ step %d (Δ%@=%.3g, rej=%d) · %@ = %.3f (iters=%d)%@...", dofTag, stepIdx, model.parameterLabel, stepper.dMu, stepper.rejectedCount, model.parameterLabel, muCur, totalIters, lastStepGradText)
+                : String(format: "%@ step %d/%d · %@ = %.3f (iters=%d)%@...", dofTag, stepIdx, nSteps, model.parameterLabel, muCur, totalIters, lastStepGradText)
             onProgress?(ExplorationProgress(
                 fraction: frac,
-                statusText: String(format: "%@ step %d/%d · %@ = %.3f (iters=%d)%@...", dofTag, stepIdx, nSteps, model.parameterLabel, muCur, totalIters, lastStepGradText),
+                statusText: progressLabel,
                 branchesFound: 1, secondaryBPsFound: 0
             ))
 
@@ -5956,11 +6616,13 @@ public enum PhaseFieldLBFGSSolver {
                     }
                     let evGuess = model.evalEnergyAndGradient(
                         zFree: zGuess, mu: muCur, subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory,
-                        computeDiagnostics: false
+                        computeDiagnostics: false,
+                        useGPU: options.useGPUAcceleration, gpuMinElements: options.gpuMinElements
                     )
                     let evCand = model.evalEnergyAndGradient(
                         zFree: zCand, mu: muCur, subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory,
-                        computeDiagnostics: false
+                        computeDiagnostics: false,
+                        useGPU: options.useGPUAcceleration, gpuMinElements: options.gpuMinElements
                     )
                     totalFEvals += 2
                     if evGuess.valid && evCand.valid && evCand.energy < evGuess.energy {
@@ -5976,10 +6638,10 @@ public enum PhaseFieldLBFGSSolver {
                 loadStep: stepIdx, trace: trace
             )
             totalIters += stepRes.iters; totalFEvals += stepRes.fEvals
-            if stepRes.maxViolation > worstViol { worstViol = stepRes.maxViolation }
             if Task.isCancelled { branch.stopReason = "cancelled"; break }
 
-            if !stepRes.baseEval.valid && stepIdx > 0 {
+            let trialDeltaMu = abs(muCur - muPrev)
+            if !stepRes.baseEval.valid && stepIdx > 0 && !stepper.canCutBack(trialDeltaMu: trialDeltaMu) {
                 let muMid = 0.5 * (muPrev + muCur)
                 let midRes = solveBucklingLoadStepAL(
                     model: model, zInit: zCur, mu: muMid, alphaLower: alphaLower, precond: precond,
@@ -5987,7 +6649,6 @@ public enum PhaseFieldLBFGSSolver {
                     subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory
                 )
                 totalIters += midRes.iters; totalFEvals += midRes.fEvals
-                if midRes.maxViolation > worstViol { worstViol = midRes.maxViolation }
                 if Task.isCancelled { branch.stopReason = "cancelled"; break }
                 if midRes.baseEval.valid {
                     let retryRes = solveBucklingLoadStepAL(
@@ -5997,12 +6658,38 @@ public enum PhaseFieldLBFGSSolver {
                         loadStep: stepIdx, trace: trace
                     )
                     totalIters += retryRes.iters; totalFEvals += retryRes.fEvals
-                    if retryRes.maxViolation > worstViol { worstViol = retryRes.maxViolation }
                     if Task.isCancelled { branch.stopReason = "cancelled"; break }
                     stepRes = retryRes
                 }
             }
+
+            let trialJumps = hasPrevState
+                ? trialAlphaJumps(zTrial: stepRes.z, prevAlphaNodes: prevAlphaNodes, mesh: fMesh)
+                : (maxDeltaAlpha: 0.0, deltaMeanAlpha: 0.0)
+            var trialMaxDeltaWz = 0.0
+            if hasPrevState && stepRes.baseEval.valid {
+                for nd in 0..<model.plateMesh.nNodes {
+                    let dw = model.plateMesh.wDOF[nd]
+                    let wNow = dw >= 0 ? stepRes.z[model.nPlanarDOFs + dw] : 0.0
+                    let d = abs(wNow - prevWzNodes[nd])
+                    if d > trialMaxDeltaWz { trialMaxDeltaWz = d }
+                }
+            }
+            if stepper.shouldRejectAndCutBack(
+                valid: stepRes.baseEval.valid,
+                converged: stepRes.converged,
+                didConicKick: false,
+                trialDeltaMu: trialDeltaMu,
+                trialMaxDeltaAlpha: trialJumps.maxDeltaAlpha,
+                trialDeltaMeanAlpha: trialJumps.deltaMeanAlpha,
+                trialMaxDeltaWz: trialMaxDeltaWz
+            ) {
+                trace?.rollbackLoadStep(stepIdx)
+                continue
+            }
+
             guard stepRes.baseEval.valid else { branch.stopReason = "eval_failed"; break }
+            if stepRes.maxViolation > worstViol { worstViol = stepRes.maxViolation }
 
             let preSubH = subPlasticHistory
             let preIntH = intSlipHistory
@@ -6018,20 +6705,8 @@ public enum PhaseFieldLBFGSSolver {
             }
             forceMinus1 = stepRes.baseEval.force
             hasOneAccepted = true
-            var maxDeltaAlpha = 0.0
-            var maxDeltaWz = 0.0
-            if hasPrevState {
-                for nd in 0..<fMesh.nNodes {
-                    let d = abs(zCur[fMesh.alphaNodeToCoupled[nd]] - prevAlphaNodes[nd])
-                    if d > maxDeltaAlpha { maxDeltaAlpha = d }
-                }
-                for nd in 0..<model.plateMesh.nNodes {
-                    let dw = model.plateMesh.wDOF[nd]
-                    let wNow = dw >= 0 ? zCur[model.nPlanarDOFs + dw] : 0.0
-                    let d = abs(wNow - prevWzNodes[nd])
-                    if d > maxDeltaWz { maxDeltaWz = d }
-                }
-            }
+            let maxDeltaAlpha = trialJumps.maxDeltaAlpha
+            let maxDeltaWz = trialMaxDeltaWz
             for nd in 0..<fMesh.nNodes { prevAlphaNodes[nd] = zCur[fMesh.alphaNodeToCoupled[nd]] }
             for nd in 0..<model.plateMesh.nNodes {
                 let dw = model.plateMesh.wDOF[nd]
@@ -6104,12 +6779,24 @@ public enum PhaseFieldLBFGSSolver {
             )
             branch.points.append(bp)
             trace?.emitCompletedBranchPoint(bp, loadStep: stepIdx)
+            stepper.recordAcceptedAndAdjust(
+                converged: stepRes.converged,
+                iters: stepRes.iters,
+                maxDeltaAlpha: maxDeltaAlpha,
+                didJumpOrKick: false,
+                maxDeltaWz: maxDeltaWz
+            )
         }
 
-        if branch.stopReason.isEmpty { branch.stopReason = "completed" }
+        if branch.stopReason.isEmpty {
+            branch.stopReason = stepper.isFinished(muPrev: muPrev, nBaseSteps: nSteps) ? "completed" : "max_steps"
+        }
         tree.branches.append(branch)
         let elapsed = Date().timeIntervalSince(t0)
         tree.elapsedSeconds = elapsed
+        let gpuWasActive = options.useGPUAcceleration
+            && !(options.recordInnerHistory || options.emitLiveInnerStates)
+            && model.gpuAccelerationStatus(minElements: options.gpuMinElements).supported
         let stats = PhaseFieldLBFGSStats(
             totalLoadSteps: max(0, branch.points.count - 1),
             totalLBFGSIters: totalIters,
@@ -6121,7 +6808,9 @@ public enum PhaseFieldLBFGSSolver {
             innerFrames: trace?.frames ?? [],
             unconvergedSteps: unconvergedSteps,
             maxStepGradNorm: branch.points.isEmpty ? .nan : maxStepGradNorm,
-            usedGPUAcceleration: false
+            usedGPUAcceleration: gpuWasActive,
+            rejectedLoadSteps: stepper.rejectedCount,
+            usedGeometricMultigrid: precond.usesGMG
         )
         return (tree, stats)
     }
