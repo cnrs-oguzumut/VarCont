@@ -530,46 +530,56 @@ public enum VectorExporter {
         ]
         (title as NSString).draw(at: CGPoint(x: 56, y: 10), withAttributes: titleAttrs)
 
+        let renderSnap = Field2DMeshBuilder.displaySnapshot(for: snapshot, mode: mode)
+        let filmOutlineSource: FieldSnapshot2D? = (renderSnap.meshGeometryTag != snapshot.meshGeometryTag) ? snapshot : nil
+        let expectedGeomID = Field2DMeshBuilder.geometryID(for: renderSnap, filmOutlineSource: filmOutlineSource)
         let geom: MeshGeometry = {
             if let pre = precomputedGeometry,
-               pre.triPositions.count == max(0, (snapshot.gridNx - 1) * (snapshot.gridNy - 1)) * 6 {
+               pre.id == expectedGeomID,
+               pre.triPositions.count == renderSnap.elementCount * 6 {
                 return pre
             }
-            return Field2DMeshBuilder.buildGeometry(for: snapshot)
+            return Field2DMeshBuilder.buildGeometry(for: renderSnap, filmOutlineSource: filmOutlineSource)
         }()
-        let supportsCrackOverlay = snapshot.isPhaseField && (mode == .grainOrientation || mode == .grainModulus)
+        let supportsCrackOverlay = renderSnap.isPhaseField && (mode == .grainOrientation || mode == .grainModulus)
         let includeCrackOverlay = showCrackOverlay && supportsCrackOverlay
         let (values, vmin, vmax) = Field2DMeshBuilder.buildValues(
-            for: snapshot,
+            for: renderSnap,
             mode: mode,
             version: 1,
             includeCrackOverlay: includeCrackOverlay
         )
-        let disps = snapshot.isPhaseField ? Field2DMeshBuilder.buildDisplacements(for: snapshot, version: 1) : nil
-        let quiver = showQuiver ? Field2DMeshBuilder.buildStrainQuiver(for: snapshot, version: 1, deformScale: deformScale) : nil
+        let disps = renderSnap.isPhaseField ? Field2DMeshBuilder.buildDisplacements(for: renderSnap, version: 1, filmOutlineSource: filmOutlineSource) : nil
+        let quiver = showQuiver ? Field2DMeshBuilder.buildStrainQuiver(for: renderSnap, version: 1, deformScale: deformScale) : nil
 
         var deformedTris = geom.triPositions
-        if snapshot.isPhaseField, deformScale != 0.0, let td = disps?.triDisplacements, td.count == deformedTris.count {
+        if renderSnap.isPhaseField, deformScale != 0.0, let td = disps?.triDisplacements, td.count == deformedTris.count {
             for i in 0..<deformedTris.count {
                 deformedTris[i] += deformScale * td[i]
             }
         }
         var deformedEdges = geom.edgePositions
-        if snapshot.isPhaseField, deformScale != 0.0, let ed = disps?.edgeDisplacements, ed.count == deformedEdges.count {
+        if renderSnap.isPhaseField, deformScale != 0.0, let ed = disps?.edgeDisplacements, ed.count == deformedEdges.count {
             for i in 0..<deformedEdges.count {
                 deformedEdges[i] += deformScale * ed[i]
             }
         }
         var deformedGBs = geom.grainBoundarySegments
-        if snapshot.isPhaseField, deformScale != 0.0, let gbd = disps?.grainBoundaryDisplacements, gbd.count == deformedGBs.count {
+        if renderSnap.isPhaseField, deformScale != 0.0, let gbd = disps?.grainBoundaryDisplacements, gbd.count == deformedGBs.count {
             for i in 0..<deformedGBs.count {
                 deformedGBs[i] += deformScale * gbd[i]
             }
         }
         var deformedOutline = geom.outlineSegments
-        if snapshot.isPhaseField, deformScale != 0.0, let od = disps?.outlineDisplacements, od.count == deformedOutline.count {
+        if renderSnap.isPhaseField, deformScale != 0.0, let od = disps?.outlineDisplacements, od.count == deformedOutline.count {
             for i in 0..<deformedOutline.count {
                 deformedOutline[i] += deformScale * od[i]
+            }
+        }
+        var deformedOverlayOutline = geom.overlayOutlineSegments
+        if renderSnap.isPhaseField, deformScale != 0.0, let ood = disps?.overlayOutlineDisplacements, ood.count == deformedOverlayOutline.count {
+            for i in 0..<deformedOverlayOutline.count {
+                deformedOverlayOutline[i] += deformScale * ood[i]
             }
         }
 
@@ -577,9 +587,10 @@ public enum VectorExporter {
         var wMax = SIMD2<Float>(-Float.infinity, -Float.infinity)
         for p in deformedTris { wMin = simd_min(wMin, p); wMax = simd_max(wMax, p) }
         for p in deformedOutline { wMin = simd_min(wMin, p); wMax = simd_max(wMax, p) }
+        for p in deformedOverlayOutline { wMin = simd_min(wMin, p); wMax = simd_max(wMax, p) }
         if !wMin.x.isFinite || !wMax.x.isFinite {
-            wMin = SIMD2<Float>(0, 0)
-            wMax = SIMD2<Float>(Float(max(0.1, snapshot.lx)), Float(max(0.1, snapshot.ly)))
+            wMin = SIMD2<Float>(Float(renderSnap.xMin), Float(renderSnap.yMin))
+            wMax = SIMD2<Float>(Float(renderSnap.xMin + max(0.1, renderSnap.lx)), Float(renderSnap.yMin + max(0.1, renderSnap.ly)))
         }
         let spanX = max(1e-5, wMax.x - wMin.x)
         let spanY = max(1e-5, wMax.y - wMin.y)
@@ -631,11 +642,11 @@ public enum VectorExporter {
 
         // Vector wireframe (drawn sharply up to 65,536 elements)
         let isBrightCmap = (colormap == .viridis || colormap == .turbo || colormap == .coolwarm || colormap == .cyclic)
-        if showWireframe && snapshot.nx * snapshot.ny <= 65_536 && deformedEdges.count >= 2 {
+        if showWireframe && renderSnap.elementCount <= 65_536 && deformedEdges.count >= 2 {
             cg.saveGState()
             cg.clip(to: plotRect)
             cg.setStrokeColor(isBrightCmap ? CGColor(gray: 0.0, alpha: 0.22) : CGColor(gray: 1.0, alpha: 0.28))
-            cg.setLineWidth(snapshot.nx * snapshot.ny > 3600 ? 0.25 : 0.45)
+            cg.setLineWidth(renderSnap.elementCount > 3600 ? 0.25 : 0.45)
             cg.beginPath()
             var i = 0
             while i + 1 < deformedEdges.count {
@@ -684,6 +695,22 @@ public enum VectorExporter {
             cg.restoreGState()
         }
 
+        // Carved film outline overlay (for patterned bilayer continuous-substrate inspection)
+        if deformedOverlayOutline.count >= 2 {
+            cg.saveGState()
+            cg.setStrokeColor(CGColor(red: 0.96, green: 0.72, blue: 0.10, alpha: 0.96))
+            cg.setLineWidth(1.5)
+            cg.beginPath()
+            var i = 0
+            while i + 1 < deformedOverlayOutline.count {
+                cg.move(to: toPage(deformedOverlayOutline[i]))
+                cg.addLine(to: toPage(deformedOverlayOutline[i + 1]))
+                i += 2
+            }
+            cg.strokePath()
+            cg.restoreGState()
+        }
+
         // Quiver arrows (vector triangles)
         if let qv = quiver, qv.arrowTriangles.count >= 3 {
             cg.saveGState()
@@ -705,14 +732,15 @@ public enum VectorExporter {
         }
 
         if showQuiver {
-            let sym = snapshot.quiverSymbol
+            let isSubOv = (filmOutlineSource != nil)
+            let sym = isSubOv ? "wˢ" : renderSnap.quiverSymbol
             let qCaption: String = {
                 if let qv = quiver, qv.arrowCount > 0 {
                     return "→ \(sym) · max |\(sym)| = \(String(format: "%.3g", qv.maxMagnitude))"
                 } else if let qv = quiver, qv.maxMagnitude > 1e-12 {
                     return "→ \(sym): off-grid · max = \(String(format: "%.3g", qv.maxMagnitude))"
                 } else {
-                    return snapshot.isPhaseField ? "→ \(sym) = 0" : "→ ∇u = 0"
+                    return renderSnap.isPhaseField ? "→ \(sym) = 0" : "→ ∇u = 0"
                 }
             }()
             let qAttrs: [NSAttributedString.Key: Any] = [
@@ -1822,7 +1850,8 @@ public enum VectorExporter {
 
     nonisolated private static func resolvePrecomputedGeometry(
         firstFrame: ResolvedAnimationFrame?,
-        model: any VariationalModel
+        model: any VariationalModel,
+        mode: Field2DDisplayMode
     ) -> MeshGeometry? {
         guard let firstFrame else { return nil }
         if case .field2D(let f2d) = resolveSpatialSnapshot(
@@ -1833,7 +1862,9 @@ public enum VectorExporter {
             substratePlasticStrain: firstFrame.plotPoint.substratePlasticStrain,
             substrateVonMises: firstFrame.plotPoint.substrateVonMises
         ) {
-            return Field2DMeshBuilder.buildGeometry(for: f2d)
+            let disp = Field2DMeshBuilder.displaySnapshot(for: f2d, mode: mode)
+            let outlineSrc: FieldSnapshot2D? = (disp.meshGeometryTag != f2d.meshGeometryTag) ? f2d : nil
+            return Field2DMeshBuilder.buildGeometry(for: disp, filmOutlineSource: outlineSrc)
         }
         return nil
     }
@@ -2100,7 +2131,7 @@ public enum VectorExporter {
                 guard !frames.isEmpty else {
                     throw NSError(domain: "VarContExport", code: 2, userInfo: [NSLocalizedDescriptionKey: "No valid simulation frames found to encode."])
                 }
-                let preGeom = resolvePrecomputedGeometry(firstFrame: frames.first, model: model)
+                let preGeom = resolvePrecomputedGeometry(firstFrame: frames.first, model: model, mode: settings.field2DMode)
                 let is2D = (model.spatialDimension == 2)
                 let logicalSize = composite
                     ? CGSize(width: 780, height: 820)
@@ -2263,7 +2294,7 @@ public enum VectorExporter {
                     innerOnly: false,
                     evaluateInnerPlotMeasures: composite
                 )
-                let preGeom = resolvePrecomputedGeometry(firstFrame: frames.first, model: model)
+                let preGeom = resolvePrecomputedGeometry(firstFrame: frames.first, model: model, mode: settings.field2DMode)
                 let is2D = (model.spatialDimension == 2)
                 let frameSize = composite
                     ? CGSize(width: 780, height: 820)
@@ -2555,7 +2586,7 @@ public enum VectorExporter {
                     if !allFrames.isEmpty {
                         try fm.createDirectory(at: movDir, withIntermediateDirectories: true)
                         try fm.createDirectory(at: framesDir, withIntermediateDirectories: true)
-                        let preGeom = resolvePrecomputedGeometry(firstFrame: allFrames.first, model: model)
+                        let preGeom = resolvePrecomputedGeometry(firstFrame: allFrames.first, model: model, mode: settings.field2DMode)
                         let hasInner = !innerFrames.isEmpty
                         let fps: Int32 = hasInner ? 18 : Int32(max(6, min(20, max(1, allFrames.count / 5))))
                         let repeats: [Int]? = hasInner ? allFrames.map(\.repeatTicks) : nil
@@ -2803,7 +2834,9 @@ public enum VectorExporter {
                         switch resolveSpatialSnapshot(model: model, wFree: wUse, mu: pt.mu, substrateSlip: pt.substrateSlip, substratePlasticStrain: pt.substratePlasticStrain, substrateVonMises: pt.substrateVonMises) {
                         case .field2D(let f2d):
                             if preGeom == nil {
-                                preGeom = Field2DMeshBuilder.buildGeometry(for: f2d)
+                                let disp = Field2DMeshBuilder.displaySnapshot(for: f2d, mode: mode)
+                                let outlineSrc: FieldSnapshot2D? = (disp.meshGeometryTag != f2d.meshGeometryTag) ? f2d : nil
+                                preGeom = Field2DMeshBuilder.buildGeometry(for: disp, filmOutlineSource: outlineSrc)
                             }
                             try BranchExporter.exportFieldSnapshot2DCSV(snapshot: f2d, deformScale: defScale)
                                 .write(to: outDir.appendingPathComponent("\(stem).csv"), atomically: true, encoding: .utf8)
@@ -2901,7 +2934,9 @@ public enum VectorExporter {
                         ) {
                         case .field2D(let f2d):
                             if preGeom == nil {
-                                preGeom = Field2DMeshBuilder.buildGeometry(for: f2d)
+                                let disp = Field2DMeshBuilder.displaySnapshot(for: f2d, mode: mode)
+                                let outlineSrc: FieldSnapshot2D? = (disp.meshGeometryTag != f2d.meshGeometryTag) ? f2d : nil
+                                preGeom = Field2DMeshBuilder.buildGeometry(for: disp, filmOutlineSource: outlineSrc)
                             }
                             try BranchExporter.exportFieldSnapshot2DCSV(snapshot: f2d, deformScale: defScale)
                                 .write(to: outDir.appendingPathComponent("\(stem).csv"), atomically: true, encoding: .utf8)

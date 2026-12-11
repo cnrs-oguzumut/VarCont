@@ -213,12 +213,10 @@ public struct PolycrystalStudioSheetView: View {
     }
 
     private func legendAndDiagnostics(micro: PolycrystalMicrostructure2D, baseMat: ElasticMaterial2D) -> some View {
-        let usesRawGPa = !vm.pfSplit.isCubicAnisotropic && vm.pfIsotropicPreset != .custom && !vm.pfNormalizeIsoE
-        let unitLabel = usesRawGPa ? "GPa" : ""
         let mRatio = micro.modulusMax / max(1e-12, micro.modulusMin)
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 10) {
-                colorLegendStrip(micro: micro, unitLabel: unitLabel)
+                colorLegendStrip(micro: micro, unitLabel: "")
                 Spacer()
                 let isAnyPeriodic = (vm.pfBCX == .periodic || vm.pfBCY == .periodic)
                 if isAnyPeriodic {

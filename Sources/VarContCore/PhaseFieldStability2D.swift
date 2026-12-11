@@ -1641,7 +1641,7 @@ public enum PhaseFieldStabilityAnalyzer {
             seeds.append(sMinus)
         }
 
-        let w0 = max(1.5 * ell, 1.5 * max(mesh.hx, mesh.hy))
+        let w0 = max(1.5 * ell, 1.5 * mesh.hChar)
         let invW2 = 0.5 / (w0 * w0)
         var sBandX = [Double](repeating: 0.0, count: nNodes)
         var sBandY = [Double](repeating: 0.0, count: nNodes)
@@ -1650,22 +1650,26 @@ public enum PhaseFieldStabilityAnalyzer {
         var sSpotCenter = [Double](repeating: 0.0, count: nNodes)
         var sSpotLeft = [Double](repeating: 0.0, count: nNodes)
         var sSpotTip = [Double](repeating: 0.0, count: nNodes)
-        let hxMid = 0.5 * mesh.lx
-        let hyMid = 0.5 * mesh.ly
+        let hxMid = mesh.xMin + 0.5 * mesh.lx
+        let hyMid = mesh.yMin + 0.5 * mesh.ly
         let tipX = bestTipNd >= 0 ? mesh.nodeX[bestTipNd] : hxMid
         let tipY = bestTipNd >= 0 ? mesh.nodeY[bestTipNd] : hyMid
+        let perX = mesh.isStructured && mesh.bcX == .periodic
+        let perY = mesh.isStructured && mesh.bcY == .periodic
 
         for nd in 0..<nNodes where coneKind[nd] != 0 {
             let x = mesh.nodeX[nd]
             let y = mesh.nodeY[nd]
             let dxC = x - hxMid
             let dyC = y - hyMid
-            let dx0 = (mesh.bcX == .periodic) ? min(x, mesh.lx - x) : x
-            let dy0 = (mesh.bcY == .periodic) ? min(y, mesh.ly - y) : y
+            let relX = x - mesh.xMin
+            let relY = y - mesh.yMin
+            let dx0 = perX ? min(relX, mesh.lx - relX) : relX
+            let dy0 = perY ? min(relY, mesh.ly - relY) : relY
             var dxT = abs(x - tipX)
             var dyT = abs(y - tipY)
-            if mesh.bcX == .periodic { dxT = min(dxT, mesh.lx - dxT) }
-            if mesh.bcY == .periodic { dyT = min(dyT, mesh.ly - dyT) }
+            if perX { dxT = min(dxT, mesh.lx - dxT) }
+            if perY { dyT = min(dyT, mesh.ly - dyT) }
 
             let sw = sqrtW[nd]
             sBandX[nd] = sw * exp(-dxC * dxC * invW2)
@@ -1806,7 +1810,7 @@ extension BilayerFracture2DModel {
                 let au = abs(zFree[fMesh.uSubToCoupled[iu]])
                 if au > maxFilmU { maxFilmU = au }
             }
-            let uLockTol = 1e-9 * min(1.0, min(fMesh.hx, fMesh.hy))
+            let uLockTol = 1e-9 * min(1.0, fMesh.hChar)
             if maxAlphaZ <= 1e-7 && maxFilmU <= uLockTol && allAlphaResidualPos {
                 return DiscreteConicStabilityResult(
                     lambdaCone: .infinity, nNegUnconstrained: 0, isUnilaterallyStable: true,
@@ -2287,8 +2291,8 @@ extension PhaseFieldFracture2DModel {
             substrateHistory: substrateHistory, preconditionerFloor: false
         )
         let rigidSlideRisk = (kFound == 0.0 || (hasNonlinearSubstrate && substrateHardeningH == 0.0))
-        let needRigidFilter = (!mesh.pinRigidModes && kFound == 0.0 && mesh.bcX == .periodic && mesh.bcY == .periodic)
-        if !mesh.pinRigidModes && rigidSlideRisk && mesh.bcX != .dirichlet && mesh.bcY != .dirichlet && kU.n > 0 {
+        let needRigidFilter = (mesh.isStructured && !mesh.pinRigidModes && kFound == 0.0 && mesh.bcX == .periodic && mesh.bcY == .periodic)
+        if !mesh.pinRigidModes && rigidSlideRisk && (mesh.isStructured ? (mesh.bcX != .dirichlet && mesh.bcY != .dirichlet) : !mesh.hasDirichletU) && kU.n > 0 {
             let regU = max(1e-10, 1e-9 * kU.maxAbsDiagonal())
             for iu in 0..<kU.n {
                 kU.values[kU.pattern.diagOffsets[iu]] += regU
@@ -2483,7 +2487,7 @@ public enum AlphaFourierAnalyzer {
         from snapshot: FieldSnapshot2D,
         stabilityMap: PhaseFieldGrowthRateMap2D? = nil
     ) -> AlphaFourierSpectrum2D? {
-        guard let alpha = snapshot.alpha else { return nil }
+        guard snapshot.supportsRegularFFT, let alpha = snapshot.alpha else { return nil }
         let nx = snapshot.nx
         let ny = snapshot.ny
         let gnx = snapshot.gridNx

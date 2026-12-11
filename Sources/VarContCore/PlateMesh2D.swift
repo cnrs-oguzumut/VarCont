@@ -177,7 +177,7 @@ public struct PlateMesh2D: Sendable {
     /// Area-normalized scalar mass matrix `(1/Area) int N_a N_b dA` on `patternPlate` (`w_z` DOFs only).
     public let MzPlate: SparseSymmetricCSC
 
-    public init(quadMesh: QuadMesh2D) {
+    public init(quadMesh: QuadMesh2D, fixWz: [Bool]? = nil) {
         self.quadMesh = quadMesh
         self.nx = quadMesh.nx
         self.ny = quadMesh.ny
@@ -188,21 +188,44 @@ public struct PlateMesh2D: Sendable {
         self.nNodeX = quadMesh.nNodeX
         self.nNodeY = quadMesh.nNodeY
         self.nNodes = quadMesh.nNodes
-        self.hasRigidWzMode = (quadMesh.bcX != .dirichlet && quadMesh.bcY != .dirichlet)
 
         var wMap = [Int](repeating: -1, count: quadMesh.nNodes)
         var txMap = [Int](repeating: -1, count: quadMesh.nNodes)
         var tyMap = [Int](repeating: -1, count: quadMesh.nNodes)
         var nextDOF = 0
+        var pinnedNodes: [Int] = []
 
-        for ix in 0..<quadMesh.nNodeX {
-            let onDirX = (quadMesh.bcX == .dirichlet) && (ix == 0 || ix == quadMesh.nx)
-            for iy in 0..<quadMesh.nNodeY {
-                let onDirY = (quadMesh.bcY == .dirichlet) && (iy == 0 || iy == quadMesh.ny)
-                let nd = ix * quadMesh.nNodeY + iy
-                if !(onDirX || onDirY) {
+        if quadMesh.isStructured && fixWz == nil {
+            for ix in 0..<quadMesh.nNodeX {
+                let onDirX = (quadMesh.bcX == .dirichlet) && (ix == 0 || ix == quadMesh.nx)
+                for iy in 0..<quadMesh.nNodeY {
+                    let onDirY = (quadMesh.bcY == .dirichlet) && (iy == 0 || iy == quadMesh.ny)
+                    let nd = ix * quadMesh.nNodeY + iy
+                    if !(onDirX || onDirY) {
+                        wMap[nd] = nextDOF
+                        nextDOF += 1
+                    } else {
+                        pinnedNodes.append(nd)
+                    }
+                    txMap[nd] = nextDOF
+                    nextDOF += 1
+                    tyMap[nd] = nextDOF
+                    nextDOF += 1
+                }
+            }
+        } else {
+            for nd in 0..<quadMesh.nNodes {
+                let pinNode: Bool
+                if let fw = fixWz, nd < fw.count {
+                    pinNode = fw[nd]
+                } else {
+                    pinNode = quadMesh.fixedU1Nodes[nd] && quadMesh.fixedU2Nodes[nd]
+                }
+                if !pinNode {
                     wMap[nd] = nextDOF
                     nextDOF += 1
+                } else {
+                    pinnedNodes.append(nd)
                 }
                 txMap[nd] = nextDOF
                 nextDOF += 1
@@ -210,6 +233,31 @@ public struct PlateMesh2D: Sendable {
                 nextDOF += 1
             }
         }
+        // Check that pinned w_z nodes span at least 3 non-collinear points; otherwise rigid translation or tilt remains free.
+        var spansPlane = false
+        if pinnedNodes.count >= 3 {
+            let p0 = pinnedNodes[0]
+            let x0 = quadMesh.nodeX[p0], y0 = quadMesh.nodeY[p0]
+            var p1 = -1
+            var maxD = 1e-6 * min(quadMesh.lx, quadMesh.ly)
+            for nd in pinnedNodes {
+                let d = hypot(quadMesh.nodeX[nd] - x0, quadMesh.nodeY[nd] - y0)
+                if d > maxD { maxD = d; p1 = nd }
+            }
+            if p1 >= 0 {
+                let vx = quadMesh.nodeX[p1] - x0
+                let vy = quadMesh.nodeY[p1] - y0
+                let areaTol = 1e-8 * max(1e-12, quadMesh.lx * quadMesh.ly)
+                for nd in pinnedNodes {
+                    let area2 = abs(vx * (quadMesh.nodeY[nd] - y0) - vy * (quadMesh.nodeX[nd] - x0))
+                    if area2 > areaTol {
+                        spansPlane = true
+                        break
+                    }
+                }
+            }
+        }
+        self.hasRigidWzMode = !spansPlane
         self.nFree = nextDOF
         self.wDOF = wMap
         self.txDOF = txMap
@@ -226,7 +274,7 @@ public struct PlateMesh2D: Sendable {
             var activeDOFs: [Int]
         }
         var rawElems: [RawElem] = []
-        rawElems.reserveCapacity(quadMesh.nx * quadMesh.ny)
+        rawElems.reserveCapacity(quadMesh.elements.count)
 
         let gp1D = [-1.0 / sqrt(3.0), 1.0 / sqrt(3.0)]
         let invArea = quadMesh.invArea
@@ -237,9 +285,9 @@ public struct PlateMesh2D: Sendable {
             let nds = elem.nodes
             let nArr = [nds.0, nds.1, nds.2, nds.3]
 
-            // Topological periodic wrap so edge vectors & isoparametric Jacobian J are exact on seam elements
-            let wrapRightX = (quadMesh.bcX == .periodic && ex == quadMesh.nx - 1) ? quadMesh.lx : 0.0
-            let wrapTopY = (quadMesh.bcY == .periodic && ey == quadMesh.ny - 1) ? quadMesh.ly : 0.0
+            // Topological periodic wrap only applies on structured periodic meshes
+            let wrapRightX = (quadMesh.isStructured && quadMesh.bcX == .periodic && ex == quadMesh.nx - 1) ? quadMesh.lx : 0.0
+            let wrapTopY = (quadMesh.isStructured && quadMesh.bcY == .periodic && ey == quadMesh.ny - 1) ? quadMesh.ly : 0.0
             let cx = [
                 quadMesh.nodeX[nds.0],
                 quadMesh.nodeX[nds.1] + wrapRightX,
@@ -432,5 +480,16 @@ public struct PlateMesh2D: Sendable {
             }
         }
         return wzG
+    }
+
+    /// Extracts nodal transverse deflection `w_z` directly on unique nodes `0..<nNodes` (unstructured Q1 snapshots).
+    public func extractNodalWz(_ zPlate: [Double]) -> [Double] {
+        var wzOut = [Double](repeating: 0.0, count: nNodes)
+        guard zPlate.count >= nFree else { return wzOut }
+        for nd in 0..<nNodes {
+            let dw = wDOF[nd]
+            wzOut[nd] = dw >= 0 ? zPlate[dw] : 0.0
+        }
+        return wzOut
     }
 }

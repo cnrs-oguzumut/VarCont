@@ -326,10 +326,60 @@ public struct NodalProfile: Sendable, Equatable {
     }
 }
 
-/// Sampled 2D scalar field on a regular sub-element grid for GPU Metal FEM rendering & inspection.
+/// Optional continuous substrate geometry & field overlay attached to patterned-film bilayer snapshots.
+public struct UnstructuredSubstrateSnapshot2D: Sendable, Equatable {
+    public let vertexX: [Double]
+    public let vertexY: [Double]
+    public let quadIndices: [Int32]
+    public let boundaryEdges: [Int32]
+    public let u1: [Double]
+    public let u2: [Double]
+    public let w1: [Double]
+    public let w2: [Double]
+    public let plasticStrain: [Double]
+    public let vonMises: [Double]
+    public let xMin: Double
+    public let yMin: Double
+    public let lx: Double
+    public let ly: Double
+
+    public init(
+        vertexX: [Double],
+        vertexY: [Double],
+        quadIndices: [Int32],
+        boundaryEdges: [Int32],
+        u1: [Double],
+        u2: [Double],
+        w1: [Double],
+        w2: [Double],
+        plasticStrain: [Double],
+        vonMises: [Double],
+        xMin: Double,
+        yMin: Double,
+        lx: Double,
+        ly: Double
+    ) {
+        self.vertexX = vertexX
+        self.vertexY = vertexY
+        self.quadIndices = quadIndices
+        self.boundaryEdges = boundaryEdges
+        self.u1 = u1
+        self.u2 = u2
+        self.w1 = w1
+        self.w2 = w2
+        self.plasticStrain = plasticStrain
+        self.vonMises = vonMises
+        self.xMin = xMin
+        self.yMin = yMin
+        self.lx = lx
+        self.ly = ly
+    }
+}
+
+/// Sampled 2D scalar field on a regular sub-element grid or unstructured Q1 quad mesh for GPU Metal FEM rendering & inspection.
 public struct FieldSnapshot2D: Sendable, Equatable {
-    public let nx: Int          // Number of B-spline elements in X
-    public let ny: Int          // Number of B-spline elements in Y
+    public let nx: Int          // Number of B-spline / Q1 elements in X (or approx width count when unstructured)
+    public let ny: Int          // Number of B-spline / Q1 elements in Y
     public let subdivisions: Int // Sub-cells per B-spline element (e.g. 2)
     public let gridNx: Int      // Vertex count in X (= nx * subdivisions + 1)
     public let gridNy: Int      // Vertex count in Y (= ny * subdivisions + 1)
@@ -337,7 +387,7 @@ public struct FieldSnapshot2D: Sendable, Equatable {
     public let ly: Double
     public let xs: [Double]              // Length gridNx
     public let ys: [Double]              // Length gridNy
-    // Flattened row-major (iy * gridNx + ix) arrays of length gridNx * gridNy:
+    // Flattened row-major (iy * gridNx + ix) arrays of length gridNx * gridNy (or vertexCount when unstructured):
     public let w: [Double]               // Perturbation w(X1, X2)
     public let u: [Double]               // Total anti-plane displacement u(X1, X2)
     public let gx: [Double]              // Shear strain u_{,1}
@@ -354,25 +404,34 @@ public struct FieldSnapshot2D: Sendable, Equatable {
     public let vonMises: [Double]?       // Equivalent von Mises stress
     public let psiPlus: [Double]?        // Tensile elastic energy density psi+
     public let gcField: [Double]?        // Optional spatially heterogeneous toughness field G_c(X) on display grid
-    public let grainOrientation: [Double]? // Optional per-cell polycrystal orientation angle (row-major nx * ny)
+    public let grainOrientation: [Double]? // Optional per-cell polycrystal orientation angle
     public let grainOrientationMode: PolycrystalOrientationMode? // Polycrystal orientation mode (.fiber2D vs .random3D)
-    public let grainModulus: [Double]?     // Optional per-cell polycrystal biaxial modulus M_g (row-major nx * ny)
-    public let grainID: [Int]?             // Optional per-cell polycrystal grain ID (row-major nx * ny)
+    public let grainModulus: [Double]?     // Optional per-cell polycrystal biaxial modulus M_g
+    public let grainID: [Int]?             // Optional per-cell polycrystal grain ID
     public let substrateSlip: [Double]?  // Optional substrate plastic/yielded slip field p_s(X) on display grid
-    public let substratePlasticStrain: [Double]? // Optional 2D bilayer substrate equivalent plastic strain p_sub(X) on display grid
-    public let substrateVonMises: [Double]?      // Optional 2D bilayer substrate von Mises stress sigma_sub(X) on display grid
-    public let wz: [Double]?                     // Optional out-of-plane buckling deflection w_z(X) on display grid
+    public let substratePlasticStrain: [Double]? // Optional 2D bilayer substrate equivalent plastic strain p_sub(X)
+    public let substrateVonMises: [Double]?      // Optional 2D bilayer substrate von Mises stress sigma_sub(X)
+    public let wz: [Double]?                     // Optional out-of-plane buckling deflection w_z(X)
     public let minPrincipalStress: [Double]?     // Optional minimum principal stress sigma_min(X) (compressive pockets)
-    public let vertexX: [Double]?        // Optional explicit per-vertex X coords (length gridNx * gridNy) for non-uniform/jittered quads
-    public let vertexY: [Double]?        // Optional explicit per-vertex Y coords (length gridNx * gridNy) for non-uniform/jittered quads
+    public let vertexX: [Double]?        // Optional explicit per-vertex X coords (required for jittered & unstructured meshes)
+    public let vertexY: [Double]?        // Optional explicit per-vertex Y coords (required for jittered & unstructured meshes)
+    public let quadIndices: [Int32]?     // Optional explicit CCW Q1 connectivity (4 * elementCount) when unstructured
+    public let boundaryEdges: [Int32]?   // Optional explicit boundary outline segments (2 * edgeCount) when unstructured
+    public let xMin: Double              // Domain bbox min X (0.0 for structured rectangular meshes)
+    public let yMin: Double              // Domain bbox min Y (0.0 for structured rectangular meshes)
+    public let substrateOverlay: UnstructuredSubstrateSnapshot2D? // Continuous substrate overlay for patterned bilayer islands
     public var conicMode: [Double]?      // Optional discrete Q1 unilateral instability mode δα*(x) >= 0 on display grid
     public let maxAbsU1: Double          // Max |u1| across grid for O(1) deformed hover lookup
     public let maxAbsU2: Double          // Max |u2| across grid for O(1) deformed hover lookup
     public let maxAbsWz: Double          // Max |w_z| across grid for buckling HUD & color range
     public let meshKindLabel: String     // "C¹ B-spline" or "C⁰ Q1 FEM"
-    public let meshGeometryTag: String   // Cache-invalidation tag for non-uniform mesh geometry
+    public let meshGeometryTag: String   // Cache-invalidation tag for non-uniform/unstructured mesh geometry
 
     public var isPhaseField: Bool { alpha != nil }
+    public var isUnstructured: Bool { quadIndices != nil }
+    public var supportsRegularFFT: Bool { isPhaseField && !isUnstructured }
+    public var elementCount: Int { quadIndices.map { $0.count / 4 } ?? (nx * ny) }
+    public var vertexCount: Int { (isUnstructured ? vertexX?.count : nil) ?? (gridNx * gridNy) }
 
     public var isBilayer: Bool {
         isPhaseField && (substratePlasticStrain != nil || substrateVonMises != nil)
@@ -412,6 +471,11 @@ public struct FieldSnapshot2D: Sendable, Equatable {
         minPrincipalStress: [Double]? = nil,
         vertexX: [Double]? = nil,
         vertexY: [Double]? = nil,
+        quadIndices: [Int32]? = nil,
+        boundaryEdges: [Int32]? = nil,
+        xMin: Double = 0.0,
+        yMin: Double = 0.0,
+        substrateOverlay: UnstructuredSubstrateSnapshot2D? = nil,
         conicMode: [Double]? = nil,
         maxAbsU1: Double = 0.0,
         maxAbsU2: Double = 0.0,
@@ -453,6 +517,11 @@ public struct FieldSnapshot2D: Sendable, Equatable {
         self.minPrincipalStress = minPrincipalStress
         self.vertexX = vertexX
         self.vertexY = vertexY
+        self.quadIndices = quadIndices
+        self.boundaryEdges = boundaryEdges
+        self.xMin = xMin
+        self.yMin = yMin
+        self.substrateOverlay = substrateOverlay
         self.conicMode = conicMode
         self.maxAbsU1 = maxAbsU1
         self.maxAbsU2 = maxAbsU2

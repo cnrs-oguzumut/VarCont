@@ -49,6 +49,7 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
     public var pfCubicTextureF: Double
     public var pfCubicAngleDeg: Double
     public var pfPolycrystal: PolycrystalConfig2D? = nil
+    public var pfGeometry: MacroscopicGeometryConfig2D? = nil
     public var pfGc: Double
     public var pfUseGcDisorder: Bool
     public var pfGcDisorderSigma: Double
@@ -61,6 +62,7 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
     public var pfSubstrateYieldStress: Double
     public var pfSubstrateHardeningH: Double
     public var pfUseBilayerSubstrate: Bool
+    public var pfBilayerFreeFilmEdges: Bool? = false
     public var pfSubLaw: ContinuumSubstrateLaw
     public var pfSubYoungE: Double
     public var pfSubPoissonNu: Double
@@ -85,6 +87,7 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
     public var pfUseMeshJitter: Bool
     public var pfMeshJitter: Double
     public var pfLastMeshJitter: Double
+    public var pfMeshJitterSeed: Int? = 12345
     public var pfSolverMode: PhaseFieldSolverMode
     public var pfLBFGSBackend: PhaseFieldLBFGSBackend
     public var pfLBFGSPreconditioner: PhaseFieldPreconditionerKind
@@ -98,6 +101,7 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
     public var pfRecordInnerSteps: Bool
     public var pfInnerFrameStride: Int
     public var pfPDASConicStability: Bool? = true
+    public var pfUseGPUAcceleration: Bool? = false
 
     // 1D Elastic L-BFGS
     public var oneDSolverMode: PhaseFieldSolverMode
@@ -290,8 +294,9 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
             if oopEnabled && cfg.pfSolverMode != .quasiStaticLBFGS {
                 cfg.pfSolverMode = .quasiStaticLBFGS
             }
-            let minNx = (cfg.pfBCX == .periodic) ? 3 : 4
-            let minNy = (cfg.pfBCY == .periodic) ? 3 : 4
+            let customGeomActive = (cfg.pfGeometry?.enabled == true)
+            let minNx = (!customGeomActive && cfg.pfBCX == .periodic) ? 3 : 4
+            let minNy = (!customGeomActive && cfg.pfBCY == .periodic) ? 3 : 4
             let maxMesh = 1024
             let clampedNx = max(minNx, min(maxMesh, cfg.pfNx))
             if clampedNx != cfg.pfNx { cfg.pfNx = clampedNx }
@@ -343,6 +348,11 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
             let rawJitter = cfg.pfUseMeshJitter ? cfg.pfMeshJitter : 0.0
             let safeJitter = min(0.25, max(0.0, rawJitter.isFinite ? rawJitter : 0.0))
             if cfg.pfUseMeshJitter && safeJitter != cfg.pfMeshJitter { cfg.pfMeshJitter = safeJitter }
+            let safeJitterSeed = UInt64(
+                bitPattern: Int64(
+                    cfg.pfMeshJitterSeed ?? ((cfg.useElasticFoundation && cfg.pfUseBilayerSubstrate && !customGeomActive) ? 42 : 12345)
+                )
+            )
 
             let mat = ElasticMaterial2D(
                 youngE: safeE,
@@ -353,16 +363,6 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
                 cubicAngleDeg: safePhi,
                 cubicSingleCrystal: (sc11, sc12, sc44),
                 normalizeCubicByYoungE: cfg.pfNormalizeCubicByE
-            )
-            let meshQ1 = QuadMesh2D(
-                nx: clampedNx,
-                ny: clampedNy,
-                lx: safeLx,
-                ly: safeLy,
-                bcX: cfg.pfBCX,
-                bcY: cfg.pfBCY,
-                pinRigidModes: !cfg.useElasticFoundation,
-                meshJitter: safeJitter
             )
             let safeSigmaG = cfg.pfUseGcDisorder ? min(1.0, max(0.0, cfg.pfGcDisorderSigma.isFinite ? cfg.pfGcDisorderSigma : 0.25)) : 0.0
             if cfg.pfUseGcDisorder && safeSigmaG != cfg.pfGcDisorderSigma { cfg.pfGcDisorderSigma = safeSigmaG }
@@ -403,6 +403,63 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
                     hardeningH: safeSubH,
                     thicknessRatio: safeSubEta
                 )
+                if customGeomActive, let geomCfg = cfg.pfGeometry {
+                    let biBuilt = MacroscopicQuadMesher2D.buildBilayer(
+                        config: geomCfg,
+                        nx: clampedNx,
+                        ny: clampedNy,
+                        lx: safeLx,
+                        ly: safeLy,
+                        meshJitter: safeJitter,
+                        meshJitterSeed: safeJitterSeed,
+                        polycrystalConfig: sanitizedPoly
+                    )
+                    let filmModel = PhaseFieldFracture2DModel(
+                        material: mat,
+                        pfKind: cfg.pfKind,
+                        gc: safeGc,
+                        ell: safeEll,
+                        kRes: safeKRes,
+                        intactAlphaThreshold: safeIntactAlphaTh,
+                        lam2: .infinity,
+                        substratePlasticity: .linearElastic,
+                        irreversible: effectiveIrrev,
+                        irreversibilityMode: cfg.pfIrreversibilityMode,
+                        loadingKind: .uniaxialStrain,
+                        customE0: (1.0, 0.0, 0.0),
+                        notchKind: .none,
+                        gcDisorderSigma: safeSigmaG,
+                        gcCorrelationLength: safeXiG,
+                        gcDisorderSeed: UInt64(bitPattern: Int64(cfg.pfGcDisorderSeed)),
+                        pinholeCount: safePinCount,
+                        pinholeRadius: safePinRad,
+                        pinholeSeed: UInt64(bitPattern: Int64(cfg.pfPinholeSeed)),
+                        polycrystal: sanitizedPoly,
+                        mesh: biBuilt.filmMesh,
+                        explicitPinnedDamageNodes: biBuilt.pinnedDamageNodes
+                    )
+                    let model = BilayerFracture2DModel(
+                        film: filmModel,
+                        subMesh: biBuilt.subMesh,
+                        filmToSubElement: biBuilt.filmToSubElement,
+                        substrate: subMat,
+                        lam2: effectiveLam2,
+                        interfacePlasticity: cfg.pfSubstratePlasticity,
+                        interfaceYieldStress: safeSubTauY,
+                        interfaceHardeningH: safeSubHardH
+                    )
+                    if oopEnabled, let oop = cfg.pfOutOfPlane {
+                        let buckModel = BucklingFracture2DModel(
+                            base: .bilayer(model),
+                            outOfPlane: oop,
+                            fixWz: biBuilt.fixedWzNodes
+                        )
+                        cfg.pfOutOfPlane = buckModel.outOfPlane
+                        return (buckModel, cfg, nil)
+                    }
+                    return (model, cfg, nil)
+                }
+
                 let model = BilayerFracture2DModel(
                     material: mat,
                     pfKind: cfg.pfKind,
@@ -433,7 +490,10 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
                     ly: safeLy,
                     bcX: cfg.pfBCX,
                     bcY: cfg.pfBCY,
-                    meshJitter: safeJitter
+                    filmBCX: (cfg.pfBilayerFreeFilmEdges ?? false) ? .natural : nil,
+                    filmBCY: (cfg.pfBilayerFreeFilmEdges ?? false) ? .natural : nil,
+                    meshJitter: safeJitter,
+                    meshJitterSeed: safeJitterSeed
                 )
                 if oopEnabled, let oop = cfg.pfOutOfPlane {
                     let buckModel = BucklingFracture2DModel(base: .bilayer(model), outOfPlane: oop)
@@ -443,6 +503,79 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
                 return (model, cfg, nil)
             }
 
+            if customGeomActive, let geomCfg = cfg.pfGeometry {
+                let built = MacroscopicQuadMesher2D.buildSingleLayer(
+                    config: geomCfg,
+                    nx: clampedNx,
+                    ny: clampedNy,
+                    lx: safeLx,
+                    ly: safeLy,
+                    pinRigidModesIfUnconstrained: !cfg.useElasticFoundation,
+                    hasSubstrate: cfg.useElasticFoundation,
+                    meshJitter: safeJitter,
+                    meshJitterSeed: safeJitterSeed,
+                    polycrystalConfig: sanitizedPoly
+                )
+                let model = PhaseFieldFracture2DModel(
+                    material: mat,
+                    pfKind: cfg.pfKind,
+                    gc: safeGc,
+                    ell: safeEll,
+                    kRes: safeKRes,
+                    intactAlphaThreshold: safeIntactAlphaTh,
+                    lam2: effectiveLam2,
+                    substratePlasticity: cfg.useElasticFoundation ? cfg.pfSubstratePlasticity : .linearElastic,
+                    substrateYieldStress: safeSubTauY,
+                    substrateHardeningH: safeSubHardH,
+                    irreversible: effectiveIrrev,
+                    irreversibilityMode: cfg.pfIrreversibilityMode,
+                    loadingKind: .uniaxialStrain,
+                    customE0: (1.0, 0.0, 0.0),
+                    notchKind: .none,
+                    gcDisorderSigma: safeSigmaG,
+                    gcCorrelationLength: safeXiG,
+                    gcDisorderSeed: UInt64(bitPattern: Int64(cfg.pfGcDisorderSeed)),
+                    pinholeCount: safePinCount,
+                    pinholeRadius: safePinRad,
+                    pinholeSeed: UInt64(bitPattern: Int64(cfg.pfPinholeSeed)),
+                    polycrystal: sanitizedPoly,
+                    mesh: built.mesh,
+                    explicitPinnedDamageNodes: built.pinnedDamageNodes
+                )
+                if oopEnabled, let oop = cfg.pfOutOfPlane {
+                    let buckModel = BucklingFracture2DModel(
+                        base: .singleLayer(model),
+                        outOfPlane: oop,
+                        fixWz: built.fixedWzNodes
+                    )
+                    cfg.pfOutOfPlane = buckModel.outOfPlane
+                    return (buckModel, cfg, nil)
+                }
+                return (model, cfg, nil)
+            }
+
+            let structuredGBPoly: PolycrystalMicrostructure2D? = (sanitizedPoly?.enabled == true && sanitizedPoly?.snapMeshToGB == true)
+                ? PolycrystalMicrostructure2D(
+                    config: sanitizedPoly!,
+                    baseMaterial: mat,
+                    lx: safeLx,
+                    ly: safeLy,
+                    bcX: cfg.pfBCX,
+                    bcY: cfg.pfBCY
+                )
+                : nil
+            let meshQ1 = QuadMesh2D(
+                nx: clampedNx,
+                ny: clampedNy,
+                lx: safeLx,
+                ly: safeLy,
+                bcX: cfg.pfBCX,
+                bcY: cfg.pfBCY,
+                pinRigidModes: !cfg.useElasticFoundation,
+                meshJitter: safeJitter,
+                meshJitterSeed: safeJitterSeed,
+                polycrystalGBSnap: structuredGBPoly
+            )
             let model = PhaseFieldFracture2DModel(
                 material: mat,
                 pfKind: cfg.pfKind,

@@ -1,0 +1,2114 @@
+import Foundation
+import Metal
+import Accelerate
+
+/// Runtime availability and threshold configuration for Metal double-float GPU acceleration.
+public enum MetalComputeSupport {
+    /// Minimum element count at which Metal GPU acceleration outperforms multi-core M2 CPU by default.
+    public static let defaultMinElements: Int = 20_000
+
+    public static var isAvailable: Bool {
+        MetalPhaseFieldContext.shared != nil
+    }
+
+    public static var deviceName: String {
+        MetalPhaseFieldContext.shared?.device.name ?? "Unavailable"
+    }
+}
+
+/// Thread-safe lazy single-initialization cache for Metal evaluators and assembly tables.
+internal final class MetalLazyCache<Value: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cached: Value? = nil
+
+    func getOrCreate(_ build: () -> Value) -> Value {
+        lock.lock()
+        defer { lock.unlock() }
+        if let existing = cached { return existing }
+        let created = build()
+        cached = created
+        return created
+    }
+}
+
+/// Emulated double-float pair `(hi, lo)` matching Metal `struct df`.
+private struct DFHost {
+    var hi: Float
+    var lo: Float
+
+    static let zero = DFHost(hi: 0.0, lo: 0.0)
+}
+
+@inline(__always)
+private func dfHost(_ x: Double) -> DFHost {
+    let hi = Float(x)
+    if !hi.isFinite {
+        return DFHost(hi: hi, lo: 0.0)
+    }
+    return DFHost(hi: hi, lo: Float(x - Double(hi)))
+}
+
+/// Shared Metal device, command queue, and double-float (`mathMode = .safe`) compute pipelines.
+private final class MetalPhaseFieldContext: @unchecked Sendable {
+    static let shared: MetalPhaseFieldContext? = MetalPhaseFieldContext()
+
+    let device: MTLDevice
+    let commandQueue: MTLCommandQueue
+    let pso3DElem: MTLComputePipelineState
+    let pso3DGather: MTLComputePipelineState
+    let pso3DReduce: MTLComputePipelineState
+    let pso5DElem: MTLComputePipelineState
+    let pso5DGatherFilm: MTLComputePipelineState
+    let pso5DGatherSub: MTLComputePipelineState
+    let pso5DReduce: MTLComputePipelineState
+
+    private init?() {
+        guard let dev = MTLCreateSystemDefaultDevice(),
+              let queue = dev.makeCommandQueue() else {
+            return nil
+        }
+        let opts = MTLCompileOptions()
+        if #available(macOS 15.0, *) {
+            opts.mathMode = .safe
+        } else {
+            opts.fastMathEnabled = false
+        }
+        guard let lib = try? dev.makeLibrary(source: Self.mslSource, options: opts),
+              let f3E = lib.makeFunction(name: "pf3d_elem_pass"),
+              let f3G = lib.makeFunction(name: "pf3d_gather_pass"),
+              let f3R = lib.makeFunction(name: "pf3d_reduce_scalars"),
+              let f5E = lib.makeFunction(name: "pf5d_elem_pass"),
+              let f5GF = lib.makeFunction(name: "pf5d_gather_film"),
+              let f5GS = lib.makeFunction(name: "pf5d_gather_sub"),
+              let f5R = lib.makeFunction(name: "pf5d_reduce_scalars"),
+              let p3E = try? dev.makeComputePipelineState(function: f3E),
+              let p3G = try? dev.makeComputePipelineState(function: f3G),
+              let p3R = try? dev.makeComputePipelineState(function: f3R),
+              let p5E = try? dev.makeComputePipelineState(function: f5E),
+              let p5GF = try? dev.makeComputePipelineState(function: f5GF),
+              let p5GS = try? dev.makeComputePipelineState(function: f5GS),
+              let p5R = try? dev.makeComputePipelineState(function: f5R) else {
+            return nil
+        }
+        self.device = dev
+        self.commandQueue = queue
+        self.pso3DElem = p3E
+        self.pso3DGather = p3G
+        self.pso3DReduce = p3R
+        self.pso5DElem = p5E
+        self.pso5DGatherFilm = p5GF
+        self.pso5DGatherSub = p5GS
+        self.pso5DReduce = p5R
+    }
+
+    private static let mslSource: String = #"""
+    #include <metal_stdlib>
+    using namespace metal;
+
+    struct df {
+        float hi;
+        float lo;
+    };
+
+    inline df df_make(float hi, float lo) {
+        return { hi, lo };
+    }
+
+    inline df df_from(float a) {
+        return { a, 0.0f };
+    }
+
+    inline df df_neg(df a) {
+        return { -a.hi, -a.lo };
+    }
+
+    inline df two_sum(float a, float b) {
+        float s = a + b;
+        float bb = s - a;
+        float err = (a - (s - bb)) + (b - bb);
+        return { s, err };
+    }
+
+    inline df df_add(df a, df b) {
+        df s = two_sum(a.hi, b.hi);
+        df t = two_sum(a.lo, b.lo);
+        s.lo += t.hi;
+        s = two_sum(s.hi, s.lo);
+        s.lo += t.lo;
+        return two_sum(s.hi, s.lo);
+    }
+
+    inline df df_sub(df a, df b) {
+        return df_add(a, df_neg(b));
+    }
+
+    inline df two_prod(float a, float b) {
+        float p = a * b;
+        float err = fma(a, b, -p);
+        return { p, err };
+    }
+
+    inline df df_mul(df a, df b) {
+        df p = two_prod(a.hi, b.hi);
+        p.lo += fma(a.hi, b.lo, a.lo * b.hi);
+        return two_sum(p.hi, p.lo);
+    }
+
+    inline df df_div(df a, df b) {
+        if (b.hi == 0.0f) return { 0.0f, 0.0f };
+        float q1 = a.hi / b.hi;
+        df r = df_sub(a, df_mul(b, df_from(q1)));
+        float q2 = r.hi / b.hi;
+        df r2 = df_sub(r, df_mul(b, df_from(q2)));
+        float q3 = r2.hi / b.hi;
+        return df_add(two_sum(q1, q2), df_from(q3));
+    }
+
+    inline df df_sqrt(df a) {
+        if (a.hi <= 0.0f) return { 0.0f, 0.0f };
+        float x = sqrt(a.hi);
+        df xdf = df_from(x);
+        df ax = df_div(a, xdf);
+        df s = df_add(xdf, ax);
+        return { 0.5f * s.hi, 0.5f * s.lo };
+    }
+
+    inline df df_hypot(df a, df b) {
+        float ax = fabs(a.hi);
+        float bx = fabs(b.hi);
+        float m = max(ax, bx);
+        if (m == 0.0f) return { 0.0f, 0.0f };
+        df mdf = df_from(m);
+        df sa = df_div(a, mdf);
+        df sb = df_div(b, mdf);
+        df r = df_sqrt(df_add(df_mul(sa, sa), df_mul(sb, sb)));
+        return df_mul(mdf, r);
+    }
+
+    inline int df_cmp(df a, df b) {
+        if (a.hi > b.hi) return 1;
+        if (a.hi < b.hi) return -1;
+        if (a.lo > b.lo) return 1;
+        if (a.lo < b.lo) return -1;
+        return 0;
+    }
+
+    struct SplitOut {
+        df psiPlus;
+        df psiMinus;
+        df sp11;
+        df sp22;
+        df sp12;
+        df sn11;
+        df sn22;
+        df sn12;
+    };
+
+    // splitKind: 0 = isotropic, 1 = cubic (no split), 2 = amor, 3 = miehe (trig-free spectral)
+    inline SplitOut eval_film_split(
+        df e11, df e22, df g12,
+        uint splitKind,
+        df lameLam, df shearG, df bulkK2D,
+        device const df* cVoigt
+    ) {
+        SplitOut out;
+        df cZero = { 0.0f, 0.0f };
+        df cHalf = { 0.5f, 0.0f };
+        df cOne  = { 1.0f, 0.0f };
+        df cTwo  = { 2.0f, 0.0f };
+
+        if (splitKind == 0u) {
+            df l2g = df_add(lameLam, df_mul(cTwo, shearG));
+            df s11 = df_add(df_mul(l2g, e11), df_mul(lameLam, e22));
+            df s22 = df_add(df_mul(lameLam, e11), df_mul(l2g, e22));
+            df s12 = df_mul(shearG, g12);
+            df sDot = df_add(df_add(df_mul(s11, e11), df_mul(s22, e22)), df_mul(s12, g12));
+            out.psiPlus = df_mul(cHalf, sDot);
+            out.psiMinus = cZero;
+            out.sp11 = s11; out.sp22 = s22; out.sp12 = s12;
+            out.sn11 = cZero; out.sn22 = cZero; out.sn12 = cZero;
+            return out;
+        }
+
+        if (splitKind == 1u) {
+            df c00 = cVoigt[0], c01 = cVoigt[1], c02 = cVoigt[2];
+            df c11 = cVoigt[3], c12 = cVoigt[4], c22 = cVoigt[5];
+            df s11 = df_add(df_add(df_mul(c00, e11), df_mul(c01, e22)), df_mul(c02, g12));
+            df s22 = df_add(df_add(df_mul(c01, e11), df_mul(c11, e22)), df_mul(c12, g12));
+            df s12 = df_add(df_add(df_mul(c02, e11), df_mul(c12, e22)), df_mul(c22, g12));
+            df sDot = df_add(df_add(df_mul(s11, e11), df_mul(s22, e22)), df_mul(s12, g12));
+            out.psiPlus = df_mul(cHalf, sDot);
+            out.psiMinus = cZero;
+            out.sp11 = s11; out.sp22 = s22; out.sp12 = s12;
+            out.sn11 = cZero; out.sn22 = cZero; out.sn12 = cZero;
+            return out;
+        }
+
+        if (splitKind == 2u) {
+            df tr = df_add(e11, e22);
+            df diff = df_sub(e11, e22);
+            df trPos = (tr.hi > 0.0f || (tr.hi == 0.0f && tr.lo > 0.0f)) ? tr : cZero;
+            df trNeg = (tr.hi < 0.0f || (tr.hi == 0.0f && tr.lo < 0.0f)) ? tr : cZero;
+            df halfK = df_mul(cHalf, bulkK2D);
+            df halfG = df_mul(cHalf, shearG);
+            out.psiPlus = df_add(df_mul(halfK, df_mul(trPos, trPos)),
+                                 df_mul(halfG, df_add(df_mul(diff, diff), df_mul(g12, g12))));
+            out.psiMinus = df_mul(halfK, df_mul(trNeg, trNeg));
+            df kTrPos = df_mul(bulkK2D, trPos);
+            df gDiff = df_mul(shearG, diff);
+            out.sp11 = df_add(kTrPos, gDiff);
+            out.sp22 = df_sub(kTrPos, gDiff);
+            out.sp12 = df_mul(shearG, g12);
+            df kTrNeg = df_mul(bulkK2D, trNeg);
+            out.sn11 = kTrNeg;
+            out.sn22 = kTrNeg;
+            out.sn12 = cZero;
+            return out;
+        }
+
+        // 3 = Miehe (2D reduced spectral, trig-free)
+        df m  = df_mul(cHalf, df_add(e11, e22));
+        df rx = df_mul(cHalf, df_sub(e11, e22));
+        df ry = df_mul(cHalf, g12);
+        df rad = df_hypot(rx, ry);
+        df l1 = df_add(m, rad);
+        df l2 = df_sub(m, rad);
+        df tr = df_add(e11, e22);
+
+        float tolRad = 1e-14f * max(1.0f, fabs(m.hi));
+        df p10, p11, p12;
+        if (rad.hi > tolRad) {
+            df inv2r = df_div(cHalf, rad);
+            p10 = df_add(cHalf, df_mul(rx, inv2r));
+            p11 = df_sub(cHalf, df_mul(rx, inv2r));
+            p12 = df_mul(ry, inv2r);
+        } else {
+            p10 = cOne; p11 = cZero; p12 = cZero;
+        }
+        df p20 = p11, p21 = p10, p22 = df_neg(p12);
+
+        df trP = (tr.hi > 0.0f || (tr.hi == 0.0f && tr.lo > 0.0f)) ? tr : cZero;
+        df trN = (tr.hi < 0.0f || (tr.hi == 0.0f && tr.lo < 0.0f)) ? tr : cZero;
+        df e1P = (l1.hi > 0.0f || (l1.hi == 0.0f && l1.lo > 0.0f)) ? l1 : cZero;
+        df e2P = (l2.hi > 0.0f || (l2.hi == 0.0f && l2.lo > 0.0f)) ? l2 : cZero;
+        df e1N = (l1.hi < 0.0f || (l1.hi == 0.0f && l1.lo < 0.0f)) ? l1 : cZero;
+        df e2N = (l2.hi < 0.0f || (l2.hi == 0.0f && l2.lo < 0.0f)) ? l2 : cZero;
+
+        df halfLam = df_mul(cHalf, lameLam);
+        df twoG = df_mul(cTwo, shearG);
+        out.psiPlus = df_add(df_mul(halfLam, df_mul(trP, trP)),
+                             df_mul(shearG, df_add(df_mul(e1P, e1P), df_mul(e2P, e2P))));
+        out.psiMinus = df_add(df_mul(halfLam, df_mul(trN, trN)),
+                              df_mul(shearG, df_add(df_mul(e1N, e1N), df_mul(e2N, e2N))));
+
+        df lamTrP = df_mul(lameLam, trP);
+        df lamTrN = df_mul(lameLam, trN);
+        out.sp11 = df_add(lamTrP, df_mul(twoG, df_add(df_mul(e1P, p10), df_mul(e2P, p20))));
+        out.sp22 = df_add(lamTrP, df_mul(twoG, df_add(df_mul(e1P, p11), df_mul(e2P, p21))));
+        out.sp12 = df_mul(twoG, df_add(df_mul(e1P, p12), df_mul(e2P, p22)));
+        out.sn11 = df_add(lamTrN, df_mul(twoG, df_add(df_mul(e1N, p10), df_mul(e2N, p20))));
+        out.sn22 = df_add(lamTrN, df_mul(twoG, df_add(df_mul(e1N, p11), df_mul(e2N, p21))));
+        out.sn12 = df_mul(twoG, df_add(df_mul(e1N, p12), df_mul(e2N, p22)));
+        return out;
+    }
+
+    struct SubSlipOut {
+        df energy;
+        df t1;
+        df t2;
+    };
+
+    inline SubSlipOut eval_substrate_point_df(
+        df w1, df w2,
+        df wp1, df wp2, df pOld,
+        df kFound, df tauY, df hardH
+    ) {
+        SubSlipOut out;
+        df cZero = { 0.0f, 0.0f };
+        df cHalf = { 0.5f, 0.0f };
+
+        df we1 = df_sub(w1, wp1);
+        df we2 = df_sub(w2, wp2);
+        df r = df_hypot(we1, we2);
+        df qTr = df_mul(kFound, r);
+        df yieldCur = df_add(tauY, df_mul(hardH, pOld));
+        df fTr = df_sub(qTr, yieldCur);
+
+        if (fTr.hi < 0.0f || (fTr.hi == 0.0f && fTr.lo <= 0.0f) || r.hi <= 1e-18f) {
+            df weSq = df_add(df_mul(we1, we1), df_mul(we2, we2));
+            df pSq = df_mul(pOld, pOld);
+            out.energy = df_add(df_add(df_mul(df_mul(cHalf, kFound), weSq),
+                                       df_mul(df_mul(cHalf, hardH), pSq)),
+                                df_mul(tauY, pOld));
+            out.t1 = df_mul(kFound, we1);
+            out.t2 = df_mul(kFound, we2);
+            return out;
+        }
+
+        df invR = df_div({ 1.0f, 0.0f }, r);
+        df n1 = df_mul(we1, invR);
+        df n2 = df_mul(we2, invR);
+        df denom = df_add(kFound, hardH);
+        df dp = df_div(fTr, denom);
+        df pNew = df_add(pOld, dp);
+        df rElRaw = df_sub(r, dp);
+        df rEl = (rElRaw.hi > 0.0f || (rElRaw.hi == 0.0f && rElRaw.lo > 0.0f)) ? rElRaw : cZero;
+        df tauMag = df_add(tauY, df_mul(hardH, pNew));
+        out.energy = df_add(df_add(df_mul(df_mul(cHalf, kFound), df_mul(rEl, rEl)),
+                                   df_mul(df_mul(cHalf, hardH), df_mul(pNew, pNew))),
+                            df_mul(tauY, pNew));
+        out.t1 = df_mul(tauMag, n1);
+        out.t2 = df_mul(tauMag, n2);
+        return out;
+    }
+
+    struct Params3D {
+        uint nElems;
+        uint nNodes;
+        uint nFree;
+        uint splitKind;      // 0: isotropic, 1: cubic, 2: amor, 3: miehe
+        uint isAT1;          // 0: AT2, 1: AT1
+        uint polyActive;     // 0: uniform grain 0, 1: elemGrain lookup
+        uint nlSub;          // 0: linear (or none), 1: nonlinear Huber/J2 slip
+        uint hasSubHist;     // 0: none/zero, 1: read pHist
+        uint hasCustomLift;  // 0: e0, 1: liftGPs
+        uint hasDeltaU0;     // 0: zero, 1: duGPs
+        uint _pad0;
+        uint _pad1;
+
+        df mu;
+        df lameLam;
+        df shearG;
+        df bulkK2D;
+        df kRes;
+        df invCwEll;
+        df ellOverCw;
+        df kFound;
+        df tauY;
+        df hardH;
+        df e0_11;
+        df e0_22;
+        df e0_g12;
+    };
+
+    kernel void pf3d_elem_pass(
+        device const int4* nodes [[buffer(0)]],
+        device const int4* dofs [[buffer(1)]],        // (u1DOF, u2DOF, alphaDOF, unused) per node
+        device const df* gpData [[buffer(2)]],        // 13 df per GP: wt, N(4), dNdx(4), dNdy(4)
+        device const df* gcElem [[buffer(3)]],        // 1 df per elem
+        device const uint* elemGrain [[buffer(4)]],   // 1 uint per elem
+        device const df* grainVoigts [[buffer(5)]],   // 6 df per grain
+        device const float* zHi [[buffer(6)]],
+        device const float* zLo [[buffer(7)]],
+        device const df* liftGPs [[buffer(8)]],       // 3 df per GP (optional dummy len >= 1)
+        device const df* duGPs [[buffer(9)]],         // 2 df per GP (optional dummy len >= 1)
+        device const float* histHi [[buffer(10)]],    // 3 * nGP SoA: wp1, wp2, p
+        device const float* histLo [[buffer(11)]],
+        device df* elemForces [[buffer(12)]],         // 12 df per elem: 4 corners * (u1, u2, a)
+        device df* elemScalars [[buffer(13)]],        // 4 df per elem: eEl, eFr, eSub, sMac
+        constant Params3D& P [[buffer(14)]],
+        uint ei [[thread_position_in_grid]]
+    ) {
+        if (ei >= P.nElems) return;
+        int4 nds = nodes[ei];
+        int n[4] = { nds.x, nds.y, nds.z, nds.w };
+        df u1[4], u2[4], aN[4];
+        df f1[4], f2[4], fa[4];
+        for (int i = 0; i < 4; ++i) {
+            int4 d = dofs[n[i]];
+            u1[i] = (d.x >= 0) ? df_make(zHi[d.x], zLo[d.x]) : df{ 0.0f, 0.0f };
+            u2[i] = (d.y >= 0) ? df_make(zHi[d.y], zLo[d.y]) : df{ 0.0f, 0.0f };
+            aN[i] = (d.z >= 0) ? df_make(zHi[d.z], zLo[d.z]) : df{ 0.0f, 0.0f };
+            f1[i] = { 0.0f, 0.0f }; f2[i] = { 0.0f, 0.0f }; fa[i] = { 0.0f, 0.0f };
+        }
+
+        df gcE = gcElem[ei];
+        uint gId = (P.polyActive != 0u) ? elemGrain[ei] : 0u;
+        device const df* cVoigt = grainVoigts + gId * 6u;
+
+        df eEl = { 0.0f, 0.0f }, eFr = { 0.0f, 0.0f }, eSub = { 0.0f, 0.0f }, sMac = { 0.0f, 0.0f };
+        df cOne = { 1.0f, 0.0f }, cHalf = { 0.5f, 0.0f }, cNegTwo = { -2.0f, 0.0f };
+        uint nGP = P.nElems * 4u;
+        uint gpBase = ei * 4u;
+
+        for (uint g = 0u; g < 4u; ++g) {
+            uint flatGP = gpBase + g;
+            uint off = flatGP * 13u;
+            df wt = gpData[off + 0u];
+            df N[4], dNx[4], dNy[4];
+            for (int i = 0; i < 4; ++i) {
+                N[i]   = gpData[off + 1u + uint(i)];
+                dNx[i] = gpData[off + 5u + uint(i)];
+                dNy[i] = gpData[off + 9u + uint(i)];
+            }
+
+            df w1v={0,0}, w2v={0,0}, w1x={0,0}, w1y={0,0}, w2x={0,0}, w2y={0,0}, av={0,0}, ax={0,0}, ay={0,0};
+            for (int i = 0; i < 4; ++i) {
+                w1v = df_add(w1v, df_mul(N[i], u1[i]));
+                w2v = df_add(w2v, df_mul(N[i], u2[i]));
+                w1x = df_add(w1x, df_mul(dNx[i], u1[i]));
+                w1y = df_add(w1y, df_mul(dNy[i], u1[i]));
+                w2x = df_add(w2x, df_mul(dNx[i], u2[i]));
+                w2y = df_add(w2y, df_mul(dNy[i], u2[i]));
+                av  = df_add(av,  df_mul(N[i], aN[i]));
+                ax  = df_add(ax,  df_mul(dNx[i], aN[i]));
+                ay  = df_add(ay,  df_mul(dNy[i], aN[i]));
+            }
+
+            df b0 = (P.hasCustomLift != 0u) ? liftGPs[flatGP * 3u + 0u] : P.e0_11;
+            df b1 = (P.hasCustomLift != 0u) ? liftGPs[flatGP * 3u + 1u] : P.e0_22;
+            df b2 = (P.hasCustomLift != 0u) ? liftGPs[flatGP * 3u + 2u] : P.e0_g12;
+
+            df e11 = df_add(df_mul(P.mu, b0), w1x);
+            df e22 = df_add(df_mul(P.mu, b1), w2y);
+            df g12 = df_add(df_mul(P.mu, b2), df_add(w1y, w2x));
+
+            SplitOut ev = eval_film_split(e11, e22, g12, P.splitKind, P.lameLam, P.shearG, P.bulkK2D, cVoigt);
+            df oma = df_sub(cOne, av);
+            df gDeg = df_add(df_mul(oma, oma), P.kRes);
+            df dgDeg = df_mul(cNegTwo, oma);
+
+            df sig11 = df_add(df_mul(gDeg, ev.sp11), ev.sn11);
+            df sig22 = df_add(df_mul(gDeg, ev.sp22), ev.sn22);
+            df sig12 = df_add(df_mul(gDeg, ev.sp12), ev.sn12);
+
+            eEl = df_add(eEl, df_mul(wt, df_add(df_mul(gDeg, ev.psiPlus), ev.psiMinus)));
+            df wLoc = (P.isAT1 != 0u) ? av : df_mul(av, av);
+            df gradSq = df_add(df_mul(ax, ax), df_mul(ay, ay));
+            df geomDens = df_add(df_mul(P.invCwEll, wLoc), df_mul(P.ellOverCw, gradSq));
+            eFr = df_add(eFr, df_mul(wt, df_mul(gcE, geomDens)));
+
+            df subT1 = { 0.0f, 0.0f }, subT2 = { 0.0f, 0.0f };
+            if (P.nlSub != 0u) {
+                df du0x = (P.hasDeltaU0 != 0u) ? duGPs[flatGP * 2u + 0u] : df{ 0.0f, 0.0f };
+                df du0y = (P.hasDeltaU0 != 0u) ? duGPs[flatGP * 2u + 1u] : df{ 0.0f, 0.0f };
+                df wp1 = (P.hasSubHist != 0u) ? df_make(histHi[flatGP], histLo[flatGP]) : df{ 0.0f, 0.0f };
+                df wp2 = (P.hasSubHist != 0u) ? df_make(histHi[nGP + flatGP], histLo[nGP + flatGP]) : df{ 0.0f, 0.0f };
+                df pOld = (P.hasSubHist != 0u) ? df_make(histHi[2u * nGP + flatGP], histLo[2u * nGP + flatGP]) : df{ 0.0f, 0.0f };
+                SubSlipOut sr = eval_substrate_point_df(
+                    df_add(w1v, df_mul(P.mu, du0x)),
+                    df_add(w2v, df_mul(P.mu, du0y)),
+                    wp1, wp2, pOld, P.kFound, P.tauY, P.hardH
+                );
+                eSub = df_add(eSub, df_mul(wt, sr.energy));
+                subT1 = sr.t1; subT2 = sr.t2;
+                if (P.hasDeltaU0 != 0u) {
+                    sMac = df_add(sMac, df_mul(wt, df_add(df_mul(subT1, du0x), df_mul(subT2, du0y))));
+                }
+            } else if (P.kFound.hi > 0.0f) {
+                df wSq = df_add(df_mul(w1v, w1v), df_mul(w2v, w2v));
+                eSub = df_add(eSub, df_mul(wt, df_mul(df_mul(cHalf, P.kFound), wSq)));
+            }
+
+            df sigBase = df_add(df_add(df_mul(sig11, b0), df_mul(sig22, b1)), df_mul(sig12, b2));
+            sMac = df_add(sMac, df_mul(wt, sigBase));
+
+            df dPsiDa = df_mul(dgDeg, ev.psiPlus);
+            for (int i = 0; i < 4; ++i) {
+                df c1 = df_add(df_mul(sig11, dNx[i]), df_mul(sig12, dNy[i]));
+                df c2 = df_add(df_mul(sig22, dNy[i]), df_mul(sig12, dNx[i]));
+                if (P.nlSub != 0u) {
+                    c1 = df_add(c1, df_mul(subT1, N[i]));
+                    c2 = df_add(c2, df_mul(subT2, N[i]));
+                }
+                df ca = df_mul(dPsiDa, N[i]);
+                f1[i] = df_add(f1[i], df_mul(wt, c1));
+                f2[i] = df_add(f2[i], df_mul(wt, c2));
+                fa[i] = df_add(fa[i], df_mul(wt, ca));
+            }
+        }
+
+        uint outBase = ei * 12u;
+        for (int i = 0; i < 4; ++i) {
+            elemForces[outBase + uint(i) * 3u + 0u] = f1[i];
+            elemForces[outBase + uint(i) * 3u + 1u] = f2[i];
+            elemForces[outBase + uint(i) * 3u + 2u] = fa[i];
+        }
+        uint sBase = ei * 4u;
+        elemScalars[sBase + 0u] = eEl;
+        elemScalars[sBase + 1u] = eFr;
+        elemScalars[sBase + 2u] = eSub;
+        elemScalars[sBase + 3u] = sMac;
+    }
+
+    kernel void pf3d_gather_pass(
+        device const uint* rowPtr [[buffer(0)]],
+        device const uint* incSlot [[buffer(1)]],
+        device const int4* dofs [[buffer(2)]],
+        device const df* elemForces [[buffer(3)]],
+        device float* gradHi [[buffer(4)]],
+        device float* gradLo [[buffer(5)]],
+        constant uint& nNodes [[buffer(6)]],
+        uint nd [[thread_position_in_grid]]
+    ) {
+        if (nd >= nNodes) return;
+        uint s = rowPtr[nd];
+        uint e = rowPtr[nd + 1u];
+        df g0 = { 0.0f, 0.0f }, g1 = { 0.0f, 0.0f }, g2 = { 0.0f, 0.0f };
+        for (uint k = s; k < e; ++k) {
+            uint off = incSlot[k] * 3u;
+            g0 = df_add(g0, elemForces[off + 0u]);
+            g1 = df_add(g1, elemForces[off + 1u]);
+            g2 = df_add(g2, elemForces[off + 2u]);
+        }
+        int4 d = dofs[nd];
+        if (d.x >= 0) { gradHi[d.x] = g0.hi; gradLo[d.x] = g0.lo; }
+        if (d.y >= 0) { gradHi[d.y] = g1.hi; gradLo[d.y] = g1.lo; }
+        if (d.z >= 0) { gradHi[d.z] = g2.hi; gradLo[d.z] = g2.lo; }
+    }
+
+    kernel void pf3d_reduce_scalars(
+        device const df* elemScalars [[buffer(0)]], // 4 df per elem
+        device df* groupPartials [[buffer(1)]],     // 4 df per threadgroup
+        constant uint& nElems [[buffer(2)]],
+        uint tid [[thread_position_in_threadgroup]],
+        uint gid [[threadgroup_position_in_grid]],
+        uint nGroups [[threadgroups_per_grid]],
+        uint tgSize [[threads_per_threadgroup]]
+    ) {
+        threadgroup df shared0[256];
+        threadgroup df shared1[256];
+        threadgroup df shared2[256];
+        threadgroup df shared3[256];
+
+        df s0 = {0,0}, s1 = {0,0}, s2 = {0,0}, s3 = {0,0};
+        uint totalStride = nGroups * tgSize;
+        for (uint idx = gid * tgSize + tid; idx < nElems; idx += totalStride) {
+            uint b = idx * 4u;
+            s0 = df_add(s0, elemScalars[b + 0u]);
+            s1 = df_add(s1, elemScalars[b + 1u]);
+            s2 = df_add(s2, elemScalars[b + 2u]);
+            s3 = df_add(s3, elemScalars[b + 3u]);
+        }
+        shared0[tid] = s0; shared1[tid] = s1; shared2[tid] = s2; shared3[tid] = s3;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint stride = tgSize >> 1; stride > 0u; stride >>= 1) {
+            if (tid < stride) {
+                shared0[tid] = df_add(shared0[tid], shared0[tid + stride]);
+                shared1[tid] = df_add(shared1[tid], shared1[tid + stride]);
+                shared2[tid] = df_add(shared2[tid], shared2[tid + stride]);
+                shared3[tid] = df_add(shared3[tid], shared3[tid + stride]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (tid == 0u) {
+            uint ob = gid * 4u;
+            groupPartials[ob + 0u] = shared0[0];
+            groupPartials[ob + 1u] = shared1[0];
+            groupPartials[ob + 2u] = shared2[0];
+            groupPartials[ob + 3u] = shared3[0];
+        }
+    }
+
+    // MARK: - 5-DOF Coupled Bilayer Kernels
+
+    struct SubJ2Out {
+        df energy;
+        df sig11;
+        df sig22;
+        df sig12;
+    };
+
+    // subLawMode: 0 = linearElastic (planeStrain or planeStress), 1 = J2 planeStrain, 2 = J2 planeStress
+    inline SubJ2Out eval_j2_substrate_df(
+        df e11, df e22, df g12,
+        df ep11Old, df ep22Old, df gp12Old, df pOld,
+        uint subLawMode,
+        df subE, df subNu, df subMu, df subLam, df subK3D, df subYield, df subHard,
+        df elC00, df elC01, df elC22
+    ) {
+        SubJ2Out out;
+        df cZero = { 0.0f, 0.0f };
+        df cHalf = { 0.5f, 0.0f };
+        df cOne  = { 1.0f, 0.0f };
+        df cTwo  = { 2.0f, 0.0f };
+        df cThree = { 3.0f, 0.0f };
+
+        if (subLawMode == 0u) {
+            df s11 = df_add(df_mul(elC00, e11), df_mul(elC01, e22));
+            df s22 = df_add(df_mul(elC01, e11), df_mul(elC00, e22));
+            df s12 = df_mul(elC22, g12);
+            out.energy = df_mul(cHalf, df_add(df_add(df_mul(s11, e11), df_mul(s22, e22)), df_mul(s12, g12)));
+            out.sig11 = s11; out.sig22 = s22; out.sig12 = s12;
+            return out;
+        }
+
+        df ee11 = df_sub(e11, ep11Old);
+        df ee22 = df_sub(e22, ep22Old);
+        df ge12 = df_sub(g12, gp12Old);
+        df yieldCur = df_add(subYield, df_mul(subHard, pOld));
+
+        if (subLawMode == 1u) {
+            // Plane strain radial return
+            df ee33 = df_add(ep11Old, ep22Old);
+            df trE = df_add(e11, e22);
+            df third = df_div(cOne, cThree);
+            df thirdTr = df_mul(trE, third);
+            df ph = df_mul(subK3D, trE);
+            df twoMu = df_mul(cTwo, subMu);
+
+            df s11 = df_mul(twoMu, df_sub(ee11, thirdTr));
+            df s22 = df_mul(twoMu, df_sub(ee22, thirdTr));
+            df s33 = df_mul(twoMu, df_sub(ee33, thirdTr));
+            df s12 = df_mul(subMu, ge12);
+
+            float sScale = max(max(fabs(s11.hi), fabs(s22.hi)), max(fabs(s33.hi), fabs(s12.hi)));
+            df qTr = cZero;
+            if (sScale > 0.0f) {
+                df sDF = df_from(sScale);
+                df u1 = df_div(s11, sDF), u2 = df_div(s22, sDF), u3 = df_div(s33, sDF), u12 = df_div(s12, sDF);
+                df sumSq = df_add(df_add(df_mul(u1, u1), df_mul(u2, u2)),
+                                  df_add(df_mul(u3, u3), df_mul(cTwo, df_mul(u12, u12))));
+                qTr = df_mul(sDF, df_sqrt(df_mul({ 1.5f, 0.0f }, sumSq)));
+            }
+            df fTr = df_sub(qTr, yieldCur);
+
+            if (fTr.hi < 0.0f || (fTr.hi == 0.0f && fTr.lo <= 0.0f) || qTr.hi <= 1e-18f) {
+                df eEl = df_add(df_mul(df_mul(cHalf, subK3D), df_mul(trE, trE)),
+                                df_div(df_mul(qTr, qTr), df_mul({ 6.0f, 0.0f }, subMu)));
+                out.energy = df_add(eEl, df_add(df_mul(df_mul(cHalf, subHard), df_mul(pOld, pOld)),
+                                                df_mul(subYield, pOld)));
+                out.sig11 = df_add(s11, ph);
+                out.sig22 = df_add(s22, ph);
+                out.sig12 = s12;
+                return out;
+            }
+
+            df threeMu = df_mul(cThree, subMu);
+            df dp = df_div(fTr, df_add(threeMu, subHard));
+            df pNew = df_add(pOld, dp);
+            df q = df_add(subYield, df_mul(subHard, pNew));
+            df beta = df_div(q, qTr);
+            df eEl = df_add(df_mul(df_mul(cHalf, subK3D), df_mul(trE, trE)),
+                            df_div(df_mul(q, q), df_mul({ 6.0f, 0.0f }, subMu)));
+            out.energy = df_add(eEl, df_add(df_mul(df_mul(cHalf, subHard), df_mul(pNew, pNew)),
+                                            df_mul(subYield, pNew)));
+            out.sig11 = df_add(df_mul(beta, s11), ph);
+            out.sig22 = df_add(df_mul(beta, s22), ph);
+            out.sig12 = df_mul(beta, s12);
+            return out;
+        }
+
+        // Plane stress Simo-Taylor 1D return mapping in normalized qHat = q / qTr
+        df hPlus0 = df_div(subE, df_mul(cTwo, df_sub(cOne, subNu)));
+        df sigPlusTr  = df_mul(hPlus0, df_add(ee11, ee22));
+        df sigMinusTr = df_mul(subMu, df_sub(ee11, ee22));
+        df sig12Tr    = df_mul(subMu, ge12);
+
+        float sScale = max(fabs(sigPlusTr.hi), max(fabs(sigMinusTr.hi), fabs(sig12Tr.hi)));
+        df qTr = cZero;
+        df aHat = cZero, bHat = cZero;
+        if (sScale > 0.0f) {
+            df sDF = df_from(sScale);
+            df uP = df_div(sigPlusTr, sDF);
+            df uM = df_div(sigMinusTr, sDF);
+            df u12 = df_div(sig12Tr, sDF);
+            df aS = df_mul(uP, uP);
+            df bS = df_mul(cThree, df_add(df_mul(uM, uM), df_mul(u12, u12)));
+            df abS = df_add(aS, bS);
+            df qS = df_sqrt(abS);
+            qTr = df_mul(sDF, qS);
+            if (abS.hi > 0.0f) {
+                aHat = df_div(aS, abS);
+                bHat = df_div(bS, abS);
+            }
+        }
+        df fTr = df_sub(qTr, yieldCur);
+
+        if (fTr.hi < 0.0f || (fTr.hi == 0.0f && fTr.lo <= 0.0f) || qTr.hi <= 1e-18f) {
+            df s11 = df_add(sigPlusTr, sigMinusTr);
+            df s22 = df_sub(sigPlusTr, sigMinusTr);
+            df psiEl = df_mul(cHalf, df_add(df_add(df_mul(s11, ee11), df_mul(s22, ee22)), df_mul(sig12Tr, ge12)));
+            out.energy = df_add(psiEl, df_add(df_mul(df_mul(cHalf, subHard), df_mul(pOld, pOld)),
+                                              df_mul(subYield, pOld)));
+            out.sig11 = s11; out.sig22 = s22; out.sig12 = sig12Tr;
+            return out;
+        }
+
+        df invQTr = df_div(cOne, qTr);
+        df yieldHat = df_mul(yieldCur, invQTr);
+        df a1 = df_div(subE, df_mul(cThree, df_sub(cOne, subNu)));
+        df a2 = df_mul(cTwo, subMu);
+        df twoThirdsH = df_div(df_mul(cTwo, subHard), cThree);
+
+        // Eval helper for normalized residual g(dg) = qHat(dg)*(1 - 2/3*H*dg) - yieldHat
+        df dgLo = cZero;
+        df minA = (df_cmp(a1, a2) < 0) ? a1 : a2;
+        df minAY = df_mul(minA, yieldHat);
+        df minAYSafe = (minAY.hi > 1e-18f) ? minAY : df{ 1e-18f, 0.0f };
+        df dgHi = df_div(df_sub(cOne, yieldHat), minAYSafe);
+        if (twoThirdsH.hi > 1e-30f) {
+            df cap = df_div(cOne, twoThirdsH);
+            if (df_cmp(dgHi, cap) > 0) dgHi = cap;
+        }
+
+        // Expand bracket if g(dgHi) > 0
+        for (int bStep = 0; bStep < 40; ++bStep) {
+            df d1 = df_add(cOne, df_mul(a1, dgHi));
+            df d2 = df_add(cOne, df_mul(a2, dgHi));
+            df q2 = df_add(df_div(aHat, df_mul(d1, d1)), df_div(bHat, df_mul(d2, d2)));
+            df qH = df_sqrt(q2);
+            df gHiVal = df_sub(df_mul(qH, df_sub(cOne, df_mul(twoThirdsH, dgHi))), yieldHat);
+            if (gHiVal.hi <= 0.0f) break;
+            dgHi = df_mul(cTwo, dgHi);
+            if (twoThirdsH.hi > 1e-30f) {
+                df cap = df_div(cOne, twoThirdsH);
+                if (df_cmp(dgHi, cap) >= 0) { dgHi = cap; break; }
+            }
+        }
+
+        df initDen = df_add(df_mul(df_mul(cThree, subMu), yieldCur), df_mul(subHard, qTr));
+        df initDenSafe = (initDen.hi > 1e-18f) ? initDen : df{ 1e-18f, 0.0f };
+        df dg = df_div(fTr, initDenSafe);
+        if (df_cmp(dg, dgHi) > 0) dg = dgHi;
+        if (df_cmp(dg, dgLo) <= 0 || df_cmp(dg, dgHi) >= 0) dg = df_mul(cHalf, df_add(dgLo, dgHi));
+
+        df resD1 = cOne, resD2 = cOne, resQHat = cOne;
+        float tolG = 1e-14f * max(1e-30f, yieldHat.hi);
+
+        for (int it = 0; it < 24; ++it) {
+            df d1 = df_add(cOne, df_mul(a1, dg));
+            df d2 = df_add(cOne, df_mul(a2, dg));
+            df d1_2 = df_mul(d1, d1), d2_2 = df_mul(d2, d2);
+            df q2 = df_add(df_div(aHat, d1_2), df_div(bHat, d2_2));
+            df qH = df_sqrt(q2);
+            df factor = df_sub(cOne, df_mul(twoThirdsH, dg));
+            df gVal = df_sub(df_mul(qH, factor), yieldHat);
+            resD1 = d1; resD2 = d2; resQHat = qH;
+            if (fabs(gVal.hi) <= tolG || it == 23) break;
+
+            if (gVal.hi > 0.0f || (gVal.hi == 0.0f && gVal.lo > 0.0f)) {
+                dgLo = dg;
+            } else {
+                dgHi = dg;
+            }
+
+            df t1 = df_div(df_mul(df_mul(cTwo, a1), aHat), df_mul(d1_2, d1));
+            df t2 = df_div(df_mul(df_mul(cTwo, a2), bHat), df_mul(d2_2, d2));
+            df dq = (qH.hi > 0.0f) ? df_div(df_neg(df_mul(cHalf, df_add(t1, t2))), qH) : cZero;
+            df gpVal = df_sub(df_mul(dq, factor), df_mul(twoThirdsH, qH));
+
+            df dgNext;
+            if (fabs(gpVal.hi) > 1e-30f) {
+                dgNext = df_sub(dg, df_div(gVal, gpVal));
+            } else {
+                dgNext = df_mul(cHalf, df_add(dgLo, dgHi));
+            }
+            if (!(df_cmp(dgNext, dgLo) > 0 && df_cmp(dgNext, dgHi) < 0) || !isfinite(dgNext.hi)) {
+                dgNext = df_mul(cHalf, df_add(dgLo, dgHi));
+            }
+            dg = dgNext;
+        }
+
+        df q = df_mul(qTr, resQHat);
+        df sigPlus  = df_div(sigPlusTr, resD1);
+        df sigMinus = df_div(sigMinusTr, resD2);
+        df sig12    = df_div(sig12Tr, resD2);
+        df sig11    = df_add(sigPlus, sigMinus);
+        df sig22    = df_sub(sigPlus, sigMinus);
+
+        df dp = df_mul(df_div(cTwo, cThree), df_mul(dg, q));
+        df pNew = df_add(pOld, dp);
+
+        df numPsi = df_add(
+            df_sub(df_add(df_mul(sig11, sig11), df_mul(sig22, sig22)),
+                   df_mul(cTwo, df_mul(subNu, df_mul(sig11, sig22)))),
+            df_mul(df_mul(cTwo, df_add(cOne, subNu)), df_mul(sig12, sig12))
+        );
+        df psiEl = df_div(numPsi, df_mul(cTwo, subE));
+        out.energy = df_add(psiEl, df_add(df_mul(df_mul(cHalf, subHard), df_mul(pNew, pNew)),
+                                          df_mul(subYield, pNew)));
+        out.sig11 = sig11;
+        out.sig22 = sig22;
+        out.sig12 = sig12;
+        return out;
+    }
+
+    struct Params5D {
+        uint nElems;
+        uint nFilmNodes;
+        uint nSubNodes;
+        uint nFilmDOFs;
+        uint splitKind;      // 0: isotropic, 1: cubic, 2: amor, 3: miehe
+        uint isAT1;          // 0: AT2, 1: AT1
+        uint polyActive;     // 0: uniform grain 0, 1: elemGrain lookup
+        uint intPlastic;     // 0: linearElastic interface, 1: huber/elastoplastic
+        uint hasIntHist;     // 0: none/zero, 1: read intHist
+        uint subLawMode;     // 0: linearElastic, 1: J2 planeStrain, 2: J2 planeStress
+        uint hasSubHist;     // 0: none/zero, 1: read subHist
+        uint hasFilmLift;    // 0: e0, 1: filmLiftGPs
+        uint hasSubLift;     // 0: e0, 1: subLiftGPs
+        uint hasDeltaU0;     // 0: zero, 1: duGPs
+        uint _pad0;
+        uint _pad1;
+
+        df mu;
+        df lameLam;
+        df shearG;
+        df bulkK2D;
+        df kRes;
+        df invCwEll;
+        df ellOverCw;
+        df kInt;
+        df intTauY;
+        df intHardH;
+        df etaEff;
+        df areaRatio;
+        df subE;
+        df subNu;
+        df subMu;
+        df subLam;
+        df subK3D;
+        df subYield;
+        df subHard;
+        df subElC00;
+        df subElC01;
+        df subElC22;
+        df e0_11;
+        df e0_22;
+        df e0_g12;
+    };
+
+    kernel void pf5d_elem_pass(
+        device const int4* filmNodes [[buffer(0)]],
+        device const int4* filmDOFs [[buffer(1)]],      // (u1, u2, alpha, unused)
+        device const int4* subNodes [[buffer(2)]],
+        device const int4* subDOFs [[buffer(3)]],       // (u1Sub, u2Sub, unused, unused) offset by nFilmDOFs
+        device const df* filmGP [[buffer(4)]],          // 13 df per GP
+        device const df* subGP [[buffer(5)]],           // 13 df per GP
+        device const df* gcElem [[buffer(6)]],
+        device const uint* elemGrain [[buffer(7)]],
+        device const df* grainVoigts [[buffer(8)]],
+        device const float* zHi [[buffer(9)]],
+        device const float* zLo [[buffer(10)]],
+        device const df* filmLiftGPs [[buffer(11)]],
+        device const df* subLiftGPs [[buffer(12)]],
+        device const df* duGPs [[buffer(13)]],
+        device const float* intHistHi [[buffer(14)]],   // 3 * nGP SoA
+        device const float* intHistLo [[buffer(15)]],
+        device const float* subHistHi [[buffer(16)]],   // 4 * nGP SoA
+        device const float* subHistLo [[buffer(17)]],
+        device df* elemFilmForces [[buffer(18)]],       // 12 df per elem: 4 * (wf1, wf2, a)
+        device df* elemSubForces [[buffer(19)]],        // 8 df per elem: 4 * (ws1, ws2)
+        device df* elemScalars [[buffer(20)]],          // 6 df per elem: eElF, eFr, eInt, eSub, sFilm, sSub
+        constant Params5D& P [[buffer(21)]],
+        uint ei [[thread_position_in_grid]]
+    ) {
+        if (ei >= P.nElems) return;
+        int4 fN = filmNodes[ei];
+        int4 sN = subNodes[ei];
+        int fn[4] = { fN.x, fN.y, fN.z, fN.w };
+        int sn[4] = { sN.x, sN.y, sN.z, sN.w };
+
+        df wf1[4], wf2[4], aN[4], ws1[4], ws2[4];
+        df f_wf1[4], f_wf2[4], f_a[4], f_ws1[4], f_ws2[4];
+        for (int i = 0; i < 4; ++i) {
+            int4 fd = filmDOFs[fn[i]];
+            wf1[i] = (fd.x >= 0) ? df_make(zHi[fd.x], zLo[fd.x]) : df{ 0.0f, 0.0f };
+            wf2[i] = (fd.y >= 0) ? df_make(zHi[fd.y], zLo[fd.y]) : df{ 0.0f, 0.0f };
+            aN[i]  = (fd.z >= 0) ? df_make(zHi[fd.z], zLo[fd.z]) : df{ 0.0f, 0.0f };
+            int4 sd = subDOFs[sn[i]];
+            int sIdx1 = (sd.x >= 0) ? (int(P.nFilmDOFs) + sd.x) : -1;
+            int sIdx2 = (sd.y >= 0) ? (int(P.nFilmDOFs) + sd.y) : -1;
+            ws1[i] = (sIdx1 >= 0) ? df_make(zHi[sIdx1], zLo[sIdx1]) : df{ 0.0f, 0.0f };
+            ws2[i] = (sIdx2 >= 0) ? df_make(zHi[sIdx2], zLo[sIdx2]) : df{ 0.0f, 0.0f };
+            f_wf1[i] = {0,0}; f_wf2[i] = {0,0}; f_a[i] = {0,0}; f_ws1[i] = {0,0}; f_ws2[i] = {0,0};
+        }
+
+        df gcE = gcElem[ei];
+        uint gId = (P.polyActive != 0u) ? elemGrain[ei] : 0u;
+        device const df* cVoigt = grainVoigts + gId * 6u;
+
+        df eElF={0,0}, eFr={0,0}, eInt={0,0}, eSub={0,0}, sFilm={0,0}, sSub={0,0};
+        df cOne = { 1.0f, 0.0f }, cHalf = { 0.5f, 0.0f }, cNegTwo = { -2.0f, 0.0f };
+        uint nGP = P.nElems * 4u;
+        uint gpBase = ei * 4u;
+
+        for (uint g = 0u; g < 4u; ++g) {
+            uint flatGP = gpBase + g;
+            uint off = flatGP * 13u;
+
+            df fWt = filmGP[off + 0u];
+            df sWt = subGP[off + 0u];
+            df fN_[4], fNx[4], fNy[4];
+            df sN_[4], sNx[4], sNy[4];
+            for (int i = 0; i < 4; ++i) {
+                fN_[i] = filmGP[off + 1u + uint(i)];
+                fNx[i] = filmGP[off + 5u + uint(i)];
+                fNy[i] = filmGP[off + 9u + uint(i)];
+                sN_[i] = subGP[off + 1u + uint(i)];
+                sNx[i] = subGP[off + 5u + uint(i)];
+                sNy[i] = subGP[off + 9u + uint(i)];
+            }
+
+            df wf1v={0,0}, wf2v={0,0}, wf1x={0,0}, wf1y={0,0}, wf2x={0,0}, wf2y={0,0};
+            df av={0,0}, ax={0,0}, ay={0,0};
+            df ws1v={0,0}, ws2v={0,0}, ws1x={0,0}, ws1y={0,0}, ws2x={0,0}, ws2y={0,0};
+            for (int i = 0; i < 4; ++i) {
+                wf1v = df_add(wf1v, df_mul(fN_[i], wf1[i]));
+                wf2v = df_add(wf2v, df_mul(fN_[i], wf2[i]));
+                wf1x = df_add(wf1x, df_mul(fNx[i], wf1[i]));
+                wf1y = df_add(wf1y, df_mul(fNy[i], wf1[i]));
+                wf2x = df_add(wf2x, df_mul(fNx[i], wf2[i]));
+                wf2y = df_add(wf2y, df_mul(fNy[i], wf2[i]));
+                av   = df_add(av,   df_mul(fN_[i], aN[i]));
+                ax   = df_add(ax,   df_mul(fNx[i], aN[i]));
+                ay   = df_add(ay,   df_mul(fNy[i], aN[i]));
+
+                ws1v = df_add(ws1v, df_mul(sN_[i], ws1[i]));
+                ws2v = df_add(ws2v, df_mul(sN_[i], ws2[i]));
+                ws1x = df_add(ws1x, df_mul(sNx[i], ws1[i]));
+                ws1y = df_add(ws1y, df_mul(sNy[i], ws1[i]));
+                ws2x = df_add(ws2x, df_mul(sNx[i], ws2[i]));
+                ws2y = df_add(ws2y, df_mul(sNy[i], ws2[i]));
+            }
+
+            df bf0 = (P.hasFilmLift != 0u) ? filmLiftGPs[flatGP * 3u + 0u] : P.e0_11;
+            df bf1 = (P.hasFilmLift != 0u) ? filmLiftGPs[flatGP * 3u + 1u] : P.e0_22;
+            df bf2 = (P.hasFilmLift != 0u) ? filmLiftGPs[flatGP * 3u + 2u] : P.e0_g12;
+
+            df e11F = df_add(df_mul(P.mu, bf0), wf1x);
+            df e22F = df_add(df_mul(P.mu, bf1), wf2y);
+            df g12F = df_add(df_mul(P.mu, bf2), df_add(wf1y, wf2x));
+
+            SplitOut evF = eval_film_split(e11F, e22F, g12F, P.splitKind, P.lameLam, P.shearG, P.bulkK2D, cVoigt);
+            df oma = df_sub(cOne, av);
+            df gDeg = df_add(df_mul(oma, oma), P.kRes);
+            df dgDeg = df_mul(cNegTwo, oma);
+
+            df sf11 = df_add(df_mul(gDeg, evF.sp11), evF.sn11);
+            df sf22 = df_add(df_mul(gDeg, evF.sp22), evF.sn22);
+            df sf12 = df_add(df_mul(gDeg, evF.sp12), evF.sn12);
+
+            eElF = df_add(eElF, df_mul(fWt, df_add(df_mul(gDeg, evF.psiPlus), evF.psiMinus)));
+            df wLoc = (P.isAT1 != 0u) ? av : df_mul(av, av);
+            df gradSq = df_add(df_mul(ax, ax), df_mul(ay, ay));
+            df geomDens = df_add(df_mul(P.invCwEll, wLoc), df_mul(P.ellOverCw, gradSq));
+            eFr = df_add(eFr, df_mul(fWt, df_mul(gcE, geomDens)));
+            sFilm = df_add(sFilm, df_mul(fWt, df_add(df_add(df_mul(sf11, bf0), df_mul(sf22, bf1)), df_mul(sf12, bf2))));
+
+            df du0x = (P.hasDeltaU0 != 0u) ? duGPs[flatGP * 2u + 0u] : df{ 0.0f, 0.0f };
+            df du0y = (P.hasDeltaU0 != 0u) ? duGPs[flatGP * 2u + 1u] : df{ 0.0f, 0.0f };
+            df dw1 = df_add(df_sub(wf1v, ws1v), df_mul(P.mu, du0x));
+            df dw2 = df_add(df_sub(wf2v, ws2v), df_mul(P.mu, du0y));
+
+            df intT1, intT2;
+            if (P.intPlastic == 0u) {
+                eInt = df_add(eInt, df_mul(fWt, df_mul(df_mul(cHalf, P.kInt), df_add(df_mul(dw1, dw1), df_mul(dw2, dw2)))));
+                intT1 = df_mul(P.kInt, dw1);
+                intT2 = df_mul(P.kInt, dw2);
+            } else {
+                df iWp1 = (P.hasIntHist != 0u) ? df_make(intHistHi[flatGP], intHistLo[flatGP]) : df{ 0.0f, 0.0f };
+                df iWp2 = (P.hasIntHist != 0u) ? df_make(intHistHi[nGP + flatGP], intHistLo[nGP + flatGP]) : df{ 0.0f, 0.0f };
+                df iPOld = (P.hasIntHist != 0u) ? df_make(intHistHi[2u * nGP + flatGP], intHistLo[2u * nGP + flatGP]) : df{ 0.0f, 0.0f };
+                SubSlipOut ir = eval_substrate_point_df(dw1, dw2, iWp1, iWp2, iPOld, P.kInt, P.intTauY, P.intHardH);
+                eInt = df_add(eInt, df_mul(fWt, ir.energy));
+                intT1 = ir.t1;
+                intT2 = ir.t2;
+            }
+            if (P.hasDeltaU0 != 0u) {
+                sFilm = df_add(sFilm, df_mul(fWt, df_add(df_mul(intT1, du0x), df_mul(intT2, du0y))));
+            }
+
+            df bs0 = (P.hasSubLift != 0u) ? subLiftGPs[flatGP * 3u + 0u] : P.e0_11;
+            df bs1 = (P.hasSubLift != 0u) ? subLiftGPs[flatGP * 3u + 1u] : P.e0_22;
+            df bs2 = (P.hasSubLift != 0u) ? subLiftGPs[flatGP * 3u + 2u] : P.e0_g12;
+            df ep11O = (P.hasSubHist != 0u) ? df_make(subHistHi[flatGP], subHistLo[flatGP]) : df{ 0.0f, 0.0f };
+            df ep22O = (P.hasSubHist != 0u) ? df_make(subHistHi[nGP + flatGP], subHistLo[nGP + flatGP]) : df{ 0.0f, 0.0f };
+            df gp12O = (P.hasSubHist != 0u) ? df_make(subHistHi[2u * nGP + flatGP], subHistLo[2u * nGP + flatGP]) : df{ 0.0f, 0.0f };
+            df pSOld = (P.hasSubHist != 0u) ? df_make(subHistHi[3u * nGP + flatGP], subHistLo[3u * nGP + flatGP]) : df{ 0.0f, 0.0f };
+
+            SubJ2Out evS = eval_j2_substrate_df(
+                df_add(df_mul(P.mu, bs0), ws1x),
+                df_add(df_mul(P.mu, bs1), ws2y),
+                df_add(df_mul(P.mu, bs2), df_add(ws1y, ws2x)),
+                ep11O, ep22O, gp12O, pSOld,
+                P.subLawMode, P.subE, P.subNu, P.subMu, P.subLam, P.subK3D, P.subYield, P.subHard,
+                P.subElC00, P.subElC01, P.subElC22
+            );
+            eSub = df_add(eSub, df_mul(sWt, df_mul(P.etaEff, evS.energy)));
+            sSub = df_add(sSub, df_mul(sWt, df_mul(P.areaRatio,
+                df_add(df_add(df_mul(evS.sig11, bs0), df_mul(evS.sig22, bs1)), df_mul(evS.sig12, bs2)))));
+
+            df ss11 = df_mul(P.etaEff, evS.sig11);
+            df ss22 = df_mul(P.etaEff, evS.sig22);
+            df ss12 = df_mul(P.etaEff, evS.sig12);
+            df dPsiDa = df_mul(dgDeg, evF.psiPlus);
+
+            for (int i = 0; i < 4; ++i) {
+                df fc0 = df_add(df_add(df_mul(sf11, fNx[i]), df_mul(sf12, fNy[i])), df_mul(intT1, fN_[i]));
+                df fc1 = df_add(df_add(df_mul(sf22, fNy[i]), df_mul(sf12, fNx[i])), df_mul(intT2, fN_[i]));
+                df fca = df_mul(dPsiDa, fN_[i]);
+                f_wf1[i] = df_add(f_wf1[i], df_mul(fWt, fc0));
+                f_wf2[i] = df_add(f_wf2[i], df_mul(fWt, fc1));
+                f_a[i]   = df_add(f_a[i],   df_mul(fWt, fca));
+
+                df sc0 = df_sub(df_mul(sWt, df_add(df_mul(ss11, sNx[i]), df_mul(ss12, sNy[i]))),
+                                df_mul(fWt, df_mul(intT1, sN_[i])));
+                df sc1 = df_sub(df_mul(sWt, df_add(df_mul(ss22, sNy[i]), df_mul(ss12, sNx[i]))),
+                                df_mul(fWt, df_mul(intT2, sN_[i])));
+                f_ws1[i] = df_add(f_ws1[i], sc0);
+                f_ws2[i] = df_add(f_ws2[i], sc1);
+            }
+        }
+
+        uint fOut = ei * 12u;
+        uint sOut = ei * 8u;
+        for (int i = 0; i < 4; ++i) {
+            elemFilmForces[fOut + uint(i) * 3u + 0u] = f_wf1[i];
+            elemFilmForces[fOut + uint(i) * 3u + 1u] = f_wf2[i];
+            elemFilmForces[fOut + uint(i) * 3u + 2u] = f_a[i];
+            elemSubForces[sOut + uint(i) * 2u + 0u]  = f_ws1[i];
+            elemSubForces[sOut + uint(i) * 2u + 1u]  = f_ws2[i];
+        }
+        uint scBase = ei * 6u;
+        elemScalars[scBase + 0u] = eElF;
+        elemScalars[scBase + 1u] = eFr;
+        elemScalars[scBase + 2u] = eInt;
+        elemScalars[scBase + 3u] = eSub;
+        elemScalars[scBase + 4u] = sFilm;
+        elemScalars[scBase + 5u] = sSub;
+    }
+
+    kernel void pf5d_gather_film(
+        device const uint* rowPtr [[buffer(0)]],
+        device const uint* incSlot [[buffer(1)]],
+        device const int4* filmDOFs [[buffer(2)]],
+        device const df* elemFilmForces [[buffer(3)]],
+        device float* gradHi [[buffer(4)]],
+        device float* gradLo [[buffer(5)]],
+        constant uint& nFilmNodes [[buffer(6)]],
+        uint nd [[thread_position_in_grid]]
+    ) {
+        if (nd >= nFilmNodes) return;
+        uint s = rowPtr[nd];
+        uint e = rowPtr[nd + 1u];
+        df g0 = { 0.0f, 0.0f }, g1 = { 0.0f, 0.0f }, g2 = { 0.0f, 0.0f };
+        for (uint k = s; k < e; ++k) {
+            uint off = incSlot[k] * 3u;
+            g0 = df_add(g0, elemFilmForces[off + 0u]);
+            g1 = df_add(g1, elemFilmForces[off + 1u]);
+            g2 = df_add(g2, elemFilmForces[off + 2u]);
+        }
+        int4 d = filmDOFs[nd];
+        if (d.x >= 0) { gradHi[d.x] = g0.hi; gradLo[d.x] = g0.lo; }
+        if (d.y >= 0) { gradHi[d.y] = g1.hi; gradLo[d.y] = g1.lo; }
+        if (d.z >= 0) { gradHi[d.z] = g2.hi; gradLo[d.z] = g2.lo; }
+    }
+
+    kernel void pf5d_gather_sub(
+        device const uint* rowPtr [[buffer(0)]],
+        device const uint* incSlot [[buffer(1)]],
+        device const int4* subDOFs [[buffer(2)]],
+        device const df* elemSubForces [[buffer(3)]],
+        device float* gradHi [[buffer(4)]],
+        device float* gradLo [[buffer(5)]],
+        constant uint& nSubNodes [[buffer(6)]],
+        constant uint& nFilmDOFs [[buffer(7)]],
+        uint nd [[thread_position_in_grid]]
+    ) {
+        if (nd >= nSubNodes) return;
+        uint s = rowPtr[nd];
+        uint e = rowPtr[nd + 1u];
+        df g0 = { 0.0f, 0.0f }, g1 = { 0.0f, 0.0f };
+        for (uint k = s; k < e; ++k) {
+            uint off = incSlot[k] * 2u;
+            g0 = df_add(g0, elemSubForces[off + 0u]);
+            g1 = df_add(g1, elemSubForces[off + 1u]);
+        }
+        int4 d = subDOFs[nd];
+        if (d.x >= 0) {
+            uint idx = nFilmDOFs + uint(d.x);
+            gradHi[idx] = g0.hi; gradLo[idx] = g0.lo;
+        }
+        if (d.y >= 0) {
+            uint idx = nFilmDOFs + uint(d.y);
+            gradHi[idx] = g1.hi; gradLo[idx] = g1.lo;
+        }
+    }
+
+    kernel void pf5d_reduce_scalars(
+        device const df* elemScalars [[buffer(0)]], // 6 df per elem
+        device df* groupPartials [[buffer(1)]],     // 6 df per threadgroup
+        constant uint& nElems [[buffer(2)]],
+        uint tid [[thread_position_in_threadgroup]],
+        uint gid [[threadgroup_position_in_grid]],
+        uint nGroups [[threadgroups_per_grid]],
+        uint tgSize [[threads_per_threadgroup]]
+    ) {
+        threadgroup df sh0[256];
+        threadgroup df sh1[256];
+        threadgroup df sh2[256];
+        threadgroup df sh3[256];
+        threadgroup df sh4[256];
+        threadgroup df sh5[256];
+
+        df s0={0,0}, s1={0,0}, s2={0,0}, s3={0,0}, s4={0,0}, s5={0,0};
+        uint totalStride = nGroups * tgSize;
+        for (uint idx = gid * tgSize + tid; idx < nElems; idx += totalStride) {
+            uint b = idx * 6u;
+            s0 = df_add(s0, elemScalars[b + 0u]);
+            s1 = df_add(s1, elemScalars[b + 1u]);
+            s2 = df_add(s2, elemScalars[b + 2u]);
+            s3 = df_add(s3, elemScalars[b + 3u]);
+            s4 = df_add(s4, elemScalars[b + 4u]);
+            s5 = df_add(s5, elemScalars[b + 5u]);
+        }
+        sh0[tid]=s0; sh1[tid]=s1; sh2[tid]=s2; sh3[tid]=s3; sh4[tid]=s4; sh5[tid]=s5;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint stride = tgSize >> 1; stride > 0u; stride >>= 1) {
+            if (tid < stride) {
+                sh0[tid] = df_add(sh0[tid], sh0[tid + stride]);
+                sh1[tid] = df_add(sh1[tid], sh1[tid + stride]);
+                sh2[tid] = df_add(sh2[tid], sh2[tid + stride]);
+                sh3[tid] = df_add(sh3[tid], sh3[tid + stride]);
+                sh4[tid] = df_add(sh4[tid], sh4[tid + stride]);
+                sh5[tid] = df_add(sh5[tid], sh5[tid + stride]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (tid == 0u) {
+            uint ob = gid * 6u;
+            groupPartials[ob + 0u] = sh0[0];
+            groupPartials[ob + 1u] = sh1[0];
+            groupPartials[ob + 2u] = sh2[0];
+            groupPartials[ob + 3u] = sh3[0];
+            groupPartials[ob + 4u] = sh4[0];
+            groupPartials[ob + 5u] = sh5[0];
+        }
+    }
+    """#
+}
+
+// MARK: - Shared Upload Helpers
+
+private func splitCode(for split: ElasticEnergySplit) -> UInt32? {
+    switch split {
+    case .isotropic: return 0
+    case .cubic: return 1
+    case .amor: return 2
+    case .miehe: return 3
+    case .cubicNoTension: return nil
+    }
+}
+
+private func buildMeshCSRAndGPBuffers(
+    device: MTLDevice,
+    mesh: QuadMesh2D,
+    includeAlpha: Bool
+) -> (
+    nodesBuf: MTLBuffer,
+    dofsBuf: MTLBuffer,
+    gpBuf: MTLBuffer,
+    rowPtrBuf: MTLBuffer,
+    incSlotBuf: MTLBuffer,
+    liftBuf: MTLBuffer,
+    duBuf: MTLBuffer
+)? {
+    let nElems = mesh.elements.count
+    let nNodes = mesh.nNodes
+    guard nElems > 0, nNodes > 0 else { return nil }
+
+    guard let nodesBuf = device.makeBuffer(length: nElems * MemoryLayout<SIMD4<Int32>>.stride, options: .storageModeShared),
+          let dofsBuf = device.makeBuffer(length: nNodes * MemoryLayout<SIMD4<Int32>>.stride, options: .storageModeShared),
+          let gpBuf = device.makeBuffer(length: nElems * 4 * 13 * MemoryLayout<DFHost>.stride, options: .storageModeShared),
+          let rowPtrBuf = device.makeBuffer(length: (nNodes + 1) * MemoryLayout<UInt32>.stride, options: .storageModeShared),
+          let incSlotBuf = device.makeBuffer(length: nElems * 4 * MemoryLayout<UInt32>.stride, options: .storageModeShared) else {
+        return nil
+    }
+
+    let nPtr = nodesBuf.contents().bindMemory(to: SIMD4<Int32>.self, capacity: nElems)
+    let gpPtr = gpBuf.contents().bindMemory(to: DFHost.self, capacity: nElems * 4 * 13)
+    var counts = [UInt32](repeating: 0, count: nNodes)
+
+    for ei in 0..<nElems {
+        let elem = mesh.elements[ei]
+        let (a, b, c, d) = elem.nodes
+        nPtr[ei] = SIMD4(Int32(a), Int32(b), Int32(c), Int32(d))
+        counts[a] += 1; counts[b] += 1; counts[c] += 1; counts[d] += 1
+
+        let gpBase = ei * 4
+        for g in 0..<4 {
+            let gp = elem.gaussPoints[g]
+            let off = (gpBase + g) * 13
+            gpPtr[off + 0] = dfHost(gp.weight)
+            gpPtr[off + 1] = dfHost(gp.n.0)
+            gpPtr[off + 2] = dfHost(gp.n.1)
+            gpPtr[off + 3] = dfHost(gp.n.2)
+            gpPtr[off + 4] = dfHost(gp.n.3)
+            gpPtr[off + 5] = dfHost(gp.dNdx.0)
+            gpPtr[off + 6] = dfHost(gp.dNdx.1)
+            gpPtr[off + 7] = dfHost(gp.dNdx.2)
+            gpPtr[off + 8] = dfHost(gp.dNdx.3)
+            gpPtr[off + 9] = dfHost(gp.dNdy.0)
+            gpPtr[off + 10] = dfHost(gp.dNdy.1)
+            gpPtr[off + 11] = dfHost(gp.dNdy.2)
+            gpPtr[off + 12] = dfHost(gp.dNdy.3)
+        }
+    }
+
+    let dPtr = dofsBuf.contents().bindMemory(to: SIMD4<Int32>.self, capacity: nNodes)
+    if includeAlpha {
+        for nd in 0..<nNodes {
+            dPtr[nd] = SIMD4(Int32(mesh.u1DOF[nd]), Int32(mesh.u2DOF[nd]), Int32(mesh.alphaDOF[nd]), -1)
+        }
+    } else {
+        for nd in 0..<nNodes {
+            dPtr[nd] = SIMD4(Int32(mesh.u1SubDOF[nd]), Int32(mesh.u2SubDOF[nd]), -1, -1)
+        }
+    }
+
+    let rPtr = rowPtrBuf.contents().bindMemory(to: UInt32.self, capacity: nNodes + 1)
+    var acc: UInt32 = 0
+    for nd in 0..<nNodes {
+        rPtr[nd] = acc
+        acc += counts[nd]
+    }
+    rPtr[nNodes] = acc
+
+    var cursor = [UInt32](repeating: 0, count: nNodes)
+    let iPtr = incSlotBuf.contents().bindMemory(to: UInt32.self, capacity: nElems * 4)
+    for ei in 0..<nElems {
+        let nds = mesh.elements[ei].nodes
+        let slotBase = ei * 4
+        let arr = (nds.0, nds.1, nds.2, nds.3)
+        let pos0 = Int(rPtr[arr.0] + cursor[arr.0]); cursor[arr.0] += 1; iPtr[pos0] = UInt32(slotBase + 0)
+        let pos1 = Int(rPtr[arr.1] + cursor[arr.1]); cursor[arr.1] += 1; iPtr[pos1] = UInt32(slotBase + 1)
+        let pos2 = Int(rPtr[arr.2] + cursor[arr.2]); cursor[arr.2] += 1; iPtr[pos2] = UInt32(slotBase + 2)
+        let pos3 = Int(rPtr[arr.3] + cursor[arr.3]); cursor[arr.3] += 1; iPtr[pos3] = UInt32(slotBase + 3)
+    }
+
+    let nGP = nElems * 4
+    let liftCount = (mesh.elemGPLiftingStrain != nil) ? nGP * 3 : 3
+    let duCount = (mesh.elemGPInterfaceDeltaU0 != nil) ? nGP * 2 : 2
+    guard let liftBuf = device.makeBuffer(length: liftCount * MemoryLayout<DFHost>.stride, options: .storageModeShared),
+          let duBuf = device.makeBuffer(length: duCount * MemoryLayout<DFHost>.stride, options: .storageModeShared) else {
+        return nil
+    }
+    let lPtr = liftBuf.contents().bindMemory(to: DFHost.self, capacity: liftCount)
+    if let lift = mesh.elemGPLiftingStrain, lift.count == nGP {
+        for idx in 0..<nGP {
+            let v = lift[idx]
+            lPtr[idx * 3 + 0] = dfHost(v.0)
+            lPtr[idx * 3 + 1] = dfHost(v.1)
+            lPtr[idx * 3 + 2] = dfHost(v.2)
+        }
+    } else {
+        for i in 0..<liftCount { lPtr[i] = .zero }
+    }
+
+    let uPtr = duBuf.contents().bindMemory(to: DFHost.self, capacity: duCount)
+    if let du = mesh.elemGPInterfaceDeltaU0, du.count == nGP {
+        for idx in 0..<nGP {
+            let v = du[idx]
+            uPtr[idx * 2 + 0] = dfHost(v.0)
+            uPtr[idx * 2 + 1] = dfHost(v.1)
+        }
+    } else {
+        for i in 0..<duCount { uPtr[i] = .zero }
+    }
+
+    return (nodesBuf, dofsBuf, gpBuf, rowPtrBuf, incSlotBuf, liftBuf, duBuf)
+}
+
+@inline(__always)
+private func uploadDoubleArrayAsSoADF(
+    _ src: [Double],
+    offset: Int,
+    dstHi: UnsafeMutablePointer<Float>,
+    dstLo: UnsafeMutablePointer<Float>,
+    tmpHiD: inout [Double],
+    tmpLoD: inout [Double]
+) {
+    let n = src.count
+    guard n > 0 else { return }
+    let pHi = dstHi + offset
+    let pLo = dstLo + offset
+    src.withUnsafeBufferPointer { sBuf in
+        guard let sPtr = sBuf.baseAddress else { return }
+        vDSP_vdpsp(sPtr, 1, pHi, 1, vDSP_Length(n))
+        vDSP_vspdp(pHi, 1, &tmpHiD, 1, vDSP_Length(n))
+        vDSP_vsubD(tmpHiD, 1, sPtr, 1, &tmpLoD, 1, vDSP_Length(n))
+        vDSP_vdpsp(tmpLoD, 1, pLo, 1, vDSP_Length(n))
+    }
+}
+
+@inline(__always)
+private func sameArrayStorage(_ a: [Double], _ b: [Double]) -> Bool {
+    guard a.count == b.count else { return false }
+    if a.isEmpty { return true }
+    let pa = a.withUnsafeBufferPointer { $0.baseAddress }
+    let pb = b.withUnsafeBufferPointer { $0.baseAddress }
+    return pa == pb
+}
+
+@inline(__always)
+private func powerOfTwoThreadgroupSize(maxThreads: Int, cap: Int = 256) -> Int {
+    let limit = max(1, min(cap, maxThreads))
+    var p = 1
+    while p * 2 <= limit { p *= 2 }
+    return p
+}
+
+// MARK: - 3-DOF Metal Evaluator
+
+internal final class MetalPhaseField3DEvaluator: @unchecked Sendable {
+    private struct Params3DHost {
+        var nElems: UInt32
+        var nNodes: UInt32
+        var nFree: UInt32
+        var splitKind: UInt32
+        var isAT1: UInt32
+        var polyActive: UInt32
+        var nlSub: UInt32
+        var hasSubHist: UInt32
+        var hasCustomLift: UInt32
+        var hasDeltaU0: UInt32
+        var _pad0: UInt32 = 0
+        var _pad1: UInt32 = 0
+
+        var mu: DFHost
+        var lameLam: DFHost
+        var shearG: DFHost
+        var bulkK2D: DFHost
+        var kRes: DFHost
+        var invCwEll: DFHost
+        var ellOverCw: DFHost
+        var kFound: DFHost
+        var tauY: DFHost
+        var hardH: DFHost
+        var e0_11: DFHost
+        var e0_22: DFHost
+        var e0_g12: DFHost
+    }
+
+    private let ctx: MetalPhaseFieldContext
+    private let lock = NSLock()
+
+    let nElems: Int
+    let nNodes: Int
+    let nFree: Int
+    let splitCodeVal: UInt32
+    let usesSubHist: Bool
+    let nGroups: Int
+    let tgRed: Int
+
+    private let nodesBuf: MTLBuffer
+    private let dofsBuf: MTLBuffer
+    private let gpBuf: MTLBuffer
+    private let rowPtrBuf: MTLBuffer
+    private let incSlotBuf: MTLBuffer
+    private let liftBuf: MTLBuffer
+    private let duBuf: MTLBuffer
+    private let gcElemBuf: MTLBuffer
+    private let elemGrainBuf: MTLBuffer
+    private let grainVoigtBuf: MTLBuffer
+
+    private let zHiBuf: MTLBuffer
+    private let zLoBuf: MTLBuffer
+    private let histHiBuf: MTLBuffer
+    private let histLoBuf: MTLBuffer
+    private let elemForceBuf: MTLBuffer
+    private let elemScalarBuf: MTLBuffer
+    private let groupPartialBuf: MTLBuffer
+    private let gradHiBuf: MTLBuffer
+    private let gradLoBuf: MTLBuffer
+
+    private var tmpHiD: [Double]
+    private var tmpLoD: [Double]
+    private var cachedHist: SubstratePlasticHistory? = nil
+    private var baseParams: Params3DHost
+
+    init?(model: PhaseFieldFracture2DModel) {
+        guard let ctx = MetalPhaseFieldContext.shared,
+              let sCode = splitCode(for: model.material.split),
+              model.mesh.elements.count > 0,
+              model.mesh.nFree > 0,
+              let topo = buildMeshCSRAndGPBuffers(device: ctx.device, mesh: model.mesh, includeAlpha: true) else {
+            return nil
+        }
+
+        let nElems = model.mesh.elements.count
+        let nNodes = model.mesh.nNodes
+        let nFree = model.mesh.nFree
+        let nGP = nElems * 4
+        let tgRed = powerOfTwoThreadgroupSize(maxThreads: ctx.pso3DReduce.maxTotalThreadsPerThreadgroup)
+        let nGroups = min(256, max(1, (nElems + tgRed - 1) / tgRed))
+
+        guard let gcBuf = ctx.device.makeBuffer(length: nElems * MemoryLayout<DFHost>.stride, options: .storageModeShared) else {
+            return nil
+        }
+        let gPtr = gcBuf.contents().bindMemory(to: DFHost.self, capacity: nElems)
+        for ei in 0..<nElems { gPtr[ei] = dfHost(model.gcElem[ei]) }
+
+        let polyActive = model.hasPolycrystalElasticContrast
+        let nGrains = max(1, polyActive ? model.grainMaterials.count : 1)
+        let egCount = polyActive ? nElems : 1
+        guard let egBuf = ctx.device.makeBuffer(length: egCount * MemoryLayout<UInt32>.stride, options: .storageModeShared),
+              let gvBuf = ctx.device.makeBuffer(length: nGrains * 6 * MemoryLayout<DFHost>.stride, options: .storageModeShared) else {
+            return nil
+        }
+        let egPtr = egBuf.contents().bindMemory(to: UInt32.self, capacity: egCount)
+        if polyActive {
+            for ei in 0..<nElems { egPtr[ei] = UInt32(model.elemGrain[ei]) }
+        } else {
+            egPtr[0] = 0
+        }
+        let gvPtr = gvBuf.contents().bindMemory(to: DFHost.self, capacity: nGrains * 6)
+        let mats = polyActive ? model.grainMaterials : [model.material]
+        for gIdx in 0..<nGrains {
+            let v = mats[gIdx].cubicVoigt
+            gvPtr[gIdx * 6 + 0] = dfHost(v.c00)
+            gvPtr[gIdx * 6 + 1] = dfHost(v.c01)
+            gvPtr[gIdx * 6 + 2] = dfHost(v.c02)
+            gvPtr[gIdx * 6 + 3] = dfHost(v.c11)
+            gvPtr[gIdx * 6 + 4] = dfHost(v.c12)
+            gvPtr[gIdx * 6 + 5] = dfHost(v.c22)
+        }
+
+        let histLen = max(1, model.usesPlasticSubstrateHistory ? 3 * nGP : 1)
+        guard let zHiBuf = ctx.device.makeBuffer(length: nFree * MemoryLayout<Float>.stride, options: .storageModeShared),
+              let zLoBuf = ctx.device.makeBuffer(length: nFree * MemoryLayout<Float>.stride, options: .storageModeShared),
+              let hHiBuf = ctx.device.makeBuffer(length: histLen * MemoryLayout<Float>.stride, options: .storageModeShared),
+              let hLoBuf = ctx.device.makeBuffer(length: histLen * MemoryLayout<Float>.stride, options: .storageModeShared),
+              let efBuf = ctx.device.makeBuffer(length: nElems * 12 * MemoryLayout<DFHost>.stride, options: .storageModePrivate),
+              let esBuf = ctx.device.makeBuffer(length: nElems * 4 * MemoryLayout<DFHost>.stride, options: .storageModePrivate),
+              let gpPartBuf = ctx.device.makeBuffer(length: nGroups * 4 * MemoryLayout<DFHost>.stride, options: .storageModeShared),
+              let gHiBuf = ctx.device.makeBuffer(length: nFree * MemoryLayout<Float>.stride, options: .storageModeShared),
+              let gLoBuf = ctx.device.makeBuffer(length: nFree * MemoryLayout<Float>.stride, options: .storageModeShared) else {
+            return nil
+        }
+
+        self.ctx = ctx
+        self.nElems = nElems
+        self.nNodes = nNodes
+        self.nFree = nFree
+        self.splitCodeVal = sCode
+        self.usesSubHist = model.usesPlasticSubstrateHistory
+        self.nGroups = nGroups
+        self.tgRed = tgRed
+        self.nodesBuf = topo.nodesBuf
+        self.dofsBuf = topo.dofsBuf
+        self.gpBuf = topo.gpBuf
+        self.rowPtrBuf = topo.rowPtrBuf
+        self.incSlotBuf = topo.incSlotBuf
+        self.liftBuf = topo.liftBuf
+        self.duBuf = topo.duBuf
+        self.gcElemBuf = gcBuf
+        self.elemGrainBuf = egBuf
+        self.grainVoigtBuf = gvBuf
+        self.zHiBuf = zHiBuf
+        self.zLoBuf = zLoBuf
+        self.histHiBuf = hHiBuf
+        self.histLoBuf = hLoBuf
+        self.elemForceBuf = efBuf
+        self.elemScalarBuf = esBuf
+        self.groupPartialBuf = gpPartBuf
+        self.gradHiBuf = gHiBuf
+        self.gradLoBuf = gLoBuf
+
+        let bufCap = max(nFree, model.usesPlasticSubstrateHistory ? nGP : 1)
+        self.tmpHiD = [Double](repeating: 0.0, count: bufCap)
+        self.tmpLoD = [Double](repeating: 0.0, count: bufCap)
+
+        self.baseParams = Params3DHost(
+            nElems: UInt32(nElems),
+            nNodes: UInt32(nNodes),
+            nFree: UInt32(nFree),
+            splitKind: sCode,
+            isAT1: (model.pfKind == .at1) ? 1 : 0,
+            polyActive: polyActive ? 1 : 0,
+            nlSub: model.hasNonlinearSubstrate ? 1 : 0,
+            hasSubHist: 0,
+            hasCustomLift: (model.mesh.elemGPLiftingStrain?.count == nGP) ? 1 : 0,
+            hasDeltaU0: (model.mesh.elemGPInterfaceDeltaU0?.count == nGP) ? 1 : 0,
+            mu: .zero,
+            lameLam: dfHost(model.material.lameLambda),
+            shearG: dfHost(model.material.shearG),
+            bulkK2D: dfHost(model.material.bulkK2D),
+            kRes: dfHost(model.kRes),
+            invCwEll: dfHost(1.0 / (model.pfKind.cw * model.ell)),
+            ellOverCw: dfHost(model.ell / model.pfKind.cw),
+            kFound: dfHost(model.kFound),
+            tauY: dfHost(model.substrateYieldStress),
+            hardH: dfHost(model.substrateHardeningH),
+            e0_11: dfHost(model.e0_11),
+            e0_22: dfHost(model.e0_22),
+            e0_g12: dfHost(model.e0_g12)
+        )
+    }
+
+    func evaluate(
+        zFree: [Double],
+        mu: Double,
+        substrateHistory: SubstratePlasticHistory?,
+        gradAccum: inout [Double],
+        cpuOverlap: (inout [Double]) -> Void
+    ) -> (energyElastic: Double, energyFrac: Double, energySub: Double, sigmaMac: Double)? {
+        guard zFree.count == nFree, gradAccum.count == nFree else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+
+        let zHiPtr = zHiBuf.contents().bindMemory(to: Float.self, capacity: nFree)
+        let zLoPtr = zLoBuf.contents().bindMemory(to: Float.self, capacity: nFree)
+        uploadDoubleArrayAsSoADF(zFree, offset: 0, dstHi: zHiPtr, dstLo: zLoPtr, tmpHiD: &tmpHiD, tmpLoD: &tmpLoD)
+
+        var params = baseParams
+        params.mu = dfHost(mu)
+        let nGP = nElems * 4
+        if usesSubHist, let sh = substrateHistory,
+           sh.wp1.count == nGP && sh.wp2.count == nGP && sh.p.count == nGP {
+            params.hasSubHist = 1
+            let hHi = histHiBuf.contents().bindMemory(to: Float.self, capacity: 3 * nGP)
+            let hLo = histLoBuf.contents().bindMemory(to: Float.self, capacity: 3 * nGP)
+            if let prev = cachedHist,
+               sameArrayStorage(prev.wp1, sh.wp1),
+               sameArrayStorage(prev.wp2, sh.wp2),
+               sameArrayStorage(prev.p, sh.p) {
+                // Already resident in shared MTLBuffer
+            } else {
+                uploadDoubleArrayAsSoADF(sh.wp1, offset: 0, dstHi: hHi, dstLo: hLo, tmpHiD: &tmpHiD, tmpLoD: &tmpLoD)
+                uploadDoubleArrayAsSoADF(sh.wp2, offset: nGP, dstHi: hHi, dstLo: hLo, tmpHiD: &tmpHiD, tmpLoD: &tmpLoD)
+                uploadDoubleArrayAsSoADF(sh.p, offset: 2 * nGP, dstHi: hHi, dstLo: hLo, tmpHiD: &tmpHiD, tmpLoD: &tmpLoD)
+                cachedHist = sh
+            }
+        } else {
+            params.hasSubHist = 0
+        }
+
+        guard let cb = ctx.commandQueue.makeCommandBuffer(),
+              let enc = cb.makeComputeCommandEncoder() else {
+            return nil
+        }
+
+        enc.setComputePipelineState(ctx.pso3DElem)
+        enc.setBuffer(nodesBuf, offset: 0, index: 0)
+        enc.setBuffer(dofsBuf, offset: 0, index: 1)
+        enc.setBuffer(gpBuf, offset: 0, index: 2)
+        enc.setBuffer(gcElemBuf, offset: 0, index: 3)
+        enc.setBuffer(elemGrainBuf, offset: 0, index: 4)
+        enc.setBuffer(grainVoigtBuf, offset: 0, index: 5)
+        enc.setBuffer(zHiBuf, offset: 0, index: 6)
+        enc.setBuffer(zLoBuf, offset: 0, index: 7)
+        enc.setBuffer(liftBuf, offset: 0, index: 8)
+        enc.setBuffer(duBuf, offset: 0, index: 9)
+        enc.setBuffer(histHiBuf, offset: 0, index: 10)
+        enc.setBuffer(histLoBuf, offset: 0, index: 11)
+        enc.setBuffer(elemForceBuf, offset: 0, index: 12)
+        enc.setBuffer(elemScalarBuf, offset: 0, index: 13)
+        enc.setBytes(&params, length: MemoryLayout<Params3DHost>.stride, index: 14)
+        let tgElem = min(256, ctx.pso3DElem.maxTotalThreadsPerThreadgroup)
+        enc.dispatchThreads(
+            MTLSize(width: nElems, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: tgElem, height: 1, depth: 1)
+        )
+
+        enc.setComputePipelineState(ctx.pso3DGather)
+        enc.setBuffer(rowPtrBuf, offset: 0, index: 0)
+        enc.setBuffer(incSlotBuf, offset: 0, index: 1)
+        enc.setBuffer(dofsBuf, offset: 0, index: 2)
+        enc.setBuffer(elemForceBuf, offset: 0, index: 3)
+        enc.setBuffer(gradHiBuf, offset: 0, index: 4)
+        enc.setBuffer(gradLoBuf, offset: 0, index: 5)
+        var nNodesU = UInt32(nNodes)
+        enc.setBytes(&nNodesU, length: MemoryLayout<UInt32>.stride, index: 6)
+        let tgGather = min(256, ctx.pso3DGather.maxTotalThreadsPerThreadgroup)
+        enc.dispatchThreads(
+            MTLSize(width: nNodes, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: tgGather, height: 1, depth: 1)
+        )
+
+        enc.setComputePipelineState(ctx.pso3DReduce)
+        enc.setBuffer(elemScalarBuf, offset: 0, index: 0)
+        enc.setBuffer(groupPartialBuf, offset: 0, index: 1)
+        var nElemsU = UInt32(nElems)
+        enc.setBytes(&nElemsU, length: MemoryLayout<UInt32>.stride, index: 2)
+        enc.dispatchThreadgroups(
+            MTLSize(width: nGroups, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: tgRed, height: 1, depth: 1)
+        )
+
+        enc.endEncoding()
+        cb.commit()
+
+        // Overlap constant linear sparse matVec on CPU while GPU executes kernels
+        cpuOverlap(&gradAccum)
+
+        cb.waitUntilCompleted()
+        guard cb.status == .completed else { return nil }
+
+        let pPtr = groupPartialBuf.contents().bindMemory(to: DFHost.self, capacity: nGroups * 4)
+        var eEl = 0.0, eFr = 0.0, eSub = 0.0, sMac = 0.0
+        for g in 0..<nGroups {
+            let b = g * 4
+            eEl  += Double(pPtr[b + 0].hi) + Double(pPtr[b + 0].lo)
+            eFr  += Double(pPtr[b + 1].hi) + Double(pPtr[b + 1].lo)
+            eSub += Double(pPtr[b + 2].hi) + Double(pPtr[b + 2].lo)
+            sMac += Double(pPtr[b + 3].hi) + Double(pPtr[b + 3].lo)
+        }
+        guard eEl.isFinite, eFr.isFinite, eSub.isFinite, sMac.isFinite else { return nil }
+
+        let gHi = gradHiBuf.contents().bindMemory(to: Float.self, capacity: nFree)
+        let gLo = gradLoBuf.contents().bindMemory(to: Float.self, capacity: nFree)
+        tmpHiD.withUnsafeMutableBufferPointer { hiBuf in
+            tmpLoD.withUnsafeMutableBufferPointer { loBuf in
+                guard let hiPtr = hiBuf.baseAddress, let loPtr = loBuf.baseAddress else { return }
+                vDSP_vspdp(gHi, 1, hiPtr, 1, vDSP_Length(nFree))
+                vDSP_vspdp(gLo, 1, loPtr, 1, vDSP_Length(nFree))
+                vDSP_vaddD(hiPtr, 1, loPtr, 1, hiPtr, 1, vDSP_Length(nFree))
+                gradAccum.withUnsafeMutableBufferPointer { dst in
+                    guard let dstPtr = dst.baseAddress else { return }
+                    vDSP_vaddD(dstPtr, 1, hiPtr, 1, dstPtr, 1, vDSP_Length(nFree))
+                }
+            }
+        }
+
+        return (eEl, eFr, eSub, sMac)
+    }
+}
+
+// MARK: - 5-DOF Coupled Bilayer Metal Evaluator
+
+internal final class MetalBilayer5DEvaluator: @unchecked Sendable {
+    private struct Params5DHost {
+        var nElems: UInt32
+        var nFilmNodes: UInt32
+        var nSubNodes: UInt32
+        var nFilmDOFs: UInt32
+        var splitKind: UInt32
+        var isAT1: UInt32
+        var polyActive: UInt32
+        var intPlastic: UInt32
+        var hasIntHist: UInt32
+        var subLawMode: UInt32
+        var hasSubHist: UInt32
+        var hasFilmLift: UInt32
+        var hasSubLift: UInt32
+        var hasDeltaU0: UInt32
+        var _pad0: UInt32 = 0
+        var _pad1: UInt32 = 0
+
+        var mu: DFHost
+        var lameLam: DFHost
+        var shearG: DFHost
+        var bulkK2D: DFHost
+        var kRes: DFHost
+        var invCwEll: DFHost
+        var ellOverCw: DFHost
+        var kInt: DFHost
+        var intTauY: DFHost
+        var intHardH: DFHost
+        var etaEff: DFHost
+        var areaRatio: DFHost
+        var subE: DFHost
+        var subNu: DFHost
+        var subMu: DFHost
+        var subLam: DFHost
+        var subK3D: DFHost
+        var subYield: DFHost
+        var subHard: DFHost
+        var subElC00: DFHost
+        var subElC01: DFHost
+        var subElC22: DFHost
+        var e0_11: DFHost
+        var e0_22: DFHost
+        var e0_g12: DFHost
+    }
+
+    private let ctx: MetalPhaseFieldContext
+    private let lock = NSLock()
+
+    let nElems: Int
+    let nFilmNodes: Int
+    let nSubNodes: Int
+    let nFilmDOFs: Int
+    let nSubDOFs: Int
+    let nFree: Int
+    let usesIntHist: Bool
+    let usesSubHist: Bool
+    let nGroups: Int
+    let tgRed: Int
+
+    private let filmNodesBuf: MTLBuffer
+    private let filmDOFsBuf: MTLBuffer
+    private let filmGPBuf: MTLBuffer
+    private let filmRowPtrBuf: MTLBuffer
+    private let filmIncSlotBuf: MTLBuffer
+    private let filmLiftBuf: MTLBuffer
+    private let duBuf: MTLBuffer
+
+    private let subNodesBuf: MTLBuffer
+    private let subDOFsBuf: MTLBuffer
+    private let subGPBuf: MTLBuffer
+    private let subRowPtrBuf: MTLBuffer
+    private let subIncSlotBuf: MTLBuffer
+    private let subLiftBuf: MTLBuffer
+
+    private let gcElemBuf: MTLBuffer
+    private let elemGrainBuf: MTLBuffer
+    private let grainVoigtBuf: MTLBuffer
+
+    private let zHiBuf: MTLBuffer
+    private let zLoBuf: MTLBuffer
+    private let intHistHiBuf: MTLBuffer
+    private let intHistLoBuf: MTLBuffer
+    private let subHistHiBuf: MTLBuffer
+    private let subHistLoBuf: MTLBuffer
+    private let elemFilmForceBuf: MTLBuffer
+    private let elemSubForceBuf: MTLBuffer
+    private let elemScalarBuf: MTLBuffer
+    private let groupPartialBuf: MTLBuffer
+    private let gradHiBuf: MTLBuffer
+    private let gradLoBuf: MTLBuffer
+
+    private var tmpHiD: [Double]
+    private var tmpLoD: [Double]
+    private var cachedIntHist: SubstratePlasticHistory? = nil
+    private var cachedSubHist: J2PlasticHistory2D? = nil
+    private var baseParams: Params5DHost
+
+    init?(model: BilayerFracture2DModel) {
+        guard model.isMatchedConformal,
+              let ctx = MetalPhaseFieldContext.shared,
+              let sCode = splitCode(for: model.film.material.split),
+              model.film.mesh.elements.count > 0,
+              model.subMesh.elements.count == model.film.mesh.elements.count,
+              model.nFreeDOFs > 0,
+              let fTopo = buildMeshCSRAndGPBuffers(device: ctx.device, mesh: model.film.mesh, includeAlpha: true),
+              let sTopo = buildMeshCSRAndGPBuffers(device: ctx.device, mesh: model.subMesh, includeAlpha: false) else {
+            return nil
+        }
+
+        let nElems = model.film.mesh.elements.count
+        let nGP = nElems * 4
+        let nFree = model.nFreeDOFs
+        let tgRed = powerOfTwoThreadgroupSize(maxThreads: ctx.pso5DReduce.maxTotalThreadsPerThreadgroup)
+        let nGroups = min(256, max(1, (nElems + tgRed - 1) / tgRed))
+
+        guard let gcBuf = ctx.device.makeBuffer(length: nElems * MemoryLayout<DFHost>.stride, options: .storageModeShared) else {
+            return nil
+        }
+        let gPtr = gcBuf.contents().bindMemory(to: DFHost.self, capacity: nElems)
+        for ei in 0..<nElems { gPtr[ei] = dfHost(model.film.gcElem[ei]) }
+
+        let polyActive = model.film.hasPolycrystalElasticContrast
+        let nGrains = max(1, polyActive ? model.film.grainMaterials.count : 1)
+        let egCount = polyActive ? nElems : 1
+        guard let egBuf = ctx.device.makeBuffer(length: egCount * MemoryLayout<UInt32>.stride, options: .storageModeShared),
+              let gvBuf = ctx.device.makeBuffer(length: nGrains * 6 * MemoryLayout<DFHost>.stride, options: .storageModeShared) else {
+            return nil
+        }
+        let egPtr = egBuf.contents().bindMemory(to: UInt32.self, capacity: egCount)
+        if polyActive {
+            for ei in 0..<nElems { egPtr[ei] = UInt32(model.film.elemGrain[ei]) }
+        } else {
+            egPtr[0] = 0
+        }
+        let gvPtr = gvBuf.contents().bindMemory(to: DFHost.self, capacity: nGrains * 6)
+        let mats = polyActive ? model.film.grainMaterials : [model.film.material]
+        for gIdx in 0..<nGrains {
+            let v = mats[gIdx].cubicVoigt
+            gvPtr[gIdx * 6 + 0] = dfHost(v.c00)
+            gvPtr[gIdx * 6 + 1] = dfHost(v.c01)
+            gvPtr[gIdx * 6 + 2] = dfHost(v.c02)
+            gvPtr[gIdx * 6 + 3] = dfHost(v.c11)
+            gvPtr[gIdx * 6 + 4] = dfHost(v.c12)
+            gvPtr[gIdx * 6 + 5] = dfHost(v.c22)
+        }
+
+        let iHistLen = max(1, model.usesPlasticSubstrateHistory ? 3 * nGP : 1)
+        let sHistLen = max(1, model.substrate.isPlastic ? 4 * nGP : 1)
+        guard let zHiBuf = ctx.device.makeBuffer(length: nFree * MemoryLayout<Float>.stride, options: .storageModeShared),
+              let zLoBuf = ctx.device.makeBuffer(length: nFree * MemoryLayout<Float>.stride, options: .storageModeShared),
+              let ihHiBuf = ctx.device.makeBuffer(length: iHistLen * MemoryLayout<Float>.stride, options: .storageModeShared),
+              let ihLoBuf = ctx.device.makeBuffer(length: iHistLen * MemoryLayout<Float>.stride, options: .storageModeShared),
+              let shHiBuf = ctx.device.makeBuffer(length: sHistLen * MemoryLayout<Float>.stride, options: .storageModeShared),
+              let shLoBuf = ctx.device.makeBuffer(length: sHistLen * MemoryLayout<Float>.stride, options: .storageModeShared),
+              let effBuf = ctx.device.makeBuffer(length: nElems * 12 * MemoryLayout<DFHost>.stride, options: .storageModePrivate),
+              let esfBuf = ctx.device.makeBuffer(length: nElems * 8 * MemoryLayout<DFHost>.stride, options: .storageModePrivate),
+              let esBuf = ctx.device.makeBuffer(length: nElems * 6 * MemoryLayout<DFHost>.stride, options: .storageModePrivate),
+              let gpPartBuf = ctx.device.makeBuffer(length: nGroups * 6 * MemoryLayout<DFHost>.stride, options: .storageModeShared),
+              let gHiBuf = ctx.device.makeBuffer(length: nFree * MemoryLayout<Float>.stride, options: .storageModeShared),
+              let gLoBuf = ctx.device.makeBuffer(length: nFree * MemoryLayout<Float>.stride, options: .storageModeShared) else {
+            return nil
+        }
+
+        self.ctx = ctx
+        self.nElems = nElems
+        self.nFilmNodes = model.film.mesh.nNodes
+        self.nSubNodes = model.subMesh.nNodes
+        self.nFilmDOFs = model.nFilmDOFs
+        self.nSubDOFs = model.nSubDOFs
+        self.nFree = nFree
+        self.usesIntHist = model.usesPlasticSubstrateHistory
+        self.usesSubHist = model.substrate.isPlastic
+        self.nGroups = nGroups
+        self.tgRed = tgRed
+
+        self.filmNodesBuf = fTopo.nodesBuf
+        self.filmDOFsBuf = fTopo.dofsBuf
+        self.filmGPBuf = fTopo.gpBuf
+        self.filmRowPtrBuf = fTopo.rowPtrBuf
+        self.filmIncSlotBuf = fTopo.incSlotBuf
+        self.filmLiftBuf = fTopo.liftBuf
+        self.duBuf = fTopo.duBuf
+
+        self.subNodesBuf = sTopo.nodesBuf
+        self.subDOFsBuf = sTopo.dofsBuf
+        self.subGPBuf = sTopo.gpBuf
+        self.subRowPtrBuf = sTopo.rowPtrBuf
+        self.subIncSlotBuf = sTopo.incSlotBuf
+        self.subLiftBuf = sTopo.liftBuf
+
+        self.gcElemBuf = gcBuf
+        self.elemGrainBuf = egBuf
+        self.grainVoigtBuf = gvBuf
+        self.zHiBuf = zHiBuf
+        self.zLoBuf = zLoBuf
+        self.intHistHiBuf = ihHiBuf
+        self.intHistLoBuf = ihLoBuf
+        self.subHistHiBuf = shHiBuf
+        self.subHistLoBuf = shLoBuf
+        self.elemFilmForceBuf = effBuf
+        self.elemSubForceBuf = esfBuf
+        self.elemScalarBuf = esBuf
+        self.groupPartialBuf = gpPartBuf
+        self.gradHiBuf = gHiBuf
+        self.gradLoBuf = gLoBuf
+
+        let bufCap = max(nFree, max(iHistLen > 1 ? nGP : 1, sHistLen > 1 ? nGP : 1))
+        self.tmpHiD = [Double](repeating: 0.0, count: bufCap)
+        self.tmpLoD = [Double](repeating: 0.0, count: bufCap)
+
+        let subLawMode: UInt32
+        if !model.substrate.isPlastic {
+            subLawMode = 0
+        } else {
+            subLawMode = (model.substrate.planeKind == .planeStrain) ? 1 : 2
+        }
+        let elV = model.substrate.elasticVoigt
+
+        self.baseParams = Params5DHost(
+            nElems: UInt32(nElems),
+            nFilmNodes: UInt32(model.film.mesh.nNodes),
+            nSubNodes: UInt32(model.subMesh.nNodes),
+            nFilmDOFs: UInt32(model.nFilmDOFs),
+            splitKind: sCode,
+            isAT1: (model.film.pfKind == .at1) ? 1 : 0,
+            polyActive: polyActive ? 1 : 0,
+            intPlastic: (model.interfacePlasticity != .linearElastic) ? 1 : 0,
+            hasIntHist: 0,
+            subLawMode: subLawMode,
+            hasSubHist: 0,
+            hasFilmLift: (model.film.mesh.elemGPLiftingStrain?.count == nGP) ? 1 : 0,
+            hasSubLift: (model.subMesh.elemGPLiftingStrain?.count == nGP) ? 1 : 0,
+            hasDeltaU0: (model.film.mesh.elemGPInterfaceDeltaU0?.count == nGP) ? 1 : 0,
+            mu: .zero,
+            lameLam: dfHost(model.film.material.lameLambda),
+            shearG: dfHost(model.film.material.shearG),
+            bulkK2D: dfHost(model.film.material.bulkK2D),
+            kRes: dfHost(model.film.kRes),
+            invCwEll: dfHost(1.0 / (model.film.pfKind.cw * model.film.ell)),
+            ellOverCw: dfHost(model.film.ell / model.film.pfKind.cw),
+            kInt: dfHost(model.kInt),
+            intTauY: dfHost(model.interfaceYieldStress),
+            intHardH: dfHost(model.interfaceHardeningH),
+            etaEff: dfHost(model.substrate.thicknessRatio * model.subAreaRatio),
+            areaRatio: dfHost(model.subAreaRatio),
+            subE: dfHost(model.substrate.youngE),
+            subNu: dfHost(model.substrate.poissonNu),
+            subMu: dfHost(model.substrate.shearMu),
+            subLam: dfHost(model.substrate.lameLambda),
+            subK3D: dfHost(model.substrate.bulkK3D),
+            subYield: dfHost(model.substrate.yieldStress),
+            subHard: dfHost(model.substrate.hardeningH),
+            subElC00: dfHost(elV.c00),
+            subElC01: dfHost(elV.c01),
+            subElC22: dfHost(elV.c22),
+            e0_11: dfHost(model.film.e0_11),
+            e0_22: dfHost(model.film.e0_22),
+            e0_g12: dfHost(model.film.e0_g12)
+        )
+    }
+
+    func evaluate(
+        zFree: [Double],
+        mu: Double,
+        subPlasticHistory: J2PlasticHistory2D?,
+        intSlipHistory: SubstratePlasticHistory?,
+        gradAccum: inout [Double],
+        cpuOverlap: (inout [Double]) -> Void
+    ) -> (energyFilmEl: Double, energyFrac: Double, energyInt: Double, energySub: Double, sigmaFilm: Double, sigmaSub: Double)? {
+        guard zFree.count == nFree, gradAccum.count == nFree else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+
+        let zHiPtr = zHiBuf.contents().bindMemory(to: Float.self, capacity: nFree)
+        let zLoPtr = zLoBuf.contents().bindMemory(to: Float.self, capacity: nFree)
+        uploadDoubleArrayAsSoADF(zFree, offset: 0, dstHi: zHiPtr, dstLo: zLoPtr, tmpHiD: &tmpHiD, tmpLoD: &tmpLoD)
+
+        var params = baseParams
+        params.mu = dfHost(mu)
+        let nGP = nElems * 4
+
+        if usesIntHist, let ih = intSlipHistory,
+           ih.wp1.count == nGP && ih.wp2.count == nGP && ih.p.count == nGP {
+            params.hasIntHist = 1
+            let ihHi = intHistHiBuf.contents().bindMemory(to: Float.self, capacity: 3 * nGP)
+            let ihLo = intHistLoBuf.contents().bindMemory(to: Float.self, capacity: 3 * nGP)
+            if let prev = cachedIntHist,
+               sameArrayStorage(prev.wp1, ih.wp1),
+               sameArrayStorage(prev.wp2, ih.wp2),
+               sameArrayStorage(prev.p, ih.p) {
+                // Already cached
+            } else {
+                uploadDoubleArrayAsSoADF(ih.wp1, offset: 0, dstHi: ihHi, dstLo: ihLo, tmpHiD: &tmpHiD, tmpLoD: &tmpLoD)
+                uploadDoubleArrayAsSoADF(ih.wp2, offset: nGP, dstHi: ihHi, dstLo: ihLo, tmpHiD: &tmpHiD, tmpLoD: &tmpLoD)
+                uploadDoubleArrayAsSoADF(ih.p, offset: 2 * nGP, dstHi: ihHi, dstLo: ihLo, tmpHiD: &tmpHiD, tmpLoD: &tmpLoD)
+                cachedIntHist = ih
+            }
+        } else {
+            params.hasIntHist = 0
+        }
+
+        if usesSubHist, let sh = subPlasticHistory,
+           sh.ep11.count == nGP && sh.ep22.count == nGP && sh.gp12.count == nGP && sh.p.count == nGP {
+            params.hasSubHist = 1
+            let shHi = subHistHiBuf.contents().bindMemory(to: Float.self, capacity: 4 * nGP)
+            let shLo = subHistLoBuf.contents().bindMemory(to: Float.self, capacity: 4 * nGP)
+            if let prev = cachedSubHist,
+               sameArrayStorage(prev.ep11, sh.ep11),
+               sameArrayStorage(prev.ep22, sh.ep22),
+               sameArrayStorage(prev.gp12, sh.gp12),
+               sameArrayStorage(prev.p, sh.p) {
+                // Already cached
+            } else {
+                uploadDoubleArrayAsSoADF(sh.ep11, offset: 0, dstHi: shHi, dstLo: shLo, tmpHiD: &tmpHiD, tmpLoD: &tmpLoD)
+                uploadDoubleArrayAsSoADF(sh.ep22, offset: nGP, dstHi: shHi, dstLo: shLo, tmpHiD: &tmpHiD, tmpLoD: &tmpLoD)
+                uploadDoubleArrayAsSoADF(sh.gp12, offset: 2 * nGP, dstHi: shHi, dstLo: shLo, tmpHiD: &tmpHiD, tmpLoD: &tmpLoD)
+                uploadDoubleArrayAsSoADF(sh.p, offset: 3 * nGP, dstHi: shHi, dstLo: shLo, tmpHiD: &tmpHiD, tmpLoD: &tmpLoD)
+                cachedSubHist = sh
+            }
+        } else {
+            params.hasSubHist = 0
+        }
+
+        guard let cb = ctx.commandQueue.makeCommandBuffer(),
+              let enc = cb.makeComputeCommandEncoder() else {
+            return nil
+        }
+
+        enc.setComputePipelineState(ctx.pso5DElem)
+        enc.setBuffer(filmNodesBuf, offset: 0, index: 0)
+        enc.setBuffer(filmDOFsBuf, offset: 0, index: 1)
+        enc.setBuffer(subNodesBuf, offset: 0, index: 2)
+        enc.setBuffer(subDOFsBuf, offset: 0, index: 3)
+        enc.setBuffer(filmGPBuf, offset: 0, index: 4)
+        enc.setBuffer(subGPBuf, offset: 0, index: 5)
+        enc.setBuffer(gcElemBuf, offset: 0, index: 6)
+        enc.setBuffer(elemGrainBuf, offset: 0, index: 7)
+        enc.setBuffer(grainVoigtBuf, offset: 0, index: 8)
+        enc.setBuffer(zHiBuf, offset: 0, index: 9)
+        enc.setBuffer(zLoBuf, offset: 0, index: 10)
+        enc.setBuffer(filmLiftBuf, offset: 0, index: 11)
+        enc.setBuffer(subLiftBuf, offset: 0, index: 12)
+        enc.setBuffer(duBuf, offset: 0, index: 13)
+        enc.setBuffer(intHistHiBuf, offset: 0, index: 14)
+        enc.setBuffer(intHistLoBuf, offset: 0, index: 15)
+        enc.setBuffer(subHistHiBuf, offset: 0, index: 16)
+        enc.setBuffer(subHistLoBuf, offset: 0, index: 17)
+        enc.setBuffer(elemFilmForceBuf, offset: 0, index: 18)
+        enc.setBuffer(elemSubForceBuf, offset: 0, index: 19)
+        enc.setBuffer(elemScalarBuf, offset: 0, index: 20)
+        enc.setBytes(&params, length: MemoryLayout<Params5DHost>.stride, index: 21)
+        let tgElem = min(256, ctx.pso5DElem.maxTotalThreadsPerThreadgroup)
+        enc.dispatchThreads(
+            MTLSize(width: nElems, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: tgElem, height: 1, depth: 1)
+        )
+
+        enc.setComputePipelineState(ctx.pso5DGatherFilm)
+        enc.setBuffer(filmRowPtrBuf, offset: 0, index: 0)
+        enc.setBuffer(filmIncSlotBuf, offset: 0, index: 1)
+        enc.setBuffer(filmDOFsBuf, offset: 0, index: 2)
+        enc.setBuffer(elemFilmForceBuf, offset: 0, index: 3)
+        enc.setBuffer(gradHiBuf, offset: 0, index: 4)
+        enc.setBuffer(gradLoBuf, offset: 0, index: 5)
+        var nFilmNodesU = UInt32(nFilmNodes)
+        enc.setBytes(&nFilmNodesU, length: MemoryLayout<UInt32>.stride, index: 6)
+        let tgGF = min(256, ctx.pso5DGatherFilm.maxTotalThreadsPerThreadgroup)
+        enc.dispatchThreads(
+            MTLSize(width: nFilmNodes, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: tgGF, height: 1, depth: 1)
+        )
+
+        enc.setComputePipelineState(ctx.pso5DGatherSub)
+        enc.setBuffer(subRowPtrBuf, offset: 0, index: 0)
+        enc.setBuffer(subIncSlotBuf, offset: 0, index: 1)
+        enc.setBuffer(subDOFsBuf, offset: 0, index: 2)
+        enc.setBuffer(elemSubForceBuf, offset: 0, index: 3)
+        enc.setBuffer(gradHiBuf, offset: 0, index: 4)
+        enc.setBuffer(gradLoBuf, offset: 0, index: 5)
+        var nSubNodesU = UInt32(nSubNodes)
+        var nFilmDOFsU = UInt32(nFilmDOFs)
+        enc.setBytes(&nSubNodesU, length: MemoryLayout<UInt32>.stride, index: 6)
+        enc.setBytes(&nFilmDOFsU, length: MemoryLayout<UInt32>.stride, index: 7)
+        let tgGS = min(256, ctx.pso5DGatherSub.maxTotalThreadsPerThreadgroup)
+        enc.dispatchThreads(
+            MTLSize(width: nSubNodes, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: tgGS, height: 1, depth: 1)
+        )
+
+        enc.setComputePipelineState(ctx.pso5DReduce)
+        enc.setBuffer(elemScalarBuf, offset: 0, index: 0)
+        enc.setBuffer(groupPartialBuf, offset: 0, index: 1)
+        var nElemsU = UInt32(nElems)
+        enc.setBytes(&nElemsU, length: MemoryLayout<UInt32>.stride, index: 2)
+        enc.dispatchThreadgroups(
+            MTLSize(width: nGroups, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: tgRed, height: 1, depth: 1)
+        )
+
+        enc.endEncoding()
+        cb.commit()
+
+        cpuOverlap(&gradAccum)
+
+        cb.waitUntilCompleted()
+        guard cb.status == .completed else { return nil }
+
+        let pPtr = groupPartialBuf.contents().bindMemory(to: DFHost.self, capacity: nGroups * 6)
+        var eElF = 0.0, eFr = 0.0, eInt = 0.0, eSub = 0.0, sFilm = 0.0, sSub = 0.0
+        for g in 0..<nGroups {
+            let b = g * 6
+            eElF  += Double(pPtr[b + 0].hi) + Double(pPtr[b + 0].lo)
+            eFr   += Double(pPtr[b + 1].hi) + Double(pPtr[b + 1].lo)
+            eInt  += Double(pPtr[b + 2].hi) + Double(pPtr[b + 2].lo)
+            eSub  += Double(pPtr[b + 3].hi) + Double(pPtr[b + 3].lo)
+            sFilm += Double(pPtr[b + 4].hi) + Double(pPtr[b + 4].lo)
+            sSub  += Double(pPtr[b + 5].hi) + Double(pPtr[b + 5].lo)
+        }
+        guard eElF.isFinite, eFr.isFinite, eInt.isFinite, eSub.isFinite, sFilm.isFinite, sSub.isFinite else {
+            return nil
+        }
+
+        let gHi = gradHiBuf.contents().bindMemory(to: Float.self, capacity: nFree)
+        let gLo = gradLoBuf.contents().bindMemory(to: Float.self, capacity: nFree)
+        tmpHiD.withUnsafeMutableBufferPointer { hiBuf in
+            tmpLoD.withUnsafeMutableBufferPointer { loBuf in
+                guard let hiPtr = hiBuf.baseAddress, let loPtr = loBuf.baseAddress else { return }
+                vDSP_vspdp(gHi, 1, hiPtr, 1, vDSP_Length(nFree))
+                vDSP_vspdp(gLo, 1, loPtr, 1, vDSP_Length(nFree))
+                vDSP_vaddD(hiPtr, 1, loPtr, 1, hiPtr, 1, vDSP_Length(nFree))
+                gradAccum.withUnsafeMutableBufferPointer { dst in
+                    guard let dstPtr = dst.baseAddress else { return }
+                    vDSP_vaddD(dstPtr, 1, hiPtr, 1, dstPtr, 1, vDSP_Length(nFree))
+                }
+            }
+        }
+
+        return (eElF, eFr, eInt, eSub, sFilm, sSub)
+    }
+}

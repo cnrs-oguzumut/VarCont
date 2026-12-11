@@ -303,7 +303,7 @@ struct VarContRootView: View {
         .sheet(item: $vm.activeSheet, onDismiss: {
             if lastPresentedSheet == .onboarding {
                 hasSeenOnboarding = true
-            } else if lastPresentedSheet == .polycrystal {
+            } else if lastPresentedSheet == .polycrystal || lastPresentedSheet == .geometry {
                 vm.refreshPotentialPreview()
             }
             if let next = vm.pendingSheet {
@@ -322,7 +322,11 @@ struct VarContRootView: View {
                     vm.activeSheet = nil
                 }
             case .polycrystal:
-                PolycrystalStudioSheetView(vm: vm) {
+                GeometryStudioSheetView(vm: vm, initialTab: .grains) {
+                    vm.activeSheet = nil
+                }
+            case .geometry:
+                GeometryStudioSheetView(vm: vm, initialTab: .shape) {
                     vm.activeSheet = nil
                 }
             #if VARCONT_DIRECT_LICENSING

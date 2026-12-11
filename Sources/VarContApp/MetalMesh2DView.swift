@@ -84,6 +84,7 @@ public struct MeshGeometry: Sendable {
     public var edgePositions: [SIMD2<Float>]
     public var outlineSegments: [SIMD2<Float>]
     public var grainBoundarySegments: [SIMD2<Float>]
+    public var overlayOutlineSegments: [SIMD2<Float>]
     public let bounds: (min: SIMD2<Float>, max: SIMD2<Float>)
 
     public var triangleCount: Int { triPositions.count / 3 }
@@ -93,19 +94,22 @@ public struct MeshGeometry: Sendable {
         triPositions: [SIMD2<Float>],
         edgePositions: [SIMD2<Float>],
         outlineSegments: [SIMD2<Float>],
-        grainBoundarySegments: [SIMD2<Float>] = []
+        grainBoundarySegments: [SIMD2<Float>] = [],
+        overlayOutlineSegments: [SIMD2<Float>] = []
     ) {
         self.id = id
         self.triPositions = triPositions
         self.edgePositions = edgePositions
         self.outlineSegments = outlineSegments
         self.grainBoundarySegments = grainBoundarySegments
+        self.overlayOutlineSegments = overlayOutlineSegments
 
         let all = triPositions.isEmpty ? outlineSegments : triPositions
         if var lo = all.first {
             var hi = lo
             for p in all { lo = simd_min(lo, p); hi = simd_max(hi, p) }
             for p in outlineSegments { lo = simd_min(lo, p); hi = simd_max(hi, p) }
+            for p in overlayOutlineSegments { lo = simd_min(lo, p); hi = simd_max(hi, p) }
             self.bounds = (lo, hi)
         } else {
             self.bounds = (.zero, SIMD2(1, 1))
@@ -168,6 +172,7 @@ public struct MeshAppearance: Equatable, Sendable {
     public var edgeColor = SIMD4<Float>(1.0, 1.0, 1.0, 0.22)
     public var grainBoundaryColor = SIMD4<Float>(0.05, 0.07, 0.11, 0.84)
     public var outlineColor = SIMD4<Float>(0.45, 0.78, 1.0, 0.92)
+    public var overlayOutlineColor = SIMD4<Float>(1.0, 0.90, 0.25, 0.96)
     public var background = SIMD4<Float>(0.055, 0.072, 0.106, 1.0)
 
     public init() {}
@@ -181,19 +186,22 @@ public struct MeshDisplacements: Sendable {
     public var edgeDisplacements: [SIMD2<Float>]
     public var outlineDisplacements: [SIMD2<Float>]
     public var grainBoundaryDisplacements: [SIMD2<Float>]
+    public var overlayOutlineDisplacements: [SIMD2<Float>]
 
     public init(
         version: Int,
         triDisplacements: [SIMD2<Float>],
         edgeDisplacements: [SIMD2<Float>],
         outlineDisplacements: [SIMD2<Float>],
-        grainBoundaryDisplacements: [SIMD2<Float>] = []
+        grainBoundaryDisplacements: [SIMD2<Float>] = [],
+        overlayOutlineDisplacements: [SIMD2<Float>] = []
     ) {
         self.version = version
         self.triDisplacements = triDisplacements
         self.edgeDisplacements = edgeDisplacements
         self.outlineDisplacements = outlineDisplacements
         self.grainBoundaryDisplacements = grainBoundaryDisplacements
+        self.overlayOutlineDisplacements = overlayOutlineDisplacements
     }
 }
 
@@ -362,11 +370,335 @@ public enum Field2DDisplayMode: String, CaseIterable, Identifiable, Sendable, Co
 
 // MARK: - Fast Builder: FieldSnapshot2D -> Metal Geometry, Values & Quiver
 
+public struct QuadSpatialIndex: Sendable {
+    public let xMin: Double
+    public let yMin: Double
+    public let invCellW: Double
+    public let invCellH: Double
+    public let nxBins: Int
+    public let nyBins: Int
+    public let bins: [[Int]]
+    public let deformScale: Double
+
+    public init?(snap: FieldSnapshot2D, deformScale: Double) {
+        guard snap.isUnstructured,
+              let quads = snap.quadIndices,
+              let vX = snap.vertexX,
+              let vY = snap.vertexY else { return nil }
+        let nE = quads.count / 4
+        let nV = min(vX.count, vY.count)
+        guard nE > 0, nV >= 4 else { return nil }
+        let u1 = snap.u1
+        let u2 = snap.u2
+        let hasDisp = (deformScale != 0.0 && snap.isPhaseField && u1 != nil && u2 != nil && u1!.count >= nV && u2!.count >= nV)
+        var minX = Double.infinity, maxX = -Double.infinity
+        var minY = Double.infinity, maxY = -Double.infinity
+        for i in 0..<nV {
+            let x = vX[i] + (hasDisp ? deformScale * u1![i] : 0.0)
+            let y = vY[i] + (hasDisp ? deformScale * u2![i] : 0.0)
+            guard x.isFinite && y.isFinite else { continue }
+            if x < minX { minX = x }
+            if x > maxX { maxX = x }
+            if y < minY { minY = y }
+            if y > maxY { maxY = y }
+        }
+        guard minX.isFinite, maxX.isFinite, minY.isFinite, maxY.isFinite else { return nil }
+        let padX = max(1e-6, 1e-4 * (maxX - minX))
+        let padY = max(1e-6, 1e-4 * (maxY - minY))
+        self.xMin = minX - padX
+        self.yMin = minY - padY
+        let nxB = 32
+        let nyB = 32
+        self.nxBins = nxB
+        self.nyBins = nyB
+        self.invCellW = Double(nxB) / max(1e-12, (maxX + padX) - self.xMin)
+        self.invCellH = Double(nyB) / max(1e-12, (maxY + padY) - self.yMin)
+        self.deformScale = deformScale
+        var tempBins = [[Int]](repeating: [], count: nxB * nyB)
+        for e in 0..<nE {
+            let base = 4 * e
+            var qMinX = Double.infinity, qMaxX = -Double.infinity
+            var qMinY = Double.infinity, qMaxY = -Double.infinity
+            for c in 0..<4 {
+                let nd = Int(quads[base + c])
+                guard nd >= 0 && nd < nV else { continue }
+                let x = vX[nd] + (hasDisp ? deformScale * u1![nd] : 0.0)
+                let y = vY[nd] + (hasDisp ? deformScale * u2![nd] : 0.0)
+                guard x.isFinite && y.isFinite else { continue }
+                if x < qMinX { qMinX = x }
+                if x > qMaxX { qMaxX = x }
+                if y < qMinY { qMinY = y }
+                if y > qMaxY { qMaxY = y }
+            }
+            guard qMinX.isFinite && qMaxX.isFinite && qMinY.isFinite && qMaxY.isFinite else { continue }
+            let ix0 = max(0, min(nxB - 1, Int(floor((qMinX - self.xMin) * invCellW))))
+            let ix1 = max(0, min(nxB - 1, Int(floor((qMaxX - self.xMin) * invCellW))))
+            let iy0 = max(0, min(nyB - 1, Int(floor((qMinY - self.yMin) * invCellH))))
+            let iy1 = max(0, min(nyB - 1, Int(floor((qMaxY - self.yMin) * invCellH))))
+            for by in iy0...iy1 {
+                let row = by * nxB
+                for bx in ix0...ix1 {
+                    tempBins[row + bx].append(e)
+                }
+            }
+        }
+        self.bins = tempBins
+    }
+
+    public func sample(snap: FieldSnapshot2D, field: [Double], at world: SIMD2<Float>) -> Double? {
+        guard let quads = snap.quadIndices, let vX = snap.vertexX, let vY = snap.vertexY else { return nil }
+        let nE = quads.count / 4
+        let nV = min(vX.count, vY.count)
+        let isCellCentered = (field.count == nE)
+        guard isCellCentered || field.count >= nV else { return nil }
+        let px = Double(world.x)
+        let py = Double(world.y)
+        guard px.isFinite && py.isFinite else { return nil }
+        let fx = (px - xMin) * invCellW
+        let fy = (py - yMin) * invCellH
+        guard fx >= 0.0 && fx < Double(nxBins) && fy >= 0.0 && fy < Double(nyBins) else { return nil }
+        let ix = Int(fx)
+        let iy = Int(fy)
+        let u1 = snap.u1
+        let u2 = snap.u2
+        let hasDisp = (deformScale != 0.0 && snap.isPhaseField && u1 != nil && u2 != nil && u1!.count >= nV && u2!.count >= nV)
+        @inline(__always) func baryHit(
+            _ x0: Double, _ y0: Double, _ f0: Double,
+            _ x1: Double, _ y1: Double, _ f1: Double,
+            _ x2: Double, _ y2: Double, _ f2: Double
+        ) -> Double? {
+            let d = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
+            guard abs(d) > 1e-18 else { return nil }
+            let l0 = ((y1 - y2) * (px - x2) + (x2 - x1) * (py - y2)) / d
+            let l1 = ((y2 - y0) * (px - x2) + (x0 - x2) * (py - y2)) / d
+            let l2 = 1.0 - l0 - l1
+            if l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4 {
+                return l0 * f0 + l1 * f1 + l2 * f2
+            }
+            return nil
+        }
+        for e in bins[iy * nxBins + ix] {
+            let base = 4 * e
+            let i0 = Int(quads[base]), i1 = Int(quads[base + 1]), i2 = Int(quads[base + 2]), i3 = Int(quads[base + 3])
+            guard i0 >= 0 && i0 < nV && i1 >= 0 && i1 < nV && i2 >= 0 && i2 < nV && i3 >= 0 && i3 < nV else { continue }
+            let x0 = vX[i0] + (hasDisp ? deformScale * u1![i0] : 0.0)
+            let y0 = vY[i0] + (hasDisp ? deformScale * u2![i0] : 0.0)
+            let x1 = vX[i1] + (hasDisp ? deformScale * u1![i1] : 0.0)
+            let y1 = vY[i1] + (hasDisp ? deformScale * u2![i1] : 0.0)
+            let x2 = vX[i2] + (hasDisp ? deformScale * u1![i2] : 0.0)
+            let y2 = vY[i2] + (hasDisp ? deformScale * u2![i2] : 0.0)
+            let x3 = vX[i3] + (hasDisp ? deformScale * u1![i3] : 0.0)
+            let y3 = vY[i3] + (hasDisp ? deformScale * u2![i3] : 0.0)
+            guard px >= min(min(x0, x1), min(x2, x3)) - 1e-9 && px <= max(max(x0, x1), max(x2, x3)) + 1e-9 &&
+                  py >= min(min(y0, y1), min(y2, y3)) - 1e-9 && py <= max(max(y0, y1), max(y2, y3)) + 1e-9 else { continue }
+            let f0 = isCellCentered ? field[e] : field[i0]
+            let f1 = isCellCentered ? field[e] : field[i1]
+            let f2 = isCellCentered ? field[e] : field[i2]
+            let f3 = isCellCentered ? field[e] : field[i3]
+            if let hit = baryHit(x0, y0, f0, x1, y1, f1, x2, y2, f2) { return hit }
+            if let hit = baryHit(x0, y0, f0, x2, y2, f2, x3, y3, f3) { return hit }
+        }
+        return nil
+    }
+}
+
 public enum Field2DMeshBuilder {
 
+    public static func geometryID(for snap: FieldSnapshot2D) -> String {
+        "\(snap.isPhaseField ? "pf" : "sc")_\(snap.nx)x\(snap.ny)e\(snap.elementCount)s\(snap.subdivisions)_\(snap.xMin)_\(snap.yMin)_\(snap.lx)_\(snap.ly)_\(snap.meshGeometryTag)"
+    }
+
+    public static func geometryID(for snap: FieldSnapshot2D, filmOutlineSource: FieldSnapshot2D?) -> String {
+        geometryID(for: snap) + (filmOutlineSource.map { "_ov_" + geometryID(for: $0) } ?? "")
+    }
+
+    public static func displaySnapshot(for snap: FieldSnapshot2D, mode: Field2DDisplayMode) -> FieldSnapshot2D {
+        guard (mode == .substratePlasticStrain || mode == .substrateVonMises),
+              let ov = snap.substrateOverlay else { return snap }
+        let nV = min(ov.vertexX.count, ov.vertexY.count)
+        let nE = max(1, ov.quadIndices.count / 4)
+        let approxN = max(2, Int(Double(nE).squareRoot().rounded()))
+        let zeros = [Double](repeating: 0.0, count: nV)
+        var gn = [Double](repeating: 0.0, count: nV)
+        var maxU1 = 0.0, maxU2 = 0.0
+        for i in 0..<nV {
+            let w1v = i < ov.w1.count ? ov.w1[i] : 0.0
+            let w2v = i < ov.w2.count ? ov.w2[i] : 0.0
+            gn[i] = hypot(w1v, w2v)
+            if i < ov.u1.count { maxU1 = max(maxU1, abs(ov.u1[i])) }
+            if i < ov.u2.count { maxU2 = max(maxU2, abs(ov.u2[i])) }
+        }
+        return FieldSnapshot2D(
+            nx: approxN, ny: approxN, subdivisions: 1,
+            lx: ov.lx, ly: ov.ly,
+            xs: [ov.xMin, ov.xMin + ov.lx],
+            ys: [ov.yMin, ov.yMin + ov.ly],
+            w: zeros, u: zeros,
+            gx: ov.w1, gy: ov.w2, gradNorm: gn, minEllipticity: zeros,
+            u1: ov.u1, u2: ov.u2, w1: ov.w1, w2: ov.w2,
+            alpha: zeros,
+            substratePlasticStrain: ov.plasticStrain,
+            substrateVonMises: ov.vonMises,
+            vertexX: ov.vertexX,
+            vertexY: ov.vertexY,
+            quadIndices: ov.quadIndices,
+            boundaryEdges: ov.boundaryEdges,
+            xMin: ov.xMin,
+            yMin: ov.yMin,
+            substrateOverlay: nil,
+            maxAbsU1: maxU1,
+            maxAbsU2: maxU2,
+            maxAbsWz: 0.0,
+            meshKindLabel: "C⁰ Q1 Substrate",
+            meshGeometryTag: "\(snap.meshGeometryTag)_subov"
+        )
+    }
+
+    private static func buildFilmOutlineOverlayPositions(from src: FieldSnapshot2D?) -> [SIMD2<Float>] {
+        guard let src else { return [] }
+        if let vX = src.vertexX, let vY = src.vertexY, let bEdges = src.boundaryEdges {
+            let nV = min(vX.count, vY.count)
+            var segs: [SIMD2<Float>] = []
+            segs.reserveCapacity(bEdges.count)
+            var i = 0
+            while i + 1 < bEdges.count {
+                let a = Int(bEdges[i]), b = Int(bEdges[i + 1])
+                if a >= 0 && a < nV && b >= 0 && b < nV {
+                    segs.append(SIMD2<Float>(Float(vX[a]), Float(vY[a])))
+                    segs.append(SIMD2<Float>(Float(vX[b]), Float(vY[b])))
+                }
+                i += 2
+            }
+            return segs
+        }
+        let gnx = src.gridNx, gny = src.gridNy
+        guard gnx >= 2, gny >= 2 else { return [] }
+        let vX = src.vertexX, vY = src.vertexY
+        let hasExp = (vX != nil && vY != nil && vX!.count >= gnx * gny && vY!.count >= gnx * gny)
+        @inline(__always) func p(_ ix: Int, _ iy: Int) -> SIMD2<Float> {
+            if hasExp {
+                let idx = iy * gnx + ix
+                return SIMD2<Float>(Float(vX![idx]), Float(vY![idx]))
+            }
+            return SIMD2<Float>(Float(src.xs[ix]), Float(src.ys[iy]))
+        }
+        var out: [SIMD2<Float>] = []
+        for ix in 0..<(gnx - 1) {
+            out.append(p(ix, 0)); out.append(p(ix + 1, 0))
+            out.append(p(ix, gny - 1)); out.append(p(ix + 1, gny - 1))
+        }
+        for iy in 0..<(gny - 1) {
+            out.append(p(0, iy)); out.append(p(0, iy + 1))
+            out.append(p(gnx - 1, iy)); out.append(p(gnx - 1, iy + 1))
+        }
+        return out
+    }
+
+    private static func buildFilmOutlineOverlayDisplacements(from src: FieldSnapshot2D?) -> [SIMD2<Float>] {
+        guard let src, src.isPhaseField, let u1 = src.u1, let u2 = src.u2 else { return [] }
+        if let bEdges = src.boundaryEdges {
+            let nV = min(u1.count, u2.count)
+            var segs: [SIMD2<Float>] = []
+            segs.reserveCapacity(bEdges.count)
+            var i = 0
+            while i + 1 < bEdges.count {
+                let a = Int(bEdges[i]), b = Int(bEdges[i + 1])
+                if a >= 0 && a < nV && b >= 0 && b < nV {
+                    segs.append(SIMD2<Float>(Float(u1[a]), Float(u2[a])))
+                    segs.append(SIMD2<Float>(Float(u1[b]), Float(u2[b])))
+                }
+                i += 2
+            }
+            return segs
+        }
+        let gnx = src.gridNx, gny = src.gridNy
+        guard gnx >= 2, gny >= 2, u1.count >= gnx * gny, u2.count >= gnx * gny else { return [] }
+        @inline(__always) func d(_ ix: Int, _ iy: Int) -> SIMD2<Float> {
+            let idx = iy * gnx + ix
+            return SIMD2<Float>(Float(u1[idx]), Float(u2[idx]))
+        }
+        var out: [SIMD2<Float>] = []
+        for ix in 0..<(gnx - 1) {
+            out.append(d(ix, 0)); out.append(d(ix + 1, 0))
+            out.append(d(ix, gny - 1)); out.append(d(ix + 1, gny - 1))
+        }
+        for iy in 0..<(gny - 1) {
+            out.append(d(0, iy)); out.append(d(0, iy + 1))
+            out.append(d(gnx - 1, iy)); out.append(d(gnx - 1, iy + 1))
+        }
+        return out
+    }
+
     /// Builds cached triangle-soup geometry + clean element grid lines + domain outline
-    /// (supports both uniform grids and non-uniform isoparametric jittered Q1 meshes).
-    public static func buildGeometry(for snap: FieldSnapshot2D) -> MeshGeometry {
+    /// (supports both uniform grids, jittered Q1 meshes, and arbitrary unstructured all-quad meshes).
+    public static func buildGeometry(for snap: FieldSnapshot2D, filmOutlineSource: FieldSnapshot2D? = nil) -> MeshGeometry {
+        let overlaySegs = buildFilmOutlineOverlayPositions(from: filmOutlineSource)
+        if snap.isUnstructured,
+           let quads = snap.quadIndices,
+           let vX = snap.vertexX,
+           let vY = snap.vertexY {
+            let nE = quads.count / 4
+            let nV = min(vX.count, vY.count)
+            @inline(__always) func posAtNode(_ nd: Int) -> SIMD2<Float> {
+                SIMD2<Float>(Float(vX[nd]), Float(vY[nd]))
+            }
+            var tri: [SIMD2<Float>] = []
+            tri.reserveCapacity(nE * 6)
+            var edges: [SIMD2<Float>] = []
+            edges.reserveCapacity(nE * 4)
+            var gbSegments: [SIMD2<Float>] = []
+            let gIDs = (snap.grainID?.count == nE) ? snap.grainID : nil
+            let gOrient = (snap.grainOrientation?.count == nE) ? snap.grainOrientation : nil
+            var seenEdges: [UInt64: Int] = [:]
+            seenEdges.reserveCapacity(nE * 2)
+            for e in 0..<nE {
+                let base = 4 * e
+                let i0 = Int(quads[base]), i1 = Int(quads[base + 1]), i2 = Int(quads[base + 2]), i3 = Int(quads[base + 3])
+                guard i0 >= 0 && i0 < nV && i1 >= 0 && i1 < nV && i2 >= 0 && i2 < nV && i3 >= 0 && i3 < nV else { continue }
+                let p0 = posAtNode(i0), p1 = posAtNode(i1), p2 = posAtNode(i2), p3 = posAtNode(i3)
+                tri.append(contentsOf: [p0, p1, p2, p0, p2, p3])
+                let corners = [(i0, i1), (i1, i2), (i2, i3), (i3, i0)]
+                for (a, b) in corners {
+                    let lo = min(a, b), hi = max(a, b)
+                    let key = (UInt64(UInt32(lo)) << 32) | UInt64(UInt32(hi))
+                    if let prevE = seenEdges[key] {
+                        if let gIDs, gIDs[prevE] != gIDs[e] {
+                            gbSegments.append(posAtNode(a))
+                            gbSegments.append(posAtNode(b))
+                        } else if let gOrient, gIDs == nil, abs(gOrient[prevE] - gOrient[e]) > 1e-6 {
+                            gbSegments.append(posAtNode(a))
+                            gbSegments.append(posAtNode(b))
+                        }
+                    } else {
+                        seenEdges[key] = e
+                        edges.append(posAtNode(a))
+                        edges.append(posAtNode(b))
+                    }
+                }
+            }
+            var outline: [SIMD2<Float>] = []
+            if let bEdges = snap.boundaryEdges {
+                outline.reserveCapacity(bEdges.count)
+                var i = 0
+                while i + 1 < bEdges.count {
+                    let a = Int(bEdges[i]), b = Int(bEdges[i + 1])
+                    if a >= 0 && a < nV && b >= 0 && b < nV {
+                        outline.append(posAtNode(a))
+                        outline.append(posAtNode(b))
+                    }
+                    i += 2
+                }
+            }
+            return MeshGeometry(
+                id: geometryID(for: snap, filmOutlineSource: filmOutlineSource),
+                triPositions: tri,
+                edgePositions: edges,
+                outlineSegments: outline,
+                grainBoundarySegments: gbSegments,
+                overlayOutlineSegments: overlaySegs
+            )
+        }
+
         let gnx = snap.gridNx
         let gny = snap.gridNy
         let cellCount = max(0, (gnx - 1) * (gny - 1))
@@ -487,13 +819,78 @@ public enum Field2DMeshBuilder {
             }
         }
 
-        let geomID = "\(snap.isPhaseField ? "pf" : "sc")_\(snap.nx)x\(snap.ny)s\(snap.subdivisions)_\(snap.lx)_\(snap.ly)_\(snap.meshGeometryTag)"
-        return MeshGeometry(id: geomID, triPositions: tri, edgePositions: edges, outlineSegments: outline, grainBoundarySegments: gbSegments)
+        let geomID = geometryID(for: snap, filmOutlineSource: filmOutlineSource)
+        return MeshGeometry(id: geomID, triPositions: tri, edgePositions: edges, outlineSegments: outline, grainBoundarySegments: gbSegments, overlayOutlineSegments: overlaySegs)
     }
 
     /// Builds per-vertex total displacements `(u1, u2)` aligned 1:1 with `buildGeometry` for GPU-uniform deformation.
-    public static func buildDisplacements(for snap: FieldSnapshot2D, version: Int) -> MeshDisplacements? {
+    public static func buildDisplacements(for snap: FieldSnapshot2D, version: Int, filmOutlineSource: FieldSnapshot2D? = nil) -> MeshDisplacements? {
         guard snap.isPhaseField, let u1 = snap.u1, let u2 = snap.u2 else { return nil }
+        let overlayDisp = buildFilmOutlineOverlayDisplacements(from: filmOutlineSource)
+        if snap.isUnstructured, let quads = snap.quadIndices {
+            let nE = quads.count / 4
+            let nV = min(u1.count, u2.count)
+            guard nV >= 4 else { return nil }
+            @inline(__always) func dispAtNode(_ nd: Int) -> SIMD2<Float> {
+                SIMD2<Float>(Float(u1[nd]), Float(u2[nd]))
+            }
+            var triD: [SIMD2<Float>] = []
+            triD.reserveCapacity(nE * 6)
+            var edgeD: [SIMD2<Float>] = []
+            edgeD.reserveCapacity(nE * 4)
+            var gbD: [SIMD2<Float>] = []
+            let gIDs = (snap.grainID?.count == nE) ? snap.grainID : nil
+            let gOrient = (snap.grainOrientation?.count == nE) ? snap.grainOrientation : nil
+            var seenEdges: [UInt64: Int] = [:]
+            seenEdges.reserveCapacity(nE * 2)
+            for e in 0..<nE {
+                let base = 4 * e
+                let i0 = Int(quads[base]), i1 = Int(quads[base + 1]), i2 = Int(quads[base + 2]), i3 = Int(quads[base + 3])
+                guard i0 >= 0 && i0 < nV && i1 >= 0 && i1 < nV && i2 >= 0 && i2 < nV && i3 >= 0 && i3 < nV else { continue }
+                let d0 = dispAtNode(i0), d1 = dispAtNode(i1), d2 = dispAtNode(i2), d3 = dispAtNode(i3)
+                triD.append(contentsOf: [d0, d1, d2, d0, d2, d3])
+                let corners = [(i0, i1), (i1, i2), (i2, i3), (i3, i0)]
+                for (a, b) in corners {
+                    let lo = min(a, b), hi = max(a, b)
+                    let key = (UInt64(UInt32(lo)) << 32) | UInt64(UInt32(hi))
+                    if let prevE = seenEdges[key] {
+                        if let gIDs, gIDs[prevE] != gIDs[e] {
+                            gbD.append(dispAtNode(a))
+                            gbD.append(dispAtNode(b))
+                        } else if let gOrient, gIDs == nil, abs(gOrient[prevE] - gOrient[e]) > 1e-6 {
+                            gbD.append(dispAtNode(a))
+                            gbD.append(dispAtNode(b))
+                        }
+                    } else {
+                        seenEdges[key] = e
+                        edgeD.append(dispAtNode(a))
+                        edgeD.append(dispAtNode(b))
+                    }
+                }
+            }
+            var outD: [SIMD2<Float>] = []
+            if let bEdges = snap.boundaryEdges {
+                outD.reserveCapacity(bEdges.count)
+                var i = 0
+                while i + 1 < bEdges.count {
+                    let a = Int(bEdges[i]), b = Int(bEdges[i + 1])
+                    if a >= 0 && a < nV && b >= 0 && b < nV {
+                        outD.append(dispAtNode(a))
+                        outD.append(dispAtNode(b))
+                    }
+                    i += 2
+                }
+            }
+            return MeshDisplacements(
+                version: version,
+                triDisplacements: triD,
+                edgeDisplacements: edgeD,
+                outlineDisplacements: outD,
+                grainBoundaryDisplacements: gbD,
+                overlayOutlineDisplacements: overlayDisp
+            )
+        }
+
         let gnx = snap.gridNx
         let gny = snap.gridNy
         guard gnx >= 2, gny >= 2, u1.count >= gnx * gny, u2.count >= gnx * gny else { return nil }
@@ -589,7 +986,8 @@ public enum Field2DMeshBuilder {
             triDisplacements: triD,
             edgeDisplacements: edgeD,
             outlineDisplacements: outD,
-            grainBoundaryDisplacements: gbD
+            grainBoundaryDisplacements: gbD,
+            overlayOutlineDisplacements: overlayDisp
         )
     }
 
@@ -605,11 +1003,17 @@ public enum Field2DMeshBuilder {
         let gny = snap.gridNy
         let cellNx = max(1, gnx - 1)
         let cellNy = max(1, gny - 1)
-        let cellCount = cellNx * cellNy
+        let cellCount = snap.isUnstructured ? snap.elementCount : (cellNx * cellNy)
         let raw = mode.values(from: snap)
-        let isCellCentered = (gnx >= 2 && gny >= 2 && raw.count == cellCount)
-        guard gnx >= 2, gny >= 2, isCellCentered || raw.count >= gnx * gny else {
-            return (MeshValues(version: version, perVertex: []), 0, 1)
+        let isCellCentered = snap.isUnstructured ? (raw.count == cellCount) : (gnx >= 2 && gny >= 2 && raw.count == cellCount)
+        if snap.isUnstructured {
+            guard let quads = snap.quadIndices, !quads.isEmpty, isCellCentered || raw.count >= snap.vertexCount else {
+                return (MeshValues(version: version, perVertex: []), 0, 1)
+            }
+        } else {
+            guard gnx >= 2, gny >= 2, isCellCentered || raw.count >= gnx * gny else {
+                return (MeshValues(version: version, perVertex: []), 0, 1)
+            }
         }
 
         var lo = Float.infinity
@@ -651,7 +1055,25 @@ public enum Field2DMeshBuilder {
 
         var perV: [Float] = []
         perV.reserveCapacity(cellCount * 6)
-        if isCellCentered {
+        if snap.isUnstructured, let quads = snap.quadIndices {
+            if isCellCentered {
+                for e in 0..<cellCount {
+                    let ve = Float(raw[e])
+                    perV.append(contentsOf: [ve, ve, ve, ve, ve, ve])
+                }
+            } else {
+                let rCount = raw.count
+                for e in 0..<cellCount {
+                    let base = 4 * e
+                    let i0 = Int(quads[base]), i1 = Int(quads[base + 1]), i2 = Int(quads[base + 2]), i3 = Int(quads[base + 3])
+                    let v0 = i0 < rCount ? Float(raw[i0]) : 0
+                    let v1 = i1 < rCount ? Float(raw[i1]) : 0
+                    let v2 = i2 < rCount ? Float(raw[i2]) : 0
+                    let v3 = i3 < rCount ? Float(raw[i3]) : 0
+                    perV.append(contentsOf: [v0, v1, v2, v0, v2, v3])
+                }
+            }
+        } else if isCellCentered {
             for iy in 0..<cellNy {
                 let row = iy * cellNx
                 for ix in 0..<cellNx {
@@ -674,21 +1096,33 @@ public enum Field2DMeshBuilder {
         }
         var alphaOv: [Float]? = nil
         if includeCrackOverlay && snap.isPhaseField && (mode == .grainOrientation || mode == .grainModulus),
-           let alphaArr = snap.alpha, alphaArr.count >= gnx * gny {
-            var ov: [Float] = []
-            ov.reserveCapacity(cellCount * 6)
-            for iy in 0..<cellNy {
-                let r0 = iy * gnx
-                let r1 = (iy + 1) * gnx
-                for ix in 0..<cellNx {
-                    let a00 = Float(alphaArr[r0 + ix])
-                    let a10 = Float(alphaArr[r0 + ix + 1])
-                    let a11 = Float(alphaArr[r1 + ix + 1])
-                    let a01 = Float(alphaArr[r1 + ix])
-                    ov.append(contentsOf: [a00, a10, a11, a00, a11, a01])
+           let alphaArr = snap.alpha {
+            if snap.isUnstructured, let quads = snap.quadIndices, alphaArr.count >= snap.vertexCount {
+                var ov: [Float] = []
+                ov.reserveCapacity(cellCount * 6)
+                for e in 0..<cellCount {
+                    let base = 4 * e
+                    let i0 = Int(quads[base]), i1 = Int(quads[base + 1]), i2 = Int(quads[base + 2]), i3 = Int(quads[base + 3])
+                    let a0 = Float(alphaArr[i0]), a1 = Float(alphaArr[i1]), a2 = Float(alphaArr[i2]), a3 = Float(alphaArr[i3])
+                    ov.append(contentsOf: [a0, a1, a2, a0, a2, a3])
                 }
+                alphaOv = ov
+            } else if !snap.isUnstructured && alphaArr.count >= gnx * gny {
+                var ov: [Float] = []
+                ov.reserveCapacity(cellCount * 6)
+                for iy in 0..<cellNy {
+                    let r0 = iy * gnx
+                    let r1 = (iy + 1) * gnx
+                    for ix in 0..<cellNx {
+                        let a00 = Float(alphaArr[r0 + ix])
+                        let a10 = Float(alphaArr[r0 + ix + 1])
+                        let a11 = Float(alphaArr[r1 + ix + 1])
+                        let a01 = Float(alphaArr[r1 + ix])
+                        ov.append(contentsOf: [a00, a10, a11, a00, a11, a01])
+                    }
+                }
+                alphaOv = ov
             }
-            alphaOv = ov
         }
         return (MeshValues(version: version, perVertex: perV, alphaOverlay: alphaOv), lo, hi)
     }
@@ -747,6 +1181,50 @@ public enum Field2DMeshBuilder {
 
         let vX = snap.vertexX
         let vY = snap.vertexY
+
+        if snap.isUnstructured, let vX, let vY {
+            let nV = min(vX.count, min(vY.count, min(snap.gx.count, snap.gy.count)))
+            let binsX = 14, binsY = 10
+            var bestNode = [Int](repeating: -1, count: binsX * binsY)
+            var bestDist2 = [Double](repeating: Double.infinity, count: binsX * binsY)
+            let invLx = 1.0 / max(1e-12, snap.lx)
+            let invLy = 1.0 / max(1e-12, snap.ly)
+            for idx in 0..<nV {
+                let u = (vX[idx] - snap.xMin) * invLx
+                let v = (vY[idx] - snap.yMin) * invLy
+                let bx = max(0, min(binsX - 1, Int(floor(u * Double(binsX)))))
+                let by = max(0, min(binsY - 1, Int(floor(v * Double(binsY)))))
+                let du = u * Double(binsX) - (Double(bx) + 0.5)
+                let dv = v * Double(binsY) - (Double(by) + 0.5)
+                let d2 = du * du + dv * dv
+                let bIdx = by * binsX + bx
+                if d2 < bestDist2[bIdx] {
+                    bestDist2[bIdx] = d2
+                    bestNode[bIdx] = idx
+                }
+            }
+            for idx in bestNode where idx >= 0 {
+                let gx = snap.gx[idx]
+                let gy = snap.gy[idx]
+                let mag = hypot(gx, gy)
+                guard mag.isFinite && mag > 1e-6 * maxMag else { continue }
+                let len = max(0.22 * maxArrowLen, Float(mag / maxMag) * maxArrowLen)
+                let dir = SIMD2<Float>(Float(gx / mag), Float(gy / mag))
+                var center = SIMD2<Float>(Float(vX[idx]), Float(vY[idx]))
+                if deformScale != 0.0, let u1Arr, let u2Arr, idx < u1Arr.count, idx < u2Arr.count {
+                    center += deformScale * SIMD2<Float>(Float(u1Arr[idx]), Float(u2Arr[idx]))
+                }
+                let origin = center - dir * (0.5 * len)
+                let sw = maxArrowLen * 0.065
+                let hl = len * 0.34
+                let hw = maxArrowLen * 0.165
+                emitArrow(origin: origin - dir * (sw * 0.6), dir: dir, length: len + sw * 1.4, shaftHalfW: sw * 1.65, headLen: hl * 1.15, headHalfW: hw * 1.38, into: &haloTris)
+                emitArrow(origin: origin, dir: dir, length: len, shaftHalfW: sw, headLen: hl, headHalfW: hw, into: &arrowTris)
+                count += 1
+            }
+            return MeshQuiver(version: version, arrowCount: count, maxMagnitude: rawMaxMag, haloTriangles: haloTris, arrowTriangles: arrowTris)
+        }
+
         let hasExplicitVerts = (vX != nil && vY != nil && vX!.count >= gnx * gny && vY!.count >= gnx * gny)
 
         for iy in stride(from: strideY / 2, to: gny, by: strideY) {
@@ -799,8 +1277,15 @@ public enum Field2DMeshBuilder {
         snap: FieldSnapshot2D,
         field: [Double],
         at world: SIMD2<Float>,
-        deformScale: Float = 0.0
+        deformScale: Float = 0.0,
+        spatialIndex: QuadSpatialIndex? = nil
     ) -> Double? {
+        if snap.isUnstructured {
+            if let qIdx = spatialIndex {
+                return qIdx.sample(snap: snap, field: field, at: world)
+            }
+            return QuadSpatialIndex(snap: snap, deformScale: Double(deformScale))?.sample(snap: snap, field: field, at: world)
+        }
         let gnx = snap.gridNx
         let gny = snap.gridNy
         let cellNx = max(1, gnx - 1)
@@ -1166,12 +1651,14 @@ public final class MetalMesh2DRenderer: NSObject, MTKViewDelegate {
     private var triBuffer: MTLBuffer?, triCount = 0
     private var edgeBuffer: MTLBuffer?, edgeCount = 0
     private var outlineBuffer: MTLBuffer?, outlineCount = 0
+    private var overlayOutlineBuffer: MTLBuffer?, overlayOutlineCount = 0
     private var gbBuffer: MTLBuffer?, gbCount = 0
     private var valueBuffer: MTLBuffer?
     private var alphaOverlayBuffer: MTLBuffer?
     private var triDispBuffer: MTLBuffer?
     private var edgeDispBuffer: MTLBuffer?
     private var outlineDispBuffer: MTLBuffer?
+    private var overlayOutlineDispBuffer: MTLBuffer?
     private var gbDispBuffer: MTLBuffer?
     private var quiverHaloBuffer: MTLBuffer?, quiverHaloCount = 0
     private var quiverArrowBuffer: MTLBuffer?, quiverArrowCount = 0
@@ -1273,12 +1760,14 @@ public final class MetalMesh2DRenderer: NSObject, MTKViewDelegate {
                 triDispBuffer = makeBuffer(d.triDisplacements)
                 edgeDispBuffer = (d.edgeDisplacements.count == edgeCount) ? makeBuffer(d.edgeDisplacements) : nil
                 outlineDispBuffer = (d.outlineDisplacements.count == outlineCount) ? makeBuffer(d.outlineDisplacements) : nil
+                overlayOutlineDispBuffer = (d.overlayOutlineDisplacements.count == overlayOutlineCount) ? makeBuffer(d.overlayOutlineDisplacements) : nil
                 gbDispBuffer = (d.grainBoundaryDisplacements.count == gbCount) ? makeBuffer(d.grainBoundaryDisplacements) : nil
                 refTriDisplacements = d.triDisplacements
             } else {
                 triDispBuffer = nil
                 edgeDispBuffer = nil
                 outlineDispBuffer = nil
+                overlayOutlineDispBuffer = nil
                 gbDispBuffer = nil
                 refTriDisplacements = []
             }
@@ -1318,8 +1807,8 @@ public final class MetalMesh2DRenderer: NSObject, MTKViewDelegate {
 
     private func upload(_ g: MeshGeometry?) {
         guard let g else {
-            triBuffer = nil; edgeBuffer = nil; outlineBuffer = nil; gbBuffer = nil
-            triCount = 0; edgeCount = 0; outlineCount = 0; gbCount = 0
+            triBuffer = nil; edgeBuffer = nil; outlineBuffer = nil; overlayOutlineBuffer = nil; gbBuffer = nil
+            triCount = 0; edgeCount = 0; outlineCount = 0; overlayOutlineCount = 0; gbCount = 0
             refTriPositions = []; refTriDisplacements = []
             return
         }
@@ -1330,6 +1819,8 @@ public final class MetalMesh2DRenderer: NSObject, MTKViewDelegate {
         edgeCount = g.edgePositions.count
         outlineBuffer = makeBuffer(g.outlineSegments)
         outlineCount = g.outlineSegments.count
+        overlayOutlineBuffer = makeBuffer(g.overlayOutlineSegments)
+        overlayOutlineCount = g.overlayOutlineSegments.count
         gbBuffer = makeBuffer(g.grainBoundarySegments)
         gbCount = g.grainBoundarySegments.count
         let newBounds = g.bounds
@@ -1545,6 +2036,16 @@ public final class MetalMesh2DRenderer: NSObject, MTKViewDelegate {
             enc.setVertexBuffer(outlineDispBuffer ?? ob, offset: 0, index: 3)
             setU(uniforms(appearance.outlineColor, hasDisp: hasD))
             enc.drawPrimitives(type: .line, vertexStart: 0, vertexCount: outlineCount)
+        }
+
+        // 3b. Carved film outline overlay (patterned bilayer continuous-substrate inspection)
+        if appearance.showOutline, let oob = overlayOutlineBuffer, overlayOutlineCount > 0 {
+            let hasD = overlayOutlineDispBuffer != nil
+            enc.setRenderPipelineState(solidPipeline)
+            enc.setVertexBuffer(oob, offset: 0, index: 0)
+            enc.setVertexBuffer(overlayOutlineDispBuffer ?? oob, offset: 0, index: 3)
+            setU(uniforms(appearance.overlayOutlineColor, hasDisp: hasD))
+            enc.drawPrimitives(type: .line, vertexStart: 0, vertexCount: overlayOutlineCount)
         }
 
         // 4. Quiver arrows (already positioned in deformed coordinates when deformScale != 0)

@@ -1,6 +1,7 @@
 import Foundation
 import Accelerate
 import CAccelerateLAPACK
+import Dispatch
 
 // MARK: - Cached Symbolic Factorization Holder
 
@@ -140,6 +141,7 @@ public final class SparseCholeskyFactor: @unchecked Sendable {
     private let fallbackInvSqrtDiag: [Double]
     private var validNumeric: Bool
     private var validSubfactor: Bool
+    private let solveWorkspace: UnsafeMutableRawPointer?
 
     /// Factor SPD sparse matrix `A`. If `A` is near-semidefinite, automatically retries with tiny diagonal regularization;
     /// falls back cleanly to Jacobi diagonal inverse if Cholesky still fails (never crashes).
@@ -238,9 +240,26 @@ public final class SparseCholeskyFactor: @unchecked Sendable {
             self.subPLPST = SparseOpaqueSubfactor_Double()
             self.validSubfactor = false
         }
+
+        if self.validNumeric || self.validSubfactor {
+            let wsNum = self.validNumeric
+                ? (Int(self.numeric.solveWorkspaceRequiredStatic) + Int(self.numeric.solveWorkspaceRequiredPerRHS))
+                : 0
+            let wsSub1 = self.validSubfactor
+                ? (Int(self.subPLPS.workspaceRequiredStatic) + Int(self.subPLPS.workspaceRequiredPerRHS))
+                : 0
+            let wsSub2 = self.validSubfactor
+                ? (Int(self.subPLPST.workspaceRequiredStatic) + Int(self.subPLPST.workspaceRequiredPerRHS))
+                : 0
+            let maxWs = max(wsNum, max(wsSub1, wsSub2))
+            self.solveWorkspace = UnsafeMutableRawPointer.allocate(byteCount: max(16, maxWs), alignment: 16)
+        } else {
+            self.solveWorkspace = nil
+        }
     }
 
     deinit {
+        solveWorkspace?.deallocate()
         if validSubfactor {
             SparseCleanup(subPLPST)
             SparseCleanup(subPLPS)
@@ -261,16 +280,16 @@ public final class SparseCholeskyFactor: @unchecked Sendable {
             for i in 0..<n { out[i] = fallbackInvDiag[i] * rhs[i] }
             return out
         }
-        var b = rhs
-        var x = [Double](repeating: 0.0, count: n)
+        var x = rhs
         lock.lock()
         defer { lock.unlock() }
         withExtendedLifetime(cache) {
-            b.withUnsafeMutableBufferPointer { bPtr in
-                x.withUnsafeMutableBufferPointer { xPtr in
-                    let bVec = DenseVector_Double(count: Int32(n), data: bPtr.baseAddress!)
-                    let xVec = DenseVector_Double(count: Int32(n), data: xPtr.baseAddress!)
-                    SparseSolve(numeric, bVec, xVec)
+            x.withUnsafeMutableBufferPointer { xPtr in
+                let xVec = DenseVector_Double(count: Int32(n), data: xPtr.baseAddress!)
+                if let ws = solveWorkspace {
+                    SparseSolve(numeric, xVec, ws)
+                } else {
+                    SparseSolve(numeric, xVec)
                 }
             }
         }
@@ -290,16 +309,16 @@ public final class SparseCholeskyFactor: @unchecked Sendable {
             for i in 0..<n { out[i] = fallbackInvSqrtDiag[i] * g[i] }
             return out
         }
-        var b = g
-        var x = [Double](repeating: 0.0, count: n)
+        var x = g
         lock.lock()
         defer { lock.unlock() }
         withExtendedLifetime(cache) {
-            b.withUnsafeMutableBufferPointer { bPtr in
-                x.withUnsafeMutableBufferPointer { xPtr in
-                    let bVec = DenseVector_Double(count: Int32(n), data: bPtr.baseAddress!)
-                    let xVec = DenseVector_Double(count: Int32(n), data: xPtr.baseAddress!)
-                    SparseSolve(subPLPS, bVec, xVec)
+            x.withUnsafeMutableBufferPointer { xPtr in
+                let xVec = DenseVector_Double(count: Int32(n), data: xPtr.baseAddress!)
+                if let ws = solveWorkspace {
+                    SparseSolve(subPLPS, xVec, ws)
+                } else {
+                    SparseSolve(subPLPS, xVec)
                 }
             }
         }
@@ -318,22 +337,95 @@ public final class SparseCholeskyFactor: @unchecked Sendable {
             for i in 0..<n { out[i] = fallbackInvSqrtDiag[i] * z[i] }
             return out
         }
-        var b = z
-        var x = [Double](repeating: 0.0, count: n)
+        var x = z
         lock.lock()
         defer { lock.unlock() }
         withExtendedLifetime(cache) {
-            b.withUnsafeMutableBufferPointer { bPtr in
-                x.withUnsafeMutableBufferPointer { xPtr in
-                    let bVec = DenseVector_Double(count: Int32(n), data: bPtr.baseAddress!)
-                    let xVec = DenseVector_Double(count: Int32(n), data: xPtr.baseAddress!)
-                    SparseSolve(subPLPST, bVec, xVec)
+            x.withUnsafeMutableBufferPointer { xPtr in
+                let xVec = DenseVector_Double(count: Int32(n), data: xPtr.baseAddress!)
+                if let ws = solveWorkspace {
+                    SparseSolve(subPLPST, xVec, ws)
+                } else {
+                    SparseSolve(subPLPST, xVec)
                 }
             }
         }
         if x.allSatisfy(\.isFinite) { return x }
         for i in 0..<n { x[i] = fallbackInvSqrtDiag[i] * z[i] }
         return x
+    }
+}
+
+/// Thread-safe reusable scratch pool for zero-allocation parallel FEM gradient evaluation.
+internal final class GradientScratchPool: @unchecked Sendable {
+    private let lock = NSLock()
+    private var freeBuffers: [[Double]] = []
+
+    private func checkout(minCount: Int) -> [Double] {
+        lock.lock()
+        var buf = freeBuffers.popLast() ?? []
+        lock.unlock()
+        if buf.count < minCount {
+            buf = [Double](repeating: 0.0, count: minCount)
+        }
+        return buf
+    }
+
+    private func checkin(_ buf: [Double]) {
+        lock.lock()
+        if freeBuffers.count < 4 {
+            freeBuffers.append(buf)
+        }
+        lock.unlock()
+    }
+
+    func withScratch<R>(count minCount: Int, _ body: (UnsafeMutablePointer<Double>) -> R) -> R {
+        guard minCount > 0 else {
+            var dummy = 0.0
+            return withUnsafeMutablePointer(to: &dummy) { body($0) }
+        }
+        var buf = checkout(minCount: minCount)
+        defer { checkin(buf) }
+        return buf.withUnsafeMutableBufferPointer { ptr in
+            body(ptr.baseAddress!)
+        }
+    }
+}
+
+/// Parallel vectorized accumulation of `nChunks` per-worker slices (each of length `stride`)
+/// into `dst[offset ..< offset + stride]`.
+internal func parallelReduceChunks(
+    scratch: UnsafePointer<Double>,
+    nChunks: Int,
+    stride: Int,
+    into dst: inout [Double],
+    offset: Int = 0
+) {
+    guard stride > 0, nChunks > 0 else { return }
+    precondition(offset >= 0 && offset + stride <= dst.count, "parallelReduceChunks out-of-bounds destination slice")
+    nonisolated(unsafe) let srcBase = scratch
+    dst.withUnsafeMutableBufferPointer { dstBuf in
+        guard let dstBase = dstBuf.baseAddress else { return }
+        let outBase = dstBase + offset
+        let nWorkers = (stride >= 4096 && nChunks > 1) ? min(nChunks, max(2, stride / 2048)) : 1
+        nonisolated(unsafe) let dstOut = outBase
+        let reduceRange: @Sendable (Int, Int) -> Void = { lo, hi in
+            let len = vDSP_Length(hi - lo)
+            let dPtr = dstOut + lo
+            for c in 0..<nChunks {
+                vDSP_vaddD(dPtr, 1, srcBase + c * stride + lo, 1, dPtr, 1, len)
+            }
+        }
+        if nWorkers == 1 {
+            reduceRange(0, stride)
+        } else {
+            let block = (stride + nWorkers - 1) / nWorkers
+            DispatchQueue.concurrentPerform(iterations: nWorkers) { w in
+                let lo = w * block
+                let hi = min(stride, lo + block)
+                if lo < hi { reduceRange(lo, hi) }
+            }
+        }
     }
 }
 

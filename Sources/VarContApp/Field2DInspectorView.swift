@@ -31,15 +31,42 @@ private final class Field2DMeshCache {
     private var lastFFTKey: Int?
     private var cachedFFT: AlphaFourierSpectrum2D?
 
-    func geometry(for snap: FieldSnapshot2D) -> MeshGeometry {
-        let gid = "\(snap.isPhaseField ? "pf" : "sc")_\(snap.nx)x\(snap.ny)s\(snap.subdivisions)_\(snap.lx)_\(snap.ly)_\(snap.meshGeometryTag)"
+    private var lastSpatialKey: (geomID: String, ver: Int, deformBits: UInt32)?
+    private var cachedSpatialIndex: QuadSpatialIndex?
+
+    func geometry(for snap: FieldSnapshot2D, filmOutlineSource: FieldSnapshot2D? = nil) -> MeshGeometry {
+        let gid = Field2DMeshBuilder.geometryID(for: snap, filmOutlineSource: filmOutlineSource)
         if gid == lastGeomID, let g = cachedGeometry {
             return g
         }
-        let g = Field2DMeshBuilder.buildGeometry(for: snap)
+        let g = Field2DMeshBuilder.buildGeometry(for: snap, filmOutlineSource: filmOutlineSource)
         lastGeomID = gid
         cachedGeometry = g
         return g
+    }
+
+    func spatialIndex(for snap: FieldSnapshot2D, version: Int, deformScale: Float) -> QuadSpatialIndex? {
+        guard snap.isUnstructured else { return nil }
+        let gid = Field2DMeshBuilder.geometryID(for: snap)
+        let bits = deformScale.bitPattern
+        if let lk = lastSpatialKey, lk.geomID == gid && lk.ver == version && lk.deformBits == bits {
+            return cachedSpatialIndex
+        }
+        let idx = QuadSpatialIndex(snap: snap, deformScale: Double(deformScale))
+        lastSpatialKey = (gid, version, bits)
+        cachedSpatialIndex = idx
+        return idx
+    }
+
+    func sample(
+        snap: FieldSnapshot2D,
+        version: Int,
+        field: [Double],
+        at world: SIMD2<Float>,
+        deformScale: Float
+    ) -> Double? {
+        let sIdx = spatialIndex(for: snap, version: version, deformScale: deformScale)
+        return Field2DMeshBuilder.sample(snap: snap, field: field, at: world, deformScale: deformScale, spatialIndex: sIdx)
     }
 
     func values(
@@ -62,12 +89,12 @@ private final class Field2DMeshCache {
         return built
     }
 
-    func displacements(for snap: FieldSnapshot2D, version: Int) -> MeshDisplacements? {
+    func displacements(for snap: FieldSnapshot2D, version: Int, filmOutlineSource: FieldSnapshot2D? = nil) -> MeshDisplacements? {
         guard snap.isPhaseField else { return nil }
         if version == lastDispKey {
             return cachedDisplacements
         }
-        let built = Field2DMeshBuilder.buildDisplacements(for: snap, version: version)
+        let built = Field2DMeshBuilder.buildDisplacements(for: snap, version: version, filmOutlineSource: filmOutlineSource)
         lastDispKey = version
         cachedDisplacements = built
         return built
@@ -186,25 +213,31 @@ public struct Field2DInspectorView: View {
     public var body: some View {
         let mode = effectiveMode
         let cmap = effectiveColormap
-        let effDeform = snapshot.isPhaseField ? Float(deformScale) : 0.0
-        let hasGrainGeometry = (snapshot.grainID != nil || snapshot.grainOrientation != nil)
-        let supportsCrackOverlay = snapshot.isPhaseField && (mode == .grainOrientation || mode == .grainModulus)
+        let activeSnap = Field2DMeshBuilder.displaySnapshot(for: snapshot, mode: mode)
+        let filmOutlineSource: FieldSnapshot2D? = (activeSnap.meshGeometryTag != snapshot.meshGeometryTag) ? snapshot : nil
+        var activeKeyHasher = Hasher()
+        activeKeyHasher.combine(snapshotKey)
+        activeKeyHasher.combine(filmOutlineSource != nil)
+        let activeSnapKey = activeKeyHasher.finalize()
+        let effDeform = activeSnap.isPhaseField ? Float(deformScale) : 0.0
+        let hasGrainGeometry = (activeSnap.grainID != nil || activeSnap.grainOrientation != nil)
+        let supportsCrackOverlay = activeSnap.isPhaseField && (mode == .grainOrientation || mode == .grainModulus)
         let includeCrackOverlay = showCrackOverlay && supportsCrackOverlay
-        let geometry = cache.geometry(for: snapshot)
+        let geometry = cache.geometry(for: activeSnap, filmOutlineSource: filmOutlineSource)
         var valHasher = Hasher()
-        valHasher.combine(snapshotKey)
+        valHasher.combine(activeSnapKey)
         valHasher.combine(mode)
         valHasher.combine(includeCrackOverlay)
         let valVersion = valHasher.finalize()
         let (values, vmin, vmax) = cache.values(
-            for: snapshot,
+            for: activeSnap,
             mode: mode,
             includeCrackOverlay: includeCrackOverlay,
             version: valVersion
         )
-        let displacements = cache.displacements(for: snapshot, version: snapshotKey)
+        let displacements = cache.displacements(for: activeSnap, version: activeSnapKey, filmOutlineSource: filmOutlineSource)
         let quiver: MeshQuiver? = showQuiver
-            ? cache.quiver(for: snapshot, version: snapshotKey, deformScale: effDeform)
+            ? cache.quiver(for: activeSnap, version: activeSnapKey, deformScale: effDeform)
             : nil
 
         var appearance = MeshAppearance()
@@ -273,24 +306,30 @@ public struct Field2DInspectorView: View {
                         .help("Overlay damage phase field α(X) directly onto the polycrystal grains")
                 }
 
-                let quiverHelp = snapshot.isPhaseField
-                    ? (snapshot.isBilayer
-                        ? "Overlay arrows for the film in-plane displacement fluctuation wᶠ = uᶠ − ε̄E₀(X − X_c), scaled to max |wᶠ|."
-                        : "Overlay arrows for the in-plane displacement fluctuation w = u − ε̄E₀(X − X_c), scaled to max |w|.")
+                let isSubOv = activeSnap.meshKindLabel.contains("Substrate")
+                let quiverSym = isSubOv ? "wˢ" : activeSnap.quiverSymbol
+                let quiverHelp = activeSnap.isPhaseField
+                    ? (isSubOv
+                        ? "Overlay arrows for the substrate in-plane displacement fluctuation wˢ = uˢ − ε̄E₀(X − X_c), scaled to max |wˢ|."
+                        : (activeSnap.isBilayer
+                            ? "Overlay arrows for the film in-plane displacement fluctuation wᶠ = uᶠ − ε̄E₀(X − X_c), scaled to max |wᶠ|."
+                            : "Overlay arrows for the in-plane displacement fluctuation w = u − ε̄E₀(X − X_c), scaled to max |w|."))
                     : "Overlay arrows for the 2D strain gradient ∇u = (u,₁, u,₂), scaled to max |∇u|."
-                Toggle("Quiver \(snapshot.quiverSymbol)", isOn: $showQuiver)
+                Toggle("Quiver \(quiverSym)", isOn: $showQuiver)
                     .toggleStyle(.checkbox)
                     .font(.caption)
                     .fixedSize()
                     .help(quiverHelp)
 
-                if snapshot.isPhaseField {
+                if snapshot.supportsRegularFFT {
                     Toggle("FFT(α)", isOn: $showFFT)
                         .toggleStyle(.checkbox)
                         .font(.caption)
                         .fixedSize()
                         .help("Show live 2D Fourier power spectrum |α̂(q)|² with analytical linear-stability modes overlaid.")
+                }
 
+                if snapshot.isPhaseField {
                     HStack(spacing: 4) {
                         Text("Deform")
                             .font(.caption)
@@ -322,7 +361,14 @@ public struct Field2DInspectorView: View {
 
                 Spacer(minLength: 4)
 
-                Field2DHoverReadoutView(snapshot: snapshot, displayMode: mode, deformScale: effDeform, hud: hud)
+                Field2DHoverReadoutView(
+                    snapshot: activeSnap,
+                    snapshotKey: activeSnapKey,
+                    cache: cache,
+                    displayMode: mode,
+                    deformScale: effDeform,
+                    hud: hud
+                )
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
@@ -350,7 +396,9 @@ public struct Field2DInspectorView: View {
 
                     if showQuiver {
                         Field2DQuiverLegendPill(
-                            snapshot: snapshot,
+                            snapshot: activeSnap,
+                            snapshotKey: activeSnapKey,
+                            cache: cache,
                             quiver: quiver,
                             deformScale: effDeform,
                             hud: hud
@@ -373,7 +421,7 @@ public struct Field2DInspectorView: View {
                 .padding(.horizontal, 6)
                 .background(Color(nsColor: .windowBackgroundColor))
 
-                if snapshot.isPhaseField && showFFT {
+                if snapshot.supportsRegularFFT && showFFT {
                     Divider()
                     let fft = cache.fftSpectrum(for: snapshot, stabilityMap: stabilityMap, version: snapshotKey)
                     AlphaFourierSpectrumPanelView(
@@ -393,7 +441,7 @@ public struct Field2DInspectorView: View {
             guard !suppressAutoDisplaySync else { return }
             syncDefaultDisplayMode(forceReset: true)
         }
-        .onChange(of: snapshot.nx * snapshot.ny) { oldCount, newCount in
+        .onChange(of: snapshot.elementCount) { oldCount, newCount in
             guard !suppressAutoDisplaySync else { return }
             if newCount > 3600 {
                 showWireframe = false
@@ -488,24 +536,29 @@ public struct Field2DInspectorView: View {
             colormap = target.defaultColormap(for: snapshot)
         }
         if forceReset {
-            showWireframe = (snapshot.nx * snapshot.ny) <= 3600
+            showWireframe = snapshot.elementCount <= 3600
         }
     }
 }
 
 private struct Field2DQuiverLegendPill: View {
     let snapshot: FieldSnapshot2D
+    let snapshotKey: Int
+    let cache: Field2DMeshCache
     let quiver: MeshQuiver?
     let deformScale: Float
     let hud: Field2DHUDState
 
     var body: some View {
-        let sym = snapshot.quiverSymbol
+        let isSubOv = snapshot.meshKindLabel.contains("Substrate")
+        let sym = isSubOv ? "wˢ" : snapshot.quiverSymbol
         let baseText: String = {
             if let q = quiver, q.arrowCount > 0 {
                 let magStr = String(format: "%.3g", q.maxMagnitude)
                 if snapshot.isPhaseField {
-                    let desc = snapshot.isBilayer ? "wᶠ = uᶠ−ε̄E₀(X−X_c)" : "w = u−ε̄E₀(X−X_c)"
+                    let desc = isSubOv
+                        ? "wˢ = uˢ−ε̄E₀(X−X_c)"
+                        : (snapshot.isBilayer ? "wᶠ = uᶠ−ε̄E₀(X−X_c)" : "w = u−ε̄E₀(X−X_c)")
                     return "\(desc) · max |\(sym)| = \(magStr)"
                 }
                 return "∇u = (u,₁, u,₂) · max |∇u| = \(magStr)"
@@ -519,8 +572,8 @@ private struct Field2DQuiverLegendPill: View {
         }()
         let hoverSuffix: String = {
             guard let pt = hud.hoveredWorld,
-                  let qxVal = Field2DMeshBuilder.sample(snap: snapshot, field: snapshot.gx, at: pt, deformScale: deformScale),
-                  let qyVal = Field2DMeshBuilder.sample(snap: snapshot, field: snapshot.gy, at: pt, deformScale: deformScale) else {
+                  let qxVal = cache.sample(snap: snapshot, version: snapshotKey, field: snapshot.gx, at: pt, deformScale: deformScale),
+                  let qyVal = cache.sample(snap: snapshot, version: snapshotKey, field: snapshot.gy, at: pt, deformScale: deformScale) else {
                 return ""
             }
             return " · \(sym)=\(String(format: "(%.3g, %.3g)", qxVal, qyVal))"
@@ -547,13 +600,15 @@ private struct Field2DQuiverLegendPill: View {
 
 private struct Field2DHoverReadoutView: View {
     let snapshot: FieldSnapshot2D
+    let snapshotKey: Int
+    let cache: Field2DMeshCache
     let displayMode: Field2DDisplayMode
     let deformScale: Float
     let hud: Field2DHUDState
 
     var body: some View {
         if let pt = hud.hoveredWorld,
-           let val = Field2DMeshBuilder.sample(snap: snapshot, field: displayMode.values(from: snapshot), at: pt, deformScale: deformScale) {
+           let val = cache.sample(snap: snapshot, version: snapshotKey, field: displayMode.values(from: snapshot), at: pt, deformScale: deformScale) {
             HStack(spacing: 6) {
                 Text(String(format: "(%.3f, %.3f)", pt.x, pt.y))
                 Text("\(displayMode.shortLabel(for: snapshot))=\(String(format: "%.4g", val))")
@@ -561,7 +616,7 @@ private struct Field2DHoverReadoutView: View {
                 if snapshot.isPhaseField {
                     let aVal: Double? = (displayMode == .damageAlpha)
                         ? val
-                        : (snapshot.alpha.flatMap { Field2DMeshBuilder.sample(snap: snapshot, field: $0, at: pt, deformScale: deformScale) })
+                        : (snapshot.alpha.flatMap { cache.sample(snap: snapshot, version: snapshotKey, field: $0, at: pt, deformScale: deformScale) })
                     if (displayMode == .grainOrientation || displayMode == .grainModulus), let aVal {
                         Text(String(format: "α=%.2f", aVal))
                             .foregroundStyle(.primary)
@@ -575,7 +630,7 @@ private struct Field2DHoverReadoutView: View {
                             .foregroundStyle(.red)
                     }
                 } else if !snapshot.isPhaseField,
-                          let ell = Field2DMeshBuilder.sample(snap: snapshot, field: snapshot.minEllipticity, at: pt),
+                          let ell = cache.sample(snap: snapshot, version: snapshotKey, field: snapshot.minEllipticity, at: pt, deformScale: 0.0),
                           ell < 0 {
                     Text("SPINODAL")
                         .font(.system(size: 9, weight: .bold))
@@ -590,7 +645,8 @@ private struct Field2DHoverReadoutView: View {
             .lineLimit(1)
         } else {
             let wzSuffix = (snapshot.wz != nil) ? String(format: " · max|w_z|=%.3g", snapshot.maxAbsWz) : ""
-            Text("\(snapshot.nx)×\(snapshot.ny) \(snapshot.meshKindLabel)\(wzSuffix) · \(Int(round(hud.zoomRel * 100)))% · scroll zoom · drag pan · 2×click fit")
+            let dimLabel = snapshot.isUnstructured ? "\(snapshot.elementCount) quads" : "\(snapshot.nx)×\(snapshot.ny)"
+            Text("\(dimLabel) \(snapshot.meshKindLabel)\(wzSuffix) · \(Int(round(hud.zoomRel * 100)))% · scroll zoom · drag pan · 2×click fit")
                 .font(.system(size: 10, design: .monospaced))
                 .foregroundStyle(.tertiary)
                 .lineLimit(1)

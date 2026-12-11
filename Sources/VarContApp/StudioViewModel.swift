@@ -311,6 +311,8 @@ public final class StudioViewModel {
     public var pfPolycrystalMinMisorientationDeg: Double = 10.0
     public var pfPolycrystalGBRatio: Double = 1.0
     public var pfPolycrystalSeed: Int = 42
+    public var pfPolycrystalSnapMeshToGB: Bool = false
+    public var pfGeometry: MacroscopicGeometryConfig2D = MacroscopicGeometryConfig2D()
     public var pfGc: Double = 0.5
     public var pfUseGcDisorder: Bool = false
     public var pfGcDisorderSigma: Double = 0.25
@@ -323,6 +325,7 @@ public final class StudioViewModel {
     public var pfSubstrateYieldStress: Double = 0.5
     public var pfSubstrateHardeningH: Double = 0.0
     public var pfUseBilayerSubstrate: Bool = false
+    public var pfBilayerFreeFilmEdges: Bool = false
     public var pfSubLaw: ContinuumSubstrateLaw = .elastoplasticJ2
     public var pfSubYoungE: Double = 0.25
     public var pfSubPoissonNu: Double = 0.35
@@ -354,6 +357,7 @@ public final class StudioViewModel {
     public var pfUseMeshJitter: Bool = false
     public var pfMeshJitter: Double = 0.0
     public var pfLastMeshJitter: Double = 0.15
+    public var pfMeshJitterSeed: Int = 12345
     public var pfSolverMode: PhaseFieldSolverMode = .continuation
     public var pfLBFGSBackend: PhaseFieldLBFGSBackend = PhaseFieldLBFGSBackend.isWolfeBackendAvailable ? .wolfeMTM : .nativeSwift
     public var pfLBFGSPreconditioner: PhaseFieldPreconditionerKind = .adaptiveBlockSPD
@@ -367,6 +371,7 @@ public final class StudioViewModel {
     public var pfRecordInnerSteps: Bool = false
     public var pfInnerFrameStride: Int = 5
     public var pfPDASConicStability: Bool = true
+    public var pfUseGPUAcceleration: Bool = false
 
     // 1D Elastic L-BFGS parameters
     public var oneDSolverMode: PhaseFieldSolverMode = .continuation
@@ -808,10 +813,17 @@ public final class StudioViewModel {
                 "ny": "\(pfNy)",
                 "lx": String(format: "%.6g", pfLx),
                 "ly": String(format: "%.6g", pfLy),
-                "bcX": pfBCX.rawValue,
-                "bcY": pfBCY.rawValue,
-                "meshJitter": String(format: "%.4g", pfUseMeshJitter ? pfMeshJitter : 0.0)
+                "bcX": pfGeometry.enabled ? "customRules" : pfBCX.rawValue,
+                "bcY": pfGeometry.enabled ? "customRules" : pfBCY.rawValue,
+                "meshJitter": String(format: "%.4g", pfUseMeshJitter ? pfMeshJitter : 0.0),
+                "meshJitterSeed": "\(pfMeshJitterSeed)",
+                "gbSnap": "\(pfUsePolycrystal && pfPolycrystalSnapMeshToGB)"
             ]
+            if let pfInspect = activeModel as? any PhaseField2DInspectable {
+                meshInfo["elements"] = "\(pfInspect.mesh.quadIndices.count / 4)"
+                meshInfo["nodes"] = "\(pfInspect.mesh.nNodes)"
+                meshInfo["structured"] = "\(pfInspect.mesh.isStructured)"
+            }
             let solvedCubicMat: ElasticMaterial2D? = {
                 if let m = activeModel as? PhaseFieldFracture2DModel, m.material.split.isCubicAnisotropic { return m.material }
                 if let m = activeModel as? BilayerFracture2DModel, m.film.material.split.isCubicAnisotropic { return m.film.material }
@@ -887,6 +899,33 @@ public final class StudioViewModel {
                 params["polycrystalGBRatio"] = String(format: "%.4g", p.gbToughnessRatio)
                 params["polycrystalSeed"] = "\(p.seed)"
             }
+            if pfGeometry.enabled {
+                let nCut = pfGeometry.cutouts.filter(\.enabled).count
+                let nCrk = pfGeometry.preCracks.filter(\.enabled).count
+                let activeBCs = pfGeometry.bcRules.filter { $0.enabled && $0.kind != .free }
+                let bcKinds = activeBCs.map { "\($0.selector.rawValue):\($0.kind.rawValue)" }.joined(separator: ",")
+                params["customGeometry"] = "\(pfGeometry.preset.rawValue) (\(pfGeometry.shape.rawValue), cutouts=\(nCut), cracks=\(nCrk), bcs=\(activeBCs.count))"
+                params["customGeometryShape"] = pfGeometry.shape.rawValue
+                params["customGeometrySnapSDF"] = "\(pfGeometry.snapBoundaryToSDF) (passes=\(pfGeometry.sdfSmoothPasses))"
+                if !bcKinds.isEmpty {
+                    params["customGeometryBCs"] = bcKinds
+                }
+                if useElasticFoundation {
+                    params["customGeometryFilmBCMode"] = pfGeometry.filmBCMode.rawValue
+                    if pfGeometry.filmBCMode == .custom {
+                        let activeFilmBCs = pfGeometry.filmBCRules.filter { $0.enabled && $0.kind != .free }
+                        let fKinds = activeFilmBCs.map { "\($0.selector.rawValue):\($0.kind.rawValue)" }.joined(separator: ",")
+                        if !fKinds.isEmpty {
+                            params["customGeometryFilmBCs"] = fKinds
+                        }
+                    }
+                    if pfUseBilayerSubstrate {
+                        params["customGeometryBilayerMode"] = pfGeometry.bilayerMode.rawValue
+                    }
+                }
+            } else if useElasticFoundation && pfUseBilayerSubstrate {
+                params["bilayerFreeFilmEdges"] = "\(pfBilayerFreeFilmEdges)"
+            }
             if pfSplit.isCubicAnisotropic {
                 params["crystalPreset"] = pfCubicPreset.rawValue
                 params["singleCrystalCij_GPa"] = String(format: "[%.4g, %.4g, %.4g]", cubMat.singleCrystalC11, cubMat.singleCrystalC12, cubMat.singleCrystalC44)
@@ -911,6 +950,7 @@ public final class StudioViewModel {
             if pfSolverMode == .quasiStaticLBFGS {
                 params["lbfgsBackend"] = pfLBFGSBackend.rawValue
                 params["preconditioner"] = pfLBFGSPreconditioner.rawValue
+                params["gpuAcceleration"] = "\(pfUseGPUAcceleration)"
                 params["loadSteps"] = "\(pfLBFGSLoadSteps)"
                 params["gradTol"] = String(format: "%.3e", pfLBFGSGradTol)
                 params["noiseAmp"] = String(format: "%.4g", pfLBFGSNoiseAmp)
@@ -1032,7 +1072,7 @@ public final class StudioViewModel {
     public func applyIsotropicPreset(_ preset: IsotropicMaterialPreset) {
         pfIsotropicPreset = preset
         if let vals = preset.constants {
-            pfYoungE = pfNormalizeIsoE ? 1.0 : vals.eGPa
+            pfYoungE = 1.0
             pfPoissonNu = vals.nu
         }
         noteUserConfigEdit()
@@ -1151,6 +1191,34 @@ public final class StudioViewModel {
         isCheckingConic = false
     }
 
+    @ObservationIgnored private var savedStudioToggleState: (geometry: Bool, polycrystal: Bool, jitter: Bool)? = nil
+
+    public var hasAnyGeometryOrMicrostructureActive: Bool {
+        pfGeometry.enabled || pfUsePolycrystal || pfUseMeshJitter
+    }
+
+    public func setGeometryOrMicrostructureEnabled(_ enabled: Bool) {
+        if enabled {
+            if let saved = savedStudioToggleState, (saved.geometry || saved.polycrystal || saved.jitter) {
+                pfGeometry.enabled = saved.geometry
+                pfUsePolycrystal = saved.polycrystal
+                setUseMeshJitter(saved.jitter)
+            } else if !hasAnyGeometryOrMicrostructureActive {
+                pfGeometry.enabled = true
+            }
+            savedStudioToggleState = nil
+        } else {
+            if hasAnyGeometryOrMicrostructureActive {
+                savedStudioToggleState = (pfGeometry.enabled, pfUsePolycrystal, pfUseMeshJitter)
+            }
+            pfGeometry.enabled = false
+            pfUsePolycrystal = false
+            setUseMeshJitter(false)
+        }
+        noteUserConfigEdit()
+        refreshPotentialPreview()
+    }
+
     public func setUseMeshJitter(_ enabled: Bool) {
         pfUseMeshJitter = enabled
         if enabled {
@@ -1246,7 +1314,7 @@ public final class StudioViewModel {
                 if pfModel.usesPlasticSubstrateHistory {
                     var subHist = pfModel.makeZeroSubstrateHistory()
                     for item in replayStates {
-                        subHist = pfModel.commitSubstrateHistory(zFree: item.w, previous: subHist)
+                        subHist = pfModel.commitSubstrateHistory(zFree: item.w, mu: item.mu, previous: subHist)
                     }
                     preStepSubHistory = subHist
                 }
@@ -1347,7 +1415,8 @@ public final class StudioViewModel {
             grainCount: pfPolycrystalGrainCount,
             minMisorientationDeg: pfPolycrystalMinMisorientationDeg,
             gbToughnessRatio: pfPolycrystalGBRatio,
-            seed: pfPolycrystalSeed
+            seed: pfPolycrystalSeed,
+            snapMeshToGB: pfPolycrystalSnapMeshToGB
         ).sanitized()
     }
 
@@ -1378,8 +1447,8 @@ public final class StudioViewModel {
             pfPlaneKind: pfPlaneKind,
             pfSplit: pfSplit,
             pfIsotropicPreset: pfIsotropicPreset,
-            pfNormalizeIsoE: pfNormalizeIsoE,
-            pfYoungE: pfSplit.isCubicAnisotropic ? 1.0 : pfYoungE,
+            pfNormalizeIsoE: true,
+            pfYoungE: 1.0,
             pfPoissonNu: pfPoissonNu,
             pfCubicPreset: pfCubicPreset,
             pfCubicC11: pfCubicC11,
@@ -1389,6 +1458,7 @@ public final class StudioViewModel {
             pfCubicTextureF: pfCubicTextureF,
             pfCubicAngleDeg: pfCubicAngleDeg,
             pfPolycrystal: currentPolycrystalConfig,
+            pfGeometry: pfGeometry,
             pfGc: pfGc,
             pfUseGcDisorder: pfUseGcDisorder,
             pfGcDisorderSigma: pfGcDisorderSigma,
@@ -1401,6 +1471,7 @@ public final class StudioViewModel {
             pfSubstrateYieldStress: pfSubstrateYieldStress,
             pfSubstrateHardeningH: pfSubstrateHardeningH,
             pfUseBilayerSubstrate: pfUseBilayerSubstrate,
+            pfBilayerFreeFilmEdges: pfBilayerFreeFilmEdges,
             pfSubLaw: pfSubLaw,
             pfSubYoungE: pfSubYoungE,
             pfSubPoissonNu: pfSubPoissonNu,
@@ -1434,6 +1505,7 @@ public final class StudioViewModel {
             pfUseMeshJitter: pfUseMeshJitter,
             pfMeshJitter: pfMeshJitter,
             pfLastMeshJitter: pfLastMeshJitter,
+            pfMeshJitterSeed: pfMeshJitterSeed,
             pfSolverMode: pfSolverMode,
             pfLBFGSBackend: pfLBFGSBackend,
             pfLBFGSPreconditioner: pfLBFGSPreconditioner,
@@ -1447,6 +1519,7 @@ public final class StudioViewModel {
             pfRecordInnerSteps: pfRecordInnerSteps,
             pfInnerFrameStride: pfInnerFrameStride,
             pfPDASConicStability: pfPDASConicStability,
+            pfUseGPUAcceleration: pfUseGPUAcceleration,
             oneDSolverMode: oneDSolverMode,
             oneDSweepDirection: oneDSweepDirection,
             oneDLBFGSLoadSteps: oneDLBFGSLoadSteps,
@@ -1533,8 +1606,8 @@ public final class StudioViewModel {
         pfPlaneKind = c.pfPlaneKind
         pfSplit = c.pfSplit
         pfIsotropicPreset = c.pfIsotropicPreset
-        pfNormalizeIsoE = c.pfNormalizeIsoE
-        pfYoungE = c.pfYoungE
+        pfNormalizeIsoE = true
+        pfYoungE = 1.0
         pfPoissonNu = c.pfPoissonNu
         pfCubicPreset = c.pfCubicPreset
         pfCubicC11 = c.pfCubicC11
@@ -1551,21 +1624,18 @@ public final class StudioViewModel {
             pfPolycrystalMinMisorientationDeg = sp.minMisorientationDeg
             pfPolycrystalGBRatio = sp.gbToughnessRatio
             pfPolycrystalSeed = sp.seed
+            pfPolycrystalSnapMeshToGB = sp.snapMeshToGB
         } else {
             let dPoly = PolycrystalConfig2D()
             pfUsePolycrystal = false
-        let polyDef = PolycrystalConfig2D()
-        pfPolycrystalMode = polyDef.orientationMode
-        pfPolycrystalGrainCount = polyDef.grainCount
-        pfPolycrystalMinMisorientationDeg = polyDef.minMisorientationDeg
-        pfPolycrystalGBRatio = polyDef.gbToughnessRatio
-        pfPolycrystalSeed = polyDef.seed
             pfPolycrystalMode = dPoly.orientationMode
             pfPolycrystalGrainCount = dPoly.grainCount
             pfPolycrystalMinMisorientationDeg = dPoly.minMisorientationDeg
             pfPolycrystalGBRatio = dPoly.gbToughnessRatio
             pfPolycrystalSeed = dPoly.seed
+            pfPolycrystalSnapMeshToGB = dPoly.snapMeshToGB
         }
+        pfGeometry = c.pfGeometry ?? MacroscopicGeometryConfig2D()
         pfGc = c.pfGc
         pfUseGcDisorder = c.pfUseGcDisorder
         pfGcDisorderSigma = c.pfGcDisorderSigma
@@ -1578,6 +1648,7 @@ public final class StudioViewModel {
         pfSubstrateYieldStress = c.pfSubstrateYieldStress
         pfSubstrateHardeningH = c.pfSubstrateHardeningH
         pfUseBilayerSubstrate = c.pfUseBilayerSubstrate
+        pfBilayerFreeFilmEdges = c.pfBilayerFreeFilmEdges ?? false
         pfSubLaw = c.pfSubLaw
         pfSubYoungE = c.pfSubYoungE
         pfSubPoissonNu = c.pfSubPoissonNu
@@ -1621,6 +1692,9 @@ public final class StudioViewModel {
         pfUseMeshJitter = c.pfUseMeshJitter
         pfMeshJitter = c.pfMeshJitter
         pfLastMeshJitter = c.pfLastMeshJitter
+        let legacyDefaultJitterSeed = (c.useElasticFoundation && c.pfUseBilayerSubstrate && c.pfGeometry?.enabled != true) ? 42 : 12345
+        pfMeshJitterSeed = c.pfMeshJitterSeed ?? legacyDefaultJitterSeed
+        savedStudioToggleState = nil
         pfSolverMode = c.pfSolverMode
         pfLBFGSBackend = c.pfLBFGSBackend
         pfLBFGSPreconditioner = c.pfLBFGSPreconditioner
@@ -1634,6 +1708,7 @@ public final class StudioViewModel {
         pfRecordInnerSteps = c.pfRecordInnerSteps
         pfInnerFrameStride = c.pfInnerFrameStride
         pfPDASConicStability = c.pfPDASConicStability ?? true
+        pfUseGPUAcceleration = c.pfUseGPUAcceleration ?? false
         oneDSolverMode = c.oneDSolverMode
         oneDSweepDirection = c.oneDSweepDirection
         oneDLBFGSLoadSteps = c.oneDLBFGSLoadSteps
@@ -2039,6 +2114,7 @@ public final class StudioViewModel {
         useElasticFoundation = false
         pfSubstratePlasticity = .linearElastic
         pfUseBilayerSubstrate = false
+        pfBilayerFreeFilmEdges = false
         pfUseOutOfPlane = false
         pfThicknessHf = 0.06
         pfOOPFoundation = .bilateralWinkler
@@ -2071,8 +2147,11 @@ public final class StudioViewModel {
         pfPolycrystalMinMisorientationDeg = polyDef.minMisorientationDeg
         pfPolycrystalGBRatio = polyDef.gbToughnessRatio
         pfPolycrystalSeed = polyDef.seed
+        pfPolycrystalSnapMeshToGB = polyDef.snapMeshToGB
+        pfGeometry = MacroscopicGeometryConfig2D()
         pfUseMeshJitter = false
         pfMeshJitter = 0.0
+        pfMeshJitterSeed = 12345
         pfIrreversibilityMode = .monotoneEverywhere
         pfSolverMode = .continuation
         pfLBFGSLoadSteps = 48
@@ -3352,6 +3431,57 @@ public final class StudioViewModel {
         }
     }
 
+    public func resolvedNonCustomE0(for mat: ElasticMaterial2D) -> (Double, Double, Double) {
+        switch pfLoadingKind {
+        case .uniaxialStress:
+            if mat.split.isCubicAnisotropic {
+                let c = mat.cubicVoigt
+                let det = c.c11 * c.c22 - c.c12 * c.c12
+                if abs(det) > 1e-18 {
+                    return (1.0, -(c.c22 * c.c01 - c.c12 * c.c02) / det, -(-c.c12 * c.c01 + c.c11 * c.c02) / det)
+                } else {
+                    return (1.0, -c.c01 / max(1e-12, c.c11), 0.0)
+                }
+            } else {
+                let e22 = (mat.planeKind == .planeStress) ? -mat.poissonNu : (-mat.poissonNu / max(1e-6, 1.0 - mat.poissonNu))
+                return (1.0, e22, 0.0)
+            }
+        case .uniaxialStrain:
+            return (1.0, 0.0, 0.0)
+        case .equibiaxial:
+            return (1.0, 1.0, 0.0)
+        case .pureShear:
+            return (0.0, 0.0, 2.0)
+        case .custom:
+            return (
+                pfCustomE11.isFinite ? pfCustomE11 : 1.0,
+                pfCustomE22.isFinite ? pfCustomE22 : 0.0,
+                pfCustomE12.isFinite ? (2.0 * pfCustomE12) : 0.0
+            )
+        }
+    }
+
+    public var nonCustomZeroLoadWarning: String? {
+        guard !pfGeometry.enabled else { return nil }
+        let e0 = resolvedNonCustomE0(for: resolvedCurrentCubicMaterial)
+        if abs(e0.0) < 1e-12 && abs(e0.1) < 1e-12 && abs(e0.2) < 1e-12 {
+            return "Zero load: loading tensor E₀ = (0, 0, 0). Set a nonzero strain component."
+        }
+        if !useElasticFoundation || pfUseBilayerSubstrate {
+            if pfBCX == .natural && pfBCY == .natural {
+                let target = pfUseBilayerSubstrate ? "both substrate and film" : "all four edges"
+                return "Zero load: Natural/Natural leaves \(target) traction-free. Set X₁ or X₂ to Dirichlet or Periodic."
+            }
+            if pfBCX == .natural && pfBCY == .periodic && abs(e0.1) < 1e-12 {
+                return "Zero load: X₁ is Natural (traction-free) and X₂ is Periodic with E₂₂ = 0 — the domain relaxes freely to zero strain. Set X₁ to Dirichlet or Periodic."
+            }
+            if pfBCX == .periodic && pfBCY == .natural && abs(e0.0) < 1e-12 {
+                return "Zero load: X₂ is Natural (traction-free) and X₁ is Periodic with E₁₁ = 0 — the domain relaxes freely to zero strain. Set X₂ to Dirichlet or Periodic."
+            }
+        }
+        return nil
+    }
+
     public func refreshPhaseFieldStabilityPreview() {
         let safeE = max(1e-6, pfYoungE.isFinite ? pfYoungE : 1.0)
         let minNu = (pfSplit == .miehe) ? 0.0 : -0.95
@@ -3413,37 +3543,9 @@ public final class StudioViewModel {
         } else {
             mat = rawMat
         }
-        let e0: (Double, Double, Double)
-        switch pfLoadingKind {
-        case .uniaxialStress:
-            if mat.split.isCubicAnisotropic {
-                let c = mat.cubicVoigt
-                let det = c.c11 * c.c22 - c.c12 * c.c12
-                if abs(det) > 1e-18 {
-                    e0 = (1.0, -(c.c22 * c.c01 - c.c12 * c.c02) / det, -(-c.c12 * c.c01 + c.c11 * c.c02) / det)
-                } else {
-                    e0 = (1.0, -c.c01 / max(1e-12, c.c11), 0.0)
-                }
-            } else {
-                let e22 = (mat.planeKind == .planeStress) ? -mat.poissonNu : (-mat.poissonNu / max(1e-6, 1.0 - mat.poissonNu))
-                e0 = (1.0, e22, 0.0)
-            }
-        case .uniaxialStrain:
-            e0 = (1.0, 0.0, 0.0)
-        case .equibiaxial:
-            e0 = (1.0, 1.0, 0.0)
-        case .pureShear:
-            e0 = (0.0, 0.0, 2.0)
-        case .custom:
-            e0 = (
-                pfCustomE11.isFinite ? pfCustomE11 : 1.0,
-                pfCustomE22.isFinite ? pfCustomE22 : 0.0,
-                pfCustomE12.isFinite ? (2.0 * pfCustomE12) : 0.0
-            )
-        }
-
+        let e0 = resolvedNonCustomE0(for: mat)
         let effectiveIrrev = (pfKind == .at1) ? true : pfIrreversible
-        if !useElasticFoundation && pfBCX == .natural && pfBCY == .natural {
+        if pfGeometry.enabled || nonCustomZeroLoadWarning != nil {
             pfStabilityMap = nil
             return
         }
@@ -3621,7 +3723,8 @@ public final class StudioViewModel {
             computeStability: pfLBFGSComputeStability,
             recordInnerHistory: pfRecordInnerSteps,
             innerFrameStride: strideVal,
-            emitLiveInnerStates: pfLiveInnerPreview
+            emitLiveInnerStates: pfLiveInnerPreview,
+            useGPUAcceleration: pfUseGPUAcceleration
         )
         let oneDLBFGSOpts = OneDLBFGSOptions(
             backend: pfLBFGSBackend,
@@ -3664,7 +3767,7 @@ public final class StudioViewModel {
                 activeFormulation = pfModel.formulation
                 activeParamLabel = pfModel.parameterLabel
                 activeNe = pfModel.referenceElementCount
-                field2DShowWireframe = (pfModel.mesh.nx * pfModel.mesh.ny) <= 3600
+                field2DShowWireframe = (pfModel.mesh.quadIndices.count / 4) <= 3600
                 let liveMuStart: Double = (pfModel is BucklingFracture2DModel && expOpts.continuation.muMax <= 0.0 && expOpts.continuation.muMin < 0.0)
                     ? expOpts.continuation.muMax
                     : expOpts.continuation.muMin
@@ -3720,7 +3823,7 @@ public final class StudioViewModel {
 
         var innerCallback: (@Sendable (InnerStepLiveEvent) -> Void)? = nil
         if pfLiveInnerPreview, let pfModel = model as? any PhaseField2DInspectable {
-            let nElems = pfModel.mesh.nx * pfModel.mesh.ny
+            let nElems = pfModel.mesh.quadIndices.count / 4
             let liveInterval: TimeInterval = nElems > 65_536 ? 0.85 : (nElems > 16_384 ? 0.28 : 0.06)
             let liveLock = NSLock()
             nonisolated(unsafe) var lastLiveEmit = Date.distantPast
@@ -3896,10 +3999,11 @@ public final class StudioViewModel {
                     let usedBackend: PhaseFieldLBFGSBackend = (lbfgsOpts.backend == .wolfeMTM && !PhaseFieldLBFGSBackend.isWolfeBackendAvailable)
                         ? .nativeSwift
                         : lbfgsOpts.backend
+                    let gpuSuffix = st.usedGPUAcceleration ? " · Metal GPU" : ""
                     lbfgsSummary = String(
-                        format: "5-DOF %@ · %d steps · %d iters · %d P-refreshes · %.2fs%@",
+                        format: "5-DOF %@ · %d steps · %d iters · %d P-refreshes · %.2fs%@%@",
                         usedBackend.rawValue, st.totalLoadSteps, st.totalLBFGSIters, st.preconditionerRefreshes, st.elapsedSeconds,
-                        Self.formatLBFGSConvergenceSuffix(st)
+                        gpuSuffix, Self.formatLBFGSConvergenceSuffix(st)
                     )
                 } else {
                     let tr = PhaseFieldSolvers.runBilayerPDASWithTrace(
@@ -3920,10 +4024,11 @@ public final class StudioViewModel {
                     let usedBackend: PhaseFieldLBFGSBackend = (lbfgsOpts.backend == .wolfeMTM && !PhaseFieldLBFGSBackend.isWolfeBackendAvailable)
                         ? .nativeSwift
                         : lbfgsOpts.backend
+                    let gpuSuffix = st.usedGPUAcceleration ? " · Metal GPU" : ""
                     lbfgsSummary = String(
-                        format: "%@ · %d steps · %d iters · %d P-refreshes · %.2fs%@",
+                        format: "%@ · %d steps · %d iters · %d P-refreshes · %.2fs%@%@",
                         usedBackend.rawValue, st.totalLoadSteps, st.totalLBFGSIters, st.preconditionerRefreshes, st.elapsedSeconds,
-                        Self.formatLBFGSConvergenceSuffix(st)
+                        gpuSuffix, Self.formatLBFGSConvergenceSuffix(st)
                     )
                 } else if pfModel.irreversible {
                     let tr = PhaseFieldSolvers.runIrreversibleEvolutionWithTrace(
@@ -3996,7 +4101,7 @@ public final class StudioViewModel {
                     }
                 }
                 if let pfModel = model as? any PhaseField2DInspectable {
-                    self.field2DShowWireframe = (pfModel.mesh.nx * pfModel.mesh.ny) <= 3600
+                    self.field2DShowWireframe = (pfModel.mesh.quadIndices.count / 4) <= 3600
                 }
                 self.hiddenBranchIDs.removeAll()
                 self.inspection.hovered = nil

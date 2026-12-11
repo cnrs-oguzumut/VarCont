@@ -374,14 +374,36 @@ public enum BranchExporter {
             let cellNy = max(1, gny - 1)
             let vx = snapshot.vertexX
             let vy = snapshot.vertexY
-            for iy in 0..<gny {
-                let row = iy * gnx
-                let yFallback = iy < snapshot.ys.count ? snapshot.ys[iy] : (snapshot.ly * Double(iy) / Double(max(1, gny - 1)))
-                for ix in 0..<gnx {
-                    let idx = row + ix
-                    let xFallback = ix < snapshot.xs.count ? snapshot.xs[ix] : (snapshot.lx * Double(ix) / Double(max(1, gnx - 1)))
-                    let x = (vx != nil && idx < vx!.count) ? vx![idx] : xFallback
-                    let y = (vy != nil && idx < vy!.count) ? vy![idx] : yFallback
+            if snapshot.isUnstructured {
+                let nV = snapshot.vertexCount
+                lines.reserveCapacity(nV + 1)
+                var nodalOrient = [Double](repeating: 0.0, count: hasGrainOrient ? nV : 0)
+                var nodalMod = [Double](repeating: 0.0, count: hasGrainMod ? nV : 0)
+                if (hasGrainOrient || hasGrainMod), let quads = snapshot.quadIndices {
+                    var counts = [Int](repeating: 0, count: nV)
+                    let nE = quads.count / 4
+                    for e in 0..<nE {
+                        let base = 4 * e
+                        let oVal = (hasGrainOrient && e < grainOrients.count) ? grainOrients[e] : 0.0
+                        let mVal = (hasGrainMod && e < grainMods.count) ? grainMods[e] : 0.0
+                        for c in 0..<4 {
+                            let nd = Int(quads[base + c])
+                            if nd >= 0 && nd < nV {
+                                if hasGrainOrient { nodalOrient[nd] += oVal }
+                                if hasGrainMod { nodalMod[nd] += mVal }
+                                counts[nd] += 1
+                            }
+                        }
+                    }
+                    for nd in 0..<nV where counts[nd] > 1 {
+                        let inv = 1.0 / Double(counts[nd])
+                        if hasGrainOrient { nodalOrient[nd] *= inv }
+                        if hasGrainMod { nodalMod[nd] *= inv }
+                    }
+                }
+                for idx in 0..<nV {
+                    let x = (vx != nil && idx < vx!.count) ? vx![idx] : 0.0
+                    let y = (vy != nil && idx < vy!.count) ? vy![idx] : 0.0
                     let u1v = idx < u1s.count ? u1s[idx] : 0.0
                     let u2v = idx < u2s.count ? u2s[idx] : 0.0
                     let xDef = x + deformScale * u1v
@@ -394,7 +416,7 @@ public enum BranchExporter {
                     let psiStr = idx < psiP.count ? fmtCSV(psiP[idx]) : ""
                     let vmStr = idx < vms.count ? fmtCSV(vms[idx]) : ""
                     let cStr = idx < conic.count ? fmtCSV(conic[idx]) : ""
-                    var rowStr = "\(ix),\(iy),\(fmtCSV(x)),\(fmtCSV(y)),\(fmtCSV(xDef)),\(fmtCSV(yDef)),\(av),\(u1Str),\(u2Str),\(w1Str),\(w2Str),\(psiStr),\(vmStr),\(cStr)"
+                    var rowStr = "\(idx),0,\(fmtCSV(x)),\(fmtCSV(y)),\(fmtCSV(xDef)),\(fmtCSV(yDef)),\(av),\(u1Str),\(u2Str),\(w1Str),\(w2Str),\(psiStr),\(vmStr),\(cStr)"
                     if hasPSub {
                         let psStr = idx < pSub.count ? fmtCSV(pSub[idx]) : ""
                         rowStr += ",\(psStr)"
@@ -412,16 +434,63 @@ public enum BranchExporter {
                         rowStr += ",\(smStr)"
                     }
                     if hasGrainOrient {
-                        let cIdx = min(iy, cellNy - 1) * cellNx + min(ix, cellNx - 1)
-                        let goStr = cIdx < grainOrients.count ? fmtCSV(grainOrients[cIdx]) : ""
-                        rowStr += ",\(goStr)"
+                        rowStr += ",\(fmtCSV(nodalOrient[idx]))"
                     }
                     if hasGrainMod {
-                        let cIdx = min(iy, cellNy - 1) * cellNx + min(ix, cellNx - 1)
-                        let gmStr = cIdx < grainMods.count ? fmtCSV(grainMods[cIdx]) : ""
-                        rowStr += ",\(gmStr)"
+                        rowStr += ",\(fmtCSV(nodalMod[idx]))"
                     }
                     lines.append(rowStr)
+                }
+            } else {
+                for iy in 0..<gny {
+                    let row = iy * gnx
+                    let yFallback = iy < snapshot.ys.count ? snapshot.ys[iy] : (snapshot.ly * Double(iy) / Double(max(1, gny - 1)))
+                    for ix in 0..<gnx {
+                        let idx = row + ix
+                        let xFallback = ix < snapshot.xs.count ? snapshot.xs[ix] : (snapshot.lx * Double(ix) / Double(max(1, gnx - 1)))
+                        let x = (vx != nil && idx < vx!.count) ? vx![idx] : xFallback
+                        let y = (vy != nil && idx < vy!.count) ? vy![idx] : yFallback
+                        let u1v = idx < u1s.count ? u1s[idx] : 0.0
+                        let u2v = idx < u2s.count ? u2s[idx] : 0.0
+                        let xDef = x + deformScale * u1v
+                        let yDef = y + deformScale * u2v
+                        let av = idx < alphas.count ? fmtCSV(alphas[idx]) : ""
+                        let u1Str = idx < u1s.count ? fmtCSV(u1v) : ""
+                        let u2Str = idx < u2s.count ? fmtCSV(u2v) : ""
+                        let w1Str = idx < w1s.count ? fmtCSV(w1s[idx]) : ""
+                        let w2Str = idx < w2s.count ? fmtCSV(w2s[idx]) : ""
+                        let psiStr = idx < psiP.count ? fmtCSV(psiP[idx]) : ""
+                        let vmStr = idx < vms.count ? fmtCSV(vms[idx]) : ""
+                        let cStr = idx < conic.count ? fmtCSV(conic[idx]) : ""
+                        var rowStr = "\(ix),\(iy),\(fmtCSV(x)),\(fmtCSV(y)),\(fmtCSV(xDef)),\(fmtCSV(yDef)),\(av),\(u1Str),\(u2Str),\(w1Str),\(w2Str),\(psiStr),\(vmStr),\(cStr)"
+                        if hasPSub {
+                            let psStr = idx < pSub.count ? fmtCSV(pSub[idx]) : ""
+                            rowStr += ",\(psStr)"
+                        }
+                        if hasVMSub {
+                            let vmsStr = idx < vmSub.count ? fmtCSV(vmSub[idx]) : ""
+                            rowStr += ",\(vmsStr)"
+                        }
+                        if hasWz {
+                            let wzStr = idx < wzs.count ? fmtCSV(wzs[idx]) : ""
+                            rowStr += ",\(wzStr)"
+                        }
+                        if hasSigMin {
+                            let smStr = idx < sigMins.count ? fmtCSV(sigMins[idx]) : ""
+                            rowStr += ",\(smStr)"
+                        }
+                        if hasGrainOrient {
+                            let cIdx = min(iy, cellNy - 1) * cellNx + min(ix, cellNx - 1)
+                            let goStr = cIdx < grainOrients.count ? fmtCSV(grainOrients[cIdx]) : ""
+                            rowStr += ",\(goStr)"
+                        }
+                        if hasGrainMod {
+                            let cIdx = min(iy, cellNy - 1) * cellNx + min(ix, cellNx - 1)
+                            let gmStr = cIdx < grainMods.count ? fmtCSV(grainMods[cIdx]) : ""
+                            rowStr += ",\(gmStr)"
+                        }
+                        lines.append(rowStr)
+                    }
                 }
             }
         } else {

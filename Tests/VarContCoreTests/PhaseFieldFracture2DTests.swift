@@ -4256,6 +4256,962 @@ struct PhaseFieldFracture2DTests {
         let last5On = try #require(tree5On.branches.first?.points.last)
         #expect(last5On.ampS > 0.05 && (last5On.extra.maxField - last5On.extra.minField) > 0.35)
     }
+
+    @Test("Coupled 2-block K_mech preconditioner matches evalMechanicalSubproblem tangent and is strictly SPD under H_s=0 + Free Shear-Lag")
+    func testCoupled2BlockSPDPreconditionerParityAndInertia() throws {
+        let mat = ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: .planeStress, split: .isotropic)
+        let model = BilayerFracture2DModel(
+            material: mat, pfKind: .at1, gc: 0.4, ell: 0.08, kRes: 1e-6, lam2: 0.85,
+            interfacePlasticity: .elastoplastic,
+            interfaceYieldStress: 0.02,
+            interfaceHardeningH: 0.0,
+            substrate: J2SubstrateMaterial2D(
+                law: .elastoplasticJ2, youngE: 0.2, poissonNu: 0.35, planeKind: .planeStress,
+                yieldStress: 0.015, hardeningH: 0.0, thicknessRatio: 2.0
+            ),
+            irreversible: true, irreversibilityMode: .monotoneEverywhere,
+            loadingKind: .uniaxialStrain, notchKind: .none,
+            nx: 12, ny: 6, lx: 1.6, ly: 0.8,
+            bcX: .dirichlet, bcY: .periodic, filmBCX: .natural, filmBCY: .periodic
+        )
+        let fMesh = model.film.mesh
+        let nUf = fMesh.nFreeU
+        let nUs = model.subMesh.nFreeU
+        let nA = fMesh.nNodes
+        var z = [Double](repeating: 0.0, count: model.nFreeDOFs)
+        for iu in 0..<nUf { z[fMesh.uSubToCoupled[iu]] = 0.08 * sin(Double(iu + 1) * 0.27) }
+        for iu in 0..<nUs { z[model.nFilmDOFs + iu] = 0.05 * cos(Double(iu + 1) * 0.19) }
+
+        let precElastic = model.assembleCoupled2BlockSPDPreconditioner(zFree: z, mu: 0.25, undamaged: false)
+        var uFilm = [Double](repeating: 0.0, count: nUf)
+        for iu in 0..<nUf { uFilm[iu] = z[fMesh.uSubToCoupled[iu]] }
+        let uSub = Array(z[model.nFilmDOFs..<(model.nFilmDOFs + nUs)])
+        let aZero = [Double](repeating: 0.0, count: nA)
+        let mech = model.evalMechanicalSubproblem(
+            uFilm: uFilm, uSub: uSub, alphaNodes: aZero, mu: 0.25,
+            preconditionerFloor: true, needJac: true
+        )
+        #expect(precElastic.kMechU.n == mech.stiffness.n)
+        #expect(precElastic.kMechU.values.count == mech.stiffness.values.count)
+        var maxDiff = 0.0
+        for i in 0..<precElastic.kMechU.values.count {
+            let d = abs(precElastic.kMechU.values[i] - mech.stiffness.values[i])
+            if d > maxDiff { maxDiff = d }
+        }
+        #expect(maxDiff < 1e-12, "Coupled kMechU should match evalMechanicalSubproblem tangent exactly (maxDiff=\(maxDiff))")
+
+        // Verify off-diagonal K_fs coupling block is populated (row < nUf in col >= nUf)
+        var offDiagMax = 0.0
+        let pat = precElastic.kMechU.pattern
+        for col in nUf..<pat.n {
+            for p in pat.colStarts[col]..<pat.colStarts[col + 1] {
+                if Int(pat.rowIndices[p]) < nUf {
+                    offDiagMax = max(offDiagMax, abs(precElastic.kMechU.values[p]))
+                }
+            }
+        }
+        #expect(offDiagMax > 1e-3, "Off-diagonal film-substrate coupling block K_fs must be nonzero")
+
+        // High strain + damage + H_s=0 plastic substrate & interface slip must stay strictly SPD
+        for nd in 0..<nA { z[fMesh.alphaNodeToCoupled[nd]] = (nd % 3 == 0) ? 0.85 : 0.15 }
+        let precYielded = model.assembleCoupled2BlockSPDPreconditioner(zFree: z, mu: 0.65, undamaged: false)
+        let inMech = AccelerateLA.sparseInertia(precYielded.kMechU)
+        let inAlpha = AccelerateLA.sparseInertia(precYielded.hAlpha)
+        #expect(inMech?.positive == precYielded.kMechU.n && inMech?.zero == 0 && inMech?.negative == 0,
+                "Coupled K_mech must be strictly SPD even under H_s=0 plasticity and Free Shear-Lag (got \(String(describing: inMech)))")
+        #expect(inAlpha?.positive == precYielded.hAlpha.n && inAlpha?.zero == 0 && inAlpha?.negative == 0,
+                "H_alpha must be strictly SPD (got \(String(describing: inAlpha)))")
+    }
+
+    @Test("AT1 KKT warm-start & complementarity gate prevent subcritical spurious alpha while allowing nucleation past mu_e")
+    func testAT1KKTWarmStartAndComplementarityGate() throws {
+        let mat = ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: .planeStress, split: .miehe)
+        let sub = J2SubstrateMaterial2D(
+            law: .linearElastic, youngE: 0.15, poissonNu: 0.35, planeKind: .planeStress,
+            yieldStress: 0.1, hardeningH: 0.0, thicknessRatio: 5.0
+        )
+        for freeEdges in [false, true] {
+            let model = BilayerFracture2DModel(
+                material: mat, pfKind: .at1, gc: 0.25, ell: 0.08, kRes: 1e-6, lam2: freeEdges ? 0.25 : 2.0,
+                interfacePlasticity: .linearElastic,
+                substrate: sub,
+                irreversible: true, irreversibilityMode: .monotoneEverywhere,
+                loadingKind: .uniaxialStrain, notchKind: .none,
+                nx: 16, ny: 6, lx: 1.6, ly: 0.6,
+                bcX: .dirichlet, bcY: .periodic,
+                filmBCX: freeEdges ? .natural : .dirichlet, filmBCY: .periodic
+            )
+            let muE = model.film.elasticThresholdMu
+            let muMaxUse = freeEdges ? (muE * 2.0) : (muE * 1.45)
+            let opts = PhaseFieldLBFGSOptions(
+                muMin: 0.0, muMax: muMaxUse, nLoadSteps: freeEdges ? 14 : 10,
+                backend: .nativeSwift, preconditioner: .adaptiveBlockSPD,
+                historyM: 12, maxLBFGSIters: 200, gradTol: 1e-5, alConstraintTol: 1e-5,
+                noiseAmplitude: 0.002
+            )
+            let (tree, stats) = PhaseFieldLBFGSSolver.runBilayerQuasiStatic(model: model, options: opts)
+            #expect(tree.branches.count == 1)
+            let pts = tree.branches[0].points
+            #expect(pts.count == (freeEdges ? 15 : 11))
+            #expect(stats.maxConstraintViolation < 1e-4)
+            #expect(stats.preconditionerRefreshes <= 15, "Refreshes should stay low with coupled K_mech + refreshAlphaOnly (got \(stats.preconditionerRefreshes))")
+
+            for pt in pts where pt.mu < 0.85 * muE {
+                #expect(pt.extra.maxDamage <= 1e-12,
+                        "Subcritical AT1 step (freeEdges=\(freeEdges), mu=\(pt.mu) < \(0.85 * muE)) drifted to maxDamage=\(pt.extra.maxDamage)")
+            }
+            let last = try #require(pts.last)
+            #expect(last.extra.maxDamage > 0.5,
+                    "AT1 model should nucleate damage above mu_e (freeEdges=\(freeEdges), maxDamage=\(last.extra.maxDamage))")
+        }
+    }
+
+    @Test("Milestone 2 fast-path parity (computeDiagnostics, scratch-pool, fused J2 loops, parallel commitHistory/nodalFields & workspace SparseSolve)")
+    func testMilestone2FastPathAndScratchParity() throws {
+        let mat = ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: .planeStress, split: .miehe)
+
+        // 1. 3-DOF (>= 512 elems -> exercises GradientScratchPool & parallelReduceChunks)
+        let mesh3 = QuadMesh2D(nx: 32, ny: 18, lx: 2.0, ly: 1.2, bcX: .dirichlet, bcY: .periodic)
+        let m3 = PhaseFieldFracture2DModel(
+            material: mat, pfKind: .at1, gc: 0.4, ell: 0.08, kRes: 1e-6, lam2: 0.5,
+            substratePlasticity: .elastoplastic, substrateYieldStress: 0.05, substrateHardeningH: 0.01,
+            irreversible: true, loadingKind: .uniaxialStrain, notchKind: .centerNotch, mesh: mesh3
+        )
+        var z3 = m3.homogeneousState(mu: 0.45)
+        for i in 0..<z3.count { z3[i] += 0.02 * sin(Double(i + 1) * 0.23) }
+        for nd in 0..<mesh3.nNodes {
+            let da = mesh3.alphaNodeToCoupled[nd]
+            z3[da] = min(0.95, max(0.05, 0.25 + 0.2 * cos(Double(nd) * 0.13)))
+        }
+        let h3 = m3.commitSubstrateHistory(zFree: z3, mu: 0.45, previous: nil)
+        let ev3Full = m3.evalEnergyAndGradient(zFree: z3, mu: 0.45, substrateHistory: h3, computeDiagnostics: true)
+        let ev3Fast = m3.evalEnergyAndGradient(zFree: z3, mu: 0.45, substrateHistory: h3, computeDiagnostics: false)
+        #expect(ev3Full.valid && ev3Fast.valid)
+        #expect(abs(ev3Full.energy - ev3Fast.energy) < 1e-13)
+        #expect(abs(ev3Full.force - ev3Fast.force) < 1e-13)
+        var maxG3 = 0.0
+        for i in 0..<ev3Full.gradient.count { maxG3 = max(maxG3, abs(ev3Full.gradient[i] - ev3Fast.gradient[i])) }
+        #expect(maxG3 < 1e-13, "3-DOF fast-path gradient mismatch: \(maxG3)")
+
+        // 2. 5-DOF Matched Conformal Bilayer (>= 512 elems -> fused Loop 1 + Loop 2, parallel commitHistory & nodalSubstrateFields)
+        let subJ2 = J2SubstrateMaterial2D(
+            law: .elastoplasticJ2, youngE: 0.3, poissonNu: 0.35, planeKind: .planeStress,
+            yieldStress: 0.04, hardeningH: 0.02, thicknessRatio: 3.0
+        )
+        let m5 = BilayerFracture2DModel(
+            material: mat, pfKind: .at1, gc: 0.35, ell: 0.08, kRes: 1e-6, lam2: 0.4,
+            interfacePlasticity: .elastoplastic, interfaceYieldStress: 0.03, interfaceHardeningH: 0.01,
+            substrate: subJ2, irreversible: true, loadingKind: .uniaxialStrain, notchKind: .centerNotch,
+            nx: 32, ny: 18, lx: 2.0, ly: 1.2, bcX: .dirichlet, bcY: .periodic, filmBCX: .natural, filmBCY: .periodic
+        )
+        #expect(m5.isMatchedConformal)
+        var z5 = m5.homogeneousState(mu: 0.5)
+        for i in 0..<z5.count { z5[i] += 0.025 * sin(Double(i + 1) * 0.19) }
+        for nd in 0..<m5.film.mesh.nNodes {
+            let da = m5.film.mesh.alphaNodeToCoupled[nd]
+            z5[da] = min(0.95, max(0.05, 0.2 + 0.15 * sin(Double(nd) * 0.11)))
+        }
+        let h5 = m5.commitHistory(
+            zFree: z5, mu: 0.5,
+            subPlasticHistory: m5.makeZeroSubstratePlasticHistory(),
+            intSlipHistory: m5.makeZeroInterfaceSlipHistory()
+        )
+        #expect((h5.substrate.p.max() ?? 0.0) > 1e-3, "Parallel commitHistory should accumulate substrate J2 plasticity")
+        #expect((h5.interface?.p.max() ?? 0.0) > 1e-4, "Parallel commitHistory should accumulate interface plastic slip")
+
+        let ev5Full = m5.evalEnergyAndGradient(
+            zFree: z5, mu: 0.5, subPlasticHistory: h5.substrate, intSlipHistory: h5.interface, computeDiagnostics: true
+        )
+        let ev5Fast = m5.evalEnergyAndGradient(
+            zFree: z5, mu: 0.5, subPlasticHistory: h5.substrate, intSlipHistory: h5.interface, computeDiagnostics: false
+        )
+        #expect(ev5Full.valid && ev5Fast.valid)
+        #expect(abs(ev5Full.energy - ev5Fast.energy) < 1e-13)
+        #expect(abs(ev5Full.force - ev5Fast.force) < 1e-13)
+        var maxG5 = 0.0
+        for i in 0..<ev5Full.gradient.count { maxG5 = max(maxG5, abs(ev5Full.gradient[i] - ev5Fast.gradient[i])) }
+        #expect(maxG5 < 1e-13, "5-DOF matched fast-path gradient mismatch: \(maxG5)")
+
+        // Determinism of parallel nodalSubstrateFields
+        let nfA = m5.nodalSubstrateFields(zFree: z5, mu: 0.5, subPlasticHistory: h5.substrate, intSlipHistory: h5.interface)
+        let nfB = m5.nodalSubstrateFields(zFree: z5, mu: 0.5, subPlasticHistory: h5.substrate, intSlipHistory: h5.interface)
+        #expect((nfA.plasticStrain?.max() ?? 0.0) > 1e-4)
+        #expect((nfA.slip?.max() ?? 0.0) > 1e-4)
+        #expect(nfA.vonMises == nfB.vonMises && nfA.plasticStrain == nfB.plasticStrain && nfA.slip == nfB.slip)
+
+        // 3. 5-DOF Unmatched Patterned-Island Bilayer (>= 512 elems -> !isMatchedConformal Loop 1 + Loop 2)
+        let patCfg = MacroscopicGeometryConfig2D.preset(.patternedIsland, lx: 1.4, enabled: true)
+        let biBuilt = MacroscopicQuadMesher2D.buildBilayer(config: patCfg, nx: 32, ny: 18, lx: 1.4, ly: 1.0)
+        let patFilm = PhaseFieldFracture2DModel(
+            material: mat, pfKind: .at1, gc: 0.35, ell: 0.08, kRes: 1e-6, lam2: .infinity, mesh: biBuilt.filmMesh
+        )
+        let mPat = BilayerFracture2DModel(
+            film: patFilm, subMesh: biBuilt.subMesh, filmToSubElement: biBuilt.filmToSubElement,
+            substrate: subJ2, lam2: 0.4, interfacePlasticity: .elastoplastic,
+            interfaceYieldStress: 0.03, interfaceHardeningH: 0.01
+        )
+        #expect(!mPat.isMatchedConformal)
+        var zPat = mPat.homogeneousState(mu: 0.45)
+        for i in 0..<zPat.count { zPat[i] += 0.02 * cos(Double(i + 1) * 0.21) }
+        for nd in 0..<mPat.film.mesh.nNodes {
+            let da = mPat.film.mesh.alphaNodeToCoupled[nd]
+            zPat[da] = min(0.95, max(0.05, 0.22 + 0.1 * sin(Double(nd) * 0.09)))
+        }
+        let hPat = mPat.commitHistory(
+            zFree: zPat, mu: 0.45,
+            subPlasticHistory: mPat.makeZeroSubstratePlasticHistory(),
+            intSlipHistory: mPat.makeZeroInterfaceSlipHistory()
+        )
+        let evPatFull = mPat.evalEnergyAndGradient(
+            zFree: zPat, mu: 0.45, subPlasticHistory: hPat.substrate, intSlipHistory: hPat.interface, computeDiagnostics: true
+        )
+        let evPatFast = mPat.evalEnergyAndGradient(
+            zFree: zPat, mu: 0.45, subPlasticHistory: hPat.substrate, intSlipHistory: hPat.interface, computeDiagnostics: false
+        )
+        #expect(evPatFull.valid && evPatFast.valid)
+        #expect(abs(evPatFull.energy - evPatFast.energy) < 1e-13)
+        #expect(abs(evPatFull.force - evPatFast.force) < 1e-13)
+        var maxGPat = 0.0
+        for i in 0..<evPatFull.gradient.count { maxGPat = max(maxGPat, abs(evPatFull.gradient[i] - evPatFast.gradient[i])) }
+        #expect(maxGPat < 1e-13, "5-DOF patterned-island fast-path gradient mismatch: \(maxGPat)")
+
+        // 4. 8-DOF Buckling (>= 512 elems -> fused continuum J2 loop & scratch pool)
+        let oop = OutOfPlanePlateConfig2D(
+            enabled: true, thicknessHf: 0.06, foundationKind: .unilateralCohesiveDelam,
+            kPerp: 2.0, cohesiveGamma: 0.02, contactPenaltyRatio: 40.0, degradeBending: true, imperfectionAmp: 1e-2
+        )
+        let m8 = BucklingFracture2DModel(base: .bilayer(m5), outOfPlane: oop)
+        var z8 = m8.homogeneousState(mu: 0.45)
+        for i in 0..<z5.count { z8[i] = z5[i] }
+        for i in m8.nPlanarDOFs..<m8.nFreeDOFs { z8[i] = 0.015 * sin(Double(i) * 0.17) }
+        let ev8Full = m8.evalEnergyAndGradient(
+            zFree: z8, mu: 0.45, subPlasticHistory: h5.substrate, intSlipHistory: h5.interface, computeDiagnostics: true
+        )
+        let ev8Fast = m8.evalEnergyAndGradient(
+            zFree: z8, mu: 0.45, subPlasticHistory: h5.substrate, intSlipHistory: h5.interface, computeDiagnostics: false
+        )
+        #expect(ev8Full.valid && ev8Fast.valid)
+        #expect(abs(ev8Full.energy - ev8Fast.energy) < 1e-13)
+        #expect(abs(ev8Full.force - ev8Fast.force) < 1e-13)
+        var maxG8 = 0.0
+        for i in 0..<ev8Full.gradient.count { maxG8 = max(maxG8, abs(ev8Full.gradient[i] - ev8Fast.gradient[i])) }
+        #expect(maxG8 < 1e-13, "8-DOF Buckling fast-path gradient mismatch: \(maxG8)")
+
+        // 5. Workspace-backed SparseCholeskyFactor parity across concurrent calls
+        let pCoupled = m5.assembleCoupled2BlockSPDPreconditioner(zFree: z5, mu: 0.5, undamaged: false)
+        let kMat = pCoupled.kMechU
+        let chol = SparseCholeskyFactor(matrix: kMat)
+        #expect(chol.isCholeskyActive)
+        var rhs = [Double](repeating: 0.0, count: kMat.n)
+        for i in 0..<kMat.n { rhs[i] = sin(Double(i + 1) * 0.31) }
+        let xRef = chol.solve(rhs)
+        let xHalfRef = chol.applyHalfInverseTranspose(chol.applyHalfInverse(rhs))
+        var maxHalfDiff = 0.0
+        for i in 0..<kMat.n { maxHalfDiff = max(maxHalfDiff, abs(xRef[i] - xHalfRef[i])) }
+        #expect(maxHalfDiff < 1e-11, "SparseCholeskyFactor workspace M^-T M^-1 vs A^-1 mismatch: \(maxHalfDiff)")
+        let resChk = kMat.matVec(xRef)
+        var maxResDiff = 0.0
+        for i in 0..<kMat.n { maxResDiff = max(maxResDiff, abs(resChk[i] - rhs[i])) }
+        #expect(maxResDiff < 1e-10, "SparseCholeskyFactor workspace A*x - b residual: \(maxResDiff)")
+
+        let rhsConst = rhs
+        nonisolated(unsafe) var maxConcErr = 0.0
+        let errLock = NSLock()
+        DispatchQueue.concurrentPerform(iterations: 8) { tid in
+            var localRhs = rhsConst
+            let s = Double(tid + 1)
+            for i in 0..<localRhs.count { localRhs[i] *= s }
+            let xC = chol.applyHalfInverseTranspose(chol.applyHalfInverse(localRhs))
+            var localErr = 0.0
+            for i in 0..<xC.count { localErr = max(localErr, abs(xC[i] - s * xRef[i])) }
+            errLock.lock()
+            maxConcErr = max(maxConcErr, localErr)
+            errLock.unlock()
+        }
+        #expect(maxConcErr < 1e-11, "Concurrent workspace-backed SparseSolve mismatch: \(maxConcErr)")
+    }
+
+    @Test("Locked-crack notch (alphaLower == 1) KKT lamHi warm-start & interior small-mu AT2 non-snap")
+    func testLockedCrackWarmStartAndInteriorAT2NonSnap() throws {
+        // 1. Center-notched 5-DOF AT1 bilayer exercises alphaLower[nd] == 1.0 under driving force (lamHi warm-start)
+        let mat = ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: .planeStress, split: .miehe)
+        let sub = J2SubstrateMaterial2D(
+            law: .linearElastic, youngE: 0.25, poissonNu: 0.35, planeKind: .planeStress,
+            yieldStress: 0.1, hardeningH: 0.0, thicknessRatio: 3.0
+        )
+        let mNotch = BilayerFracture2DModel(
+            material: mat, pfKind: .at1, gc: 0.25, ell: 0.08, kRes: 1e-6, lam2: 0.5,
+            interfacePlasticity: .linearElastic, substrate: sub,
+            irreversible: true, irreversibilityMode: .monotoneEverywhere,
+            loadingKind: .uniaxialStrain, notchKind: .centerNotch,
+            nx: 16, ny: 10, lx: 1.6, ly: 1.0, bcX: .dirichlet, bcY: .periodic
+        )
+        let notchOpts = PhaseFieldLBFGSOptions(
+            muMin: 0.0, muMax: 0.9, nLoadSteps: 6,
+            backend: .nativeSwift, preconditioner: .adaptiveBlockSPD,
+            historyM: 12, maxLBFGSIters: 200, gradTol: 1e-5, alConstraintTol: 1e-5,
+            noiseAmplitude: 0.0
+        )
+        let (nTree, nStats) = PhaseFieldLBFGSSolver.runBilayerQuasiStatic(model: mNotch, options: notchOpts)
+        #expect(nTree.branches.count == 1 && nTree.branches[0].points.count == 7)
+        #expect(nStats.unconvergedSteps == 0)
+        #expect(nStats.maxConstraintViolation < 1e-4)
+        #expect((nTree.branches[0].points.last?.extra.maxDamage ?? 0.0) >= 0.999)
+
+        // 2. Interior AT2 solution with 0 < a_hom < alConstraintTol must NOT be snapped to 0.0 by projectAndSnapALBounds
+        let meshAT2 = QuadMesh2D(nx: 8, ny: 4, lx: 1.0, ly: 0.5, bcX: .periodic, bcY: .periodic)
+        let mAT2 = PhaseFieldFracture2DModel(
+            material: mat, pfKind: .at2, gc: 0.5, ell: 0.08, kRes: 1e-6, lam2: .infinity,
+            irreversible: false, loadingKind: .uniaxialStrain, notchKind: .none, mesh: meshAT2
+        )
+        let muSmall = 0.005
+        let expectedAHom = mAT2.homogeneousAlpha(mu: muSmall)
+        #expect(expectedAHom > 1e-7 && expectedAHom < 1e-4, "Test precondition: expected interior a_hom=\(expectedAHom)")
+        let at2Opts = PhaseFieldLBFGSOptions(
+            muMin: 0.0, muMax: muSmall, nLoadSteps: 2,
+            backend: .nativeSwift, preconditioner: .adaptiveBlockSPD,
+            historyM: 10, maxLBFGSIters: 100, gradTol: 1e-8, alConstraintTol: 1e-4,
+            noiseAmplitude: 0.0
+        )
+        let (at2Tree, _) = PhaseFieldLBFGSSolver.runQuasiStatic(model: mAT2, options: at2Opts)
+        let at2Last = try #require(at2Tree.branches.first?.points.last)
+        #expect(at2Last.extra.minField > 0.5 * expectedAHom,
+                "Interior AT2 field (minField=\(at2Last.extra.minField), aHom=\(expectedAHom)) was erroneously snapped toward 0")
+    }
+
+    @Test("Milestone 3 Metal GPU 3-DOF parity across splits, polycrystals, Winkler laws & custom lifting")
+    func testMetalGPU3DOFParityAllSplitsAndSubstrates() throws {
+        #expect(MetalComputeSupport.isAvailable)
+        guard MetalComputeSupport.isAvailable else { return }
+
+        let mesh = QuadMesh2D(nx: 18, ny: 12, lx: 1.5, ly: 1.0, bcX: .dirichlet, bcY: .natural)
+        let splits: [ElasticEnergySplit] = [.isotropic, .amor, .miehe, .cubic]
+        let subLaws: [SubstratePlasticityKind] = [.linearElastic, .huberNonlinear, .elastoplastic]
+
+        for (sIdx, split) in splits.enumerated() {
+            for (wIdx, subLaw) in subLaws.enumerated() {
+                let pfKind: PhaseFieldModelKind = ((sIdx + wIdx) % 2 == 0) ? .at1 : .at2
+                let polyCfg: PolycrystalConfig2D? = (split == .cubic && wIdx == 0)
+                    ? PolycrystalConfig2D(enabled: true, orientationMode: .random3D, grainCount: 6, gbToughnessRatio: 0.7, seed: 17)
+                    : nil
+                let mat = ElasticMaterial2D(
+                    youngE: 1.2, poissonNu: 0.27, planeKind: (wIdx == 1 ? .planeStrain : .planeStress),
+                    split: split, cubicTextureF: (split == .cubic ? 0.85 : 0.0), cubicAngleDeg: 18.0
+                )
+                let model = PhaseFieldFracture2DModel(
+                    material: mat,
+                    pfKind: pfKind,
+                    gc: 0.35,
+                    ell: 0.08,
+                    kRes: 1e-6,
+                    lam2: (wIdx == 0 && sIdx == 0) ? .infinity : 0.45,
+                    substratePlasticity: subLaw,
+                    substrateYieldStress: 0.04,
+                    substrateHardeningH: 0.015,
+                    irreversible: (pfKind == .at1),
+                    loadingKind: .uniaxialStrain,
+                    gcDisorderSigma: 0.15,
+                    gcCorrelationLength: 0.2,
+                    gcDisorderSeed: 99,
+                    polycrystal: polyCfg,
+                    mesh: mesh
+                )
+
+                var z = [Double](repeating: 0.0, count: model.nFreeDOFs)
+                for i in 0..<z.count {
+                    z[i] = 0.03 * sin(Double(i + 1) * 0.23) + 0.01 * cos(Double(i + 3) * 0.07)
+                }
+                for nd in 0..<mesh.nNodes {
+                    z[mesh.alphaNodeToCoupled[nd]] = 0.12 + 0.72 * (0.5 + 0.5 * sin(Double(nd) * 0.19))
+                }
+                var subHist: SubstratePlasticHistory? = nil
+                if model.usesPlasticSubstrateHistory {
+                    let h0 = model.makeZeroSubstrateHistory()
+                    subHist = model.commitSubstrateHistory(zFree: z, mu: 0.35, previous: h0)
+                    for i in 0..<z.count { z[i] += 0.015 * cos(Double(i + 1) * 0.13) }
+                    for nd in 0..<mesh.nNodes {
+                        z[mesh.alphaNodeToCoupled[nd]] = min(0.96, z[mesh.alphaNodeToCoupled[nd]] + 0.05)
+                    }
+                }
+
+                let cpu = model.evalEnergyAndGradient(
+                    zFree: z, mu: 0.55, substrateHistory: subHist, computeDiagnostics: false, useGPU: false
+                )
+                let gpu = model.evalEnergyAndGradient(
+                    zFree: z, mu: 0.55, substrateHistory: subHist, computeDiagnostics: false, useGPU: true, gpuMinElements: 1
+                )
+                #expect(cpu.valid && gpu.valid)
+                let relE = abs(gpu.energy - cpu.energy) / max(1.0, abs(cpu.energy))
+                let relF = abs(gpu.force - cpu.force) / max(1.0, abs(cpu.force))
+                var gDiff = 0.0, gRef = 1.0
+                for i in 0..<cpu.gradient.count {
+                    gDiff = max(gDiff, abs(gpu.gradient[i] - cpu.gradient[i]))
+                    gRef = max(gRef, abs(cpu.gradient[i]))
+                }
+                let relG = gDiff / gRef
+                #expect(relE < 1e-11, "3-DOF \(split.rawValue) / \(subLaw.rawValue) relE=\(relE)")
+                #expect(relF < 1e-11, "3-DOF \(split.rawValue) / \(subLaw.rawValue) relF=\(relF)")
+                #expect(relG < 1e-11, "3-DOF \(split.rawValue) / \(subLaw.rawValue) relG=\(relG)")
+            }
+        }
+
+        // Custom-geometry harmonic lifting + linear Winkler shift parity
+        let sentCfg = MacroscopicGeometryConfig2D.preset(.sent, lx: 1.2, enabled: true)
+        let built = MacroscopicQuadMesher2D.buildSingleLayer(config: sentCfg, nx: 20, ny: 14, lx: 1.2, ly: 0.8)
+        let sentModel = PhaseFieldFracture2DModel(
+            material: ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: .planeStress, split: .miehe),
+            pfKind: .at1, gc: 0.3, ell: 0.07, kRes: 1e-6, lam2: 0.5,
+            substratePlasticity: .linearElastic, irreversible: true, loadingKind: .uniaxialStrain, mesh: built.mesh
+        )
+        var zSent = [Double](repeating: 0.0, count: sentModel.nFreeDOFs)
+        for i in 0..<zSent.count { zSent[i] = 0.02 * sin(Double(i + 2) * 0.17) }
+        for nd in 0..<built.mesh.nNodes {
+            zSent[built.mesh.alphaNodeToCoupled[nd]] = 0.08 + 0.5 * (0.5 + 0.5 * cos(Double(nd) * 0.29))
+        }
+        let sCpu = sentModel.evalEnergyAndGradient(zFree: zSent, mu: 0.45, computeDiagnostics: false, useGPU: false)
+        let sGpu = sentModel.evalEnergyAndGradient(zFree: zSent, mu: 0.45, computeDiagnostics: false, useGPU: true, gpuMinElements: 1)
+        #expect(sCpu.valid && sGpu.valid)
+        #expect(abs(sGpu.energy - sCpu.energy) / max(1.0, abs(sCpu.energy)) < 1e-11)
+        #expect(abs(sGpu.force - sCpu.force) / max(1.0, abs(sCpu.force)) < 1e-11)
+        var maxG = 0.0, refG = 1.0
+        for i in 0..<sCpu.gradient.count {
+            maxG = max(maxG, abs(sGpu.gradient[i] - sCpu.gradient[i]))
+            refG = max(refG, abs(sCpu.gradient[i]))
+        }
+        #expect(maxG / refG < 1e-11)
+    }
+
+    @Test("Milestone 3 Metal GPU 5-DOF Bilayer parity (J2 PlaneStress/PlaneStrain, slip, node-split & nS=0 guard)")
+    func testMetalGPU5DOFBilayerParityAndJ2Plasticity() throws {
+        #expect(MetalComputeSupport.isAvailable)
+        guard MetalComputeSupport.isAvailable else { return }
+
+        let planes: [PlaneElasticityKind] = [.planeStress, .planeStrain]
+        let intLaws: [SubstratePlasticityKind] = [.linearElastic, .elastoplastic]
+
+        for plane in planes {
+            for (iIdx, intLaw) in intLaws.enumerated() {
+                let mat = ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: plane, split: (iIdx == 0 ? .miehe : .amor))
+                let subJ2 = J2SubstrateMaterial2D(
+                    law: .elastoplasticJ2, youngE: 0.30, poissonNu: 0.35,
+                    planeKind: plane, yieldStress: 0.04, hardeningH: 0.015, thicknessRatio: 4.0
+                )
+                let model = BilayerFracture2DModel(
+                    material: mat,
+                    pfKind: (iIdx == 0 ? .at1 : .at2),
+                    gc: 0.2,
+                    ell: 0.08,
+                    kRes: 1e-6,
+                    lam2: 0.4,
+                    interfacePlasticity: intLaw,
+                    interfaceYieldStress: 0.025,
+                    interfaceHardeningH: 0.008,
+                    substrate: subJ2,
+                    irreversible: true,
+                    loadingKind: .uniaxialStrain,
+                    gcDisorderSigma: 0.14,
+                    gcCorrelationLength: 0.2,
+                    gcDisorderSeed: 73,
+                    nx: 18,
+                    ny: 10,
+                    lx: 1.8,
+                    ly: 1.0,
+                    bcX: .dirichlet,
+                    bcY: .periodic,
+                    filmBCX: .natural,
+                    filmBCY: .periodic
+                )
+
+                var z = model.homogeneousState(mu: 0.35)
+                for i in 0..<z.count { z[i] += 0.03 * sin(Double(i + 1) * 0.19) }
+                for nd in 0..<model.film.mesh.nNodes {
+                    z[model.film.mesh.alphaNodeToCoupled[nd]] = 0.05 + 0.8 * (0.5 + 0.5 * cos(Double(nd) * 0.21))
+                }
+
+                // Commit step 1 plastic + interface history (verify active plasticity and CoW cache update)
+                let h1 = model.commitHistory(
+                    zFree: z, mu: 0.35,
+                    subPlasticHistory: model.makeZeroSubstratePlasticHistory(),
+                    intSlipHistory: model.makeZeroInterfaceSlipHistory()
+                )
+                #expect((h1.substrate.p.max() ?? 0.0) > 1e-3, "Expected active J2 yielding in \(plane.rawValue)")
+
+                for i in 0..<z.count { z[i] += 0.02 * cos(Double(i + 2) * 0.11) }
+                let gpu1 = model.evalEnergyAndGradient(
+                    zFree: z, mu: 0.65, subPlasticHistory: h1.substrate, intSlipHistory: h1.interface,
+                    computeDiagnostics: false, useGPU: true, gpuMinElements: 1
+                )
+                // Re-run with identical history (tests CoW buffer cache hit) and compare vs CPU
+                let gpu2 = model.evalEnergyAndGradient(
+                    zFree: z, mu: 0.65, subPlasticHistory: h1.substrate, intSlipHistory: h1.interface,
+                    computeDiagnostics: false, useGPU: true, gpuMinElements: 1
+                )
+                let cpu = model.evalEnergyAndGradient(
+                    zFree: z, mu: 0.65, subPlasticHistory: h1.substrate, intSlipHistory: h1.interface,
+                    computeDiagnostics: false, useGPU: false
+                )
+                #expect(cpu.valid && gpu1.valid && gpu2.valid)
+                #expect(gpu1.energy == gpu2.energy && gpu1.gradient == gpu2.gradient)
+
+                let relE = abs(gpu2.energy - cpu.energy) / max(1.0, abs(cpu.energy))
+                let relF = abs(gpu2.force - cpu.force) / max(1.0, abs(cpu.force))
+                var gDiff = 0.0, gRef = 1.0
+                for i in 0..<cpu.gradient.count {
+                    gDiff = max(gDiff, abs(gpu2.gradient[i] - cpu.gradient[i]))
+                    gRef = max(gRef, abs(cpu.gradient[i]))
+                }
+                #expect(relE < 1e-11, "5-DOF \(plane.rawValue) / \(intLaw.rawValue) relE=\(relE)")
+                #expect(relF < 1e-11, "5-DOF \(plane.rawValue) / \(intLaw.rawValue) relF=\(relF)")
+                #expect(gDiff / gRef < 1e-11, "5-DOF \(plane.rawValue) / \(intLaw.rawValue) relG=\(gDiff / gRef)")
+
+                // Commit step 2 with new history (tests CoW buffer cache invalidation)
+                let h2 = model.commitHistory(
+                    zFree: z, mu: 0.65, subPlasticHistory: h1.substrate, intSlipHistory: h1.interface
+                )
+                let gpu3 = model.evalEnergyAndGradient(
+                    zFree: z, mu: 0.72, subPlasticHistory: h2.substrate, intSlipHistory: h2.interface,
+                    computeDiagnostics: false, useGPU: true, gpuMinElements: 1
+                )
+                let cpu3 = model.evalEnergyAndGradient(
+                    zFree: z, mu: 0.72, subPlasticHistory: h2.substrate, intSlipHistory: h2.interface,
+                    computeDiagnostics: false, useGPU: false
+                )
+                #expect(abs(gpu3.energy - cpu3.energy) / max(1.0, abs(cpu3.energy)) < 1e-11)
+            }
+        }
+
+        // Film-only node-split pre-crack (matched elements, film.mesh.nNodes > subMesh.nNodes) + independent lifting/DeltaU0
+        var splitCfg = MacroscopicGeometryConfig2D.preset(.rectangle, lx: 1.4, enabled: true)
+        splitCfg.bilayerMode = .patternedFilmOnContinuousSubstrate
+        splitCfg.cutouts = []
+        splitCfg.preCracks = [GeometryPreCrack2D(enabled: true, mode: .nodeSplit, x1: 0.0, y1: 0.5, x2: 0.45, y2: 0.5)]
+        let biSplit = MacroscopicQuadMesher2D.buildBilayer(config: splitCfg, nx: 20, ny: 12, lx: 1.4, ly: 0.9)
+        #expect(biSplit.filmMesh.elements.count == biSplit.subMesh.elements.count)
+        #expect(biSplit.filmMesh.nNodes > biSplit.subMesh.nNodes)
+        let filmSplit = PhaseFieldFracture2DModel(
+            material: ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: .planeStress, split: .miehe),
+            pfKind: .at1, gc: 0.25, ell: 0.08, kRes: 1e-6, lam2: .infinity, mesh: biSplit.filmMesh
+        )
+        let mSplit = BilayerFracture2DModel(
+            film: filmSplit, subMesh: biSplit.subMesh, filmToSubElement: biSplit.filmToSubElement,
+            substrate: J2SubstrateMaterial2D(law: .elastoplasticJ2, youngE: 0.25, poissonNu: 0.35, planeKind: .planeStress, yieldStress: 0.05, hardeningH: 0.01, thicknessRatio: 3.0),
+            lam2: 0.45, interfacePlasticity: .elastoplastic, interfaceYieldStress: 0.04, interfaceHardeningH: 0.01
+        )
+        #expect(mSplit.isMatchedConformal)
+        var zSplit = mSplit.homogeneousState(mu: 0.4)
+        for i in 0..<zSplit.count { zSplit[i] += 0.025 * sin(Double(i + 1) * 0.27) }
+        for nd in 0..<mSplit.film.mesh.nNodes {
+            zSplit[mSplit.film.mesh.alphaNodeToCoupled[nd]] = 0.1 + 0.65 * (0.5 + 0.5 * sin(Double(nd) * 0.17))
+        }
+        let cSplit = mSplit.evalEnergyAndGradient(zFree: zSplit, mu: 0.5, computeDiagnostics: false, useGPU: false)
+        let gSplit = mSplit.evalEnergyAndGradient(zFree: zSplit, mu: 0.5, computeDiagnostics: false, useGPU: true, gpuMinElements: 1)
+        #expect(cSplit.valid && gSplit.valid)
+        #expect(abs(gSplit.energy - cSplit.energy) / max(1.0, abs(cSplit.energy)) < 1e-11)
+        #expect(abs(gSplit.force - cSplit.force) / max(1.0, abs(cSplit.force)) < 1e-11)
+        var maxSG = 0.0, refSG = 1.0
+        for i in 0..<cSplit.gradient.count {
+            maxSG = max(maxSG, abs(gSplit.gradient[i] - cSplit.gradient[i]))
+            refSG = max(refSG, abs(cSplit.gradient[i]))
+        }
+        #expect(maxSG / refSG < 1e-11)
+
+        // M2 Audit Edge Case (#2, #10): Unmatched >= 512 elems with 100% Dirichlet substrate (nSubDOFs == 0) + empty commitHistory
+        let fullPinSubCfg = MacroscopicGeometryConfig2D.preset(.patternedIsland, lx: 1.4, enabled: true)
+        let biZeroS = MacroscopicQuadMesher2D.buildBilayer(config: fullPinSubCfg, nx: 32, ny: 18, lx: 1.4, ly: 1.0)
+        #expect(biZeroS.subMesh.elements.count >= 512)
+        var zeroSQuads: [(Int, Int, Int, Int)] = []
+        zeroSQuads.reserveCapacity(biZeroS.subMesh.elements.count)
+        let qIdxFlat = biZeroS.subMesh.quadIndices
+        for ei in 0..<biZeroS.subMesh.elements.count {
+            zeroSQuads.append((Int(qIdxFlat[ei * 4]), Int(qIdxFlat[ei * 4 + 1]), Int(qIdxFlat[ei * 4 + 2]), Int(qIdxFlat[ei * 4 + 3])))
+        }
+        let allFixedSub = [Bool](repeating: true, count: biZeroS.subMesh.nNodes)
+        let subMeshZeroS = QuadMesh2D(
+            nodeX: biZeroS.subMesh.nodeX,
+            nodeY: biZeroS.subMesh.nodeY,
+            quads: zeroSQuads,
+            fixU1: allFixedSub,
+            fixU2: allFixedSub
+        )
+        #expect(subMeshZeroS.nFreeU == 0)
+        let fZeroS = PhaseFieldFracture2DModel(
+            material: ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: .planeStress, split: .miehe),
+            pfKind: .at1, gc: 0.3, ell: 0.08, kRes: 1e-6, lam2: .infinity, mesh: biZeroS.filmMesh
+        )
+        let mZeroS = BilayerFracture2DModel(
+            film: fZeroS, subMesh: subMeshZeroS, filmToSubElement: biZeroS.filmToSubElement,
+            substrate: J2SubstrateMaterial2D(law: .elastoplasticJ2, youngE: 0.3, yieldStress: 0.05, thicknessRatio: 3.0),
+            lam2: 0.4
+        )
+        #expect(mZeroS.nSubDOFs == 0 && !mZeroS.isMatchedConformal)
+        let evZeroS = mZeroS.evalEnergyAndGradient(zFree: mZeroS.homogeneousState(mu: 0.3), mu: 0.3, computeDiagnostics: false)
+        #expect(evZeroS.valid)
+    }
+
+    @Test("Milestone 3 Metal GPU L-BFGS trajectory parity & automatic CPU fallback guards")
+    func testMetalGPULBFGSTrajectoryAndFallback() throws {
+        #expect(MetalComputeSupport.isAvailable)
+        guard MetalComputeSupport.isAvailable else { return }
+
+        // 1. 3-DOF L-BFGS trajectory parity (GPU forced with gpuMinElements: 1 vs CPU)
+        let m3 = PhaseFieldFracture2DModel(
+            material: ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: .planeStress, split: .miehe),
+            pfKind: .at1, gc: 0.30, ell: 0.08, kRes: 1e-6, lam2: 0.5,
+            substratePlasticity: .elastoplastic, substrateYieldStress: 0.08, substrateHardeningH: 0.02,
+            irreversible: true, loadingKind: .uniaxialStrain, notchKind: .centerNotch,
+            gcDisorderSigma: 0.12, gcCorrelationLength: 0.25, gcDisorderSeed: 42,
+            mesh: QuadMesh2D(nx: 18, ny: 12, lx: 1.5, ly: 1.0, bcX: .dirichlet, bcY: .periodic)
+        )
+        let optCPU3 = PhaseFieldLBFGSOptions(
+            muMin: 0.0, muMax: 0.85, nLoadSteps: 8,
+            backend: .nativeSwift, preconditioner: .adaptiveBlockSPD,
+            historyM: 12, maxLBFGSIters: 200, gradTol: 1e-5, alConstraintTol: 1e-5,
+            noiseAmplitude: 0.0, useGPUAcceleration: false
+        )
+        var optGPU3 = optCPU3
+        optGPU3.useGPUAcceleration = true
+        optGPU3.gpuMinElements = 1
+
+        let (t3CPU, s3CPU) = PhaseFieldLBFGSSolver.runQuasiStatic(model: m3, options: optCPU3)
+        let (t3GPU, s3GPU) = PhaseFieldLBFGSSolver.runQuasiStatic(model: m3, options: optGPU3)
+        #expect(!s3CPU.usedGPUAcceleration && s3GPU.usedGPUAcceleration)
+        #expect(s3CPU.unconvergedSteps == 0 && s3GPU.unconvergedSteps == 0)
+        let p3CPU = try #require(t3CPU.branches.first?.points.last)
+        let p3GPU = try #require(t3GPU.branches.first?.points.last)
+        #expect(abs(p3GPU.energy - p3CPU.energy) / max(1.0, abs(p3CPU.energy)) < 1e-6)
+        #expect(abs(p3GPU.extra.maxDamage - p3CPU.extra.maxDamage) < 1e-6)
+        #expect(abs(p3GPU.extra.crackLength - p3CPU.extra.crackLength) < 1e-5)
+
+        // 2. 5-DOF Bilayer L-BFGS trajectory parity (GPU vs CPU)
+        let m5 = BilayerFracture2DModel(
+            material: ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: .planeStress, split: .miehe),
+            pfKind: .at1, gc: 0.25, ell: 0.08, kRes: 1e-6, lam2: 0.5,
+            interfacePlasticity: .linearElastic,
+            substrate: J2SubstrateMaterial2D(law: .elastoplasticJ2, youngE: 0.25, poissonNu: 0.35, planeKind: .planeStress, yieldStress: 0.06, hardeningH: 0.01, thicknessRatio: 3.0),
+            irreversible: true, loadingKind: .uniaxialStrain, notchKind: .centerNotch,
+            nx: 16, ny: 10, lx: 1.6, ly: 1.0, bcX: .dirichlet, bcY: .periodic,
+            filmBCX: .natural, filmBCY: .periodic
+        )
+        let (t5CPU, s5CPU) = PhaseFieldLBFGSSolver.runBilayerQuasiStatic(model: m5, options: optCPU3)
+        let (t5GPU, s5GPU) = PhaseFieldLBFGSSolver.runBilayerQuasiStatic(model: m5, options: optGPU3)
+        #expect(!s5CPU.usedGPUAcceleration && s5GPU.usedGPUAcceleration)
+        #expect(s5CPU.unconvergedSteps == 0 && s5GPU.unconvergedSteps == 0)
+        let p5CPU = try #require(t5CPU.branches.first?.points.last)
+        let p5GPU = try #require(t5GPU.branches.first?.points.last)
+        #expect(abs(p5GPU.energy - p5CPU.energy) / max(1.0, abs(p5CPU.energy)) < 1e-6)
+        #expect(abs(p5GPU.extra.maxDamage - p5CPU.extra.maxDamage) < 1e-6)
+        #expect(abs(p5GPU.extra.crackLength - p5CPU.extra.crackLength) < 1e-5)
+
+        // 3. Fallback checks: small mesh with defaultMinElements & cubicNoTension
+        #expect(!m3.gpuAccelerationStatus().supported)
+        #expect(!m5.gpuAccelerationStatus().supported)
+        var optSmallDefault = optCPU3
+        optSmallDefault.useGPUAcceleration = true
+        let (_, s5Small) = PhaseFieldLBFGSSolver.runBilayerQuasiStatic(model: m5, options: optSmallDefault)
+        #expect(!s5Small.usedGPUAcceleration)
+
+        let mCubicNT = PhaseFieldFracture2DModel(
+            material: ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: .planeStress, split: .cubicNoTension, cubicTextureF: 0.8),
+            pfKind: .at2, gc: 0.4, ell: 0.08, kRes: 1e-6, lam2: .infinity,
+            irreversible: false, loadingKind: .uniaxialStrain,
+            mesh: QuadMesh2D(nx: 10, ny: 6, lx: 1.0, ly: 0.6, bcX: .periodic, bcY: .periodic)
+        )
+        #expect(!mCubicNT.gpuAccelerationStatus(minElements: 1).supported)
+        let (_, sCubicNT) = PhaseFieldLBFGSSolver.runQuasiStatic(model: mCubicNT, options: optGPU3)
+        #expect(!sCubicNT.usedGPUAcceleration)
+    }
+
+    @Test("Milestone 3 Metal GPU edge cases: Huber history ignore, >256 multi-group reduce, subnormals, Wolfe & trace fallback")
+    func testMetalGPUEdgeCasesAndMultiGroupReduction() throws {
+        #expect(MetalComputeSupport.isAvailable)
+        guard MetalComputeSupport.isAvailable else { return }
+
+        func assertParity(
+            _ label: String,
+            cpuValid: Bool, cpuEnergy: Double, cpuForce: Double, cpuGrad: [Double],
+            gpuValid: Bool, gpuEnergy: Double, gpuForce: Double, gpuGrad: [Double],
+            tol: Double = 1e-11
+        ) {
+            #expect(cpuValid && gpuValid, "\(label): invalid result")
+            let relE = abs(gpuEnergy - cpuEnergy) / max(1.0, abs(cpuEnergy))
+            let relF = abs(gpuForce - cpuForce) / max(1.0, abs(cpuForce))
+            var gDiff = 0.0
+            var gRef = 1.0
+            for i in 0..<cpuGrad.count {
+                gDiff = max(gDiff, abs(gpuGrad[i] - cpuGrad[i]))
+                gRef = max(gRef, abs(cpuGrad[i]))
+            }
+            let relG = gDiff / gRef
+            #expect(relE < tol, "\(label): relE=\(relE)")
+            #expect(relF < tol, "\(label): relF=\(relF)")
+            #expect(relG < tol, "\(label): relG=\(relG)")
+        }
+
+        // 1. CRITICAL #1 guard: passing non-zero SubstratePlasticHistory / interface history to .huberNonlinear must be ignored cleanly (no OOB, exact CPU parity)
+        let mHuber3 = PhaseFieldFracture2DModel(
+            material: ElasticMaterial2D(youngE: 1.1, poissonNu: 0.25, planeKind: .planeStress, split: .miehe),
+            pfKind: .at1, gc: 0.35, ell: 0.08, kRes: 1e-6, lam2: 0.45,
+            substratePlasticity: .huberNonlinear, substrateYieldStress: 0.05, substrateHardeningH: 0.01,
+            irreversible: true, loadingKind: .uniaxialStrain,
+            mesh: QuadMesh2D(nx: 18, ny: 12, lx: 1.5, ly: 1.0, bcX: .dirichlet, bcY: .periodic)
+        )
+        #expect(!mHuber3.usesPlasticSubstrateHistory)
+        var zHuber3 = [Double](repeating: 0.0, count: mHuber3.nFreeDOFs)
+        for i in 0..<zHuber3.count { zHuber3[i] = 0.03 * sin(Double(i + 1) * 0.21) }
+        for nd in 0..<mHuber3.mesh.nNodes {
+            zHuber3[mHuber3.mesh.alphaNodeToCoupled[nd]] = 0.1 + 0.6 * (0.5 + 0.5 * cos(Double(nd) * 0.17))
+        }
+        var dirtySubHist3 = mHuber3.makeZeroSubstrateHistory()
+        for i in 0..<dirtySubHist3.wp1.count {
+            dirtySubHist3.wp1[i] = 0.07 * sin(Double(i + 1))
+            dirtySubHist3.wp2[i] = -0.05 * cos(Double(i + 2))
+            dirtySubHist3.p[i] = 0.14
+        }
+        let h3c = mHuber3.evalEnergyAndGradient(zFree: zHuber3, mu: 0.5, substrateHistory: dirtySubHist3, computeDiagnostics: false, useGPU: false)
+        let h3g = mHuber3.evalEnergyAndGradient(zFree: zHuber3, mu: 0.5, substrateHistory: dirtySubHist3, computeDiagnostics: false, useGPU: true, gpuMinElements: 1)
+        assertParity(
+            "3-DOF Huber w/ non-nil non-zero history",
+            cpuValid: h3c.valid, cpuEnergy: h3c.energy, cpuForce: h3c.force, cpuGrad: h3c.gradient,
+            gpuValid: h3g.valid, gpuEnergy: h3g.energy, gpuForce: h3g.force, gpuGrad: h3g.gradient
+        )
+
+        let mHuber5 = BilayerFracture2DModel(
+            material: ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: .planeStress, split: .miehe),
+            pfKind: .at1, gc: 0.25, ell: 0.08, kRes: 1e-6, lam2: 0.45,
+            interfacePlasticity: .huberNonlinear, interfaceYieldStress: 0.04, interfaceHardeningH: 0.01,
+            substrate: J2SubstrateMaterial2D(law: .elastoplasticJ2, youngE: 0.25, poissonNu: 0.35, planeKind: .planeStress, yieldStress: 0.05, hardeningH: 0.015, thicknessRatio: 3.0),
+            irreversible: true, loadingKind: .uniaxialStrain,
+            nx: 18, ny: 10, lx: 1.5, ly: 0.9, bcX: .dirichlet, bcY: .periodic,
+            filmBCX: .natural, filmBCY: .periodic
+        )
+        #expect(!mHuber5.usesPlasticSubstrateHistory)
+        var zHuber5 = mHuber5.homogeneousState(mu: 0.45)
+        for i in 0..<zHuber5.count { zHuber5[i] += 0.02 * cos(Double(i + 1) * 0.19) }
+        var dirtyIntHist5 = mHuber5.makeZeroInterfaceSlipHistory()
+        for i in 0..<dirtyIntHist5.wp1.count {
+            dirtyIntHist5.wp1[i] = 0.08
+            dirtyIntHist5.wp2[i] = -0.04
+            dirtyIntHist5.p[i] = 0.19
+        }
+        let h5c = mHuber5.evalEnergyAndGradient(zFree: zHuber5, mu: 0.45, intSlipHistory: dirtyIntHist5, computeDiagnostics: false, useGPU: false)
+        let h5g = mHuber5.evalEnergyAndGradient(zFree: zHuber5, mu: 0.45, intSlipHistory: dirtyIntHist5, computeDiagnostics: false, useGPU: true, gpuMinElements: 1)
+        assertParity(
+            "5-DOF Huber w/ non-nil non-zero interface history",
+            cpuValid: h5c.valid, cpuEnergy: h5c.energy, cpuForce: h5c.force, cpuGrad: h5c.gradient,
+            gpuValid: h5g.valid, gpuEnergy: h5g.energy, gpuForce: h5g.force, gpuGrad: h5g.gradient
+        )
+
+        // 2. Multi-threadgroup reduction (32x20 = 640 elements => nGroups > 1 for 256-thread reduction)
+        let mMulti3 = PhaseFieldFracture2DModel(
+            material: ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: .planeStress, split: .miehe),
+            pfKind: .at1, gc: 0.3, ell: 0.07, kRes: 1e-6, lam2: 0.5,
+            substratePlasticity: .elastoplastic, substrateYieldStress: 0.06, substrateHardeningH: 0.02,
+            irreversible: true, loadingKind: .uniaxialStrain,
+            mesh: QuadMesh2D(nx: 32, ny: 20, lx: 2.0, ly: 1.2, bcX: .dirichlet, bcY: .periodic)
+        )
+        #expect(mMulti3.mesh.elements.count == 640)
+        var zMulti3 = [Double](repeating: 0.0, count: mMulti3.nFreeDOFs)
+        for i in 0..<zMulti3.count { zMulti3[i] = 0.025 * sin(Double(i + 1) * 0.17) }
+        for nd in 0..<mMulti3.mesh.nNodes {
+            zMulti3[mMulti3.mesh.alphaNodeToCoupled[nd]] = 0.08 + 0.7 * (0.5 + 0.5 * sin(Double(nd) * 0.13))
+        }
+        let m3c = mMulti3.evalEnergyAndGradient(zFree: zMulti3, mu: 0.55, computeDiagnostics: false, useGPU: false)
+        let m3g = mMulti3.evalEnergyAndGradient(zFree: zMulti3, mu: 0.55, computeDiagnostics: false, useGPU: true, gpuMinElements: 1)
+        assertParity(
+            "3-DOF multi-threadgroup 32x20 reduction",
+            cpuValid: m3c.valid, cpuEnergy: m3c.energy, cpuForce: m3c.force, cpuGrad: m3c.gradient,
+            gpuValid: m3g.valid, gpuEnergy: m3g.energy, gpuForce: m3g.force, gpuGrad: m3g.gradient
+        )
+
+        let mMulti5 = BilayerFracture2DModel(
+            material: ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: .planeStress, split: .miehe),
+            pfKind: .at1, gc: 0.25, ell: 0.07, kRes: 1e-6, lam2: 0.45,
+            interfacePlasticity: .elastoplastic, interfaceYieldStress: 0.03, interfaceHardeningH: 0.01,
+            substrate: J2SubstrateMaterial2D(law: .elastoplasticJ2, youngE: 0.25, poissonNu: 0.35, planeKind: .planeStress, yieldStress: 0.04, hardeningH: 0.015, thicknessRatio: 3.5),
+            irreversible: true, loadingKind: .uniaxialStrain,
+            nx: 32, ny: 20, lx: 2.0, ly: 1.2, bcX: .dirichlet, bcY: .periodic,
+            filmBCX: .natural, filmBCY: .periodic
+        )
+        #expect(mMulti5.film.mesh.elements.count == 640)
+        var zMulti5 = mMulti5.homogeneousState(mu: 0.5)
+        for i in 0..<zMulti5.count { zMulti5[i] += 0.02 * sin(Double(i + 3) * 0.11) }
+        for nd in 0..<mMulti5.film.mesh.nNodes {
+            zMulti5[mMulti5.film.mesh.alphaNodeToCoupled[nd]] = 0.05 + 0.65 * (0.5 + 0.5 * cos(Double(nd) * 0.19))
+        }
+        let m5c = mMulti5.evalEnergyAndGradient(zFree: zMulti5, mu: 0.55, computeDiagnostics: false, useGPU: false)
+        let m5g = mMulti5.evalEnergyAndGradient(zFree: zMulti5, mu: 0.55, computeDiagnostics: false, useGPU: true, gpuMinElements: 1)
+        assertParity(
+            "5-DOF multi-threadgroup 32x20 reduction",
+            cpuValid: m5c.valid, cpuEnergy: m5c.energy, cpuForce: m5c.force, cpuGrad: m5c.gradient,
+            gpuValid: m5g.valid, gpuEnergy: m5g.energy, gpuForce: m5g.force, gpuGrad: m5g.gradient
+        )
+
+        // 3. Subnormal ~1e-40 strain/slip perturbations (df_hypot & J2 sScale overflow guard)
+        let zSub3 = [Double](repeating: 1e-40, count: mHuber3.nFreeDOFs)
+        let s3c = mHuber3.evalEnergyAndGradient(zFree: zSub3, mu: 0.0, computeDiagnostics: false, useGPU: false)
+        let s3g = mHuber3.evalEnergyAndGradient(zFree: zSub3, mu: 0.0, computeDiagnostics: false, useGPU: true, gpuMinElements: 1)
+        assertParity(
+            "3-DOF subnormal ~1e-40 Miehe + Huber",
+            cpuValid: s3c.valid, cpuEnergy: s3c.energy, cpuForce: s3c.force, cpuGrad: s3c.gradient,
+            gpuValid: s3g.valid, gpuEnergy: s3g.energy, gpuForce: s3g.force, gpuGrad: s3g.gradient
+        )
+        for planeSub in [PlaneElasticityKind.planeStrain, .planeStress] {
+            let mSubJ2 = BilayerFracture2DModel(
+                material: ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: planeSub, split: .miehe),
+                pfKind: .at1, gc: 0.25, ell: 0.08, kRes: 1e-6, lam2: 0.5,
+                interfacePlasticity: .huberNonlinear, interfaceYieldStress: 0.05,
+                substrate: J2SubstrateMaterial2D(law: .elastoplasticJ2, youngE: 0.25, poissonNu: 0.35, planeKind: planeSub, yieldStress: 0.05, hardeningH: 0.01, thicknessRatio: 3.0),
+                irreversible: true, loadingKind: .uniaxialStrain,
+                nx: 12, ny: 8, lx: 1.2, ly: 0.8, bcX: .dirichlet, bcY: .periodic,
+                filmBCX: .natural, filmBCY: .periodic
+            )
+            let zSub5 = [Double](repeating: 1e-40, count: mSubJ2.nFreeDOFs)
+            let j2c = mSubJ2.evalEnergyAndGradient(zFree: zSub5, mu: 0.0, computeDiagnostics: false, useGPU: false)
+            let j2g = mSubJ2.evalEnergyAndGradient(zFree: zSub5, mu: 0.0, computeDiagnostics: false, useGPU: true, gpuMinElements: 1)
+            assertParity(
+                "5-DOF subnormal ~1e-40 J2 \(planeSub.rawValue)",
+                cpuValid: j2c.valid, cpuEnergy: j2c.energy, cpuForce: j2c.force, cpuGrad: j2c.gradient,
+                gpuValid: j2g.valid, gpuEnergy: j2g.energy, gpuForce: j2g.force, gpuGrad: j2g.gradient
+            )
+        }
+
+        // 4. 5-DOF linearElastic continuum substrate + Huber interface + H=0 perfect J2 + cubic polycrystal + conformal nSubDOFs==0
+        let polyCubic = PolycrystalConfig2D(enabled: true, orientationMode: .random3D, grainCount: 5, gbToughnessRatio: 0.75, seed: 31)
+        let mLinSub5 = BilayerFracture2DModel(
+            material: ElasticMaterial2D(youngE: 1.2, poissonNu: 0.26, planeKind: .planeStress, split: .cubic, cubicTextureF: 0.85, cubicAngleDeg: 22.0),
+            pfKind: .at2, gc: 0.3, ell: 0.08, kRes: 1e-6, lam2: 0.4,
+            interfacePlasticity: .huberNonlinear, interfaceYieldStress: 0.04, interfaceHardeningH: 0.0,
+            substrate: J2SubstrateMaterial2D(law: .linearElastic, youngE: 0.3, poissonNu: 0.35, planeKind: .planeStress, yieldStress: 0.05, hardeningH: 0.0, thicknessRatio: 3.0),
+            irreversible: true, loadingKind: .equibiaxial,
+            polycrystal: polyCubic,
+            nx: 16, ny: 10, lx: 1.5, ly: 1.0, bcX: .dirichlet, bcY: .periodic,
+            filmBCX: .natural, filmBCY: .periodic
+        )
+        var zLinSub5 = mLinSub5.homogeneousState(mu: 0.4)
+        for i in 0..<zLinSub5.count { zLinSub5[i] += 0.02 * sin(Double(i + 2) * 0.23) }
+        let lc5c = mLinSub5.evalEnergyAndGradient(zFree: zLinSub5, mu: 0.45, computeDiagnostics: false, useGPU: false)
+        let lc5g = mLinSub5.evalEnergyAndGradient(zFree: zLinSub5, mu: 0.45, computeDiagnostics: false, useGPU: true, gpuMinElements: 1)
+        assertParity(
+            "5-DOF linearElastic substrate + Huber + cubic polycrystal",
+            cpuValid: lc5c.valid, cpuEnergy: lc5c.energy, cpuForce: lc5c.force, cpuGrad: lc5c.gradient,
+            gpuValid: lc5g.valid, gpuEnergy: lc5g.energy, gpuForce: lc5g.force, gpuGrad: lc5g.gradient
+        )
+
+        // Perfect J2 plasticity (hardeningH == 0.0)
+        let mPerfJ2 = BilayerFracture2DModel(
+            material: ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: .planeStress, split: .miehe),
+            pfKind: .at1, gc: 0.25, ell: 0.08, kRes: 1e-6, lam2: 0.5,
+            interfacePlasticity: .linearElastic,
+            substrate: J2SubstrateMaterial2D(law: .elastoplasticJ2, youngE: 0.3, poissonNu: 0.35, planeKind: .planeStress, yieldStress: 0.04, hardeningH: 0.0, thicknessRatio: 3.0),
+            irreversible: true, loadingKind: .uniaxialStrain,
+            nx: 14, ny: 10, lx: 1.4, ly: 1.0, bcX: .dirichlet, bcY: .periodic,
+            filmBCX: .natural, filmBCY: .periodic
+        )
+        var zPerf = mPerfJ2.homogeneousState(mu: 0.55)
+        for i in 0..<zPerf.count { zPerf[i] += 0.025 * cos(Double(i + 1) * 0.17) }
+        let pfc = mPerfJ2.evalEnergyAndGradient(zFree: zPerf, mu: 0.6, computeDiagnostics: false, useGPU: false)
+        let pfg = mPerfJ2.evalEnergyAndGradient(zFree: zPerf, mu: 0.6, computeDiagnostics: false, useGPU: true, gpuMinElements: 1)
+        assertParity(
+            "5-DOF J2 perfect plasticity H=0",
+            cpuValid: pfc.valid, cpuEnergy: pfc.energy, cpuForce: pfc.force, cpuGrad: pfc.gradient,
+            gpuValid: pfg.valid, gpuEnergy: pfg.energy, gpuForce: pfg.force, gpuGrad: pfg.gradient
+        )
+
+        // Matched conformal 5-DOF with 100% Dirichlet substrate (nSubDOFs == 0)
+        let baseFilmMesh = QuadMesh2D(nx: 14, ny: 10, lx: 1.4, ly: 1.0, bcX: .natural, bcY: .periodic)
+        let allFixedConf = [Bool](repeating: true, count: baseFilmMesh.nNodes)
+        var confQuads: [(Int, Int, Int, Int)] = []
+        confQuads.reserveCapacity(baseFilmMesh.elements.count)
+        for ei in 0..<baseFilmMesh.elements.count {
+            confQuads.append((
+                Int(baseFilmMesh.quadIndices[ei * 4]),
+                Int(baseFilmMesh.quadIndices[ei * 4 + 1]),
+                Int(baseFilmMesh.quadIndices[ei * 4 + 2]),
+                Int(baseFilmMesh.quadIndices[ei * 4 + 3])
+            ))
+        }
+        let confSubMesh = QuadMesh2D(nodeX: baseFilmMesh.nodeX, nodeY: baseFilmMesh.nodeY, quads: confQuads, fixU1: allFixedConf, fixU2: allFixedConf)
+        let confFilm = PhaseFieldFracture2DModel(
+            material: ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: .planeStress, split: .miehe),
+            pfKind: .at1, gc: 0.3, ell: 0.08, kRes: 1e-6, lam2: .infinity, mesh: baseFilmMesh
+        )
+        let confBilayer = BilayerFracture2DModel(
+            film: confFilm, subMesh: confSubMesh, filmToSubElement: Array(0..<baseFilmMesh.elements.count),
+            substrate: J2SubstrateMaterial2D(law: .elastoplasticJ2, youngE: 0.3, poissonNu: 0.35, planeKind: .planeStress, yieldStress: 0.05, hardeningH: 0.01, thicknessRatio: 3.0),
+            lam2: 0.45
+        )
+        #expect(confBilayer.isMatchedConformal && confBilayer.nSubDOFs == 0)
+        var zConf = confBilayer.homogeneousState(mu: 0.4)
+        for i in 0..<zConf.count { zConf[i] += 0.015 * sin(Double(i + 1) * 0.23) }
+        let cfc = confBilayer.evalEnergyAndGradient(zFree: zConf, mu: 0.5, computeDiagnostics: false, useGPU: false)
+        let cfg = confBilayer.evalEnergyAndGradient(zFree: zConf, mu: 0.5, computeDiagnostics: false, useGPU: true, gpuMinElements: 1)
+        assertParity(
+            "5-DOF matched conformal nSubDOFs==0",
+            cpuValid: cfc.valid, cpuEnergy: cfc.energy, cpuForce: cfc.force, cpuGrad: cfc.gradient,
+            gpuValid: cfg.valid, gpuEnergy: cfg.energy, gpuForce: cfg.force, gpuGrad: cfg.gradient
+        )
+
+        // 5. 3-DOF custom geometry with hasSubstrate: true (hasDeltaU0 == 1) + elastoplastic Winkler
+        var sentCfgSub = MacroscopicGeometryConfig2D.preset(.sent, lx: 1.2, enabled: true)
+        sentCfgSub.filmBCMode = .custom
+        sentCfgSub.filmBCRules = sentCfgSub.bcRules
+        for i in sentCfgSub.filmBCRules.indices where sentCfgSub.filmBCRules[i].kind != .fixed {
+            sentCfgSub.filmBCRules[i].u1Value *= 0.4
+            sentCfgSub.filmBCRules[i].u2Value += 0.15
+        }
+        let builtSub = MacroscopicQuadMesher2D.buildSingleLayer(config: sentCfgSub, nx: 18, ny: 12, lx: 1.2, ly: 0.8, hasSubstrate: true)
+        #expect(builtSub.mesh.elemGPInterfaceDeltaU0?.count == 4 * builtSub.mesh.elements.count)
+        let sentEPModel = PhaseFieldFracture2DModel(
+            material: ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: .planeStress, split: .miehe),
+            pfKind: .at1, gc: 0.3, ell: 0.07, kRes: 1e-6, lam2: 0.45,
+            substratePlasticity: .elastoplastic, substrateYieldStress: 0.05, substrateHardeningH: 0.01,
+            irreversible: true, loadingKind: .uniaxialStrain, mesh: builtSub.mesh
+        )
+        var zSentEP = [Double](repeating: 0.0, count: sentEPModel.nFreeDOFs)
+        for i in 0..<zSentEP.count { zSentEP[i] = 0.02 * cos(Double(i + 1) * 0.19) }
+        for nd in 0..<builtSub.mesh.nNodes {
+            zSentEP[builtSub.mesh.alphaNodeToCoupled[nd]] = 0.06 + 0.5 * (0.5 + 0.5 * sin(Double(nd) * 0.23))
+        }
+        let sec = sentEPModel.evalEnergyAndGradient(zFree: zSentEP, mu: 0.45, computeDiagnostics: false, useGPU: false)
+        let seg = sentEPModel.evalEnergyAndGradient(zFree: zSentEP, mu: 0.45, computeDiagnostics: false, useGPU: true, gpuMinElements: 1)
+        assertParity(
+            "3-DOF custom geometry hasSubstrate==true + elastoplastic Winkler",
+            cpuValid: sec.valid, cpuEnergy: sec.energy, cpuForce: sec.force, cpuGrad: sec.gradient,
+            gpuValid: seg.valid, gpuEnergy: seg.energy, gpuForce: seg.force, gpuGrad: seg.gradient
+        )
+
+        // 6. Wolfe (MTM) backend GPU parity + recordInnerHistory CPU fallback
+        if PhaseFieldLBFGSBackend.isWolfeBackendAvailable {
+            let mWolfe = PhaseFieldFracture2DModel(
+                material: ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: .planeStress, split: .miehe),
+                pfKind: .at1, gc: 0.30, ell: 0.08, kRes: 1e-6, lam2: 0.5,
+                substratePlasticity: .linearElastic,
+                irreversible: true, loadingKind: .uniaxialStrain, notchKind: .centerNotch,
+                mesh: QuadMesh2D(nx: 16, ny: 10, lx: 1.5, ly: 1.0, bcX: .dirichlet, bcY: .periodic)
+            )
+            let optWCPU = PhaseFieldLBFGSOptions(
+                muMin: 0.0, muMax: 0.85, nLoadSteps: 5,
+                backend: .wolfeMTM, preconditioner: .adaptiveBlockSPD,
+                historyM: 12, maxLBFGSIters: 200, gradTol: 1e-5, alConstraintTol: 1e-5,
+                noiseAmplitude: 0.0, useGPUAcceleration: false
+            )
+            var optWGPU = optWCPU
+            optWGPU.useGPUAcceleration = true
+            optWGPU.gpuMinElements = 1
+            var optWRec = optWGPU
+            optWRec.recordInnerHistory = true
+
+            let (tWC, sWC) = PhaseFieldLBFGSSolver.runQuasiStatic(model: mWolfe, options: optWCPU)
+            let (tWG, sWG) = PhaseFieldLBFGSSolver.runQuasiStatic(model: mWolfe, options: optWGPU)
+            let (_, sWR) = PhaseFieldLBFGSSolver.runQuasiStatic(model: mWolfe, options: optWRec)
+            #expect(!sWC.usedGPUAcceleration && sWG.usedGPUAcceleration && !sWR.usedGPUAcceleration)
+            #expect(sWC.unconvergedSteps == 0 && sWG.unconvergedSteps == 0)
+            let pWC = try #require(tWC.branches.first?.points.last)
+            let pWG = try #require(tWG.branches.first?.points.last)
+            #expect(abs(pWG.energy - pWC.energy) / max(1.0, abs(pWC.energy)) < 1e-6)
+            #expect(abs(pWG.extra.maxDamage - pWC.extra.maxDamage) < 1e-6)
+        }
+    }
 }
 
 private final class SendableRecordsBox: @unchecked Sendable {

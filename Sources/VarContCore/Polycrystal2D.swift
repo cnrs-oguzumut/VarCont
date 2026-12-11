@@ -16,6 +16,7 @@ public struct PolycrystalConfig2D: Codable, Sendable, Equatable {
     public var minMisorientationDeg: Double
     public var gbToughnessRatio: Double
     public var seed: Int
+    public var snapMeshToGB: Bool
 
     public init(
         enabled: Bool = false,
@@ -23,7 +24,8 @@ public struct PolycrystalConfig2D: Codable, Sendable, Equatable {
         grainCount: Int = 16,
         minMisorientationDeg: Double = 10.0,
         gbToughnessRatio: Double = 1.0,
-        seed: Int = 42
+        seed: Int = 42,
+        snapMeshToGB: Bool = false
     ) {
         self.enabled = enabled
         self.orientationMode = orientationMode
@@ -31,10 +33,11 @@ public struct PolycrystalConfig2D: Codable, Sendable, Equatable {
         self.minMisorientationDeg = minMisorientationDeg
         self.gbToughnessRatio = gbToughnessRatio
         self.seed = seed
+        self.snapMeshToGB = snapMeshToGB
     }
 
     enum CodingKeys: String, CodingKey {
-        case enabled, orientationMode, grainCount, minMisorientationDeg, gbToughnessRatio, seed
+        case enabled, orientationMode, grainCount, minMisorientationDeg, gbToughnessRatio, seed, snapMeshToGB
     }
 
     public init(from decoder: Decoder) throws {
@@ -45,6 +48,7 @@ public struct PolycrystalConfig2D: Codable, Sendable, Equatable {
         minMisorientationDeg = try c.decodeIfPresent(Double.self, forKey: .minMisorientationDeg) ?? 10.0
         gbToughnessRatio = try c.decodeIfPresent(Double.self, forKey: .gbToughnessRatio) ?? 1.0
         seed = try c.decodeIfPresent(Int.self, forKey: .seed) ?? 42
+        snapMeshToGB = try c.decodeIfPresent(Bool.self, forKey: .snapMeshToGB) ?? false
     }
 
     /// Clamps parameters into physically and numerically safe ranges.
@@ -59,7 +63,8 @@ public struct PolycrystalConfig2D: Codable, Sendable, Equatable {
             grainCount: safeN,
             minMisorientationDeg: safeMis,
             gbToughnessRatio: safeRho,
-            seed: seed
+            seed: seed,
+            snapMeshToGB: snapMeshToGB
         )
     }
 }
@@ -67,8 +72,8 @@ public struct PolycrystalConfig2D: Codable, Sendable, Equatable {
 /// Metadata and precomputed rotated 2D elasticity for one Voronoi grain.
 public struct PolycrystalGrain: Sendable, Equatable {
     public let id: Int
-    public let seedX: Double
-    public let seedY: Double
+    public var seedX: Double
+    public var seedY: Double
     /// Scalar orientation summary (degrees): in-plane `[0, 90)` for `fiber2D`, out-of-plane `<001>` tilt `[0, 54.74]` for `random3D`.
     public let angleDeg: Double
     /// In-plane azimuth angle `[0, 90)` for crystal crosshair overlays.
@@ -112,11 +117,13 @@ public struct PolycrystalPreviewGrid: Sendable {
 /// Deterministic periodic-capable Voronoi polycrystal generator (ported from MTM `MacroscopicGeometry`).
 public struct PolycrystalMicrostructure2D: Sendable {
     public let config: PolycrystalConfig2D
+    public let originX: Double
+    public let originY: Double
     public let lx: Double
     public let ly: Double
     public let periodicX: Bool
     public let periodicY: Bool
-    public let grains: [PolycrystalGrain]
+    public private(set) var grains: [PolycrystalGrain]
     public let neighborPairs: [(Int, Int)]
     public let pbcSelfContactFree: Bool
     public let minNeighborMisorientationDeg: Double
@@ -129,16 +136,22 @@ public struct PolycrystalMicrostructure2D: Sendable {
         baseMaterial: ElasticMaterial2D,
         lx: Double,
         ly: Double,
+        originX: Double = 0.0,
+        originY: Double = 0.0,
         bcX: EdgeBC2D,
         bcY: EdgeBC2D
     ) {
         let cfg = config.sanitized()
         let safeLx = max(1e-6, lx.isFinite ? lx : 1.0)
         let safeLy = max(1e-6, ly.isFinite ? ly : 1.0)
+        let safeOx = originX.isFinite ? originX : 0.0
+        let safeOy = originY.isFinite ? originY : 0.0
         let perX = (bcX == .periodic)
         let perY = (bcY == .periodic)
 
         self.config = cfg
+        self.originX = safeOx
+        self.originY = safeOy
         self.lx = safeLx
         self.ly = safeLy
         self.periodicX = perX
@@ -281,8 +294,8 @@ public struct PolycrystalMicrostructure2D: Sendable {
             }
             builtGrains.append(PolycrystalGrain(
                 id: k,
-                seedX: bestSeeds[k].0,
-                seedY: bestSeeds[k].1,
+                seedX: safeOx + bestSeeds[k].0,
+                seedY: safeOy + bestSeeds[k].1,
                 angleDeg: ang,
                 inPlaneAzimuthDeg: az,
                 axesLab: axes,
@@ -322,6 +335,127 @@ public struct PolycrystalMicrostructure2D: Sendable {
 
     // MARK: - Torus Metric & Seed Placement
 
+    /// Returns a copy with any Voronoi seed sitting outside carved solid elements projected
+    /// onto the centroid of the nearest solid element so cutouts do not induce cross-void Voronoi leaks.
+    /// If the mesh carries locked `gbSnapSeedCoords` recorded during GB-snapping, uses those exact seeds.
+    public func clampedToSolid(_ mesh: QuadMesh2D) -> PolycrystalMicrostructure2D {
+        if let locked = mesh.gbSnapSeedCoords, locked.count == grains.count {
+            var copy = self
+            var updated = copy.grains
+            for k in 0..<updated.count {
+                updated[k].seedX = locked[k].0
+                updated[k].seedY = locked[k].1
+            }
+            copy.grains = updated
+            return copy
+        }
+        guard !mesh.isStructured, !mesh.elements.isEmpty, !grains.isEmpty else { return self }
+        var quads: [(Int, Int, Int, Int)] = []
+        quads.reserveCapacity(mesh.elements.count)
+        for el in mesh.elements { quads.append(el.nodes) }
+        return clampedToSolid(nodeX: mesh.nodeX, nodeY: mesh.nodeY, quads: quads, hChar: mesh.hChar)
+    }
+
+    /// Overload operating directly on raw vertex arrays and quad tuples (used during mesh construction before `QuadMesh2D` is finalized).
+    public func clampedToSolid(
+        nodeX: [Double],
+        nodeY: [Double],
+        quads: [(Int, Int, Int, Int)],
+        hChar: Double
+    ) -> PolycrystalMicrostructure2D {
+        guard !quads.isEmpty, !grains.isEmpty else { return self }
+        var centroidsX: [Double] = []
+        var centroidsY: [Double] = []
+        centroidsX.reserveCapacity(quads.count)
+        centroidsY.reserveCapacity(quads.count)
+        for q in quads {
+            centroidsX.append(0.25 * (nodeX[q.0] + nodeX[q.1] + nodeX[q.2] + nodeX[q.3]))
+            centroidsY.append(0.25 * (nodeY[q.0] + nodeY[q.1] + nodeY[q.2] + nodeY[q.3]))
+        }
+        let maxSnapThresh2 = (0.75 * hChar) * (0.75 * hChar)
+        var copy = self
+        var moved = copy.grains
+        var usedCentroids = Set<Int>()
+        usedCentroids.reserveCapacity(moved.count)
+        var needsClamp: [(grainIdx: Int, fallbackIdx: Int)] = []
+
+        for k in 0..<moved.count {
+            let sx = moved[k].seedX
+            let sy = moved[k].seedY
+            var bestIdx = 0
+            var bestD2 = Double.infinity
+            for ei in 0..<centroidsX.count {
+                let dx = centroidsX[ei] - sx
+                let dy = centroidsY[ei] - sy
+                let d2 = dx * dx + dy * dy
+                if d2 < bestD2 { bestD2 = d2; bestIdx = ei }
+            }
+            if bestD2 <= maxSnapThresh2 {
+                usedCentroids.insert(bestIdx)
+            } else {
+                needsClamp.append((k, bestIdx))
+            }
+        }
+
+        for item in needsClamp {
+            let k = item.grainIdx
+            let sx = moved[k].seedX
+            let sy = moved[k].seedY
+            var bestFreeIdx = -1
+            var bestFreeD2 = Double.infinity
+            for ei in 0..<centroidsX.count where !usedCentroids.contains(ei) {
+                let dx = centroidsX[ei] - sx
+                let dy = centroidsY[ei] - sy
+                let d2 = dx * dx + dy * dy
+                if d2 < bestFreeD2 { bestFreeD2 = d2; bestFreeIdx = ei }
+            }
+            let chosen = (bestFreeIdx >= 0) ? bestFreeIdx : item.fallbackIdx
+            usedCentroids.insert(chosen)
+            moved[k].seedX = centroidsX[chosen]
+            moved[k].seedY = centroidsY[chosen]
+        }
+        copy.grains = moved
+        return copy
+    }
+
+    /// Computes exact perpendicular distance and displacement vector from `(x, y)` onto its nearest Voronoi bisector.
+    @inline(__always)
+    public func nearestGBProjection(x: Double, y: Double) -> (dist: Double, projDx: Double, projDy: Double) {
+        guard grains.count > 1 else { return (Double.infinity, 0.0, 0.0) }
+        var g1 = 0
+        var d1Sq = Double.infinity
+        var r1x = 0.0, r1y = 0.0
+        for i in 0..<grains.count {
+            let s = grains[i]
+            let dx = Self.minImage(x - s.seedX, lx, periodic: periodicX)
+            let dy = Self.minImage(y - s.seedY, ly, periodic: periodicY)
+            let dSq = dx * dx + dy * dy
+            if dSq < d1Sq {
+                d1Sq = dSq; g1 = i; r1x = dx; r1y = dy
+            }
+        }
+        var bestDist = Double.infinity
+        var bestDx = 0.0
+        var bestDy = 0.0
+        for j in 0..<grains.count where j != g1 {
+            let sj = grains[j]
+            let dxj = Self.minImage(x - sj.seedX, lx, periodic: periodicX)
+            let dyj = Self.minImage(y - sj.seedY, ly, periodic: periodicY)
+            let dSq = dxj * dxj + dyj * dyj
+            let sx = r1x - dxj
+            let sy = r1y - dyj
+            let sep = hypot(sx, sy)
+            guard sep > 1e-12 else { continue }
+            let dist = max(0.0, (dSq - d1Sq) / (2.0 * sep))
+            if dist < bestDist {
+                bestDist = dist
+                bestDx = dist * (sx / sep)
+                bestDy = dist * (sy / sep)
+            }
+        }
+        return (bestDist, bestDx, bestDy)
+    }
+
     @inline(__always)
     public static func minImage(_ d: Double, _ length: Double, periodic: Bool) -> Double {
         guard periodic && length > 1e-18 else { return d }
@@ -360,7 +494,8 @@ public struct PolycrystalMicrostructure2D: Sendable {
             let dy = Self.minImage(y - sj.seedY, ly, periodic: periodicY)
             let dSq = dx * dx + dy * dy
             let sep = hypot(dx - r1x, dy - r1y)
-            let dist = sep > 1e-12 ? max(0.0, (dSq - d1Sq) / (2.0 * sep)) : 0.0
+            guard sep > 1e-12 else { continue }
+            let dist = max(0.0, (dSq - d1Sq) / (2.0 * sep))
             if dist < dGB { dGB = dist }
         }
         return (g1, g2, d1Sq, d2Sq, dGB)
@@ -375,13 +510,13 @@ public struct PolycrystalMicrostructure2D: Sendable {
         var elemOrient = [Double](repeating: 0.0, count: nElems)
         var elemMod = [Double](repeating: 0.0, count: nElems)
 
-        let perX = (mesh.bcX == .periodic)
-        let perY = (mesh.bcY == .periodic)
+        let perX = mesh.isStructured && (mesh.bcX == .periodic)
+        let perY = mesh.isStructured && (mesh.bcY == .periodic)
         let nodeX = mesh.nodeX
         let nodeY = mesh.nodeY
         let rho = config.gbToughnessRatio
         let hasGB = (rho < 1.0 - 1e-9) && grains.count > 1
-        let wGB = max(0.75 * max(1e-6, ell), max(mesh.hx, mesh.hy))
+        let wGB = max(0.75 * max(1e-6, ell), mesh.hChar)
         let inv2W2 = 0.5 / (wGB * wGB)
 
         var avgVoigt = Voigt3x3.zero
@@ -405,7 +540,7 @@ public struct PolycrystalMicrostructure2D: Sendable {
             let g = hit.g1
             elemGrain[ei] = g
             let gr = grains[g]
-            let rowMajorIdx = elem.ey * mesh.nx + elem.ex
+            let rowMajorIdx = mesh.isStructured ? (elem.ey * mesh.nx + elem.ex) : ei
             elemGrainRM[rowMajorIdx] = g
             elemOrient[rowMajorIdx] = gr.angleDeg
             elemMod[rowMajorIdx] = gr.biaxialModulus
@@ -464,10 +599,10 @@ public struct PolycrystalMicrostructure2D: Sendable {
         let inv2W2 = 0.5 / (wGB * wGB)
 
         for iy in 0..<ny {
-            let y = (Double(iy) + 0.5) * ly / Double(ny)
+            let y = originY + (Double(iy) + 0.5) * ly / Double(ny)
             let row = iy * nx
             for ix in 0..<nx {
-                let x = (Double(ix) + 0.5) * lx / Double(nx)
+                let x = originX + (Double(ix) + 0.5) * lx / Double(nx)
                 let hit = nearestTwoGrains(x: x, y: y)
                 grainID[row + ix] = hit.g1
                 if hasGB {

@@ -894,10 +894,10 @@ public enum PhaseFieldSolvers {
                 }
             }
             let stepSlip: [Float]? = model.usesPlasticSubstrateHistory
-                ? model.nodalSubstrateSlip(zFree: zCur, previous: preStepSubHistory)
+                ? model.nodalSubstrateSlip(zFree: zCur, mu: muCur, previous: preStepSubHistory)
                 : nil
             if model.usesPlasticSubstrateHistory {
-                subHistory = model.commitSubstrateHistory(zFree: zCur, previous: preStepSubHistory)
+                subHistory = model.commitSubstrateHistory(zFree: zCur, mu: muCur, previous: preStepSubHistory)
             }
 
             if stSol.valid {
@@ -1204,8 +1204,8 @@ public enum PhaseFieldSolvers {
         onProgress?(ExplorationProgress(fraction: 0.20, statusText: "Seeding AT1 localized crack state via AM + PDAS...", branchesFound: 0, secondaryBPsFound: 0))
 
         var zBump = model.homogeneousState(mu: muSeed)
-        let xc = 0.5 * mesh.lx
-        let yc = 0.5 * mesh.ly
+        let xc = mesh.xMin + 0.5 * mesh.lx
+        let yc = mesh.yMin + 0.5 * mesh.ly
         let invEll = 1.0 / max(1e-5, model.ell)
         let preferYBand = abs(model.e0_22) > abs(model.e0_11) * 1.15
         let isPureShear = abs(model.e0_g12) > max(abs(model.e0_11), abs(model.e0_22))
