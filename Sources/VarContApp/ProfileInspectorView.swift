@@ -185,25 +185,45 @@ public struct ProfileInspectorView: View {
                         .help("Overlay deformation gradient F(X) = 1/η on the profile plot")
                 } else if is2DPF, (vm.activeModel is PhaseFieldFracture2DModel || vm.activeModel is BilayerFracture2DModel), !vm.isSolving, (vm.inspection.hovered != nil || !vm.inspectingInnerSteps), let target = vm.inspection.active {
                     if let ci = vm.conicInspection, ci.pointID == target.point.id {
-                        let statusTag = ci.isStable
-                            ? (ci.isPurelyBilateral ? "C Stable" : "δα≥0 Stable")
-                            : "Snap!"
-                        Text(String(format: "λ_c=%+.2e (%@)", ci.lambdaCone, statusTag))
-                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(ci.isStable ? Color.green : Color.red)
-                            .fixedSize()
+                        if ci.isIncrementalMode {
+                            let statusTag = ci.isStable ? "I-Stable" : "Bifurc!"
+                            Text(String(format: "λ₁=%+.2e · n₋=%d (%@)", ci.lambdaCone, max(0, ci.nNegUnconstrained), statusTag))
+                                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(ci.isStable ? Color.green : Color.red)
+                                .fixedSize()
+                        } else {
+                            let statusTag = ci.isStable
+                                ? (ci.isPurelyBilateral ? "C Stable" : "δα≥0 Stable")
+                                : "Snap!"
+                            Text(String(format: "λ_c=%+.2e (%@)", ci.lambdaCone, statusTag))
+                                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(ci.isStable ? Color.green : Color.red)
+                                .fixedSize()
+                        }
                     }
                     Button {
-                        vm.runOnDemandConicCheck()
+                        vm.runOnDemandConicCheck(incremental: true)
                     } label: {
-                        Label(vm.isCheckingConic ? "Checking..." : "Check δα≥0", systemImage: "bolt.shield")
+                        Label(vm.isCheckingConic ? "Checking..." : "Check Eigenmode β⁽¹⁾", systemImage: "bolt.shield")
                             .font(.caption2.weight(.medium))
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
                     .disabled(vm.isCheckingConic)
                     .fixedSize()
-                    .help("Solve exact discrete Q1 conic Rayleigh problem min_{δα ≥ 0} F₂[δα] on this FEM mesh state and preview δα*(x)")
+                    .help("Evaluate reduced-Hessian inertia (n₋) & lowest eigenmode β⁽¹⁾ on inactive set Nᵢ (León Baldelli & Maurini Algorithm 2)")
+
+                    Button {
+                        vm.runOnDemandConicCheck(incremental: false)
+                    } label: {
+                        Text("Check Conic δα≥0")
+                            .font(.caption2.weight(.medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .disabled(vm.isCheckingConic)
+                    .fixedSize()
+                    .help("Solve discrete Q1 conic Rayleigh problem min_{δα ≥ 0} F₂[δα] on this FEM mesh state and preview δα*(x)")
                 } else if let buckModel = vm.activeModel as? BucklingFracture2DModel, !vm.isSolving {
                     Text(buckModel.bilayer != nil ? "8-DOF FvK+MITC4" : "6-DOF FvK+MITC4")
                         .font(.system(size: 10.5, weight: .semibold, design: .monospaced))

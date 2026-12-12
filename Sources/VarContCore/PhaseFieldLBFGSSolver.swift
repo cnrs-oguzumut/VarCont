@@ -802,6 +802,8 @@ public struct PhaseFieldLBFGSOptions: Sendable, Equatable {
     public var noiseSeed: UInt64
     /// Optional MTM-style shifted-Cholesky stability monitoring (disabled by default; no hard DOF cap).
     public var computeStability: Bool
+    /// León Baldelli & Maurini (2021) Algorithm 2 + Algorithm 3 incremental stability bifurcation escape (disabled by default; no hard DOF cap).
+    public var enableAlgorithm3Escape: Bool
     /// Explicit load-step stride for stability evaluation (`nil` = automatic by DOF count: 1 / 3 / 5 / 8).
     public var stabilityEvery: Int?
     /// Number of pre-jump load steps retained in the retroactive ring buffer for pre-instability backfill.
@@ -843,6 +845,7 @@ public struct PhaseFieldLBFGSOptions: Sendable, Equatable {
         noiseAmplitude: Double = 0.01,
         noiseSeed: UInt64 = 42,
         computeStability: Bool = false,
+        enableAlgorithm3Escape: Bool = false,
         stabilityEvery: Int? = nil,
         stabilityRetroDepth: Int = 3,
         recordInnerHistory: Bool = false,
@@ -870,6 +873,7 @@ public struct PhaseFieldLBFGSOptions: Sendable, Equatable {
         self.noiseAmplitude = noiseAmplitude
         self.noiseSeed = noiseSeed
         self.computeStability = computeStability
+        self.enableAlgorithm3Escape = enableAlgorithm3Escape
         self.stabilityEvery = stabilityEvery.map { max(1, $0) }
         self.stabilityRetroDepth = max(0, min(12, stabilityRetroDepth))
         self.recordInnerHistory = recordInnerHistory
@@ -2950,36 +2954,69 @@ public enum PhaseFieldLBFGSSolver {
                 }
             }
 
-            // Conic snap-through kick if L-BFGS stayed on a near-homogeneous branch past unilateral loss
-            var didConicKick = false
-            if stepRes.baseEval.valid && model.irreversible && !model.hasNotch && muCur > model.elasticThresholdMu {
-                var rMinA = Double.infinity
-                var rMaxA = -Double.infinity
-                for nd in 0..<mesh.nNodes {
-                    let a = stepRes.z[mesh.alphaNodeToCoupled[nd]]
-                    if a < rMinA { rMinA = a }
-                    if a > rMaxA { rMaxA = a }
-                }
-                if (rMaxA - rMinA) < 1e-3 {
-                    let conic = model.evalDiscreteConicStability(
-                        zFree: stepRes.z, mu: muCur, alphaLower: alphaLower,
-                        skipWhenUnconstrainedStable: true, substrateHistory: subHistory
+            // León Baldelli & Maurini (2021) Algorithm 2 + Algorithm 3 incremental stability escape:
+            // check reduced-Hessian inertia on N_i(y_i) and, if unstable, run exact bound-constrained
+            // 1D line search h_opt along lowest eigenmode (v*^(1), beta*^(1)) and re-solve until I-Stable.
+            var didAlg3Escape = false
+            var acceptedInc: IncrementalStabilityResult? = nil
+            if options.enableAlgorithm3Escape && stepRes.baseEval.valid && model.irreversible && !Task.isCancelled {
+                for round in 0..<3 {
+                    acceptedInc = nil
+                    let inc = model.evalIncrementalStability(
+                        zFree: stepRes.z,
+                        mu: muCur,
+                        alphaLower: alphaLower,
+                        substrateHistory: subHistory,
+                        kEigenpairs: 6,
+                        computeSpectrumWhenStable: options.computeStability
                     )
-                    if !conic.isUnilaterallyStable {
-                        let kickAmp = 0.15 * max(0.05, 1.0 - rMaxA)
-                        let signs: [Double] = conic.isPurelyBilateral ? [1.0, -1.0] : [1.0]
-                        for sgn in signs {
-                            var zKick = zip(stepRes.z, conic.modeCoupled).map { $0 + sgn * kickAmp * $1 }
-                            for nd in 0..<mesh.nNodes {
-                                let da = mesh.alphaNodeToCoupled[nd]
-                                zKick[da] = min(1.0, max(alphaLower[nd], zKick[da]))
+                    if inc.isIncrementallyStable {
+                        acceptedInc = inc
+                        break
+                    }
+
+                    var rMaxA = 0.0
+                    for nd in 0..<mesh.nNodes {
+                        let a = stepRes.z[mesh.alphaNodeToCoupled[nd]]
+                        if a > rMaxA { rMaxA = a }
+                    }
+                    let headroom = max(0.05, 1.0 - rMaxA)
+                    var escaped = false
+
+                    if let stepOpt = PhaseFieldStabilityAnalyzer.findOptimalEigenmodeStep(
+                        zStar: stepRes.z,
+                        modeCoupled: inc.modeCoupled,
+                        modeDeltaAlpha: inc.modeDeltaAlpha,
+                        alphaLower: alphaLower,
+                        alphaNodeToCoupled: mesh.alphaNodeToCoupled,
+                        energyStar: stepRes.baseEval.energy,
+                        evalEnergy: { zCand in
+                            let ev = model.evalEnergyAndGradient(
+                                zFree: zCand, mu: muCur, substrateHistory: subHistory, computeDiagnostics: false,
+                                useGPU: options.useGPUAcceleration, gpuMinElements: options.gpuMinElements
+                            )
+                            totalFEvals += 1
+                            return ev.valid ? ev.energy : .infinity
+                        }
+                    ) {
+                        var seeds: [[Double]] = [stepOpt.zPerturbed]
+                        if !stepOpt.usedClippedFallback && abs(stepOpt.hOpt) < 0.02 * headroom {
+                            for sgn in [1.0, -1.0] {
+                                var zClip = zip(stepRes.z, inc.modeCoupled).map { $0 + sgn * 0.20 * headroom * $1 }
+                                for nd in 0..<mesh.nNodes {
+                                    let da = mesh.alphaNodeToCoupled[nd]
+                                    zClip[da] = min(1.0, max(alphaLower[nd], zClip[da]))
+                                }
+                                seeds.append(zClip)
                             }
+                        }
+                        for zSeed in seeds {
                             if options.preconditioner.allowsAdaptiveRefresh {
-                                precond.refresh(model: model, zRef: zKick, muRef: max(1e-3, muCur), substrateHistory: subHistory)
+                                precond.refresh(model: model, zRef: zSeed, muRef: max(1e-3, muCur), substrateHistory: subHistory)
                             }
                             let candRes = solveLoadStepAL(
                                 model: model,
-                                zInit: zKick,
+                                zInit: zSeed,
                                 mu: muCur,
                                 alphaLower: alphaLower,
                                 precond: precond,
@@ -2990,12 +3027,51 @@ public enum PhaseFieldLBFGSSolver {
                             )
                             totalIters += candRes.iters
                             totalFEvals += candRes.fEvals
-                            if candRes.baseEval.valid && stepRes.baseEval.valid && candRes.baseEval.energy < stepRes.baseEval.energy - 1e-9 {
+                            if candRes.baseEval.valid && candRes.baseEval.energy < stepRes.baseEval.energy - 1e-9 {
                                 stepRes = candRes
-                                didConicKick = true
+                                didAlg3Escape = true
+                                escaped = true
                                 break
                             }
                         }
+                    }
+
+                    if !escaped && round == 0 {
+                        for sgn in [1.0, -1.0] {
+                            var zNarrow = stepRes.z
+                            for nd in 0..<mesh.nNodes {
+                                let da = mesh.alphaNodeToCoupled[nd]
+                                let posPart = max(0.0, sgn * inc.modeDeltaAlpha[nd])
+                                let ridge = posPart * posPart * posPart
+                                zNarrow[da] = min(1.0, max(alphaLower[nd], stepRes.z[da] + 0.9 * (1.0 - stepRes.z[da]) * ridge))
+                            }
+                            if options.preconditioner.allowsAdaptiveRefresh {
+                                precond.refresh(model: model, zRef: zNarrow, muRef: max(1e-3, muCur), substrateHistory: subHistory)
+                            }
+                            let candRes = solveLoadStepAL(
+                                model: model,
+                                zInit: zNarrow,
+                                mu: muCur,
+                                alphaLower: alphaLower,
+                                precond: precond,
+                                options: options,
+                                substrateHistory: subHistory,
+                                loadStep: stepIdx,
+                                trace: trace
+                            )
+                            totalIters += candRes.iters
+                            totalFEvals += candRes.fEvals
+                            if candRes.baseEval.valid && candRes.baseEval.energy < stepRes.baseEval.energy - 1e-9 {
+                                stepRes = candRes
+                                didAlg3Escape = true
+                                escaped = true
+                                break
+                            }
+                        }
+                    }
+                    if !escaped {
+                        acceptedInc = inc
+                        break
                     }
                 }
             }
@@ -3006,7 +3082,7 @@ public enum PhaseFieldLBFGSSolver {
             if stepper.shouldRejectAndCutBack(
                 valid: stepRes.baseEval.valid,
                 converged: stepRes.converged,
-                didConicKick: didConicKick,
+                didConicKick: didAlg3Escape,
                 trialDeltaMu: trialDeltaMu,
                 trialMaxDeltaAlpha: trialJumps.maxDeltaAlpha,
                 trialDeltaMeanAlpha: trialJumps.deltaMeanAlpha,
@@ -3070,7 +3146,7 @@ public enum PhaseFieldLBFGSSolver {
                     prevAlphaNodes[nd] = zCur[mesh.alphaNodeToCoupled[nd]]
                 }
                 hasPrevAlpha = true
-                prevStepSafeForSecant = (!didConicKick && stepRes.converged && maxDeltaAlpha <= 0.05)
+                prevStepSafeForSecant = (!didAlg3Escape && stepRes.converged && maxDeltaAlpha <= 0.05)
 
                 var kappaRaw = Double.nan
                 var kappaH1 = Double.nan
@@ -3125,21 +3201,32 @@ public enum PhaseFieldLBFGSSolver {
                         ? (abs(muCur - muHi) <= 1e-12 * max(1.0, stepper.span))
                         : (stepIdx == nSteps)
                     if mon.shouldEvaluateCurrent(stepIdx: stepIdx, isFinalStep: isFinal, jumped: jumped) && !Task.isCancelled {
-                        let res = evaluateLBFGSStability3DOF(
-                            model: model,
-                            z: zCur,
-                            mu: muCur,
-                            preStepAlphaLower: preStepAlphaLower,
-                            preStepSubHistory: preStepSubHistory
-                        )
-                        if !Task.isCancelled {
-                            kappaRaw = res.kappaRaw
-                            kappaH1 = res.kappaH1
-                            nNeg = res.nNeg
-                            lowestEigs = res.lowestEigs
+                        if let cached = acceptedInc, !cached.eigenvalues.isEmpty, cached.nNeg >= 0 {
+                            kappaRaw = cached.eigenvalues.first ?? .nan
+                            kappaH1 = kappaRaw
+                            nNeg = cached.nNeg
+                            lowestEigs = Array(cached.eigenvalues.prefix(4))
                             stabilityComputed = true
                             if kappaRaw.isFinite {
-                                mon.updateRefinement(stepIdx: stepIdx, lambdaMin: kappaRaw, freeCount: res.freeCount)
+                                mon.updateRefinement(stepIdx: stepIdx, lambdaMin: kappaRaw, freeCount: cached.freeCoupledDOFs)
+                            }
+                        } else {
+                            let res = evaluateLBFGSStability3DOF(
+                                model: model,
+                                z: zCur,
+                                mu: muCur,
+                                preStepAlphaLower: preStepAlphaLower,
+                                preStepSubHistory: preStepSubHistory
+                            )
+                            if !Task.isCancelled {
+                                kappaRaw = res.kappaRaw
+                                kappaH1 = res.kappaH1
+                                nNeg = res.nNeg
+                                lowestEigs = res.lowestEigs
+                                stabilityComputed = true
+                                if kappaRaw.isFinite {
+                                    mon.updateRefinement(stepIdx: stepIdx, lambdaMin: kappaRaw, freeCount: res.freeCount)
+                                }
                             }
                         }
                     }
@@ -3195,7 +3282,7 @@ public enum PhaseFieldLBFGSSolver {
                     converged: stepRes.converged,
                     iters: stepRes.iters,
                     maxDeltaAlpha: maxDeltaAlpha,
-                    didJumpOrKick: didConicKick,
+                    didJumpOrKick: didAlg3Escape,
                     maxDeltaWz: 0.0
                 )
             }
@@ -4620,13 +4707,131 @@ public enum PhaseFieldLBFGSSolver {
                 }
             }
 
+            // León Baldelli & Maurini (2021) Algorithm 2 + Algorithm 3 incremental stability escape (5-DOF Bilayer)
+            var didAlg3Escape = false
+            var acceptedInc: IncrementalStabilityResult? = nil
+            if options.enableAlgorithm3Escape && stepRes.baseEval.valid && model.film.irreversible && !Task.isCancelled {
+                for round in 0..<3 {
+                    acceptedInc = nil
+                    let inc = model.evalIncrementalStability(
+                        zFree: stepRes.z,
+                        mu: muCur,
+                        alphaLower: alphaLower,
+                        subPlasticHistory: subPlasticHistory,
+                        intSlipHistory: intSlipHistory,
+                        kEigenpairs: 6,
+                        computeSpectrumWhenStable: options.computeStability
+                    )
+                    if inc.isIncrementallyStable {
+                        acceptedInc = inc
+                        break
+                    }
+
+                    var rMaxA = 0.0
+                    for nd in 0..<fMesh.nNodes {
+                        let a = stepRes.z[fMesh.alphaNodeToCoupled[nd]]
+                        if a > rMaxA { rMaxA = a }
+                    }
+                    let headroom = max(0.05, 1.0 - rMaxA)
+                    var escaped = false
+
+                    if let stepOpt = PhaseFieldStabilityAnalyzer.findOptimalEigenmodeStep(
+                        zStar: stepRes.z,
+                        modeCoupled: inc.modeCoupled,
+                        modeDeltaAlpha: inc.modeDeltaAlpha,
+                        alphaLower: alphaLower,
+                        alphaNodeToCoupled: fMesh.alphaNodeToCoupled,
+                        energyStar: stepRes.baseEval.energy,
+                        evalEnergy: { zCand in
+                            let ev = model.evalEnergyAndGradient(
+                                zFree: zCand, mu: muCur, subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory,
+                                computeDiagnostics: false,
+                                useGPU: options.useGPUAcceleration, gpuMinElements: options.gpuMinElements
+                            )
+                            totalFEvals += 1
+                            return ev.valid ? ev.energy : .infinity
+                        }
+                    ) {
+                        var seeds: [[Double]] = [stepOpt.zPerturbed]
+                        if !stepOpt.usedClippedFallback && abs(stepOpt.hOpt) < 0.02 * headroom {
+                            for sgn in [1.0, -1.0] {
+                                var zClip = zip(stepRes.z, inc.modeCoupled).map { $0 + sgn * 0.20 * headroom * $1 }
+                                for nd in 0..<fMesh.nNodes {
+                                    let da = fMesh.alphaNodeToCoupled[nd]
+                                    zClip[da] = min(1.0, max(alphaLower[nd], zClip[da]))
+                                }
+                                seeds.append(zClip)
+                            }
+                        }
+                        for zSeed in seeds {
+                            let candRes = solveBilayerLoadStepAL(
+                                model: model,
+                                zInit: zSeed,
+                                mu: muCur,
+                                alphaLower: alphaLower,
+                                precond: precond,
+                                options: options,
+                                subPlasticHistory: subPlasticHistory,
+                                intSlipHistory: intSlipHistory,
+                                loadStep: stepIdx,
+                                trace: trace
+                            )
+                            totalIters += candRes.iters
+                            totalFEvals += candRes.fEvals
+                            if candRes.baseEval.valid && candRes.baseEval.energy < stepRes.baseEval.energy - 1e-9 {
+                                stepRes = candRes
+                                didAlg3Escape = true
+                                escaped = true
+                                break
+                            }
+                        }
+                    }
+
+                    if !escaped && round == 0 {
+                        for sgn in [1.0, -1.0] {
+                            var zNarrow = stepRes.z
+                            for nd in 0..<fMesh.nNodes {
+                                let da = fMesh.alphaNodeToCoupled[nd]
+                                let posPart = max(0.0, sgn * inc.modeDeltaAlpha[nd])
+                                let ridge = posPart * posPart * posPart
+                                zNarrow[da] = min(1.0, max(alphaLower[nd], stepRes.z[da] + 0.9 * (1.0 - stepRes.z[da]) * ridge))
+                            }
+                            let candRes = solveBilayerLoadStepAL(
+                                model: model,
+                                zInit: zNarrow,
+                                mu: muCur,
+                                alphaLower: alphaLower,
+                                precond: precond,
+                                options: options,
+                                subPlasticHistory: subPlasticHistory,
+                                intSlipHistory: intSlipHistory,
+                                loadStep: stepIdx,
+                                trace: trace
+                            )
+                            totalIters += candRes.iters
+                            totalFEvals += candRes.fEvals
+                            if candRes.baseEval.valid && candRes.baseEval.energy < stepRes.baseEval.energy - 1e-9 {
+                                stepRes = candRes
+                                didAlg3Escape = true
+                                escaped = true
+                                break
+                            }
+                        }
+                    }
+                    if !escaped {
+                        acceptedInc = inc
+                        break
+                    }
+                }
+            }
+
             let trialJumps = hasPrevAlpha
                 ? trialAlphaJumps(zTrial: stepRes.z, prevAlphaNodes: prevAlphaNodes, mesh: fMesh)
                 : (maxDeltaAlpha: 0.0, deltaMeanAlpha: 0.0)
             if stepper.shouldRejectAndCutBack(
                 valid: stepRes.baseEval.valid,
                 converged: stepRes.converged,
-                didConicKick: false,
+                didConicKick: didAlg3Escape,
                 trialDeltaMu: trialDeltaMu,
                 trialMaxDeltaAlpha: trialJumps.maxDeltaAlpha,
                 trialDeltaMeanAlpha: trialJumps.deltaMeanAlpha,
@@ -4702,7 +4907,7 @@ public enum PhaseFieldLBFGSSolver {
                     prevAlphaNodes[nd] = zCur[fMesh.alphaNodeToCoupled[nd]]
                 }
                 hasPrevAlpha = true
-                prevStepSafeForSecant = (stepRes.converged && maxDeltaAlpha <= 0.05)
+                prevStepSafeForSecant = (!didAlg3Escape && stepRes.converged && maxDeltaAlpha <= 0.05)
 
                 var kappaRaw = Double.nan
                 var kappaH1 = Double.nan
@@ -4758,22 +4963,33 @@ public enum PhaseFieldLBFGSSolver {
                         ? (abs(muCur - muHi) <= 1e-12 * max(1.0, stepper.span))
                         : (stepIdx == nSteps)
                     if mon.shouldEvaluateCurrent(stepIdx: stepIdx, isFinalStep: isFinal, jumped: jumped) && !Task.isCancelled {
-                        let res = evaluateLBFGSStabilityBilayer(
-                            model: model,
-                            z: zCur,
-                            mu: muCur,
-                            preStepAlphaLower: preStepAlphaLower,
-                            preStepSubHistory: preStepSubHistory,
-                            preStepIntHistory: preStepIntHistory
-                        )
-                        if !Task.isCancelled {
-                            kappaRaw = res.kappaRaw
-                            kappaH1 = res.kappaH1
-                            nNeg = res.nNeg
-                            lowestEigs = res.lowestEigs
+                        if let cached = acceptedInc, !cached.eigenvalues.isEmpty, cached.nNeg >= 0 {
+                            kappaRaw = cached.eigenvalues.first ?? .nan
+                            kappaH1 = kappaRaw
+                            nNeg = cached.nNeg
+                            lowestEigs = Array(cached.eigenvalues.prefix(4))
                             stabilityComputed = true
                             if kappaRaw.isFinite {
-                                mon.updateRefinement(stepIdx: stepIdx, lambdaMin: kappaRaw, freeCount: res.freeCount)
+                                mon.updateRefinement(stepIdx: stepIdx, lambdaMin: kappaRaw, freeCount: cached.freeCoupledDOFs)
+                            }
+                        } else {
+                            let res = evaluateLBFGSStabilityBilayer(
+                                model: model,
+                                z: zCur,
+                                mu: muCur,
+                                preStepAlphaLower: preStepAlphaLower,
+                                preStepSubHistory: preStepSubHistory,
+                                preStepIntHistory: preStepIntHistory
+                            )
+                            if !Task.isCancelled {
+                                kappaRaw = res.kappaRaw
+                                kappaH1 = res.kappaH1
+                                nNeg = res.nNeg
+                                lowestEigs = res.lowestEigs
+                                stabilityComputed = true
+                                if kappaRaw.isFinite {
+                                    mon.updateRefinement(stepIdx: stepIdx, lambdaMin: kappaRaw, freeCount: res.freeCount)
+                                }
                             }
                         }
                     }
@@ -4832,7 +5048,7 @@ public enum PhaseFieldLBFGSSolver {
                     converged: stepRes.converged,
                     iters: stepRes.iters,
                     maxDeltaAlpha: maxDeltaAlpha,
-                    didJumpOrKick: false,
+                    didJumpOrKick: didAlg3Escape,
                     maxDeltaWz: 0.0
                 )
             }
@@ -5028,64 +5244,6 @@ public enum PhaseFieldLBFGSSolver {
         }
     }
 
-    private static func neutralizePeriodicGoldstoneModes<M: VariationalModel>(
-        model: M,
-        z: [Double],
-        fixedMask: [Bool],
-        vals: [Double],
-        vecs: [[Double]],
-        nNeg: Int
-    ) -> (nNeg: Int, seedMode: [Double]?) {
-        var seedMode: [Double]? = nil
-        guard nNeg > 0, !vals.isEmpty, !vecs.isEmpty else {
-            return (nNeg, vecs.first)
-        }
-        let rawTrans = model.translationModes(of: z)
-        var qTrans: [[Double]] = []
-        for raw in rawTrans {
-            var g = raw
-            for i in 0..<g.count where i < fixedMask.count && fixedMask[i] { g[i] = 0.0 }
-            for q in qTrans {
-                let c = model.dotS(g, q)
-                for i in 0..<g.count { g[i] -= c * q[i] }
-            }
-            let ng = model.normS(g)
-            if ng > 1e-8 {
-                let inv = 1.0 / ng
-                for i in 0..<g.count { g[i] *= inv }
-                qTrans.append(g)
-            }
-        }
-        guard !qTrans.isEmpty else {
-            return (nNeg, vecs.first)
-        }
-        let refPos = vals.first(where: { $0 > 1e-10 }) ?? 0.0
-        let tinyTol = max(1e-5, 1e-3 * refPos)
-        let checkCount = min(nNeg, min(vals.count, vecs.count))
-        var neutralized = 0
-        for j in 0..<checkCount {
-            guard vals[j] < 0.0 else { continue }
-            if abs(vals[j]) < tinyTol, neutralized < qTrans.count {
-                var vj = vecs[j]
-                for i in 0..<vj.count where i < fixedMask.count && fixedMask[i] { vj[i] = 0.0 }
-                let normV = model.normS(vj)
-                if normV > 1e-12 {
-                    var projSq = 0.0
-                    for q in qTrans {
-                        let c = model.dotS(vj, q)
-                        projSq += c * c
-                    }
-                    if sqrt(max(0.0, projSq)) / normV > 0.85 {
-                        neutralized += 1
-                        continue
-                    }
-                }
-            }
-            if seedMode == nil { seedMode = vecs[j] }
-        }
-        return (max(0, nNeg - neutralized), seedMode ?? vecs.first)
-    }
-
     private static func evaluateLBFGSStability3DOF(
         model: PhaseFieldFracture2DModel,
         z: [Double],
@@ -5093,99 +5251,19 @@ public enum PhaseFieldLBFGSSolver {
         preStepAlphaLower: [Double],
         preStepSubHistory: SubstratePlasticHistory?
     ) -> (kappaRaw: Double, kappaH1: Double, nNeg: Int, lowestEigs: [Double], freeCount: Int) {
-        let stFull = model.evalState(wFree: z, mu: mu, needJac: true, substrateHistory: preStepSubHistory)
-        guard stFull.valid, case .sparse(let kFull) = stFull.stiffness else {
-            return (.nan, .nan, -1, [], 0)
-        }
-        let fixedMask = PhaseFieldSolvers.computeCoupledActiveMask(
-            model: model, zFree: z, residual: stFull.residual, stiffness: kFull, alphaLower: preStepAlphaLower
-        ).fixedMask
-
-        var freeCount = 0
-        var maxFreeDiag = 1.0
-        for i in 0..<kFull.n where !fixedMask[i] {
-            freeCount += 1
-            let d = abs(kFull.diagonal(i))
-            if d.isFinite && d > maxFreeDiag { maxFreeDiag = d }
-        }
-        let fixedDiag = max(1e4, 1e2 * maxFreeDiag)
-        let kRed = kFull.withFixedDOFs(fixedMask, diagonal: fixedDiag)
-
-        // Exact rigid-translation deflation only if substrate-free periodic mesh was instantiated without origin pinning.
-        var deflateModes: [[Double]] = []
-        if model.mesh.isStructured && !model.mesh.pinRigidModes && model.kFound == 0.0 && model.mesh.bcX == .periodic && model.mesh.bcY == .periodic {
-            var r1 = [Double](repeating: 0.0, count: kFull.n)
-            var r2 = [Double](repeating: 0.0, count: kFull.n)
-            for nd in 0..<model.mesh.nNodes {
-                let du1 = model.mesh.u1DOF[nd]
-                if du1 >= 0 && !fixedMask[du1] { r1[du1] = 1.0 }
-                let du2 = model.mesh.u2DOF[nd]
-                if du2 >= 0 && !fixedMask[du2] { r2[du2] = 1.0 }
-            }
-            deflateModes = [r1, r2]
-        }
-
-        let zHom = model.homogeneousState(mu: mu)
-        let fluct = zip(z, zHom).map(-)
-        let ampS = model.normS(fluct)
-        let needGoldstoneVecs = model.supportsGoldstoneTranslation && ampS > 1e-3
-        let needConic = model.irreversible
-        let spec = AccelerateLA.lowestSparseEigenpairsCholeskyShift(
-            kRed, k: 6, fixedMask: fixedMask, fixedDiagCutoff: fixedDiag,
-            deflateModes: deflateModes, computeVectors: needGoldstoneVecs || needConic
+        let inc = model.evalIncrementalStability(
+            zFree: z,
+            mu: mu,
+            alphaLower: preStepAlphaLower,
+            substrateHistory: preStepSubHistory,
+            kEigenpairs: 6,
+            computeSpectrumWhenStable: true
         )
-        if Task.isCancelled || spec.nNeg < 0 || (!spec.converged && spec.eigenvalues.isEmpty) {
-            return (.nan, .nan, -1, [], freeCount)
+        if inc.nNeg < 0 || inc.eigenvalues.isEmpty {
+            return (.nan, .nan, inc.nNeg, [], inc.freeCoupledDOFs)
         }
-        let vals = spec.eigenvalues
-        var nNeg = spec.nNeg
-        var seedMode: [Double]? = spec.eigenvectors.first
-
-        if nNeg > 0, needGoldstoneVecs, !vals.isEmpty, !spec.eigenvectors.isEmpty {
-            let gold = neutralizePeriodicGoldstoneModes(
-                model: model, z: z, fixedMask: fixedMask,
-                vals: vals, vecs: spec.eigenvectors, nNeg: nNeg
-            )
-            nNeg = gold.nNeg
-            seedMode = gold.seedMode
-        }
-
-        var kappaRaw = vals.first ?? .nan
-        var kappaH1 = kappaRaw
-        if needConic && nNeg > 0 {
-            let conic = model.evalDiscreteConicStability(
-                zFree: z, mu: mu, state: stFull, alphaLower: preStepAlphaLower,
-                skipWhenUnconstrainedStable: false, substrateHistory: preStepSubHistory,
-                precomputedUnconstrainedNNeg: nNeg, precomputedSeedMode: seedMode
-            )
-            var conicKappaRaw = Double.nan
-            if conic.lambdaCone.isFinite, conic.modeCoupled.count == kFull.n {
-                let vC = conic.modeCoupled
-                let kv = kFull.matVec(vC)
-                var vKv = 0.0
-                var vNorm2Sq = 0.0
-                for i in 0..<vC.count {
-                    vKv += vC[i] * kv[i]
-                    vNorm2Sq += vC[i] * vC[i]
-                }
-                if vNorm2Sq > 1e-24 {
-                    conicKappaRaw = vKv / vNorm2Sq
-                }
-            }
-            if conic.isUnilaterallyStable {
-                nNeg = 0
-                if conicKappaRaw.isFinite {
-                    kappaRaw = max(0.0, conicKappaRaw)
-                } else if kappaRaw.isFinite && kappaRaw < 0.0 {
-                    kappaRaw = 0.0
-                }
-                kappaH1 = kappaRaw
-            } else if conicKappaRaw.isFinite {
-                kappaRaw = min(kappaRaw.isFinite ? kappaRaw : conicKappaRaw, conicKappaRaw)
-                kappaH1 = kappaRaw
-            }
-        }
-        return (kappaRaw, kappaH1, nNeg, Array(vals.prefix(4)), freeCount)
+        let kappaRaw = inc.eigenvalues.first ?? .nan
+        return (kappaRaw, kappaRaw, inc.nNeg, Array(inc.eigenvalues.prefix(4)), inc.freeCoupledDOFs)
     }
 
     private static func evaluateLBFGSStabilityBilayer(
@@ -5196,94 +5274,20 @@ public enum PhaseFieldLBFGSSolver {
         preStepSubHistory: J2PlasticHistory2D,
         preStepIntHistory: SubstratePlasticHistory?
     ) -> (kappaRaw: Double, kappaH1: Double, nNeg: Int, lowestEigs: [Double], freeCount: Int) {
-        let ge = model.evalEnergyAndGradient(
-            zFree: z, mu: mu, subPlasticHistory: preStepSubHistory, intSlipHistory: preStepIntHistory
+        let inc = model.evalIncrementalStability(
+            zFree: z,
+            mu: mu,
+            alphaLower: preStepAlphaLower,
+            subPlasticHistory: preStepSubHistory,
+            intSlipHistory: preStepIntHistory,
+            kEigenpairs: 6,
+            computeSpectrumWhenStable: true
         )
-        guard ge.valid, let kFull = model.assembleCoupledTangent(
-            zFree: z, mu: mu, subPlasticHistory: preStepSubHistory, intSlipHistory: preStepIntHistory
-        ) else {
-            return (.nan, .nan, -1, [], 0)
+        if inc.nNeg < 0 || inc.eigenvalues.isEmpty {
+            return (.nan, .nan, inc.nNeg, [], inc.freeCoupledDOFs)
         }
-        let fixedMask = model.computeCoupledActiveMask(
-            zFree: z, residual: ge.gradient, stiffness: kFull, alphaLower: preStepAlphaLower
-        )
-        var freeCount = 0
-        var maxFreeDiag = 1.0
-        for i in 0..<kFull.n where !fixedMask[i] {
-            freeCount += 1
-            let d = abs(kFull.diagonal(i))
-            if d.isFinite && d > maxFreeDiag { maxFreeDiag = d }
-        }
-        let fixedDiag = max(1e4, 1e2 * maxFreeDiag)
-        let kRed = kFull.withFixedDOFs(fixedMask, diagonal: fixedDiag)
-
-        let zHom = model.homogeneousState(mu: mu)
-        let fluct = zip(z, zHom).map(-)
-        let ampS = model.normS(fluct)
-        let needGoldstoneVecs = model.supportsGoldstoneTranslation && ampS > 1e-3
-        let needConic = model.film.irreversible
-
-        let spec = AccelerateLA.lowestSparseEigenpairsCholeskyShift(
-            kRed, k: 6, fixedMask: fixedMask, fixedDiagCutoff: fixedDiag,
-            computeVectors: needGoldstoneVecs || needConic
-        )
-        if Task.isCancelled || spec.nNeg < 0 || (!spec.converged && spec.eigenvalues.isEmpty) {
-            return (.nan, .nan, -1, [], freeCount)
-        }
-        let vals = spec.eigenvalues
-        var nNeg = spec.nNeg
-        var seedMode: [Double]? = spec.eigenvectors.first
-        if nNeg > 0, needGoldstoneVecs, !vals.isEmpty, !spec.eigenvectors.isEmpty {
-            let gold = neutralizePeriodicGoldstoneModes(
-                model: model, z: z, fixedMask: fixedMask,
-                vals: vals, vecs: spec.eigenvectors, nNeg: nNeg
-            )
-            nNeg = gold.nNeg
-            seedMode = gold.seedMode
-        }
-
-        var kappaRaw = vals.first ?? .nan
-        var kappaH1 = kappaRaw
-        if needConic && nNeg > 0 {
-            let stFull = EvalState(
-                valid: true, energy: ge.energy, force: ge.force, residual: ge.gradient,
-                stiffness: .sparse(kFull), residualMu: nil,
-                extra: model.stateExtra(from: ge, zFree: z, mu: mu)
-            )
-            let conic = model.evalDiscreteConicStability(
-                zFree: z, mu: mu, state: stFull, alphaLower: preStepAlphaLower,
-                skipWhenUnconstrainedStable: false,
-                subPlasticHistory: preStepSubHistory, intSlipHistory: preStepIntHistory,
-                precomputedUnconstrainedNNeg: nNeg, precomputedSeedMode: seedMode
-            )
-            var conicKappaRaw = Double.nan
-            if conic.lambdaCone.isFinite, conic.modeCoupled.count == kFull.n {
-                let vC = conic.modeCoupled
-                let kv = kFull.matVec(vC)
-                var vKv = 0.0
-                var vNorm2Sq = 0.0
-                for i in 0..<vC.count {
-                    vKv += vC[i] * kv[i]
-                    vNorm2Sq += vC[i] * vC[i]
-                }
-                if vNorm2Sq > 1e-24 {
-                    conicKappaRaw = vKv / vNorm2Sq
-                }
-            }
-            if conic.isUnilaterallyStable {
-                nNeg = 0
-                if conicKappaRaw.isFinite {
-                    kappaRaw = max(0.0, conicKappaRaw)
-                } else if kappaRaw.isFinite && kappaRaw < 0.0 {
-                    kappaRaw = 0.0
-                }
-                kappaH1 = kappaRaw
-            } else if conicKappaRaw.isFinite {
-                kappaRaw = min(kappaRaw.isFinite ? kappaRaw : conicKappaRaw, conicKappaRaw)
-                kappaH1 = kappaRaw
-            }
-        }
-        return (kappaRaw, kappaH1, nNeg, Array(vals.prefix(4)), freeCount)
+        let kappaRaw = inc.eigenvalues.first ?? .nan
+        return (kappaRaw, kappaRaw, inc.nNeg, Array(inc.eigenvalues.prefix(4)), inc.freeCoupledDOFs)
     }
 
     // MARK: - 2D Out-of-Plane Buckling + Phase-Field Fracture Solver (6-DOF & 8-DOF)

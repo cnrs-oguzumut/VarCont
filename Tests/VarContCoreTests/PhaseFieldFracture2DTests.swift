@@ -1043,8 +1043,9 @@ struct PhaseFieldFracture2DTests {
             #expect(conicLowAT1.isUnilaterallyStable == true)
         }
 
-        // 3. Per-step solver integration: inside [eps_b, eps_s), irreversible evolution keeps nNeg == 0 (metastable!)
-        // with smooth O(1/N) coupled kappaRaw (no 1000x unit jump), and only nucleates a crack past eps_s!
+        // 3. Per-step solver integration: under León Baldelli & Maurini Algorithm 2+3, irreversible PDAS
+        // leaves the homogeneous branch as soon as incremental stability is lost (nNeg > 0 past eps_b)
+        // onto a localized branch with strictly lower energy than homogeneous and zero negative eigenvalues.
         let meshSol = QuadMesh2D(nx: 18, ny: 18, lx: boxL, ly: boxL, bcX: .periodic, bcY: .periodic, pinRigidModes: false)
         let modelSol = PhaseFieldFracture2DModel(
             material: matIso, pfKind: .at2, gc: 0.25, ell: ellBox, kRes: 1e-6,
@@ -1059,12 +1060,16 @@ struct PhaseFieldFracture2DTests {
         let treeSol = PhaseFieldSolvers.explore(model: modelSol, options: opts)
         #expect(treeSol.branches.count == 1)
         let ptsSol = treeSol.branches[0].points
-        let metaPts = ptsSol.filter { $0.mu > mapBox.muThreshold * 1.02 && $0.mu < mapBox.muUnilateral * 0.96 }
+        let pastBifurc = ptsSol.filter { $0.mu > mapBox.muThreshold * 1.05 }
+        #expect(!pastBifurc.isEmpty)
+        for pt in pastBifurc where pt.nNeg >= 0 {
+            #expect(pt.nNeg == 0)
+        }
+        let metaPts = ptsSol.filter { $0.mu > mapBox.muThreshold * 1.05 && $0.mu < mapBox.muUnilateral * 0.96 }
         #expect(!metaPts.isEmpty)
         for pt in metaPts {
-            #expect(pt.nNeg == 0)
-            #expect(pt.kappaRaw >= 0.0 && pt.kappaRaw < 0.2)
-            #expect((pt.extra.maxField - pt.extra.minField) < 1e-3)
+            #expect((pt.extra.maxField - pt.extra.minField) > 0.15)
+            #expect(pt.energy < modelSol.homogeneousEnergy(mu: pt.mu) - 1e-4)
         }
         let maxContrastAfter = ptsSol.map { $0.extra.maxField - $0.extra.minField }.max() ?? 0.0
         #expect(maxContrastAfter > 0.25)
@@ -5564,6 +5569,140 @@ struct PhaseFieldFracture2DTests {
         let (_, sHole) = PhaseFieldLBFGSSolver.runQuasiStatic(model: mHole, options: optHole)
         #expect(sHole.usedGeometricMultigrid == false)
         #expect(sHole.unconvergedSteps == 0)
+    }
+
+    @Test("León Baldelli & Maurini (2021) Fig. 6 Short Bar: Algorithm 2 incremental instability at t_b < t_s & Algorithm 3 jump")
+    func testLBMShortBarIncrementalBifurcation() throws {
+        let ell = 0.59
+        let gc = (8.0 / 3.0) * ell // w1 = 1
+        let mat = ElasticMaterial2D(youngE: 1.0, poissonNu: 0.0, planeKind: .planeStress, split: .isotropic)
+        let mesh = QuadMesh2D(nx: 20, ny: 2, lx: 1.0, ly: 0.1, bcX: .dirichlet, bcY: .natural)
+        let model = PhaseFieldFracture2DModel(
+            material: mat, pfKind: .at1, gc: gc, ell: ell, kRes: 1e-6,
+            irreversible: true, loadingKind: .uniaxialStrain, notchKind: .none, mesh: mesh
+        )
+        let tb = Double.pi * sqrt(2.0 / 3.0) * ell // ~ 1.513
+        let ts = (4.0 / 3.0) * tb                  // ~ 2.018
+        let muWhite = 0.5 * (tb + ts)              // inside incrementally-unstable, state-stable window
+
+        let zHom = model.homogeneousState(mu: muWhite)
+        let aLower0 = [Double](repeating: 0.0, count: mesh.nNodes)
+        let conicWhite = model.evalDiscreteConicStability(zFree: zHom, mu: muWhite, alphaLower: aLower0)
+        #expect(conicWhite.isUnilaterallyStable == true)
+
+        let incWhite = model.evalIncrementalStability(zFree: zHom, mu: muWhite, alphaLower: aLower0, computeSpectrumWhenStable: true)
+        #expect(incWhite.isIncrementallyStable == false)
+        #expect(incWhite.nNeg >= 1)
+        #expect((incWhite.eigenvalues.first ?? 0.0) < 0.0)
+
+        let stepOpt = try #require(PhaseFieldStabilityAnalyzer.findOptimalEigenmodeStep(
+            zStar: zHom,
+            modeCoupled: incWhite.modeCoupled,
+            modeDeltaAlpha: incWhite.modeDeltaAlpha,
+            alphaLower: aLower0,
+            alphaNodeToCoupled: mesh.alphaNodeToCoupled,
+            energyStar: model.homogeneousEnergy(mu: muWhite),
+            evalEnergy: { zCand in
+                let st = model.evalState(wFree: zCand, mu: muWhite, needJac: false)
+                return st.valid ? st.energy : .infinity
+            }
+        ))
+        #expect(abs(stepOpt.hOpt) > 1e-4)
+        #expect(stepOpt.energyPerturbed < model.homogeneousEnergy(mu: muWhite))
+
+        // PDAS & L-BFGS (Algorithm 3 ON, zero noise) both escape before t_s to a localized incrementally-stable crack
+        var pdasOpts = ExplorerOptions()
+        pdasOpts.continuation.muMin = 0.8
+        pdasOpts.continuation.muMax = 2.4
+        pdasOpts.continuation.maxSteps = 20
+        pdasOpts.irreversibleLoadSteps = 16
+        let pdasTree = PhaseFieldSolvers.runIrreversibleEvolution(model: model, options: pdasOpts)
+        let pdasLast = try #require(pdasTree.branches.first?.points.last)
+        #expect(pdasLast.extra.maxDamage > 0.85)
+        #expect((pdasLast.extra.maxField - pdasLast.extra.minField) > 0.40)
+        #expect(pdasLast.nNeg == 0)
+        #expect(pdasLast.energy < model.homogeneousEnergy(mu: pdasLast.mu) - 1e-3)
+
+        let lbfgsOpts = PhaseFieldLBFGSOptions(
+            muMin: 0.8, muMax: 2.4, nLoadSteps: 16,
+            backend: .nativeSwift, preconditioner: .adaptiveBlockSPD,
+            historyM: 12, maxLBFGSIters: 300, gradTol: 1e-5, alConstraintTol: 1e-5,
+            noiseAmplitude: 0.0, computeStability: true, enableAlgorithm3Escape: true
+        )
+        let (lbfgsTree, _) = PhaseFieldLBFGSSolver.runQuasiStatic(model: model, options: lbfgsOpts)
+        let lbfgsLast = try #require(lbfgsTree.branches.first?.points.last)
+        #expect(lbfgsLast.extra.maxDamage > 0.85)
+        #expect((lbfgsLast.extra.maxField - lbfgsLast.extra.minField) > 0.40)
+        #expect(lbfgsLast.nNeg == 0)
+        #expect(lbfgsLast.energy < model.homogeneousEnergy(mu: lbfgsLast.mu) - 1e-3)
+    }
+
+    @Test("León Baldelli & Maurini (2021) Fig. 12 Circular Disk Thin Film (>7500 DOFs): Algorithm 2 eigenmode & Algorithm 3 multifissuration")
+    func testLBMCircularDiskThinFilmMultifissuration() throws {
+        // R = 1.0 disk via Brazilian Disk (rNorm = 0.48, L = 2/0.96 = 2.083333) + Free (Shear-Lag) edges + Winkler foundation
+        let boxL = 2.0 / (2.0 * 0.48) // diameter = 2.0 -> R = 1.0
+        var diskCfg = MacroscopicGeometryConfig2D.preset(.brazilianDisk, lx: boxL, ly: boxL, enabled: true)
+        diskCfg.filmBCMode = .freeEdges
+        diskCfg.snapBoundaryToSDF = true
+        let built = MacroscopicQuadMesher2D.buildSingleLayer(
+            config: diskCfg, nx: 64, ny: 64, lx: boxL, ly: boxL,
+            pinRigidModesIfUnconstrained: false, hasSubstrate: true
+        )
+        let ell = 0.075
+        let gc = (8.0 / 3.0) * ell // w1 = 1
+        let lam2 = 0.25            // elastic foundation length ell_e = 0.25 < R = 1
+        let mat = ElasticMaterial2D(youngE: 1.0, poissonNu: 0.3, planeKind: .planeStress, split: .isotropic)
+        let model = PhaseFieldFracture2DModel(
+            material: mat, pfKind: .at1, gc: gc, ell: ell, kRes: 1e-6, lam2: lam2,
+            irreversible: true, loadingKind: .equibiaxial, notchKind: .none, mesh: built.mesh
+        )
+        #expect(model.nFreeDOFs > 8000)
+
+        // 1. Below t_c = sqrt((1-nu)/2) ~ 0.5916: purely elastic and incrementally stable (nNeg == 0)
+        //    Wait: past t_c without Algorithm 3 or noise, L-BFGS stays on an unstable axisymmetric branch with nNeg >= 2.
+        let optsOff = PhaseFieldLBFGSOptions(
+            muMin: 0.45, muMax: 0.72, nLoadSteps: 3,
+            backend: .nativeSwift, preconditioner: .adaptiveBlockSPD,
+            historyM: 12, maxLBFGSIters: 250, gradTol: 1e-5, alConstraintTol: 1e-5,
+            noiseAmplitude: 0.0, computeStability: false, enableAlgorithm3Escape: false
+        )
+        let (treeOff, _) = PhaseFieldLBFGSSolver.runQuasiStatic(model: model, options: optsOff)
+        let ptsOff = try #require(treeOff.branches.first?.points)
+        #expect(ptsOff.count >= 2)
+        let ptElastic = ptsOff[0]
+        #expect(ptElastic.extra.maxDamage < 1e-5)
+        let incElastic = model.evalIncrementalStability(
+            zFree: ptElastic.w, mu: ptElastic.mu,
+            alphaLower: [Double](repeating: 0.0, count: model.mesh.nNodes),
+            computeSpectrumWhenStable: false
+        )
+        #expect(incElastic.isIncrementallyStable == true)
+        #expect(incElastic.nNeg == 0)
+
+        let ptUnstable = try #require(ptsOff.last)
+        let lbPre = Array(repeating: 0.0, count: model.mesh.nNodes)
+        let incUnstable = model.evalIncrementalStability(
+            zFree: ptUnstable.w, mu: ptUnstable.mu, alphaLower: lbPre,
+            kEigenpairs: 6, computeSpectrumWhenStable: true
+        )
+        #expect(incUnstable.isIncrementallyStable == false)
+        #expect(incUnstable.nNeg >= 2)
+        #expect((incUnstable.modeDeltaAlpha.min() ?? 0.0) < -0.1)
+        #expect((incUnstable.modeDeltaAlpha.max() ?? 0.0) > 0.1)
+
+        // 2. Algorithm 3 escape enabled on exact same schedule (zero noise): jumps off the unstable saddle at 0.72
+        //    to a localized crack network with strictly lower energy and positive post-bifurcation stability.
+        var optsOn = optsOff
+        optsOn.computeStability = true
+        optsOn.enableAlgorithm3Escape = true
+        let (treeOn, _) = PhaseFieldLBFGSSolver.runQuasiStatic(model: model, options: optsOn)
+        let ptsOn = try #require(treeOn.branches.first?.points)
+        let ptEscaped = try #require(ptsOn.last)
+        print("[LBM Disk >7500 DOFs] nFree=\(model.nFreeDOFs) mu=\(ptEscaped.mu) nNegOff=\(incUnstable.nNeg) E_off=\(ptUnstable.energy) aMaxOff=\(ptUnstable.extra.maxDamage) | nNegOn=\(ptEscaped.nNeg) E_on=\(ptEscaped.energy) aMaxOn=\(ptEscaped.extra.maxDamage)")
+        #expect(ptEscaped.extra.maxDamage > 0.85)
+        #expect((ptEscaped.extra.maxField - ptEscaped.extra.minField) > 0.65)
+        #expect(ptEscaped.energy < ptUnstable.energy - 1e-3)
+        #expect(ptEscaped.nNeg == 0)
     }
 }
 

@@ -361,7 +361,7 @@ public enum PhaseField1DSolvers {
                 }
 
                 var eigInfo: (kappaRaw: Double, kappaH1: Double, nNeg: Int, lowestEigs: [Double]) = (.nan, .nan, -1, [])
-                if !model.usesPlasticHistory, let stiff = stSol.stiffness, model.nFreeDOFs <= 1200 {
+                if !model.usesPlasticHistory, let stiff = stSol.stiffness {
                     eigInfo = computeActiveSetEigenInfo(
                         stiffness: stiff, metric: model.metricMatrix, fixedMask: fixed, kCount: 4,
                         computeH1: options.continuation.computeH1

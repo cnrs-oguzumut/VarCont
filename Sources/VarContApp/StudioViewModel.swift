@@ -367,6 +367,7 @@ public final class StudioViewModel {
     public var pfLBFGSNoiseAmp: Double = 0.01
     public var pfLBFGSNoiseSeed: Int = 42
     public var pfLBFGSComputeStability: Bool = false
+    public var pfLBFGSAlgorithm3Escape: Bool = false
     public var pfLiveInnerPreview: Bool = false
     public var pfRecordInnerSteps: Bool = false
     public var pfInnerFrameStride: Int = 5
@@ -543,9 +544,10 @@ public final class StudioViewModel {
         public let isStable: Bool
         public let isPurelyBilateral: Bool
         public let gridMode: [Double]
+        public let isIncrementalMode: Bool
 
         private enum CodingKeys: String, CodingKey {
-            case pointID, lambdaCone, nNegUnconstrained, isStable, isPurelyBilateral, gridModeData
+            case pointID, lambdaCone, nNegUnconstrained, isStable, isPurelyBilateral, gridModeData, isIncrementalMode
         }
 
         public init(
@@ -554,7 +556,8 @@ public final class StudioViewModel {
             nNegUnconstrained: Int,
             isStable: Bool,
             isPurelyBilateral: Bool,
-            gridMode: [Double]
+            gridMode: [Double],
+            isIncrementalMode: Bool = false
         ) {
             self.pointID = pointID
             self.lambdaCone = lambdaCone
@@ -562,6 +565,7 @@ public final class StudioViewModel {
             self.isStable = isStable
             self.isPurelyBilateral = isPurelyBilateral
             self.gridMode = gridMode
+            self.isIncrementalMode = isIncrementalMode
         }
 
         public init(from decoder: Decoder) throws {
@@ -572,6 +576,7 @@ public final class StudioViewModel {
             isStable = try c.decode(Bool.self, forKey: .isStable)
             isPurelyBilateral = try c.decode(Bool.self, forKey: .isPurelyBilateral)
             gridMode = try PackedVectorCodec.unpackDoubles(try c.decode(Data.self, forKey: .gridModeData))
+            isIncrementalMode = try c.decodeIfPresent(Bool.self, forKey: .isIncrementalMode) ?? false
         }
 
         public func encode(to encoder: Encoder) throws {
@@ -582,6 +587,7 @@ public final class StudioViewModel {
             try c.encode(isStable, forKey: .isStable)
             try c.encode(isPurelyBilateral, forKey: .isPurelyBilateral)
             try c.encode(PackedVectorCodec.packDoubles(gridMode), forKey: .gridModeData)
+            try c.encode(isIncrementalMode, forKey: .isIncrementalMode)
         }
     }
     public var conicInspection: ConicInspectionReadout? = nil
@@ -1235,7 +1241,7 @@ public final class StudioViewModel {
         }
     }
 
-    public func runOnDemandConicCheck() {
+    public func runOnDemandConicCheck(incremental: Bool = true) {
         guard let target = inspection.active else { return }
         let singleModel = activeModel as? PhaseFieldFracture2DModel
         let bilayerModel = activeModel as? BilayerFracture2DModel
@@ -1309,7 +1315,10 @@ public final class StudioViewModel {
         let finalPreStepLB = preStepLB
         let replayStates = priorStatesForSubHistory
         conicCheckTask = Task.detached(priority: .userInitiated) {
-            let res: DiscreteConicStabilityResult
+            let lambdaVal: Double
+            let nNegVal: Int
+            let stableVal: Bool
+            let bilateralVal: Bool
             let gridMode: [Double]
             if let pfModel = singleModel {
                 var preStepSubHistory: SubstratePlasticHistory? = nil
@@ -1320,14 +1329,34 @@ public final class StudioViewModel {
                     }
                     preStepSubHistory = subHist
                 }
-                res = pfModel.evalDiscreteConicStability(
-                    zFree: zUse,
-                    mu: muVal,
-                    alphaLower: finalPreStepLB,
-                    skipWhenUnconstrainedStable: false,
-                    substrateHistory: preStepSubHistory
-                )
-                gridMode = pfModel.extractAlphaDisplayGrid(res.modeDeltaAlpha)
+                if incremental {
+                    let inc = pfModel.evalIncrementalStability(
+                        zFree: zUse,
+                        mu: muVal,
+                        alphaLower: finalPreStepLB,
+                        substrateHistory: preStepSubHistory,
+                        kEigenpairs: 6,
+                        computeSpectrumWhenStable: true
+                    )
+                    lambdaVal = inc.eigenvalues.first ?? .nan
+                    nNegVal = inc.nNeg
+                    stableVal = inc.isIncrementallyStable
+                    bilateralVal = true
+                    gridMode = pfModel.extractAlphaDisplayGrid(inc.modeDeltaAlpha)
+                } else {
+                    let res = pfModel.evalDiscreteConicStability(
+                        zFree: zUse,
+                        mu: muVal,
+                        alphaLower: finalPreStepLB,
+                        skipWhenUnconstrainedStable: false,
+                        substrateHistory: preStepSubHistory
+                    )
+                    lambdaVal = res.lambdaCone
+                    nNegVal = res.nNegUnconstrained
+                    stableVal = res.isUnilaterallyStable
+                    bilateralVal = res.isPurelyBilateral
+                    gridMode = pfModel.extractAlphaDisplayGrid(res.modeDeltaAlpha)
+                }
             } else {
                 let bm = bilayerModel!
                 var preStepSubHistory = bm.hasPlasticContinuumSubstrate
@@ -1346,15 +1375,36 @@ public final class StudioViewModel {
                         preStepIntHistory = committed.interface
                     }
                 }
-                res = bm.evalDiscreteConicStability(
-                    zFree: zUse,
-                    mu: muVal,
-                    alphaLower: finalPreStepLB,
-                    skipWhenUnconstrainedStable: false,
-                    subPlasticHistory: preStepSubHistory,
-                    intSlipHistory: preStepIntHistory
-                )
-                gridMode = bm.extractAlphaDisplayGrid(res.modeDeltaAlpha)
+                if incremental {
+                    let inc = bm.evalIncrementalStability(
+                        zFree: zUse,
+                        mu: muVal,
+                        alphaLower: finalPreStepLB,
+                        subPlasticHistory: preStepSubHistory,
+                        intSlipHistory: preStepIntHistory,
+                        kEigenpairs: 6,
+                        computeSpectrumWhenStable: true
+                    )
+                    lambdaVal = inc.eigenvalues.first ?? .nan
+                    nNegVal = inc.nNeg
+                    stableVal = inc.isIncrementallyStable
+                    bilateralVal = true
+                    gridMode = bm.extractAlphaDisplayGrid(inc.modeDeltaAlpha)
+                } else {
+                    let res = bm.evalDiscreteConicStability(
+                        zFree: zUse,
+                        mu: muVal,
+                        alphaLower: finalPreStepLB,
+                        skipWhenUnconstrainedStable: false,
+                        subPlasticHistory: preStepSubHistory,
+                        intSlipHistory: preStepIntHistory
+                    )
+                    lambdaVal = res.lambdaCone
+                    nNegVal = res.nNegUnconstrained
+                    stableVal = res.isUnilaterallyStable
+                    bilateralVal = res.isPurelyBilateral
+                    gridMode = bm.extractAlphaDisplayGrid(res.modeDeltaAlpha)
+                }
             }
             await MainActor.run {
                 guard !Task.isCancelled,
@@ -1364,11 +1414,12 @@ public final class StudioViewModel {
                 self.conicCheckTask = nil
                 self.conicInspection = ConicInspectionReadout(
                     pointID: ptID,
-                    lambdaCone: res.lambdaCone,
-                    nNegUnconstrained: res.nNegUnconstrained,
-                    isStable: res.isUnilaterallyStable,
-                    isPurelyBilateral: res.isPurelyBilateral,
-                    gridMode: gridMode
+                    lambdaCone: lambdaVal,
+                    nNegUnconstrained: nNegVal,
+                    isStable: stableVal,
+                    isPurelyBilateral: bilateralVal,
+                    gridMode: gridMode,
+                    isIncrementalMode: incremental
                 )
                 if self.inspection.active?.point.id == ptID {
                     self.conicAutoSwitchToken &+= 1
@@ -1519,6 +1570,7 @@ public final class StudioViewModel {
             pfLBFGSNoiseAmp: pfLBFGSNoiseAmp,
             pfLBFGSNoiseSeed: pfLBFGSNoiseSeed,
             pfLBFGSComputeStability: pfLBFGSComputeStability,
+            pfLBFGSAlgorithm3Escape: pfLBFGSAlgorithm3Escape,
             pfLiveInnerPreview: pfLiveInnerPreview,
             pfRecordInnerSteps: pfRecordInnerSteps,
             pfInnerFrameStride: pfInnerFrameStride,
@@ -1709,6 +1761,7 @@ public final class StudioViewModel {
         pfLBFGSNoiseAmp = c.pfLBFGSNoiseAmp
         pfLBFGSNoiseSeed = c.pfLBFGSNoiseSeed
         pfLBFGSComputeStability = c.pfLBFGSComputeStability
+        pfLBFGSAlgorithm3Escape = c.pfLBFGSAlgorithm3Escape ?? false
         pfLiveInnerPreview = c.pfLiveInnerPreview
         pfRecordInnerSteps = c.pfRecordInnerSteps
         pfInnerFrameStride = c.pfInnerFrameStride
@@ -2165,6 +2218,7 @@ public final class StudioViewModel {
         pfLBFGSGradTol = 1e-5
         pfLBFGSNoiseAmp = 0.01
         pfLBFGSComputeStability = false
+        pfLBFGSAlgorithm3Escape = false
         pfPDASConicStability = true
         pfIntactAlphaThreshold = 0.10
         oneDSolverMode = .continuation
@@ -3727,6 +3781,7 @@ public final class StudioViewModel {
             noiseAmplitude: max(0.0, min(0.25, pfLBFGSNoiseAmp.isFinite ? pfLBFGSNoiseAmp : 0.01)),
             noiseSeed: UInt64(max(0, pfLBFGSNoiseSeed)),
             computeStability: pfLBFGSComputeStability,
+            enableAlgorithm3Escape: pfLBFGSAlgorithm3Escape,
             recordInnerHistory: pfRecordInnerSteps,
             innerFrameStride: strideVal,
             emitLiveInnerStates: pfLiveInnerPreview,
@@ -3746,7 +3801,7 @@ public final class StudioViewModel {
             alConstraintTol: 1e-5,
             noiseAmplitude: max(0.0, min(0.25, is1DElasticMode ? oneDLBFGSNoiseAmp : pfLBFGSNoiseAmp)),
             noiseSeed: UInt64(max(0, pfLBFGSNoiseSeed)),
-            computeStability: is1DElasticMode ? pfLBFGSComputeStability : (pfLBFGSComputeStability && !pf1DRequiresLBFGS && pf1DNe <= 400),
+            computeStability: is1DElasticMode ? pfLBFGSComputeStability : (pfLBFGSComputeStability && !pf1DRequiresLBFGS),
             recordInnerHistory: pfRecordInnerSteps,
             innerFrameStride: strideVal,
             emitLiveInnerStates: pfLiveInnerPreview

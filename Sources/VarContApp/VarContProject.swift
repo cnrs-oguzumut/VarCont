@@ -97,6 +97,7 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
     public var pfLBFGSNoiseAmp: Double
     public var pfLBFGSNoiseSeed: Int
     public var pfLBFGSComputeStability: Bool
+    public var pfLBFGSAlgorithm3Escape: Bool? = false
     public var pfLiveInnerPreview: Bool
     public var pfRecordInnerSteps: Bool
     public var pfInnerFrameStride: Int

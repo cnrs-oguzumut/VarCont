@@ -177,6 +177,7 @@ public struct SidebarInspector: View {
         .onChange(of: vm.pfLBFGSNoiseSeed) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfLBFGSGradTol) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfLBFGSComputeStability) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pfLBFGSAlgorithm3Escape) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfLiveInnerPreview) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfRecordInnerSteps) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfPDASConicStability) { _, _ in vm.noteUserConfigEdit() }
@@ -2032,6 +2033,11 @@ public struct SidebarInspector: View {
                             .foregroundStyle(.secondary)
                     }
 
+                    Toggle("Eigenmode bifurcation escape (β⁽¹⁾)", isOn: vm.pfUseOutOfPlane ? .constant(false) : $vm.pfLBFGSAlgorithm3Escape)
+                        .font(.caption)
+                        .disabled(vm.pfUseOutOfPlane)
+                        .help("Check reduced-Hessian incremental stability (n₋) at each step; if unstable, run bound-constrained 1D line search h_opt along lowest eigenmode β⁽¹⁾ and re-solve until stable (León Baldelli & Maurini 2021, Algorithms 2+3; no DOF cap; cancel anytime with ⌘.).")
+
                     Divider().padding(.vertical, 2)
 
                     Toggle("Live inner-step preview", isOn: $vm.pfLiveInnerPreview)
@@ -2128,9 +2134,9 @@ public struct SidebarInspector: View {
 
                     LabeledNumberRow(label: "Precond grad tol", value: $vm.pfLBFGSGradTol)
 
-                    Toggle("Compute exact Morse n₋ (≤400 elts)", isOn: $vm.pfLBFGSComputeStability)
+                    Toggle("Compute exact Morse n₋", isOn: $vm.pfLBFGSComputeStability)
                         .font(.caption)
-                        .disabled(vm.pf1DRequiresLBFGS || vm.pf1DNe > 400)
+                        .disabled(vm.pf1DRequiresLBFGS)
 
                     Divider().padding(.vertical, 2)
 
@@ -2254,7 +2260,7 @@ public struct SidebarInspector: View {
                         if vm.isPhaseField1DMode { return "1D P1" }
                         let isBi = (vm.useElasticFoundation && vm.pfUseBilayerSubstrate)
                         if vm.pfPDASConicStability {
-                            return isBi ? "5-DOF Coupled Bilayer Conic Escape" : "Discrete Q1 Conic Escape"
+                            return isBi ? "5-DOF Bilayer Eigenmode Escape" : "Eigenmode Escape"
                         }
                         return isBi ? "5-DOF Coupled Bilayer" : "3-DOF Q1"
                     }()
@@ -2266,9 +2272,9 @@ public struct SidebarInspector: View {
                     pfBoundsAndLoadStepsControls
 
                     if !vm.isPhaseField1DMode {
-                        Toggle("Discrete Q1 conic stability (F₂[δα≥0])", isOn: $vm.pfPDASConicStability)
+                        Toggle("Eigenmode bifurcation escape (β⁽¹⁾)", isOn: $vm.pfPDASConicStability)
                             .font(.caption)
-                            .help("Evaluate the exact discrete Q1 second variation min_{δα ≥ 0} F₂[δα] at every load step for variational stability escape and unilateral stability classification (disable for faster notched/polycrystal runs; on-demand Check δα≥0 stays available)")
+                            .help("Check reduced-Hessian incremental stability on inactive set Nᵢ at every load step; if unstable, run bound-constrained 1D energy line search h_opt along lowest eigenmode β⁽¹⁾ and re-solve until stable (León Baldelli & Maurini 2021, Algorithms 2+3).")
                     }
 
                     Toggle("Compute generalized κ_H¹ (slower)", isOn: $vm.computeH1)

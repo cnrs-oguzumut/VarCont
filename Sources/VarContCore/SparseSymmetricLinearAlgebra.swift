@@ -965,6 +965,30 @@ extension AccelerateLA {
         return (Int(nPos), Int(nZero), Int(nNeg))
     }
 
+    /// Fast positive-definiteness check via unpivoted Cholesky first, falling back to exact sparse `LDLᵀ` inertia if indefinite.
+    public static func fastIsPositiveDefiniteOrInertia(
+        _ K: SparseSymmetricCSC,
+        zeroTol: Double = 1e-13
+    ) -> (isPositiveDefinite: Bool, nNeg: Int) {
+        guard K.n > 0 else { return (true, 0) }
+        guard K.values.allSatisfy(\.isFinite) else { return (false, -1) }
+        let diagScale = max(1.0, K.maxAbsDiagonal())
+        let effTol = max(zeroTol, 1e-12 * diagScale)
+        let shifted = K.withDiagonalShift(effTol)
+        if let chol = factorSparseCholesky(shifted) {
+            SparseCleanup(chol)
+            return (true, 0)
+        }
+        if let inertia = sparseInertia(shifted) {
+            return (inertia.negative == 0, inertia.negative)
+        }
+        let fallbackTol = max(effTol * 10.0, 1e-10 * diagScale)
+        if let inertia2 = sparseInertia(K.withDiagonalShift(fallbackTol)) {
+            return (inertia2.negative == 0, inertia2.negative)
+        }
+        return (false, -1)
+    }
+
     /// Reusable sparse symmetric `LDLᵀ` factorization handle (scoped for multi-solve Schur/SPG loops).
     package final class SparseLDLTFactor: @unchecked Sendable {
         package let n: Int
@@ -1669,7 +1693,7 @@ extension AccelerateLA {
         } else if outVals.last! > -negTol || outVals.count >= freeAvail {
             nNeg = negCount
             nNegIsLowerBound = false
-        } else if n <= 3600 && baseDeflate.isEmpty, let inertia = sparseInertia(K.withDiagonalShift(negTol)) {
+        } else if baseDeflate.isEmpty, let inertia = sparseInertia(K.withDiagonalShift(negTol)) {
             nNeg = inertia.negative
             nNegIsLowerBound = false
         } else {

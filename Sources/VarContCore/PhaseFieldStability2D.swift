@@ -1722,6 +1722,482 @@ public struct DiscreteConicStabilityResult: Sendable {
     public let freeConeNodes: Int
 }
 
+/// Time-discrete incremental stability result on the reduced Hessian `H_tilde` restricted to the inactive constraint set `N_i`
+/// (León Baldelli & Maurini, JMPS 2021, Algorithm 2).
+public struct IncrementalStabilityResult: Sendable {
+    public let isIncrementallyStable: Bool
+    public let nNeg: Int
+    public let eigenvalues: [Double]
+    public let modeCoupled: [Double]
+    public let modeDeltaAlpha: [Double]
+    public let freeAlphaNodes: Int
+    public let freeCoupledDOFs: Int
+    public let fixedMask: [Bool]
+}
+
+extension PhaseFieldStabilityAnalyzer {
+    /// Partition nodal damage DOFs into active (locked at `alpha_lower` with positive KKT gradient or `alpha == 1`)
+    /// vs inactive `N_i(y_i)` (León Baldelli & Maurini 2021, Eq. 13–14).
+    package static func classifyInactiveDamageSet(
+        mesh: QuadMesh2D,
+        zFree: [Double],
+        residual: [Double],
+        stiffness: SparseSymmetricCSC,
+        alphaLower: [Double]?,
+        maxEqResDensity: Double,
+        gc: Double,
+        cw: Double,
+        ell: Double,
+        irreversible: Bool,
+        irreversibilityMode: PhaseFieldIrreversibilityMode,
+        crackLockThreshold: Double
+    ) -> (
+        coneKind: [UInt8],
+        fixedMask: [Bool],
+        freeConeNodes: Int,
+        hasUnilateralNode: Bool,
+        minA: Double,
+        maxA: Double,
+        bestTipNd: Int
+    ) {
+        let nNodes = mesh.nNodes
+        let nFree = residual.count
+        var localMaxEqRes = maxEqResDensity
+        let hasAlphaLower = (alphaLower != nil && alphaLower!.count == nNodes)
+        for nd in 0..<nNodes {
+            let daIdx = mesh.alphaNodeToCoupled[nd]
+            let aVal = zFree[daIdx]
+            let lb = hasAlphaLower ? alphaLower![nd] : 0.0
+            if aVal > lb + 1e-5 && aVal < 1.0 - 1e-5 {
+                let wNd = max(1e-14, mesh.nodalAreaWeights[nd])
+                let rD = abs(residual[daIdx]) / wNd
+                if rD > localMaxEqRes { localMaxEqRes = rD }
+            }
+        }
+        let fracScale = gc / max(1e-8, cw * ell)
+        let kktTol = max(1e-9 * fracScale, 12.0 * localMaxEqRes)
+
+        var coneKind = [UInt8](repeating: 1, count: nNodes)
+        var fixedMask = [Bool](repeating: false, count: nFree)
+        var freeConeNodes = 0
+        var hasUnilateralNode = false
+        var minA = Double.infinity
+        var maxA = -Double.infinity
+        var bestTipNd = -1
+        var bestTipScore = Double.infinity
+
+        for nd in 0..<nNodes {
+            let daIdx = mesh.alphaNodeToCoupled[nd]
+            let aVal = zFree[daIdx]
+            if aVal < minA { minA = aVal }
+            if aVal > maxA { maxA = aVal }
+
+            let wNd = max(1e-14, mesh.nodalAreaWeights[nd])
+            let gNd = residual[daIdx] / wNd
+
+            if aVal >= 1.0 - 1e-6 {
+                coneKind[nd] = 0
+                fixedMask[daIdx] = true
+            } else {
+                let lb = hasAlphaLower ? alphaLower![nd] : 0.0
+                let atLowerBound = (aVal <= lb + 1e-5)
+                let lowerUnilateralActive: Bool
+                if !irreversible {
+                    lowerUnilateralActive = (aVal <= 1e-6)
+                } else if irreversibilityMode == .monotoneEverywhere {
+                    lowerUnilateralActive = true
+                } else {
+                    lowerUnilateralActive = (aVal <= 1e-6 || aVal >= crackLockThreshold - 1e-6)
+                }
+
+                if lowerUnilateralActive && atLowerBound && gNd > kktTol {
+                    coneKind[nd] = 0
+                    fixedMask[daIdx] = true
+                } else {
+                    coneKind[nd] = lowerUnilateralActive ? 1 : 2
+                    if lowerUnilateralActive { hasUnilateralNode = true }
+                    freeConeNodes += 1
+                    let diagScore = abs(stiffness.diagonal(daIdx)) / wNd + gNd
+                    if diagScore < bestTipScore {
+                        bestTipScore = diagScore
+                        bestTipNd = nd
+                    }
+                }
+            }
+        }
+        return (coneKind, fixedMask, freeConeNodes, hasUnilateralNode, minA, maxA, bestTipNd)
+    }
+
+    /// Filter pure Goldstone rigid translation zero/near-zero modes on periodic inhomogeneous meshes.
+    package static func neutralizePeriodicGoldstoneModes<M: VariationalModel>(
+        model: M,
+        z: [Double],
+        fixedMask: [Bool],
+        vals: [Double],
+        vecs: [[Double]],
+        nNeg: Int
+    ) -> (nNeg: Int, firstPhysicalNegIndex: Int?, seedMode: [Double]?) {
+        guard nNeg > 0, !vals.isEmpty, !vecs.isEmpty else {
+            return (nNeg, vals.first.map { $0 < 0.0 } == true ? 0 : nil, vecs.first)
+        }
+        let rawTrans = model.translationModes(of: z)
+        var qTrans: [[Double]] = []
+        for raw in rawTrans {
+            var g = raw
+            for i in 0..<g.count where i < fixedMask.count && fixedMask[i] { g[i] = 0.0 }
+            for q in qTrans {
+                let c = model.dotS(g, q)
+                for i in 0..<g.count { g[i] -= c * q[i] }
+            }
+            let ng = model.normS(g)
+            if ng > 1e-8 {
+                let inv = 1.0 / ng
+                for i in 0..<g.count { g[i] *= inv }
+                qTrans.append(g)
+            }
+        }
+        guard !qTrans.isEmpty else {
+            return (nNeg, vals.first.map { $0 < 0.0 } == true ? 0 : nil, vecs.first)
+        }
+        let refPos = vals.first(where: { $0 > 1e-10 }) ?? 0.0
+        let tinyTol = max(1e-5, 1e-3 * refPos)
+        let checkCount = min(nNeg, min(vals.count, vecs.count))
+        var neutralized = 0
+        var firstIdx: Int? = nil
+        var seedMode: [Double]? = nil
+        for j in 0..<checkCount {
+            guard vals[j] < 0.0 else { continue }
+            if abs(vals[j]) < tinyTol, neutralized < qTrans.count {
+                var vj = vecs[j]
+                for i in 0..<vj.count where i < fixedMask.count && fixedMask[i] { vj[i] = 0.0 }
+                let normV = model.normS(vj)
+                if normV > 1e-12 {
+                    var projSq = 0.0
+                    for q in qTrans {
+                        let c = model.dotS(vj, q)
+                        projSq += c * c
+                    }
+                    if sqrt(max(0.0, projSq)) / normV > 0.85 {
+                        neutralized += 1
+                        continue
+                    }
+                }
+            }
+            if firstIdx == nil {
+                firstIdx = j
+                seedMode = vecs[j]
+            }
+        }
+        return (max(0, nNeg - neutralized), firstIdx, seedMode ?? vecs.first)
+    }
+
+    /// Evaluate Algorithm 2 (`I-StabilityCheck`) reduced-Hessian inertia, spectrum, and canonicalized lowest eigenmode
+    /// on the inactive constraint subspace `N_i(y_i)` (shared by 3-DOF and 5-DOF models).
+    package static func runReducedHessianCheck<M: VariationalModel>(
+        model: M,
+        mesh: QuadMesh2D,
+        zFree: [Double],
+        kFull: SparseSymmetricCSC,
+        fixedMask: [Bool],
+        freeAlphaNodes: Int,
+        minA: Double,
+        maxA: Double,
+        deflateModes: [[Double]],
+        kEigenpairs: Int,
+        computeSpectrumWhenStable: Bool
+    ) -> IncrementalStabilityResult {
+        let nNodes = mesh.nNodes
+        let nFree = zFree.count
+        let zerosA = [Double](repeating: 0.0, count: nNodes)
+        let zerosCoupled = [Double](repeating: 0.0, count: nFree)
+        let freeCoupledDOFs = fixedMask.reduce(0) { $0 + ($1 ? 0 : 1) }
+
+        if freeCoupledDOFs == 0 || (freeAlphaNodes == 0 && !computeSpectrumWhenStable) {
+            return IncrementalStabilityResult(
+                isIncrementallyStable: true,
+                nNeg: 0,
+                eigenvalues: [],
+                modeCoupled: zerosCoupled,
+                modeDeltaAlpha: zerosA,
+                freeAlphaNodes: freeAlphaNodes,
+                freeCoupledDOFs: freeCoupledDOFs,
+                fixedMask: fixedMask
+            )
+        }
+
+        let fixedDiag = max(1e6, 1e3 * kFull.maxAbsDiagonal())
+        let kRed = kFull.withFixedDOFs(fixedMask, diagonal: fixedDiag)
+
+        if !computeSpectrumWhenStable && deflateModes.isEmpty {
+            let check = AccelerateLA.fastIsPositiveDefiniteOrInertia(kRed)
+            if check.isPositiveDefinite {
+                return IncrementalStabilityResult(
+                    isIncrementallyStable: true,
+                    nNeg: 0,
+                    eigenvalues: [],
+                    modeCoupled: zerosCoupled,
+                    modeDeltaAlpha: zerosA,
+                    freeAlphaNodes: freeAlphaNodes,
+                    freeCoupledDOFs: freeCoupledDOFs,
+                    fixedMask: fixedMask
+                )
+            }
+        }
+
+        let kQuery = min(max(kEigenpairs, 6), freeCoupledDOFs)
+        let spec = AccelerateLA.lowestSparseEigenpairsCholeskyShift(
+            kRed,
+            k: kQuery,
+            fixedMask: fixedMask,
+            fixedDiagCutoff: fixedDiag,
+            deflateModes: deflateModes,
+            computeVectors: true
+        )
+        if spec.nNeg < 0 || (!spec.converged && spec.eigenvalues.isEmpty) {
+            return IncrementalStabilityResult(
+                isIncrementallyStable: true,
+                nNeg: -1,
+                eigenvalues: [],
+                modeCoupled: zerosCoupled,
+                modeDeltaAlpha: zerosA,
+                freeAlphaNodes: freeAlphaNodes,
+                freeCoupledDOFs: freeCoupledDOFs,
+                fixedMask: fixedMask
+            )
+        }
+
+        var nNeg = spec.nNeg
+        let vals = spec.eigenvalues
+        let vecs = spec.eigenvectors
+        var chosenVec: [Double]? = vecs.first
+
+        if nNeg > 0 && model.supportsGoldstoneTranslation && (maxA - minA > 1e-3) && !vals.isEmpty && !vecs.isEmpty {
+            let gold = neutralizePeriodicGoldstoneModes(
+                model: model, z: zFree, fixedMask: fixedMask, vals: vals, vecs: vecs, nNeg: nNeg
+            )
+            nNeg = gold.nNeg
+            if let idx = gold.firstPhysicalNegIndex, idx < vecs.count {
+                chosenVec = vecs[idx]
+            } else {
+                chosenVec = gold.seedMode
+            }
+        }
+
+        guard nNeg > 0, var modeVec = chosenVec, modeVec.count == nFree else {
+            return IncrementalStabilityResult(
+                isIncrementallyStable: true,
+                nNeg: 0,
+                eigenvalues: vals,
+                modeCoupled: zerosCoupled,
+                modeDeltaAlpha: zerosA,
+                freeAlphaNodes: freeAlphaNodes,
+                freeCoupledDOFs: freeCoupledDOFs,
+                fixedMask: fixedMask
+            )
+        }
+
+        for i in 0..<nFree where fixedMask[i] {
+            modeVec[i] = 0.0
+        }
+
+        var daMode = [Double](repeating: 0.0, count: nNodes)
+        var maxAbsDa = 0.0
+        var peakSignedDa = 0.0
+        for nd in 0..<nNodes {
+            let v = modeVec[mesh.alphaNodeToCoupled[nd]]
+            daMode[nd] = v
+            let av = abs(v)
+            if av > maxAbsDa {
+                maxAbsDa = av
+                peakSignedDa = v
+            }
+        }
+
+        if maxAbsDa > 1e-14 {
+            let signFlip = (peakSignedDa < 0.0) ? -1.0 : 1.0
+            let inv = signFlip / maxAbsDa
+            for i in 0..<nFree { modeVec[i] *= inv }
+            for nd in 0..<nNodes { daMode[nd] *= inv }
+        } else {
+            let maxAbsFull = modeVec.reduce(0.0) { max($0, abs($1)) }
+            if maxAbsFull > 1e-14 {
+                let inv = 1.0 / maxAbsFull
+                for i in 0..<nFree { modeVec[i] *= inv }
+            }
+        }
+
+        return IncrementalStabilityResult(
+            isIncrementallyStable: false,
+            nNeg: nNeg,
+            eigenvalues: vals,
+            modeCoupled: modeVec,
+            modeDeltaAlpha: daMode,
+            freeAlphaNodes: freeAlphaNodes,
+            freeCoupledDOFs: freeCoupledDOFs,
+            fixedMask: fixedMask
+        )
+    }
+
+    /// León Baldelli & Maurini (2021) Algorithm 3 bound-constrained 1D energy line search:
+    /// finds `h_opt = argmin_{h in [h_min, h_max]} E_i(y_* + h z_*^(1))` subject to `alpha_{i-1} <= alpha_* + h beta_*^(1) <= 1`,
+    /// with a clipped one-sided fallback if `h_opt == 0` because `alpha_*` touches `alpha_{i-1}` at some node.
+    public static func findOptimalEigenmodeStep(
+        zStar: [Double],
+        modeCoupled: [Double],
+        modeDeltaAlpha: [Double],
+        alphaLower: [Double],
+        alphaNodeToCoupled: [Int],
+        energyStar: Double,
+        evalEnergy: ([Double]) -> Double
+    ) -> (zPerturbed: [Double], hOpt: Double, energyPerturbed: Double, usedClippedFallback: Bool)? {
+        let nFree = zStar.count
+        let nNodes = alphaNodeToCoupled.count
+        guard nFree == modeCoupled.count, nNodes == modeDeltaAlpha.count, nNodes == alphaLower.count else {
+            return nil
+        }
+
+        // Exact feasible interval [hMin, hMax] so alphaLower[nd] <= alphaStar[nd] + h * beta[nd] <= 1 everywhere.
+        var hMin = -Double.infinity
+        var hMax = Double.infinity
+        var maxAlphaStar = 0.0
+        for nd in 0..<nNodes {
+            let aStar = zStar[alphaNodeToCoupled[nd]]
+            if aStar > maxAlphaStar { maxAlphaStar = aStar }
+            let beta = modeDeltaAlpha[nd]
+            if abs(beta) <= 1e-14 { continue }
+            let loGap = min(0.0, alphaLower[nd] - aStar)
+            let hiGap = max(0.0, 1.0 - aStar)
+            if beta > 0.0 {
+                hMin = max(hMin, loGap / beta)
+                hMax = min(hMax, hiGap / beta)
+            } else {
+                hMin = max(hMin, hiGap / beta)
+                hMax = min(hMax, loGap / beta)
+            }
+        }
+        hMin = hMin.isFinite ? min(0.0, hMin) : 0.0
+        hMax = hMax.isFinite ? max(0.0, hMax) : 0.0
+
+        func buildPoint(h: Double, clipSign: Double?) -> [Double] {
+            var z = zStar
+            if let sgn = clipSign {
+                let sh = sgn * h
+                for i in 0..<nFree { z[i] += sh * modeCoupled[i] }
+            } else {
+                for i in 0..<nFree { z[i] += h * modeCoupled[i] }
+            }
+            for nd in 0..<nNodes {
+                let da = alphaNodeToCoupled[nd]
+                z[da] = min(1.0, max(alphaLower[nd], z[da]))
+            }
+            return z
+        }
+
+        func minimize1D(lo: Double, hi: Double, evalH: (Double) -> Double) -> (h: Double, e: Double) {
+            let nProbe = 6 // 7 evenly spaced probe points [lo ... hi]
+            var hs = [Double](repeating: 0.0, count: nProbe + 1)
+            var es = [Double](repeating: .infinity, count: nProbe + 1)
+            var bestIdx = 0
+            for j in 0...nProbe {
+                let hj = lo + (hi - lo) * (Double(j) / Double(nProbe))
+                hs[j] = hj
+                let ej = evalH(hj)
+                es[j] = ej
+                if ej.isFinite && ej < es[bestIdx] { bestIdx = j }
+            }
+            var bestH = hs[bestIdx]
+            var bestE = es[bestIdx]
+
+            var a = hs[max(0, bestIdx - 1)]
+            var b = hs[min(nProbe, bestIdx + 1)]
+            if b > a + 1e-14 {
+                let invPhi = 0.6180339887498949
+                let invPhi2 = 0.3819660112501051
+                var x1 = a + invPhi2 * (b - a)
+                var x2 = a + invPhi * (b - a)
+                var f1 = evalH(x1)
+                var f2 = evalH(x2)
+                if f1.isFinite && f1 < bestE { bestE = f1; bestH = x1 }
+                if f2.isFinite && f2 < bestE { bestE = f2; bestH = x2 }
+                for _ in 0..<10 {
+                    if !f1.isFinite && !f2.isFinite { break }
+                    if f1 <= f2 {
+                        b = x2
+                        x2 = x1
+                        f2 = f1
+                        x1 = a + invPhi2 * (b - a)
+                        f1 = evalH(x1)
+                        if f1.isFinite && f1 < bestE { bestE = f1; bestH = x1 }
+                    } else {
+                        a = x1
+                        x1 = x2
+                        f1 = f2
+                        x2 = a + invPhi * (b - a)
+                        f2 = evalH(x2)
+                        if f2.isFinite && f2 < bestE { bestE = f2; bestH = x2 }
+                    }
+                }
+            }
+            return (bestH, bestE)
+        }
+
+        var bestH = 0.0
+        var bestE = energyStar
+        var bestZ: [Double]? = nil
+
+        if hMax > 1e-12 {
+            let res = minimize1D(lo: 0.0, hi: hMax) { h in
+                h == 0.0 ? energyStar : evalEnergy(buildPoint(h: h, clipSign: nil))
+            }
+            if res.e.isFinite && res.e < bestE - 1e-12 && res.h > 1e-12 {
+                bestE = res.e
+                bestH = res.h
+                bestZ = buildPoint(h: res.h, clipSign: nil)
+            }
+        }
+        if hMin < -1e-12 {
+            let res = minimize1D(lo: hMin, hi: 0.0) { h in
+                h == 0.0 ? energyStar : evalEnergy(buildPoint(h: h, clipSign: nil))
+            }
+            if res.e.isFinite && res.e < bestE - 1e-12 && res.h < -1e-12 {
+                bestE = res.e
+                bestH = res.h
+                bestZ = buildPoint(h: res.h, clipSign: nil)
+            }
+        }
+
+        if let zExact = bestZ {
+            return (zExact, bestH, bestE, false)
+        }
+
+        // Algorithm 3 safeguard: when alpha_* hits alpha_{i-1} on a negative lobe (hMin == hMax == 0),
+        // perform bounded clipped 1D line search along both +/- directions of the unstable eigenmode.
+        let hCap = max(0.05, 1.0 - maxAlphaStar)
+        var bestClipSgn = 1.0
+        var bestClipH = 0.0
+        var bestClipE = energyStar
+        for sgn in [1.0, -1.0] {
+            let res = minimize1D(lo: 0.0, hi: hCap) { h in
+                h == 0.0 ? energyStar : evalEnergy(buildPoint(h: h, clipSign: sgn))
+            }
+            if res.e.isFinite && res.e < bestClipE - 1e-12 && res.h > 1e-12 {
+                bestClipE = res.e
+                bestClipH = res.h
+                bestClipSgn = sgn
+            }
+        }
+        if bestClipE < energyStar - 1e-12 && bestClipH > 1e-12 {
+            return (
+                buildPoint(h: bestClipH, clipSign: bestClipSgn),
+                bestClipSgn * bestClipH,
+                bestClipE,
+                true
+            )
+        }
+        return nil
+    }
+}
+
 extension PhaseFieldFracture2DModel {
     /// Compute the exact Fourier Schur-complement growth-rate map `sigma(qx, qy) = -S(q)` for this model.
     public func stabilityMap(overdrive: Double = 0.03, gridN: Int = 65) -> PhaseFieldGrowthRateMap2D {
@@ -1739,6 +2215,87 @@ extension PhaseFieldFracture2DModel {
             irreversibilityMode: irreversibilityMode,
             crackLockThreshold: crackLockThreshold,
             finiteDomain: kFound > 1e-12 ? nil : (mesh.lx, mesh.ly, mesh.bcX, mesh.bcY)
+        )
+    }
+
+    /// Evaluate León Baldelli & Maurini (2021) Algorithm 2 (`I-StabilityCheck`) on the reduced Hessian `H_tilde`
+    /// restricted to the inactive constraint set `N_i(y_i)` (exact `LDL^T` inertia + shifted-Cholesky Lanczos eigenmode).
+    public func evalIncrementalStability(
+        zFree: [Double],
+        mu: Double,
+        state: EvalState? = nil,
+        alphaLower: [Double]? = nil,
+        substrateHistory: SubstratePlasticHistory? = nil,
+        kEigenpairs: Int = 6,
+        computeSpectrumWhenStable: Bool = false
+    ) -> IncrementalStabilityResult {
+        let nNodes = mesh.nNodes
+        let nFree = mesh.nFree
+        let zerosA = [Double](repeating: 0.0, count: nNodes)
+        let zerosCoupled = [Double](repeating: 0.0, count: nFree)
+
+        let st = state ?? evalState(wFree: zFree, mu: mu, needJac: true, substrateHistory: substrateHistory)
+        guard st.valid, case .sparse(let kFull) = st.stiffness, st.residual.count == nFree else {
+            return IncrementalStabilityResult(
+                isIncrementallyStable: true, nNeg: -1, eigenvalues: [],
+                modeCoupled: zerosCoupled, modeDeltaAlpha: zerosA,
+                freeAlphaNodes: 0, freeCoupledDOFs: nFree, fixedMask: [Bool](repeating: false, count: nFree)
+            )
+        }
+
+        if pfKind == .at1 && hasTrivialBranch && mu < elasticThresholdMu * (1.0 - 1e-12) && !computeSpectrumWhenStable {
+            var maxAlphaZ = 0.0
+            for nd in 0..<nNodes {
+                let a = zFree[mesh.alphaNodeToCoupled[nd]]
+                if a > maxAlphaZ { maxAlphaZ = a }
+            }
+            if maxAlphaZ <= 1e-7 {
+                return IncrementalStabilityResult(
+                    isIncrementallyStable: true, nNeg: 0, eigenvalues: [],
+                    modeCoupled: zerosCoupled, modeDeltaAlpha: zerosA,
+                    freeAlphaNodes: 0, freeCoupledDOFs: mesh.nFreeU,
+                    fixedMask: [Bool](repeating: false, count: nFree)
+                )
+            }
+        }
+
+        var maxEqResDensity = 0.0
+        for iu in 0..<mesh.nFreeU {
+            let rD = abs(st.residual[mesh.uSubToCoupled[iu]]) * Double(max(1, nNodes))
+            if rD > maxEqResDensity { maxEqResDensity = rD }
+        }
+        let inactive = PhaseFieldStabilityAnalyzer.classifyInactiveDamageSet(
+            mesh: mesh, zFree: zFree, residual: st.residual, stiffness: kFull,
+            alphaLower: alphaLower, maxEqResDensity: maxEqResDensity,
+            gc: gc, cw: pfKind.cw, ell: ell,
+            irreversible: irreversible, irreversibilityMode: irreversibilityMode, crackLockThreshold: crackLockThreshold
+        )
+
+        var deflateModes: [[Double]] = []
+        if mesh.isStructured && !mesh.pinRigidModes && kFound == 0.0 && mesh.bcX == .periodic && mesh.bcY == .periodic {
+            var r1 = [Double](repeating: 0.0, count: kFull.n)
+            var r2 = [Double](repeating: 0.0, count: kFull.n)
+            for nd in 0..<mesh.nNodes {
+                let du1 = mesh.u1DOF[nd]
+                if du1 >= 0 && !inactive.fixedMask[du1] { r1[du1] = 1.0 }
+                let du2 = mesh.u2DOF[nd]
+                if du2 >= 0 && !inactive.fixedMask[du2] { r2[du2] = 1.0 }
+            }
+            deflateModes = [r1, r2]
+        }
+
+        return PhaseFieldStabilityAnalyzer.runReducedHessianCheck(
+            model: self,
+            mesh: mesh,
+            zFree: zFree,
+            kFull: kFull,
+            fixedMask: inactive.fixedMask,
+            freeAlphaNodes: inactive.freeConeNodes,
+            minA: inactive.minA,
+            maxA: inactive.maxA,
+            deflateModes: deflateModes,
+            kEigenpairs: kEigenpairs,
+            computeSpectrumWhenStable: computeSpectrumWhenStable
         )
     }
 }
@@ -1761,6 +2318,100 @@ extension BilayerFracture2DModel {
             crackLockThreshold: film.crackLockThreshold,
             finiteDomain: (film.mesh.lx, film.mesh.ly, film.mesh.bcX, film.mesh.bcY),
             bilayerSubstrate: substrate
+        )
+    }
+
+    /// Evaluate León Baldelli & Maurini (2021) Algorithm 2 (`I-StabilityCheck`) on the 5-DOF bilayer reduced Hessian `H_tilde`
+    /// restricted to the inactive constraint set `N_i(y_i)`.
+    public func evalIncrementalStability(
+        zFree: [Double],
+        mu: Double,
+        state: EvalState? = nil,
+        alphaLower: [Double]? = nil,
+        subPlasticHistory: J2PlasticHistory2D? = nil,
+        intSlipHistory: SubstratePlasticHistory? = nil,
+        kEigenpairs: Int = 6,
+        computeSpectrumWhenStable: Bool = false
+    ) -> IncrementalStabilityResult {
+        let fMesh = film.mesh
+        let nNodes = fMesh.nNodes
+        let nFree = nFreeDOFs
+        let zerosA = [Double](repeating: 0.0, count: nNodes)
+        let zerosCoupled = [Double](repeating: 0.0, count: nFree)
+
+        let kFull: SparseSymmetricCSC
+        let residual: [Double]
+        if let st = state, st.valid, case .sparse(let kf) = st.stiffness, st.residual.count == nFree {
+            kFull = kf
+            residual = st.residual
+        } else {
+            let subHist = subPlasticHistory ?? (hasPlasticContinuumSubstrate ? makeZeroSubstratePlasticHistory() : J2PlasticHistory2D.zero(nGaussPoints: 0))
+            let ge = evalEnergyAndGradient(zFree: zFree, mu: mu, subPlasticHistory: subHist, intSlipHistory: intSlipHistory)
+            guard ge.valid, let kf = assembleCoupledTangent(zFree: zFree, mu: mu, subPlasticHistory: subHist, intSlipHistory: intSlipHistory) else {
+                return IncrementalStabilityResult(
+                    isIncrementallyStable: true, nNeg: -1, eigenvalues: [],
+                    modeCoupled: zerosCoupled, modeDeltaAlpha: zerosA,
+                    freeAlphaNodes: 0, freeCoupledDOFs: nFree, fixedMask: [Bool](repeating: false, count: nFree)
+                )
+            }
+            kFull = kf
+            residual = ge.gradient
+        }
+
+        if film.pfKind == .at1 && film.hasTrivialBranch && mu < film.elasticThresholdMu * (1.0 - 1e-12) && !computeSpectrumWhenStable {
+            var maxAlphaZ = 0.0
+            var allAlphaResPos = true
+            for nd in 0..<nNodes {
+                let daIdx = fMesh.alphaNodeToCoupled[nd]
+                let a = zFree[daIdx]
+                if a > maxAlphaZ { maxAlphaZ = a }
+                if residual[daIdx] <= 0.0 { allAlphaResPos = false }
+            }
+            var maxFilmU = 0.0
+            for iu in 0..<fMesh.nFreeU {
+                let au = abs(zFree[fMesh.uSubToCoupled[iu]])
+                if au > maxFilmU { maxFilmU = au }
+            }
+            let uLockTol = 1e-9 * min(1.0, fMesh.hChar)
+            if maxAlphaZ <= 1e-7 && maxFilmU <= uLockTol && allAlphaResPos {
+                return IncrementalStabilityResult(
+                    isIncrementallyStable: true, nNeg: 0, eigenvalues: [],
+                    modeCoupled: zerosCoupled, modeDeltaAlpha: zerosA,
+                    freeAlphaNodes: 0, freeCoupledDOFs: fMesh.nFreeU + nSubDOFs,
+                    fixedMask: [Bool](repeating: false, count: nFree)
+                )
+            }
+        }
+
+        var maxEqResDensity = 0.0
+        for iu in 0..<fMesh.nFreeU {
+            let rD = abs(residual[fMesh.uSubToCoupled[iu]]) * Double(max(1, nNodes))
+            if rD > maxEqResDensity { maxEqResDensity = rD }
+        }
+        let invEtaNorm = 1.0 / max(1.0, substrate.thicknessRatio)
+        for js in 0..<nSubDOFs {
+            let rD = abs(residual[nFilmDOFs + js]) * invEtaNorm * Double(max(1, nNodes))
+            if rD > maxEqResDensity { maxEqResDensity = rD }
+        }
+        let inactive = PhaseFieldStabilityAnalyzer.classifyInactiveDamageSet(
+            mesh: fMesh, zFree: zFree, residual: residual, stiffness: kFull,
+            alphaLower: alphaLower, maxEqResDensity: maxEqResDensity,
+            gc: film.gc, cw: film.pfKind.cw, ell: film.ell,
+            irreversible: film.irreversible, irreversibilityMode: film.irreversibilityMode, crackLockThreshold: film.crackLockThreshold
+        )
+
+        return PhaseFieldStabilityAnalyzer.runReducedHessianCheck(
+            model: self,
+            mesh: fMesh,
+            zFree: zFree,
+            kFull: kFull,
+            fixedMask: inactive.fixedMask,
+            freeAlphaNodes: inactive.freeConeNodes,
+            minA: inactive.minA,
+            maxA: inactive.maxA,
+            deflateModes: [],
+            kEigenpairs: kEigenpairs,
+            computeSpectrumWhenStable: computeSpectrumWhenStable
         )
     }
 
@@ -1907,7 +2558,7 @@ extension BilayerFracture2DModel {
             let kRed = kFull.withFixedDOFs(fixedMask)
             nNegUnconstrained = AccelerateLA.countNegativeEigenvalues(.sparse(kRed)) ?? -1
 
-            if nNodes <= 2500 && nNegUnconstrained > 0 && supportsGoldstoneTranslation && (maxA - minA > 1e-3) {
+            if nNegUnconstrained > 0 && supportsGoldstoneTranslation && (maxA - minA > 1e-3) {
                 let rawTrans = translationModes(of: zFree)
                 var qTrans: [[Double]] = []
                 for raw in rawTrans {
@@ -1925,8 +2576,14 @@ extension BilayerFracture2DModel {
                     }
                 }
                 if !qTrans.isEmpty {
-                    let checkK = min(nNegUnconstrained, 4)
-                    let (vals, vecs) = AccelerateLA.smallestEigenpairs(.sparse(kRed), k: checkK, computeVectors: true)
+                    let checkK = min(max(nNegUnconstrained, 1), 4)
+                    let fixedDiag = max(1e6, 1e3 * kFull.maxAbsDiagonal())
+                    let kRedEig = kFull.withFixedDOFs(fixedMask, diagonal: fixedDiag)
+                    let spec = AccelerateLA.lowestSparseEigenpairsCholeskyShift(
+                        kRedEig, k: checkK, fixedMask: fixedMask, fixedDiagCutoff: fixedDiag, computeVectors: true
+                    )
+                    let vals = spec.eigenvalues
+                    let vecs = spec.eigenvectors
                     let refPos = vals.first(where: { $0 > 1e-10 }) ?? 0.0
                     let tinyTol = max(1e-5, 1e-3 * refPos)
                     var neutralized = 0
@@ -1952,9 +2609,13 @@ extension BilayerFracture2DModel {
                     }
                     nNegUnconstrained = max(0, nNegUnconstrained - neutralized)
                 }
-            } else if nNodes <= 2500 && nNegUnconstrained > 0 && eigSeedV0 == nil {
-                let (_, vecs) = AccelerateLA.smallestEigenpairs(.sparse(kRed), k: 1, computeVectors: true)
-                eigSeedV0 = vecs.first
+            } else if nNegUnconstrained > 0 && eigSeedV0 == nil {
+                let fixedDiag = max(1e6, 1e3 * kFull.maxAbsDiagonal())
+                let kRedEig = kFull.withFixedDOFs(fixedMask, diagonal: fixedDiag)
+                let spec = AccelerateLA.lowestSparseEigenpairsCholeskyShift(
+                    kRedEig, k: 1, fixedMask: fixedMask, fixedDiagCutoff: fixedDiag, computeVectors: true
+                )
+                eigSeedV0 = spec.eigenvectors.first
             }
         }
         if skipWhenUnconstrainedStable && nNegUnconstrained == 0 {
@@ -2224,7 +2885,7 @@ extension PhaseFieldFracture2DModel {
             nNegUnconstrained = AccelerateLA.countNegativeEigenvalues(.sparse(kRed)) ?? -1
 
             // Neutralize pure Goldstone rigid translations on inhomogeneous periodic domains (with full S-orthonormalization)
-            if nFree <= 7500 && nNegUnconstrained > 0 && supportsGoldstoneTranslation && (maxA - minA > 1e-3) {
+            if nNegUnconstrained > 0 && supportsGoldstoneTranslation && (maxA - minA > 1e-3) {
                 let rawTrans = translationModes(of: zFree)
                 var qTrans: [[Double]] = []
                 for raw in rawTrans {
@@ -2242,8 +2903,14 @@ extension PhaseFieldFracture2DModel {
                     }
                 }
                 if !qTrans.isEmpty {
-                    let checkK = min(nNegUnconstrained, 4)
-                    let (vals, vecs) = AccelerateLA.smallestEigenpairs(.sparse(kRed), k: checkK, computeVectors: true)
+                    let checkK = min(max(nNegUnconstrained, 1), 4)
+                    let fixedDiag = max(1e6, 1e3 * kFull.maxAbsDiagonal())
+                    let kRedEig = kFull.withFixedDOFs(fixedMask, diagonal: fixedDiag)
+                    let spec = AccelerateLA.lowestSparseEigenpairsCholeskyShift(
+                        kRedEig, k: checkK, fixedMask: fixedMask, fixedDiagCutoff: fixedDiag, computeVectors: true
+                    )
+                    let vals = spec.eigenvalues
+                    let vecs = spec.eigenvectors
                     let refPos = vals.first(where: { $0 > 1e-10 }) ?? 0.0
                     let tinyTol = max(1e-5, 1e-3 * refPos)
                     var neutralized = 0
@@ -2269,9 +2936,13 @@ extension PhaseFieldFracture2DModel {
                     }
                     nNegUnconstrained = max(0, nNegUnconstrained - neutralized)
                 }
-            } else if nFree <= 7500 && nNegUnconstrained > 0 && eigSeedV0 == nil {
-                let (_, vecs) = AccelerateLA.smallestEigenpairs(.sparse(kRed), k: 1, computeVectors: true)
-                eigSeedV0 = vecs.first
+            } else if nNegUnconstrained > 0 && eigSeedV0 == nil {
+                let fixedDiag = max(1e6, 1e3 * kFull.maxAbsDiagonal())
+                let kRedEig = kFull.withFixedDOFs(fixedMask, diagonal: fixedDiag)
+                let spec = AccelerateLA.lowestSparseEigenpairsCholeskyShift(
+                    kRedEig, k: 1, fixedMask: fixedMask, fixedDiagCutoff: fixedDiag, computeVectors: true
+                )
+                eigSeedV0 = spec.eigenvectors.first
             }
         }
         if skipWhenUnconstrainedStable && nNegUnconstrained == 0 {
@@ -2320,7 +2991,7 @@ extension PhaseFieldFracture2DModel {
             var du: [Double]
             if cholU.isCholeskyActive {
                 du = cholU.solve(rhsU)
-            } else if kU.n <= 50_000, let directDU = AccelerateLA.solveSymmetric(.sparse(kU), rhs: rhsU) {
+            } else if let directDU = AccelerateLA.solveSymmetric(.sparse(kU), rhs: rhsU) {
                 du = directDU
             } else {
                 du = [Double](repeating: 0.0, count: mesh.nFreeU)

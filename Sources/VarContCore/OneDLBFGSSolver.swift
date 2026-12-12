@@ -1247,7 +1247,7 @@ public enum OneDLBFGSSolver {
             if let ih = preIntHist { intHistory = model.commitInterfaceSlipHistory(zFree: zCur, previous: ih) }
 
             let finalState = model.evalState(
-                wFree: zCur, mu: muCur, needJac: options.computeStability && !model.usesPlasticHistory && model.nFreeDOFs <= 1200,
+                wFree: zCur, mu: muCur, needJac: options.computeStability && !model.usesPlasticHistory,
                 subPlasticHistory: preSubHist, intSlipHistory: preIntHist
             )
             if finalState.valid {
@@ -1255,7 +1255,7 @@ public enum OneDLBFGSSolver {
                 var kappaH1 = Double.nan
                 var nNeg = -1
                 var lowest: [Double] = []
-                if options.computeStability && !model.usesPlasticHistory && model.nFreeDOFs <= 1200, let stiff = finalState.stiffness {
+                if options.computeStability && !model.usesPlasticHistory, let stiff = finalState.stiffness {
                     var fixed = [Bool](repeating: false, count: model.nFreeDOFs)
                     for nd in 0..<fm.nNodes {
                         let da = fm.alphaNodeToCoupled[nd]

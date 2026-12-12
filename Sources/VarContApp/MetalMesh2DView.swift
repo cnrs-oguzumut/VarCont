@@ -292,7 +292,7 @@ public enum Field2DDisplayMode: String, CaseIterable, Identifiable, Sendable, Co
         case .substrateVonMises: return "σ_sub"
         case .bucklingWz: return "w_z"
         case .minPrincipalStress: return "σ_min"
-        case .conicMode: return "δα*"
+        case .conicMode: return "β⁽¹⁾/δα*"
         }
     }
 
@@ -301,6 +301,9 @@ public enum Field2DDisplayMode: String, CaseIterable, Identifiable, Sendable, Co
         if self == .grainOrientation && snap.grainOrientationMode == .random3D {
             return "θ_Z(X) (Polycrystal Grains)"
         }
+        if self == .conicMode {
+            return "β⁽¹⁾ / δα* (Stability Mode)"
+        }
         return rawValue
     }
 
@@ -308,6 +311,10 @@ public enum Field2DDisplayMode: String, CaseIterable, Identifiable, Sendable, Co
     public func shortLabel(for snap: FieldSnapshot2D) -> String {
         if self == .grainOrientation {
             return snap.grainOrientationMode == .random3D ? "θ_Z (°)" : "φ_g (°)"
+        }
+        if self == .conicMode, let cm = snap.conicMode {
+            let hasNeg = cm.contains { $0 < -1e-4 }
+            return hasNeg ? "β⁽¹⁾" : "δα*"
         }
         return shortLabel
     }
