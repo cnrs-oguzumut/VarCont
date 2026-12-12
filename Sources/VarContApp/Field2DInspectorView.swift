@@ -456,6 +456,13 @@ public struct Field2DInspectorView: View {
                 colormap = fallback.defaultColormap(for: snapshot)
             }
         }
+        .onChange(of: snapshot.escapeEigenmode != nil) { _, hasEsc in
+            if !hasEsc && displayMode == .escapeEigenmode {
+                let fallback: Field2DDisplayMode = snapshot.isPhaseField ? .damageAlpha : .gradNorm
+                displayMode = fallback
+                colormap = fallback.defaultColormap(for: snapshot)
+            }
+        }
         .onChange(of: snapshot.gcField != nil) { _, hasGc in
             if !hasGc && displayMode == .toughnessGc {
                 let fallback: Field2DDisplayMode = snapshot.isPhaseField ? .damageAlpha : .gradNorm

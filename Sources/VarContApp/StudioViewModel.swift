@@ -743,6 +743,31 @@ public final class StudioViewModel {
         stopTimelinePlayback()
     }
 
+    /// Jump directly to a load step where Algorithm 3 eigenmode escape fired, optionally switching
+    /// the 2D inspector to display the captured pre-escape bifurcation eigenmode `β⁽¹⁾*`.
+    public func jumpToEscapeStep(pointIndex: Int, showMode: Bool = true) {
+        stopTimelinePlayback()
+        if playbackMode == .innerOnly {
+            playbackMode = .loadStepsOnly
+        }
+        guard let (br, colorIdx) = activeInspectedBranchInfo,
+              pointIndex >= 0, pointIndex < br.points.count else { return }
+        let pt = br.points[pointIndex]
+        inspectingInnerSteps = false
+        inspection.hovered = nil
+        inspection.pinned = HoverInspectionState.Target(
+            branchID: br.id,
+            branchLabel: br.label,
+            pointIndex: pointIndex,
+            point: pt,
+            colorIndex: colorIdx
+        )
+        if showMode && pt.escapeEigenmode != nil {
+            field2DDisplayMode = .escapeEigenmode
+            field2DColormap = .coolwarm
+        }
+    }
+
     public func stopTimelinePlayback() {
         timelinePlaybackGeneration &+= 1
         timelinePlaybackTask?.cancel()
@@ -1185,8 +1210,17 @@ public final class StudioViewModel {
         } else {
             snap = model.spatialSnapshot(wFree: resolvedW, mu: target.point.mu)
         }
-        if case .field2D(let base2D) = snap, conicInspection?.pointID == target.point.id {
-            snap = .field2D(base2D.withConicMode(conicInspection?.gridMode))
+        if case .field2D(let base2D) = snap {
+            var updated = base2D
+            if conicInspection?.pointID == target.point.id {
+                updated = updated.withConicMode(conicInspection?.gridMode)
+            }
+            if let escNodes = target.point.escapeEigenmode,
+               let pfModel = model as? any PhaseField2DInspectable {
+                let escGrid = pfModel.extractAlphaDisplayGrid(escNodes.map(Double.init))
+                updated = updated.withEscapeEigenmode(escGrid)
+            }
+            snap = .field2D(updated)
         }
         let tag = String(format: "%@ · %@=%.4g", target.branchLabel, activeParamLabel, target.point.mu)
         return (snap, tag)
@@ -3194,7 +3228,7 @@ public final class StudioViewModel {
             let validPF: [Field2DDisplayMode] = [
                 .damageAlpha, .vonMises, .psiPlus, .dispMag, .dispU1, .dispU2,
                 .toughnessGc, .grainOrientation, .grainModulus,
-                .substrateSlip, .substratePlasticStrain, .substrateVonMises, .conicMode,
+                .substrateSlip, .substratePlasticStrain, .substrateVonMises, .conicMode, .escapeEigenmode,
                 .bucklingWz, .minPrincipalStress
             ]
             if !validPF.contains(field2DDisplayMode) {
@@ -3219,7 +3253,7 @@ public final class StudioViewModel {
             let validPF: [Field2DDisplayMode] = [
                 .damageAlpha, .vonMises, .psiPlus, .dispMag, .dispU1, .dispU2,
                 .toughnessGc, .grainOrientation, .grainModulus,
-                .substrateSlip, .substratePlasticStrain, .substrateVonMises, .conicMode,
+                .substrateSlip, .substratePlasticStrain, .substrateVonMises, .conicMode, .escapeEigenmode,
                 .bucklingWz, .minPrincipalStress
             ]
             if !validPF.contains(field2DDisplayMode) {

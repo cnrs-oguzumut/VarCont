@@ -2959,6 +2959,7 @@ public enum PhaseFieldLBFGSSolver {
             // 1D line search h_opt along lowest eigenmode (v*^(1), beta*^(1)) and re-solve until I-Stable.
             var didAlg3Escape = false
             var acceptedInc: IncrementalStabilityResult? = nil
+            var capturedEscapeInc: IncrementalStabilityResult? = nil
             if options.enableAlgorithm3Escape && stepRes.baseEval.valid && model.irreversible && !Task.isCancelled {
                 for round in 0..<3 {
                     acceptedInc = nil
@@ -3068,6 +3069,9 @@ public enum PhaseFieldLBFGSSolver {
                                 break
                             }
                         }
+                    }
+                    if escaped && capturedEscapeInc == nil && !inc.modeDeltaAlpha.isEmpty {
+                        capturedEscapeInc = inc
                     }
                     if !escaped {
                         acceptedInc = inc
@@ -3188,7 +3192,10 @@ public enum PhaseFieldLBFGSSolver {
                                 extra: oldPt.extra,
                                 substrateSlip: oldPt.substrateSlip,
                                 substratePlasticStrain: oldPt.substratePlasticStrain,
-                                substrateVonMises: oldPt.substrateVonMises
+                                substrateVonMises: oldPt.substrateVonMises,
+                                escapeEigenmode: oldPt.escapeEigenmode,
+                                escapeLambda1: oldPt.escapeLambda1,
+                                escapeNNeg: oldPt.escapeNNeg
                             )
                             branch.points[entry.pointIndex] = patched
                             trace?.emitPatchedBranchPoint(patched, at: entry.pointIndex, loadStep: entry.stepIdx)
@@ -3274,7 +3281,10 @@ public enum PhaseFieldLBFGSSolver {
                     isFold: false,
                     lowestEigs: lowestEigs,
                     extra: extra,
-                    substrateSlip: stepSlip
+                    substrateSlip: stepSlip,
+                    escapeEigenmode: capturedEscapeInc.map { $0.modeDeltaAlpha.map(Float.init) },
+                    escapeLambda1: capturedEscapeInc?.eigenvalues.first,
+                    escapeNNeg: capturedEscapeInc?.nNeg
                 )
                 branch.points.append(bp)
                 trace?.emitCompletedBranchPoint(bp, loadStep: stepIdx)
@@ -4710,6 +4720,7 @@ public enum PhaseFieldLBFGSSolver {
             // León Baldelli & Maurini (2021) Algorithm 2 + Algorithm 3 incremental stability escape (5-DOF Bilayer)
             var didAlg3Escape = false
             var acceptedInc: IncrementalStabilityResult? = nil
+            var capturedEscapeInc: IncrementalStabilityResult? = nil
             if options.enableAlgorithm3Escape && stepRes.baseEval.valid && model.film.irreversible && !Task.isCancelled {
                 for round in 0..<3 {
                     acceptedInc = nil
@@ -4817,6 +4828,9 @@ public enum PhaseFieldLBFGSSolver {
                                 break
                             }
                         }
+                    }
+                    if escaped && capturedEscapeInc == nil && !inc.modeDeltaAlpha.isEmpty {
+                        capturedEscapeInc = inc
                     }
                     if !escaped {
                         acceptedInc = inc
@@ -4950,7 +4964,10 @@ public enum PhaseFieldLBFGSSolver {
                                 extra: oldPt.extra,
                                 substrateSlip: oldPt.substrateSlip,
                                 substratePlasticStrain: oldPt.substratePlasticStrain,
-                                substrateVonMises: oldPt.substrateVonMises
+                                substrateVonMises: oldPt.substrateVonMises,
+                                escapeEigenmode: oldPt.escapeEigenmode,
+                                escapeLambda1: oldPt.escapeLambda1,
+                                escapeNNeg: oldPt.escapeNNeg
                             )
                             branch.points[entry.pointIndex] = patched
                             trace?.emitPatchedBranchPoint(patched, at: entry.pointIndex, loadStep: entry.stepIdx)
@@ -5040,7 +5057,10 @@ public enum PhaseFieldLBFGSSolver {
                     extra: extra,
                     substrateSlip: subFields.slip,
                     substratePlasticStrain: subFields.plasticStrain,
-                    substrateVonMises: subFields.vonMises
+                    substrateVonMises: subFields.vonMises,
+                    escapeEigenmode: capturedEscapeInc.map { $0.modeDeltaAlpha.map(Float.init) },
+                    escapeLambda1: capturedEscapeInc?.eigenvalues.first,
+                    escapeNNeg: capturedEscapeInc?.nNeg
                 )
                 branch.points.append(bp)
                 trace?.emitCompletedBranchPoint(bp, loadStep: stepIdx)

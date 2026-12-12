@@ -83,10 +83,18 @@ public struct BranchPoint: Sendable, Identifiable, Codable {
     public let substratePlasticStrain: [Float]?
     /// Optional compact nodal 2D bilayer substrate von Mises stress `sigma_sub` (`count == mesh.nNodes`).
     public let substrateVonMises: [Float]?
+    /// Optional compact nodal pre-escape bifurcation eigenmode `β*^(1)` (`count == mesh.nNodes`, max |β*^(1)| = 1),
+    /// populated only on load steps where Algorithm 3 escape succeeded.
+    public let escapeEigenmode: [Float]?
+    /// Lowest reduced-Hessian eigenvalue `λ₁ < 0` on the unstable pre-escape saddle before jumping.
+    public let escapeLambda1: Double?
+    /// Negative inertia `n₋ >= 1` on the unstable pre-escape saddle before jumping.
+    public let escapeNNeg: Int?
 
     private enum CodingKeys: String, CodingKey {
         case id, mu, wData, energy, force, ampS, kappaRaw, kappaH1, nNeg, tMu, isFold
         case lowestEigs, extra, substrateSlipData, substratePlasticStrainData, substrateVonMisesData
+        case escapeEigenmodeData, escapeLambda1, escapeNNeg
     }
 
     public init(from decoder: Decoder) throws {
@@ -119,6 +127,13 @@ public struct BranchPoint: Sendable, Identifiable, Codable {
         } else {
             substrateVonMises = nil
         }
+        if let d = try c.decodeIfPresent(Data.self, forKey: .escapeEigenmodeData) {
+            escapeEigenmode = try PackedVectorCodec.unpackFloats(d)
+        } else {
+            escapeEigenmode = nil
+        }
+        escapeLambda1 = try c.decodeIfPresent(Double.self, forKey: .escapeLambda1)
+        escapeNNeg = try c.decodeIfPresent(Int.self, forKey: .escapeNNeg)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -145,6 +160,15 @@ public struct BranchPoint: Sendable, Identifiable, Codable {
         if let substrateVonMises {
             try c.encode(PackedVectorCodec.packFloats(substrateVonMises), forKey: .substrateVonMisesData)
         }
+        if let escapeEigenmode {
+            try c.encode(PackedVectorCodec.packFloats(escapeEigenmode), forKey: .escapeEigenmodeData)
+        }
+        if let escapeLambda1, escapeLambda1.isFinite {
+            try c.encode(escapeLambda1, forKey: .escapeLambda1)
+        }
+        if let escapeNNeg {
+            try c.encode(escapeNNeg, forKey: .escapeNNeg)
+        }
     }
 
     public init(
@@ -163,7 +187,10 @@ public struct BranchPoint: Sendable, Identifiable, Codable {
         extra: StateExtra,
         substrateSlip: [Float]? = nil,
         substratePlasticStrain: [Float]? = nil,
-        substrateVonMises: [Float]? = nil
+        substrateVonMises: [Float]? = nil,
+        escapeEigenmode: [Float]? = nil,
+        escapeLambda1: Double? = nil,
+        escapeNNeg: Int? = nil
     ) {
         self.id = id
         self.mu = mu
@@ -181,6 +208,9 @@ public struct BranchPoint: Sendable, Identifiable, Codable {
         self.substrateSlip = substrateSlip
         self.substratePlasticStrain = substratePlasticStrain
         self.substrateVonMises = substrateVonMises
+        self.escapeEigenmode = escapeEigenmode
+        self.escapeLambda1 = escapeLambda1
+        self.escapeNNeg = escapeNNeg
     }
 }
 

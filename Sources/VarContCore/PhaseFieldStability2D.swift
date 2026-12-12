@@ -1983,10 +1983,10 @@ extension PhaseFieldStabilityAnalyzer {
             }
         }
 
-        guard nNeg > 0, var modeVec = chosenVec, modeVec.count == nFree else {
+        guard var modeVec = chosenVec, modeVec.count == nFree else {
             return IncrementalStabilityResult(
-                isIncrementallyStable: true,
-                nNeg: 0,
+                isIncrementallyStable: (nNeg == 0),
+                nNeg: nNeg,
                 eigenvalues: vals,
                 modeCoupled: zerosCoupled,
                 modeDeltaAlpha: zerosA,
@@ -1994,6 +1994,33 @@ extension PhaseFieldStabilityAnalyzer {
                 freeCoupledDOFs: freeCoupledDOFs,
                 fixedMask: fixedMask
             )
+        }
+
+        if nNeg == 0 && freeAlphaNodes > 0 && vecs.count > 1 {
+            func daVsFullRatio(_ v: [Double]) -> Double {
+                var maxDa = 0.0
+                var maxAll = 0.0
+                for i in 0..<nFree where !fixedMask[i] {
+                    let av = abs(v[i])
+                    if av > maxAll { maxAll = av }
+                }
+                for nd in 0..<nNodes {
+                    let da = mesh.alphaNodeToCoupled[nd]
+                    if !fixedMask[da] {
+                        let av = abs(v[da])
+                        if av > maxDa { maxDa = av }
+                    }
+                }
+                return maxAll > 1e-18 ? (maxDa / maxAll) : 0.0
+            }
+            if daVsFullRatio(modeVec) < 1e-6 {
+                for cand in vecs where cand.count == nFree {
+                    if daVsFullRatio(cand) >= 1e-6 {
+                        modeVec = cand
+                        break
+                    }
+                }
+            }
         }
 
         for i in 0..<nFree where fixedMask[i] {
@@ -2027,7 +2054,7 @@ extension PhaseFieldStabilityAnalyzer {
         }
 
         return IncrementalStabilityResult(
-            isIncrementallyStable: false,
+            isIncrementallyStable: (nNeg == 0),
             nNeg: nNeg,
             eigenvalues: vals,
             modeCoupled: modeVec,

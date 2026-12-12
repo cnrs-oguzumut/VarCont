@@ -35,7 +35,7 @@ public enum VectorExporter {
                 if validScalar.contains(mode) { return (mode, colormap) }
                 return (.gradNorm, Field2DDisplayMode.gradNorm.defaultColormap)
             case .phaseField2D:
-                var validPF: [Field2DDisplayMode] = [.damageAlpha, .vonMises, .psiPlus, .dispMag, .dispU1, .dispU2, .conicMode]
+                var validPF: [Field2DDisplayMode] = [.damageAlpha, .vonMises, .psiPlus, .dispMag, .dispU1, .dispU2]
                 if let pf = model as? any PhaseField2DInspectable {
                     if pf.hasHeterogeneousGc { validPF.append(.toughnessGc) }
                     if pf.hasPolycrystal {
@@ -1827,16 +1827,21 @@ public enum VectorExporter {
         mu: Double,
         substrateSlip: [Float]? = nil,
         substratePlasticStrain: [Float]? = nil,
-        substrateVonMises: [Float]? = nil
+        substrateVonMises: [Float]? = nil,
+        escapeEigenmode: [Float]? = nil
     ) -> SpatialSnapshot {
         if let pf = model as? any PhaseField2DInspectable {
-            return .field2D(pf.fieldSnapshot2D(
+            var snap2D = pf.fieldSnapshot2D(
                 zFree: wFree,
                 mu: mu,
                 nodalSubstrateSlip: substrateSlip,
                 nodalSubstratePlasticStrain: substratePlasticStrain,
                 nodalSubstrateVonMises: substrateVonMises
-            ))
+            )
+            if let esc = escapeEigenmode {
+                snap2D = snap2D.withEscapeEigenmode(pf.extractAlphaDisplayGrid(esc.map(Double.init)))
+            }
+            return .field2D(snap2D)
         } else if let pf1D = model as? PhaseField1DModel {
             return .profile1D(pf1D.nodalProfile(
                 wFree: wFree,
@@ -1860,7 +1865,8 @@ public enum VectorExporter {
             mu: firstFrame.mu,
             substrateSlip: firstFrame.plotPoint.substrateSlip,
             substratePlasticStrain: firstFrame.plotPoint.substratePlasticStrain,
-            substrateVonMises: firstFrame.plotPoint.substrateVonMises
+            substrateVonMises: firstFrame.plotPoint.substrateVonMises,
+            escapeEigenmode: firstFrame.plotPoint.escapeEigenmode
         ) {
             let disp = Field2DMeshBuilder.displaySnapshot(for: f2d, mode: mode)
             let outlineSrc: FieldSnapshot2D? = (disp.meshGeometryTag != f2d.meshGeometryTag) ? f2d : nil
@@ -1989,7 +1995,8 @@ public enum VectorExporter {
             mu: frame.mu,
             substrateSlip: frame.plotPoint.substrateSlip,
             substratePlasticStrain: frame.plotPoint.substratePlasticStrain,
-            substrateVonMises: frame.plotPoint.substrateVonMises
+            substrateVonMises: frame.plotPoint.substrateVonMises,
+            escapeEigenmode: frame.plotPoint.escapeEigenmode
         ) {
         case .field2D(let f2d):
             renderField2DFigure(
@@ -2177,7 +2184,7 @@ public enum VectorExporter {
                                 rasterScale: 2.0
                             )
                         } else {
-                            switch resolveSpatialSnapshot(model: model, wFree: fr.wFree, mu: fr.mu, substrateSlip: fr.plotPoint.substrateSlip, substratePlasticStrain: fr.plotPoint.substratePlasticStrain, substrateVonMises: fr.plotPoint.substrateVonMises) {
+                            switch resolveSpatialSnapshot(model: model, wFree: fr.wFree, mu: fr.mu, substrateSlip: fr.plotPoint.substrateSlip, substratePlasticStrain: fr.plotPoint.substratePlasticStrain, substrateVonMises: fr.plotPoint.substrateVonMises, escapeEigenmode: fr.plotPoint.escapeEigenmode) {
                             case .field2D(let f2d):
                                 renderField2DFigure(
                                     cg: cg,
@@ -2311,7 +2318,7 @@ public enum VectorExporter {
                                     settings: settings, precomputedGeometry: preGeom, rasterScale: 2.0
                                 )
                             } else {
-                                switch resolveSpatialSnapshot(model: model, wFree: fr.wFree, mu: fr.mu, substrateSlip: fr.plotPoint.substrateSlip, substratePlasticStrain: fr.plotPoint.substratePlasticStrain, substrateVonMises: fr.plotPoint.substrateVonMises) {
+                                switch resolveSpatialSnapshot(model: model, wFree: fr.wFree, mu: fr.mu, substrateSlip: fr.plotPoint.substrateSlip, substratePlasticStrain: fr.plotPoint.substratePlasticStrain, substrateVonMises: fr.plotPoint.substrateVonMises, escapeEigenmode: fr.plotPoint.escapeEigenmode) {
                                 case .field2D(let f2d):
                                     renderField2DFigure(
                                         cg: cg, pageSize: frameSize, snapshot: f2d, precomputedGeometry: preGeom,
@@ -2649,7 +2656,7 @@ public enum VectorExporter {
                             },
                             drawFrameFlipped: { idx, cg, effSize in
                                 let fr = allFrames[idx]
-                                switch resolveSpatialSnapshot(model: model, wFree: fr.wFree, mu: fr.mu, substrateSlip: fr.plotPoint.substrateSlip, substratePlasticStrain: fr.plotPoint.substratePlasticStrain, substrateVonMises: fr.plotPoint.substrateVonMises) {
+                                switch resolveSpatialSnapshot(model: model, wFree: fr.wFree, mu: fr.mu, substrateSlip: fr.plotPoint.substrateSlip, substratePlasticStrain: fr.plotPoint.substratePlasticStrain, substrateVonMises: fr.plotPoint.substrateVonMises, escapeEigenmode: fr.plotPoint.escapeEigenmode) {
                                 case .field2D(let f2d):
                                     renderField2DFigure(
                                         cg: cg, pageSize: effSize, snapshot: f2d, precomputedGeometry: preGeom,
@@ -2700,7 +2707,7 @@ public enum VectorExporter {
                             let fname = String(format: "frame_%05d.png", idx)
                             try autoreleasepool {
                                 if let png = makePNGData(pageSize: fieldSize, scale: 2.0, drawFlipped: { cg in
-                                    switch resolveSpatialSnapshot(model: model, wFree: fr.wFree, mu: fr.mu, substrateSlip: fr.plotPoint.substrateSlip, substratePlasticStrain: fr.plotPoint.substratePlasticStrain, substrateVonMises: fr.plotPoint.substrateVonMises) {
+                                    switch resolveSpatialSnapshot(model: model, wFree: fr.wFree, mu: fr.mu, substrateSlip: fr.plotPoint.substrateSlip, substratePlasticStrain: fr.plotPoint.substratePlasticStrain, substrateVonMises: fr.plotPoint.substrateVonMises, escapeEigenmode: fr.plotPoint.escapeEigenmode) {
                                     case .field2D(let f2d):
                                         renderField2DFigure(
                                             cg: cg, pageSize: fieldSize, snapshot: f2d, precomputedGeometry: preGeom,
@@ -2759,7 +2766,7 @@ public enum VectorExporter {
                             guard wUse.count == model.nFreeDOFs else { continue }
                             try autoreleasepool {
                                 let stem = String(format: "step_%04d", idx)
-                                switch resolveSpatialSnapshot(model: model, wFree: wUse, mu: pt.mu, substrateSlip: pt.substrateSlip, substratePlasticStrain: pt.substratePlasticStrain, substrateVonMises: pt.substrateVonMises) {
+                                switch resolveSpatialSnapshot(model: model, wFree: wUse, mu: pt.mu, substrateSlip: pt.substrateSlip, substratePlasticStrain: pt.substratePlasticStrain, substrateVonMises: pt.substrateVonMises, escapeEigenmode: pt.escapeEigenmode) {
                                 case .field2D(let f2d):
                                     try BranchExporter.exportFieldSnapshot2DCSV(snapshot: f2d, deformScale: settings.deformScale)
                                         .write(to: stepsDir.appendingPathComponent("\(stem).csv"), atomically: true, encoding: .utf8)
@@ -2831,7 +2838,7 @@ public enum VectorExporter {
                     try autoreleasepool {
                         let stem = String(format: "step_%04d", idx)
                         let title = String(format: "%@ · step %d · %@=%.4g", br.label, idx, pLabel, pt.mu)
-                        switch resolveSpatialSnapshot(model: model, wFree: wUse, mu: pt.mu, substrateSlip: pt.substrateSlip, substratePlasticStrain: pt.substratePlasticStrain, substrateVonMises: pt.substrateVonMises) {
+                        switch resolveSpatialSnapshot(model: model, wFree: wUse, mu: pt.mu, substrateSlip: pt.substrateSlip, substratePlasticStrain: pt.substratePlasticStrain, substrateVonMises: pt.substrateVonMises, escapeEigenmode: pt.escapeEigenmode) {
                         case .field2D(let f2d):
                             if preGeom == nil {
                                 let disp = Field2DMeshBuilder.displaySnapshot(for: f2d, mode: mode)

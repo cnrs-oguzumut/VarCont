@@ -540,6 +540,9 @@ public enum PhaseFieldSolvers {
         alphaLower: [Double]? = nil,
         substrateHistory: SubstratePlasticHistory? = nil,
         substrateSlip: [Float]? = nil,
+        escapeEigenmode: [Float]? = nil,
+        escapeLambda1: Double? = nil,
+        escapeNNeg: Int? = nil,
         precomputedInc: IncrementalStabilityResult? = nil,
         enableConicStability: Bool = true,
         tMu: Double,
@@ -556,7 +559,8 @@ public enum PhaseFieldSolvers {
             return BranchPoint(
                 mu: mu, w: z, energy: state.energy, force: state.force, ampS: ampS,
                 kappaRaw: .nan, kappaH1: .nan, nNeg: -1, tMu: tMu, isFold: false,
-                lowestEigs: [], extra: state.extra, substrateSlip: substrateSlip
+                lowestEigs: [], extra: state.extra, substrateSlip: substrateSlip,
+                escapeEigenmode: escapeEigenmode, escapeLambda1: escapeLambda1, escapeNNeg: escapeNNeg
             )
         }
         let freeCount = fixedMask.reduce(0) { $0 + ($1 ? 0 : 1) }
@@ -625,7 +629,8 @@ public enum PhaseFieldSolvers {
         return BranchPoint(
             mu: mu, w: z, energy: state.energy, force: state.force, ampS: ampS,
             kappaRaw: kappaRaw, kappaH1: kappaH1, nNeg: nNegExact, tMu: tMu, isFold: false,
-            lowestEigs: vals, extra: state.extra, substrateSlip: substrateSlip
+            lowestEigs: vals, extra: state.extra, substrateSlip: substrateSlip,
+            escapeEigenmode: escapeEigenmode, escapeLambda1: escapeLambda1, escapeNNeg: escapeNNeg
         )
     }
 
@@ -747,6 +752,7 @@ public enum PhaseFieldSolvers {
             // Check reduced-Hessian inertia on N_i(y_i); if unstable, run bound-constrained 1D energy line search h_opt
             // along lowest eigenmode (v*^(1), beta*^(1)) and re-solve until incrementally stable.
             var acceptedIncForZSol: IncrementalStabilityResult? = nil
+            var capturedEscapeInc: IncrementalStabilityResult? = nil
             if options.enableDiscreteConicStability && stSol.valid {
                 for round in 0..<3 {
                     acceptedIncForZSol = nil
@@ -859,6 +865,9 @@ public enum PhaseFieldSolvers {
                             }
                         }
                     }
+                    if escaped && capturedEscapeInc == nil && !inc.modeDeltaAlpha.isEmpty {
+                        capturedEscapeInc = inc
+                    }
                     if !escaped {
                         acceptedIncForZSol = inc
                         break
@@ -906,6 +915,9 @@ public enum PhaseFieldSolvers {
                     model: model, z: zCur, mu: muCur, state: stSol, fixedMask: maskSol,
                     alphaLower: preStepAlphaLower, substrateHistory: preStepSubHistory,
                     substrateSlip: stepSlip,
+                    escapeEigenmode: capturedEscapeInc.map { $0.modeDeltaAlpha.map(Float.init) },
+                    escapeLambda1: capturedEscapeInc?.eigenvalues.first,
+                    escapeNNeg: capturedEscapeInc?.nNeg,
                     precomputedInc: acceptedIncForZSol,
                     enableConicStability: options.enableDiscreteConicStability,
                     tMu: 1.0, computeH1: options.continuation.computeH1,
@@ -1698,6 +1710,9 @@ public enum PhaseFieldSolvers {
         substrateSlip: [Float]?,
         substratePlasticStrain: [Float]?,
         substrateVonMises: [Float]?,
+        escapeEigenmode: [Float]? = nil,
+        escapeLambda1: Double? = nil,
+        escapeNNeg: Int? = nil,
         precomputedInc: IncrementalStabilityResult?,
         enableConicStability: Bool = true,
         tMu: Double,
@@ -1716,7 +1731,8 @@ public enum PhaseFieldSolvers {
                 mu: mu, w: z, energy: state.energy, force: state.force, ampS: ampS,
                 kappaRaw: .nan, kappaH1: .nan, nNeg: -1, tMu: tMu, isFold: false,
                 lowestEigs: [], extra: state.extra,
-                substrateSlip: substrateSlip, substratePlasticStrain: substratePlasticStrain, substrateVonMises: substrateVonMises
+                substrateSlip: substrateSlip, substratePlasticStrain: substratePlasticStrain, substrateVonMises: substrateVonMises,
+                escapeEigenmode: escapeEigenmode, escapeLambda1: escapeLambda1, escapeNNeg: escapeNNeg
             )
         }
         let freeCount = fixedMask.reduce(0) { $0 + ($1 ? 0 : 1) }
@@ -1776,7 +1792,10 @@ public enum PhaseFieldSolvers {
             lowestEigs: vals, extra: state.extra,
             substrateSlip: substrateSlip,
             substratePlasticStrain: substratePlasticStrain,
-            substrateVonMises: substrateVonMises
+            substrateVonMises: substrateVonMises,
+            escapeEigenmode: escapeEigenmode,
+            escapeLambda1: escapeLambda1,
+            escapeNNeg: escapeNNeg
         )
     }
 
@@ -1890,6 +1909,7 @@ public enum PhaseFieldSolvers {
 
             // León Baldelli & Maurini (2021) Algorithm 2 + Algorithm 3 incremental stability continuation (5-DOF Bilayer)
             var acceptedIncForZSol: IncrementalStabilityResult? = nil
+            var capturedEscapeInc: IncrementalStabilityResult? = nil
             if options.enableDiscreteConicStability && stSol.valid {
                 for round in 0..<3 {
                     acceptedIncForZSol = nil
@@ -2008,6 +2028,9 @@ public enum PhaseFieldSolvers {
                             }
                         }
                     }
+                    if escaped && capturedEscapeInc == nil && !inc.modeDeltaAlpha.isEmpty {
+                        capturedEscapeInc = inc
+                    }
                     if !escaped {
                         acceptedIncForZSol = inc
                         break
@@ -2071,6 +2094,9 @@ public enum PhaseFieldSolvers {
                 model: model, z: zCur, mu: muCur, state: stSol, fixedMask: maskSol,
                 alphaLower: preStepAlphaLower, subPlasticHistory: preStepSubHistory, intSlipHistory: preStepIntHistory,
                 substrateSlip: subFields.slip, substratePlasticStrain: subFields.plasticStrain, substrateVonMises: subFields.vonMises,
+                escapeEigenmode: capturedEscapeInc.map { $0.modeDeltaAlpha.map(Float.init) },
+                escapeLambda1: capturedEscapeInc?.eigenvalues.first,
+                escapeNNeg: capturedEscapeInc?.nNeg,
                 precomputedInc: acceptedIncForZSol,
                 enableConicStability: options.enableDiscreteConicStability,
                 tMu: 1.0, computeH1: options.continuation.computeH1,

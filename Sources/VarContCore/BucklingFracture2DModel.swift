@@ -1755,6 +1755,11 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
         .field2D(fieldSnapshot2D(zFree: zFree, mu: mu, nodalSubstrateSlip: nil, nodalSubstratePlasticStrain: nil, nodalSubstrateVonMises: nil))
     }
 
+    /// Forward display grid extraction for nodal scalar overlays such as pre-escape eigenmodes.
+    public func extractAlphaDisplayGrid(_ alphaNodes: [Double]) -> [Double] {
+        film.extractAlphaDisplayGrid(alphaNodes)
+    }
+
     public func fieldSnapshot2D(
         zFree: [Double],
         mu: Double,
@@ -1910,6 +1915,7 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
                 yMin: base.yMin,
                 substrateOverlay: base.substrateOverlay,
                 conicMode: base.conicMode,
+                escapeEigenmode: base.escapeEigenmode,
                 maxAbsU1: base.maxAbsU1,
                 maxAbsU2: base.maxAbsU2,
                 maxAbsWz: maxAbsW,
@@ -2029,6 +2035,7 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
             vertexY: base.vertexY,
             substrateOverlay: base.substrateOverlay,
             conicMode: base.conicMode,
+            escapeEigenmode: base.escapeEigenmode,
             maxAbsU1: base.maxAbsU1,
             maxAbsU2: base.maxAbsU2,
             maxAbsWz: maxAbsW,

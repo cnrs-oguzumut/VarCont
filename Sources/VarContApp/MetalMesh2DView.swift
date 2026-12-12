@@ -232,6 +232,7 @@ public enum Field2DDisplayMode: String, CaseIterable, Identifiable, Sendable, Co
     case bucklingWz = "w_z (Out-of-Plane Buckling)"
     case minPrincipalStress = "σ_min (Compressive Zone)"
     case conicMode = "δα* (Critical Mode)"
+    case escapeEigenmode = "β⁽¹⁾ (Pre-Escape Mode)"
 
     public var id: String { rawValue }
 
@@ -265,6 +266,9 @@ public enum Field2DDisplayMode: String, CaseIterable, Identifiable, Sendable, Co
             if snap.conicMode != nil {
                 list.append(.conicMode)
             }
+            if snap.escapeEigenmode != nil {
+                list.append(.escapeEigenmode)
+            }
             return list
         }
         return [.gradNorm, .gx, .gy, .perturbationW, .totalU, .ellipticity]
@@ -293,6 +297,7 @@ public enum Field2DDisplayMode: String, CaseIterable, Identifiable, Sendable, Co
         case .bucklingWz: return "w_z"
         case .minPrincipalStress: return "σ_min"
         case .conicMode: return "β⁽¹⁾/δα*"
+        case .escapeEigenmode: return "β⁽¹⁾*"
         }
     }
 
@@ -333,13 +338,13 @@ public enum Field2DDisplayMode: String, CaseIterable, Identifiable, Sendable, Co
         case .grainOrientation: return .cyclic
         case .substrateSlip, .substratePlasticStrain: return .plasma
         case .damageAlpha, .psiPlus, .conicMode: return .inferno
-        case .gx, .gy, .perturbationW, .totalU, .ellipticity, .dispU1, .dispU2, .bucklingWz, .minPrincipalStress: return .coolwarm
+        case .gx, .gy, .perturbationW, .totalU, .ellipticity, .dispU1, .dispU2, .bucklingWz, .minPrincipalStress, .escapeEigenmode: return .coolwarm
         }
     }
 
     public var prefersSymmetricRange: Bool {
         switch self {
-        case .gy, .perturbationW, .ellipticity, .dispU1, .dispU2, .bucklingWz, .minPrincipalStress: return true
+        case .gy, .perturbationW, .ellipticity, .dispU1, .dispU2, .bucklingWz, .minPrincipalStress, .escapeEigenmode: return true
         default: return false
         }
     }
@@ -371,6 +376,7 @@ public enum Field2DDisplayMode: String, CaseIterable, Identifiable, Sendable, Co
         case .bucklingWz: return snap.wz ?? snap.w
         case .minPrincipalStress: return snap.minPrincipalStress ?? snap.w
         case .conicMode: return snap.conicMode ?? snap.w
+        case .escapeEigenmode: return snap.escapeEigenmode ?? snap.w
         }
     }
 }

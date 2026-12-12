@@ -348,6 +348,7 @@ public enum BranchExporter {
             let hasSigMin = (snapshot.minPrincipalStress != nil)
             let hasGrainOrient = (snapshot.grainOrientation != nil)
             let hasGrainMod = (snapshot.grainModulus != nil)
+            let hasEsc = (snapshot.escapeEigenmode != nil)
             var header = "ix,iy,x,y,x_deformed,y_deformed,alpha,u1,u2,w1,w2,psi_plus,sigma_vm,conic_delta_alpha"
             if hasPSub { header += ",p_sub" }
             if hasVMSub { header += ",sigma_sub" }
@@ -355,6 +356,7 @@ public enum BranchExporter {
             if hasSigMin { header += ",sigma_min" }
             if hasGrainOrient { header += ",grain_orientation" }
             if hasGrainMod { header += ",grain_modulus" }
+            if hasEsc { header += ",escape_eigenmode" }
             lines.append(header)
             let alphas = snapshot.alpha ?? []
             let u1s = snapshot.u1 ?? []
@@ -364,6 +366,7 @@ public enum BranchExporter {
             let psiP = snapshot.psiPlus ?? []
             let vms = snapshot.vonMises ?? []
             let conic = snapshot.conicMode ?? []
+            let escMode = snapshot.escapeEigenmode ?? []
             let pSub = snapshot.substratePlasticStrain ?? []
             let vmSub = snapshot.substrateVonMises ?? []
             let wzs = snapshot.wz ?? []
@@ -439,6 +442,10 @@ public enum BranchExporter {
                     if hasGrainMod {
                         rowStr += ",\(fmtCSV(nodalMod[idx]))"
                     }
+                    if hasEsc {
+                        let eStr = idx < escMode.count ? fmtCSV(escMode[idx]) : ""
+                        rowStr += ",\(eStr)"
+                    }
                     lines.append(rowStr)
                 }
             } else {
@@ -488,6 +495,10 @@ public enum BranchExporter {
                             let cIdx = min(iy, cellNy - 1) * cellNx + min(ix, cellNx - 1)
                             let gmStr = cIdx < grainMods.count ? fmtCSV(grainMods[cIdx]) : ""
                             rowStr += ",\(gmStr)"
+                        }
+                        if hasEsc {
+                            let eStr = idx < escMode.count ? fmtCSV(escMode[idx]) : ""
+                            rowStr += ",\(eStr)"
                         }
                         lines.append(rowStr)
                     }

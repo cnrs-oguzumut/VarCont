@@ -5617,11 +5617,17 @@ struct PhaseFieldFracture2DTests {
         pdasOpts.continuation.maxSteps = 20
         pdasOpts.irreversibleLoadSteps = 16
         let pdasTree = PhaseFieldSolvers.runIrreversibleEvolution(model: model, options: pdasOpts)
-        let pdasLast = try #require(pdasTree.branches.first?.points.last)
+        let pdasPts = try #require(pdasTree.branches.first?.points)
+        let pdasLast = try #require(pdasPts.last)
         #expect(pdasLast.extra.maxDamage > 0.85)
         #expect((pdasLast.extra.maxField - pdasLast.extra.minField) > 0.40)
         #expect(pdasLast.nNeg == 0)
         #expect(pdasLast.energy < model.homogeneousEnergy(mu: pdasLast.mu) - 1e-3)
+        #expect(pdasPts.first?.escapeEigenmode == nil)
+        let pdasEscPt = try #require(pdasPts.first(where: { $0.escapeEigenmode != nil }))
+        #expect(pdasEscPt.escapeEigenmode?.count == model.mesh.nNodes)
+        #expect((pdasEscPt.escapeLambda1 ?? 0.0) < 0.0)
+        #expect((pdasEscPt.escapeNNeg ?? 0) >= 1)
 
         let lbfgsOpts = PhaseFieldLBFGSOptions(
             muMin: 0.8, muMax: 2.4, nLoadSteps: 16,
@@ -5630,11 +5636,17 @@ struct PhaseFieldFracture2DTests {
             noiseAmplitude: 0.0, computeStability: true, enableAlgorithm3Escape: true
         )
         let (lbfgsTree, _) = PhaseFieldLBFGSSolver.runQuasiStatic(model: model, options: lbfgsOpts)
-        let lbfgsLast = try #require(lbfgsTree.branches.first?.points.last)
+        let lbfgsPts = try #require(lbfgsTree.branches.first?.points)
+        let lbfgsLast = try #require(lbfgsPts.last)
         #expect(lbfgsLast.extra.maxDamage > 0.85)
         #expect((lbfgsLast.extra.maxField - lbfgsLast.extra.minField) > 0.40)
         #expect(lbfgsLast.nNeg == 0)
         #expect(lbfgsLast.energy < model.homogeneousEnergy(mu: lbfgsLast.mu) - 1e-3)
+        #expect(lbfgsPts.first?.escapeEigenmode == nil)
+        let lbfgsEscPt = try #require(lbfgsPts.first(where: { $0.escapeEigenmode != nil }))
+        #expect(lbfgsEscPt.escapeEigenmode?.count == model.mesh.nNodes)
+        #expect((lbfgsEscPt.escapeLambda1 ?? 0.0) < 0.0)
+        #expect((lbfgsEscPt.escapeNNeg ?? 0) >= 1)
     }
 
     @Test("León Baldelli & Maurini (2021) Fig. 12 Circular Disk Thin Film (>7500 DOFs): Algorithm 2 eigenmode & Algorithm 3 multifissuration")
@@ -5703,6 +5715,30 @@ struct PhaseFieldFracture2DTests {
         #expect((ptEscaped.extra.maxField - ptEscaped.extra.minField) > 0.65)
         #expect(ptEscaped.energy < ptUnstable.energy - 1e-3)
         #expect(ptEscaped.nNeg == 0)
+        #expect(ptsOn[0].escapeEigenmode == nil)
+        let escCaptured = try #require(ptEscaped.escapeEigenmode)
+        #expect(escCaptured.count == model.mesh.nNodes)
+        #expect((escCaptured.min() ?? 0.0) < -0.1)
+        #expect((escCaptured.max() ?? 0.0) > 0.1)
+        #expect((ptEscaped.escapeLambda1 ?? 0.0) < 0.0)
+        #expect((ptEscaped.escapeNNeg ?? 0) >= 2)
+
+        // Stable post-bifurcation check still surfaces softest incipient eigenmode beta^(1) for Check Eigenmode inspection
+        let prevIdx = max(0, ptsOn.count - 2)
+        var lbEscaped = Array(repeating: 0.0, count: model.mesh.nNodes)
+        for nd in 0..<model.mesh.nNodes {
+            lbEscaped[nd] = ptsOn[prevIdx].w[model.mesh.alphaNodeToCoupled[nd]]
+        }
+        let incEscapedStable = model.evalIncrementalStability(
+            zFree: ptEscaped.w, mu: ptEscaped.mu, alphaLower: lbEscaped,
+            kEigenpairs: 6, computeSpectrumWhenStable: true
+        )
+        #expect(incEscapedStable.isIncrementallyStable == true)
+        #expect(incEscapedStable.nNeg == 0)
+        if incEscapedStable.freeAlphaNodes > 0 {
+            let maxAbsDa = incEscapedStable.modeDeltaAlpha.map(abs).max() ?? 0.0
+            #expect(maxAbsDa > 0.99)
+        }
     }
 }
 

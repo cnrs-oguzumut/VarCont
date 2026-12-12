@@ -268,7 +268,10 @@ struct ProjectArchiveTests {
             ),
             substrateSlip: (0..<meshA.nNodes).map { Float($0) * 0.001 },
             substratePlasticStrain: (0..<meshA.nNodes).map { Float($0) * 0.002 },
-            substrateVonMises: (0..<meshA.nNodes).map { Float($0) * 0.05 + 0.1 }
+            substrateVonMises: (0..<meshA.nNodes).map { Float($0) * 0.05 + 0.1 },
+            escapeEigenmode: (0..<meshA.nNodes).map { sin(Float($0) * 0.2) },
+            escapeLambda1: -0.0425,
+            escapeNNeg: 3
         )
 
         let packed = try VarContArchiveCodec.encode(pt, compress: true)
@@ -279,6 +282,20 @@ struct ProjectArchiveTests {
         #expect(unpacked.substrateSlip == pt.substrateSlip)
         #expect(unpacked.substratePlasticStrain == pt.substratePlasticStrain)
         #expect(unpacked.substrateVonMises == pt.substrateVonMises)
+        #expect(unpacked.escapeEigenmode == pt.escapeEigenmode)
+        #expect(unpacked.escapeLambda1 == pt.escapeLambda1)
+        #expect(unpacked.escapeNNeg == pt.escapeNNeg)
+
+        // Verify optional escape fields default cleanly to nil when omitted
+        let ptNoEsc = BranchPoint(
+            mu: 0.4, w: pt.w, energy: 0.1, force: 0.2, ampS: 0.0,
+            kappaRaw: 0.1, kappaH1: 0.1, nNeg: 0, tMu: 1.0, extra: pt.extra
+        )
+        let packedNoEsc = try VarContArchiveCodec.encode(ptNoEsc, compress: true)
+        let unpackedNoEsc = try VarContArchiveCodec.decode(BranchPoint.self, from: packedNoEsc)
+        #expect(unpackedNoEsc.escapeEigenmode == nil)
+        #expect(unpackedNoEsc.escapeLambda1 == nil)
+        #expect(unpackedNoEsc.escapeNNeg == nil)
     }
 
     @Test("2D 3-DOF L-BFGS trivialSamples (w: []), validateDOFCounts, XRD stresses & NaN diagnostics .vc round-trip")

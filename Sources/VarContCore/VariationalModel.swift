@@ -421,6 +421,7 @@ public struct FieldSnapshot2D: Sendable, Equatable {
     public let yMin: Double              // Domain bbox min Y (0.0 for structured rectangular meshes)
     public let substrateOverlay: UnstructuredSubstrateSnapshot2D? // Continuous substrate overlay for patterned bilayer islands
     public var conicMode: [Double]?      // Optional discrete Q1 unilateral instability mode δα*(x) >= 0 on display grid
+    public var escapeEigenmode: [Double]? // Optional captured pre-escape bifurcation eigenmode β*^(1) on display grid
     public let maxAbsU1: Double          // Max |u1| across grid for O(1) deformed hover lookup
     public let maxAbsU2: Double          // Max |u2| across grid for O(1) deformed hover lookup
     public let maxAbsWz: Double          // Max |w_z| across grid for buckling HUD & color range
@@ -444,6 +445,12 @@ public struct FieldSnapshot2D: Sendable, Equatable {
     public func withConicMode(_ mode: [Double]?) -> FieldSnapshot2D {
         var copy = self
         copy.conicMode = mode
+        return copy
+    }
+
+    public func withEscapeEigenmode(_ mode: [Double]?) -> FieldSnapshot2D {
+        var copy = self
+        copy.escapeEigenmode = mode
         return copy
     }
 
@@ -477,6 +484,7 @@ public struct FieldSnapshot2D: Sendable, Equatable {
         yMin: Double = 0.0,
         substrateOverlay: UnstructuredSubstrateSnapshot2D? = nil,
         conicMode: [Double]? = nil,
+        escapeEigenmode: [Double]? = nil,
         maxAbsU1: Double = 0.0,
         maxAbsU2: Double = 0.0,
         maxAbsWz: Double = 0.0,
@@ -523,6 +531,7 @@ public struct FieldSnapshot2D: Sendable, Equatable {
         self.yMin = yMin
         self.substrateOverlay = substrateOverlay
         self.conicMode = conicMode
+        self.escapeEigenmode = escapeEigenmode
         self.maxAbsU1 = maxAbsU1
         self.maxAbsU2 = maxAbsU2
         self.maxAbsWz = maxAbsWz
@@ -622,6 +631,7 @@ public protocol PhaseField2DInspectable: VariationalModel {
         nodalSubstratePlasticStrain: [Float]?,
         nodalSubstrateVonMises: [Float]?
     ) -> FieldSnapshot2D
+    func extractAlphaDisplayGrid(_ alphaNodes: [Double]) -> [Double]
 }
 
 extension PhaseField2DInspectable {

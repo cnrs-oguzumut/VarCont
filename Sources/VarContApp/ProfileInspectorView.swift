@@ -184,6 +184,38 @@ public struct ProfileInspectorView: View {
                         .fixedSize()
                         .help("Overlay deformation gradient F(X) = 1/η on the profile plot")
                 } else if is2DPF, (vm.activeModel is PhaseFieldFracture2DModel || vm.activeModel is BilayerFracture2DModel), !vm.isSolving, (vm.inspection.hovered != nil || !vm.inspectingInnerSteps), let target = vm.inspection.active {
+                    if let esc = target.point.escapeEigenmode, !esc.isEmpty {
+                        let isShowing = (vm.field2DDisplayMode == .escapeEigenmode)
+                        let nNegVal = target.point.escapeNNeg ?? 0
+                        let l1Str = target.point.escapeLambda1.map { String(format: "%+.2e", $0) } ?? "?"
+                        if isShowing {
+                            Button {
+                                vm.field2DDisplayMode = .damageAlpha
+                                vm.field2DColormap = Field2DDisplayMode.damageAlpha.defaultColormap
+                            } label: {
+                                Label("β⁽¹⁾* (n₋=\(nNegVal))", systemImage: "bolt.fill")
+                                    .font(.caption2.weight(.semibold))
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.orange)
+                            .controlSize(.mini)
+                            .fixedSize()
+                            .help("Toggle pre-escape bifurcation eigenmode β⁽¹⁾* recorded before escape (λ₁=\(l1Str), n₋=\(nNegVal)) vs damage α")
+                        } else {
+                            Button {
+                                vm.field2DDisplayMode = .escapeEigenmode
+                                vm.field2DColormap = .coolwarm
+                            } label: {
+                                Label("β⁽¹⁾* (n₋=\(nNegVal))", systemImage: "bolt.fill")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.orange)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .fixedSize()
+                            .help("Toggle pre-escape bifurcation eigenmode β⁽¹⁾* recorded before escape (λ₁=\(l1Str), n₋=\(nNegVal)) vs damage α")
+                        }
+                    }
                     if let ci = vm.conicInspection, ci.pointID == target.point.id {
                         if ci.isIncrementalMode {
                             let statusTag = ci.isStable ? "I-Stable" : "Bifurc!"
@@ -343,6 +375,26 @@ public struct ProfileInspectorView: View {
                             .fixedSize()
                     }
 
+                    let escapePoints = (vm.activeInspectedBranchInfo?.branch.points ?? []).enumerated().filter { $0.element.escapeEigenmode != nil }
+                    if !escapePoints.isEmpty {
+                        Menu {
+                            ForEach(escapePoints, id: \.offset) { idx, pt in
+                                let l1Str = pt.escapeLambda1.map { String(format: "%+.2e", $0) } ?? "?"
+                                Button("Step \(idx + 1) · \(vm.activeParamLabel)=\(String(format: "%.4g", pt.mu)) (n₋=\(pt.escapeNNeg ?? 0), λ₁=\(l1Str))") {
+                                    vm.jumpToEscapeStep(pointIndex: idx, showMode: true)
+                                }
+                            }
+                        } label: {
+                            Label("\(escapePoints.count) β⁽¹⁾*", systemImage: "bolt.fill")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.orange)
+                        }
+                        .menuStyle(.borderedButton)
+                        .controlSize(.mini)
+                        .fixedSize()
+                        .help("Jump directly to a bifurcation step where eigenmode escape triggered and view its pre-escape mode β⁽¹⁾")
+                    }
+
                     Spacer(minLength: 4)
 
                     let canExportMovie = ((vm.playbackMode == .innerOnly && hasInner)
@@ -431,6 +483,10 @@ public struct ProfileInspectorView: View {
                         hasher.combine(snap.conicMode != nil)
                         if snap.conicMode != nil {
                             hasher.combine(vm.conicAutoSwitchToken)
+                        }
+                        hasher.combine(snap.escapeEigenmode != nil)
+                        if let esc = snap.escapeEigenmode {
+                            hasher.combine(esc.first?.bitPattern ?? 0)
                         }
                         hasher.combine(snap.meshGeometryTag)
                         hasher.combine(snap.nx)
