@@ -58,6 +58,7 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
     public var pfEll: Double
     public var pfKRes: Double
     public var pfIntactAlphaThreshold: Double? = 0.10
+    public var pfDamageLaw: PhaseFieldDamageLawConfig? = nil
     public var pfSubstratePlasticity: SubstratePlasticityKind
     public var pfSubstrateYieldStress: Double
     public var pfSubstrateHardeningH: Double
@@ -115,6 +116,7 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
     // 1D Phase-Field Fracture
     public var pf1DSolverMode: PhaseFieldSolverMode
     public var pf1DKind: PhaseFieldModelKind
+    public var pf1DDamageLaw: PhaseFieldDamageLawConfig? = nil
     public var pf1DSplit: PhaseField1DSplitKind
     public var pf1DIrreversible: Bool
     public var pf1DIrreversibilityMode: PhaseFieldIrreversibilityMode
@@ -253,8 +255,23 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
             let safeGc = max(1e-7, cfg.pf1DGc.isFinite ? cfg.pf1DGc : 0.1)
             let safeEll = max(1e-4, cfg.pf1DEll.isFinite ? cfg.pf1DEll : 0.04)
             let safeKRes = max(1e-9, min(0.05, cfg.pf1DKRes.isFinite ? cfg.pf1DKRes : 1e-6))
-            if cfg.pf1DKind == .at1 && !cfg.pf1DIrreversible { cfg.pf1DIrreversible = true }
-            let effectiveIrrev = (cfg.pf1DKind == .at1) ? true : cfg.pf1DIrreversible
+            let law1D = cfg.pf1DDamageLaw ?? .standardQuadratic
+            let compiled1D = CompiledDamageLaw.resolve(
+                config: law1D,
+                pfKind: cfg.pf1DKind,
+                youngE: safeE,
+                gc: safeGc,
+                ell: safeEll
+            )
+            if law1D.kind == .custom {
+                let val1D = compiled1D.validate(youngE: safeE, gc: safeGc, ell: safeEll)
+                if !val1D.isValid {
+                    return (nil, cfg, val1D.errors.joined(separator: " "))
+                }
+            }
+            let needsIrrev1D = compiled1D.requiresIrreversibility
+            if needsIrrev1D && !cfg.pf1DIrreversible { cfg.pf1DIrreversible = true }
+            let effectiveIrrev = needsIrrev1D ? true : cfg.pf1DIrreversible
             let safeLam2 = max(1e-4, cfg.lam2.isFinite ? cfg.lam2 : 0.1)
             let subMat = SubstrateMaterial1D(
                 law: cfg.pf1DSubLaw,
@@ -266,6 +283,7 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
             let model = PhaseField1DModel(
                 youngE: safeE,
                 pfKind: cfg.pf1DKind,
+                damageLawConfig: law1D,
                 splitKind: cfg.pf1DSplit,
                 gc: safeGc,
                 ell: safeEll,
@@ -308,8 +326,6 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
             if safeLx != cfg.pfLx { cfg.pfLx = safeLx }
             let safeLy = max(0.05, cfg.pfLy.isFinite ? cfg.pfLy : 0.6)
             if safeLy != cfg.pfLy { cfg.pfLy = safeLy }
-            if cfg.pfKind == .at1 && !cfg.pfIrreversible { cfg.pfIrreversible = true }
-            let effectiveIrrev = (cfg.pfKind == .at1) ? true : cfg.pfIrreversible
             let safeE = max(1e-6, cfg.pfYoungE.isFinite ? cfg.pfYoungE : 1.0)
             if safeE != cfg.pfYoungE { cfg.pfYoungE = safeE }
             let minNu = (cfg.pfSplit == .miehe) ? 0.0 : -0.95
@@ -366,6 +382,23 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
                 cubicSingleCrystal: (sc11, sc12, sc44),
                 normalizeCubicByYoungE: cfg.pfNormalizeCubicByE
             )
+            let law2D = cfg.pfDamageLaw ?? .standardQuadratic
+            let compiled2D = CompiledDamageLaw.resolve(
+                config: law2D,
+                pfKind: cfg.pfKind,
+                youngE: mat.youngE,
+                gc: safeGc,
+                ell: safeEll
+            )
+            if law2D.kind == .custom {
+                let val2D = compiled2D.validate(youngE: mat.youngE, gc: safeGc, ell: safeEll)
+                if !val2D.isValid {
+                    return (nil, cfg, val2D.errors.joined(separator: " "))
+                }
+            }
+            let needsIrrev2D = compiled2D.requiresIrreversibility
+            if needsIrrev2D && !cfg.pfIrreversible { cfg.pfIrreversible = true }
+            let effectiveIrrev = needsIrrev2D ? true : cfg.pfIrreversible
             let safeSigmaG = cfg.pfUseGcDisorder ? min(1.0, max(0.0, cfg.pfGcDisorderSigma.isFinite ? cfg.pfGcDisorderSigma : 0.25)) : 0.0
             if cfg.pfUseGcDisorder && safeSigmaG != cfg.pfGcDisorderSigma { cfg.pfGcDisorderSigma = safeSigmaG }
             let safeXiG = max(1e-3, cfg.pfGcCorrelationLength.isFinite ? cfg.pfGcCorrelationLength : max(2.0 * safeEll, 0.20))
@@ -419,6 +452,7 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
                     let filmModel = PhaseFieldFracture2DModel(
                         material: mat,
                         pfKind: cfg.pfKind,
+                        damageLawConfig: law2D,
                         gc: safeGc,
                         ell: safeEll,
                         kRes: safeKRes,
@@ -465,6 +499,7 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
                 let model = BilayerFracture2DModel(
                     material: mat,
                     pfKind: cfg.pfKind,
+                    damageLawConfig: law2D,
                     gc: safeGc,
                     ell: safeEll,
                     kRes: safeKRes,
@@ -521,6 +556,7 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
                 let model = PhaseFieldFracture2DModel(
                     material: mat,
                     pfKind: cfg.pfKind,
+                    damageLawConfig: law2D,
                     gc: safeGc,
                     ell: safeEll,
                     kRes: safeKRes,
@@ -581,6 +617,7 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
             let model = PhaseFieldFracture2DModel(
                 material: mat,
                 pfKind: cfg.pfKind,
+                damageLawConfig: law2D,
                 gc: safeGc,
                 ell: safeEll,
                 kRes: safeKRes,

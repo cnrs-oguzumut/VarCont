@@ -16,7 +16,7 @@ public enum PhaseField1DSolvers {
         onProgress: (@Sendable (ExplorationProgress) -> Void)? = nil,
         onLivePreview: (@Sendable (BifurcationTree) -> Void)? = nil
     ) -> BifurcationTree {
-        if model.irreversible || model.pfKind == .at1 || model.usesPlasticHistory {
+        if model.irreversible || model.damageLaw.requiresIrreversibility || model.usesPlasticHistory {
             return runIrreversibleEvolution(model: model, options: options, onProgress: onProgress, onLivePreview: onLivePreview)
         }
         return RecursiveExplorer.explore(model: model, options: options, onProgress: onProgress)
@@ -108,8 +108,8 @@ public enum PhaseField1DSolvers {
         var z = zInit
         let fm = model.mesh
         let nNodes = fm.nNodes
-        let invCwEll = 1.0 / (model.pfKind.cw * model.ell)
-        let ellOverCw = model.ell / model.pfKind.cw
+        let invCwEll = 1.0 / (model.damageLaw.cw * model.ell)
+        let ellOverCw = model.ell / model.damageLaw.cw
 
         for nd in 0..<nNodes {
             let da = fm.alphaNodeToCoupled[nd]
@@ -150,12 +150,39 @@ public enum PhaseField1DSolvers {
             return false
         }
 
-        // Exact convex quadratic damage QP solve via in-place PDAS
+        // Exact convex quadratic damage QP solve via in-place PDAS (or damped Newton-PDAS for general g, w)
         func solveAlphaStep(_ curZ: inout [Double]) {
+            let faDOF = fm.alphaDOF
+            let aInit = (0..<nNodes).map { curZ[faDOF[$0]] }
+            guard model.damageLaw.isStandardQuadraticAT1OrAT2 else {
+                let zFixedU = curZ
+                let aSol = PhaseFieldSolvers.solveDamageNonlinearPDAS(
+                    n: nNodes,
+                    aInit: aInit,
+                    lower: alphaLower,
+                    upper: 1.0,
+                    evalSubproblem: { aCand, spdFloor, floorScale in
+                        model.evalDamageSubproblem1D(
+                            alphaNodes: aCand, zFull: zFixedU, mu: mu,
+                            spdFloor: spdFloor, minReactionFloorScale: floorScale
+                        )
+                    },
+                    evalEnergyOnly: { aCand in
+                        var zTry = zFixedU
+                        for nd in 0..<nNodes { zTry[faDOF[nd]] = aCand[nd] }
+                        let ge = model.evalEnergyAndGradient(
+                            zFree: zTry, mu: mu, subPlasticHistory: subHistory, intSlipHistory: intHistory
+                        )
+                        return ge.valid ? ge.energy : .infinity
+                    }
+                )
+                for nd in 0..<nNodes { curZ[faDOF[nd]] = aSol[nd] }
+                return
+            }
+
             var H = SparseSymmetricCSC(pattern: fm.patternAlpha)
             var rhs = [Double](repeating: 0.0, count: nNodes)
             let fuDOF = fm.uDOF
-            let faDOF = fm.alphaDOF
             var maxPsiP = 0.0
 
             for ei in 0..<fm.elements.count {
@@ -196,7 +223,6 @@ public enum PhaseField1DSolvers {
                 }
             }
 
-            let aInit = (0..<nNodes).map { curZ[faDOF[$0]] }
             let aSol = PhaseFieldSolvers.solveDamagePDAS(
                 H: H, rhs: rhs, aInit: aInit, lower: alphaLower, upper: 1.0, maxIter: 30, tol: 1e-11
             )
@@ -282,7 +308,9 @@ public enum PhaseField1DSolvers {
         var intHist: InterfaceSlipHistory1D? = model.usesInterfaceSlipHistory ? model.makeZeroInterfaceSlipHistory() : nil
 
         let nSteps = options.irreversibleLoadSteps ?? max(4, min(1000, Int(round((muHi - muLo) / max(1e-4, options.continuation.dsInit)))))
-        let pfTag = (model.pfKind == .at1) ? "AT1" : "AT2"
+        let pfTag = model.damageLaw.isStandardQuadraticAT1OrAT2
+            ? ((model.pfKind == .at1) ? "AT1" : "AT2")
+            : model.damageLaw.shortBadge
         var branch = Branch(label: "1D \(pfTag) PDAS Evolution", depth: 1, modeN: 1, sign: 1, muStart: muLo)
 
         for stepIdx in 0...nSteps {

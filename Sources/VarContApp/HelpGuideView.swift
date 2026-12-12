@@ -6,6 +6,8 @@ public enum ActiveStudioSheet: String, Identifiable, Sendable {
     case helpGuide
     case polycrystal
     case geometry
+    case damageLaw2D
+    case damageLaw1D
     #if VARCONT_DIRECT_LICENSING
     case license
     #endif

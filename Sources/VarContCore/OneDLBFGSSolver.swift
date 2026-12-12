@@ -881,7 +881,9 @@ public enum OneDLBFGSSolver {
             case .deformableContinuum: return "Bilayer (\(model.substrate.law.rawValue))"
             }
         }()
-        let pfTag = (model.pfKind == .at1) ? "AT1" : "AT2"
+        let pfTag = model.damageLaw.isStandardQuadraticAT1OrAT2
+            ? ((model.pfKind == .at1) ? "AT1" : "AT2")
+            : model.damageLaw.shortBadge
         var branch = Branch(
             label: "1D \(pfTag) \(subTag) L-BFGS",
             depth: 1, modeN: 1, sign: 1, muStart: schedule.first ?? options.muStart

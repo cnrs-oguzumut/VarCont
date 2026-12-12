@@ -88,6 +88,8 @@ public struct SubstratePlasticHistory: Sendable, Equatable {
 public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
     public let material: ElasticMaterial2D
     public let pfKind: PhaseFieldModelKind
+    public let damageLawConfig: PhaseFieldDamageLawConfig
+    public let damageLaw: CompiledDamageLaw
     public let gc: Double
     public let ell: Double
     public let kRes: Double
@@ -241,6 +243,7 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
     public init(
         material: ElasticMaterial2D = ElasticMaterial2D(),
         pfKind: PhaseFieldModelKind = .at2,
+        damageLawConfig: PhaseFieldDamageLawConfig = .standardQuadratic,
         gc: Double = 0.5,
         ell: Double = 0.08,
         kRes: Double = 1e-6,
@@ -268,12 +271,21 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
         self.explicitPinnedDamageNodes = explicitPinnedDamageNodes
         self.material = material
         self.pfKind = pfKind
+        self.damageLawConfig = damageLawConfig
         let safeGc = max(1e-8, gc.isFinite ? gc : 0.5)
         let safeEll = max(1e-5, ell.isFinite ? ell : 0.08)
         let safeKRes = max(0.0, min(0.1, kRes.isFinite ? kRes : 1e-6))
         self.gc = safeGc
         self.ell = safeEll
         self.kRes = safeKRes
+        let compiledLaw = CompiledDamageLaw.resolve(
+            config: damageLawConfig,
+            pfKind: pfKind,
+            youngE: material.youngE,
+            gc: safeGc,
+            ell: safeEll
+        )
+        self.damageLaw = compiledLaw
         self.intactAlphaThreshold = min(0.99, max(0.01, intactAlphaThreshold.isFinite ? intactAlphaThreshold : 0.10))
         self.lam2 = lam2
         let rawKf = (lam2.isFinite && lam2 > 0.0) ? (1.0 / (lam2 * lam2)) : 0.0
@@ -281,7 +293,7 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
         self.substratePlasticity = (self.kFound > 0.0) ? substratePlasticity : .linearElastic
         self.substrateYieldStress = max(1e-6, substrateYieldStress.isFinite ? substrateYieldStress : 0.5)
         self.substrateHardeningH = max(0.0, substrateHardeningH.isFinite ? substrateHardeningH : 0.0)
-        self.irreversible = (pfKind == .at1) ? true : irreversible
+        self.irreversible = compiledLaw.requiresIrreversibility ? true : irreversible
         self.irreversibilityMode = irreversibilityMode
         self.crackLockThreshold = min(0.999, max(0.5, crackLockThreshold.isFinite ? crackLockThreshold : 0.95))
         self.notchKind = notchKind
@@ -386,16 +398,14 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
             var kcVals = [Double](repeating: 0.0, count: mesh.patternCoupled.nnz)
             var at1Force = [Double](repeating: 0.0, count: mesh.nNodes)
 
-            let gradScale = (2.0 * safeEll) / pfKind.cw
-            let locScale = 1.0 / (pfKind.cw * safeEll)
-            let isAT2 = (pfKind == .at2)
+            let gradScale = (2.0 * safeEll) / compiledLaw.cw
+            let locScale = 1.0 / (compiledLaw.cw * safeEll)
 
             for ei in 0..<mesh.elements.count {
                 let elem = mesh.elements[ei]
                 let gcE = elemGc[ei]
                 let gradC = gradScale * gcE
                 let locC = locScale * gcE
-                let loc2C = 2.0 * locC
                 let m = elem.activeCoupledDOFs.count
                 let nds = elem.nodes
 
@@ -405,7 +415,7 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
                     let gxArr = (gp.dNdx.0, gp.dNdx.1, gp.dNdx.2, gp.dNdx.3)
                     let gyArr = (gp.dNdy.0, gp.dNdy.1, gp.dNdy.2, gp.dNdy.3)
 
-                    // Exact AT1 nodal linear force int (G_c(X) / (c_w ell)) N_i dOmega / |Omega|
+                    // Reference nodal fracture scale int (G_c(X) / (c_w ell)) N_i dOmega / |Omega|
                     let wLocC = wt * locC
                     at1Force[nds.0] += wLocC * nArr.0
                     at1Force[nds.1] += wLocC * nArr.1
@@ -439,7 +449,8 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
                         }
                     }
 
-                    // Coupled constant stiffness alpha-alpha block
+                    // Coupled constant stiffness alpha-alpha block: gradient Laplacian ONLY;
+                    // local dissipation w'(alpha), w''(alpha) is evaluated at Gauss points for general w(alpha).
                     var sIdxC = 0
                     for a in 0..<m {
                         let slotA = elem.activeCoupledSlots[a]
@@ -448,12 +459,12 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
                             continue
                         }
                         let ca = slotA - 8
-                        let na: Double, gxa: Double, gya: Double
+                        let gxa: Double, gya: Double
                         switch ca {
-                        case 0: na = nArr.0; gxa = gxArr.0; gya = gyArr.0
-                        case 1: na = nArr.1; gxa = gxArr.1; gya = gyArr.1
-                        case 2: na = nArr.2; gxa = gxArr.2; gya = gyArr.2
-                        default: na = nArr.3; gxa = gxArr.3; gya = gyArr.3
+                        case 0: gxa = gxArr.0; gya = gyArr.0
+                        case 1: gxa = gxArr.1; gya = gyArr.1
+                        case 2: gxa = gxArr.2; gya = gyArr.2
+                        default: gxa = gxArr.3; gya = gyArr.3
                         }
                         for b in a..<m {
                             let pos = elem.scatterCoupled[sIdxC]
@@ -461,18 +472,14 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
                             let slotB = elem.activeCoupledSlots[b]
                             if slotB < 8 { continue }
                             let cb = slotB - 8
-                            let nb: Double, gxb: Double, gyb: Double
+                            let gxb: Double, gyb: Double
                             switch cb {
-                            case 0: nb = nArr.0; gxb = gxArr.0; gyb = gyArr.0
-                            case 1: nb = nArr.1; gxb = gxArr.1; gyb = gyArr.1
-                            case 2: nb = nArr.2; gxb = gxArr.2; gyb = gyArr.2
-                            default: nb = nArr.3; gxb = gxArr.3; gyb = gyArr.3
+                            case 0: gxb = gxArr.0; gyb = gyArr.0
+                            case 1: gxb = gxArr.1; gyb = gyArr.1
+                            case 2: gxb = gxArr.2; gyb = gyArr.2
+                            default: gxb = gxArr.3; gyb = gyArr.3
                             }
-                            var val = wt * gradC * (gxa * gxb + gya * gyb)
-                            if isAT2 {
-                                val += wt * loc2C * (na * nb)
-                            }
-                            kcVals[pos] += val
+                            kcVals[pos] += wt * gradC * (gxa * gxb + gya * gyb)
                         }
                     }
                 }
@@ -494,19 +501,16 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
             self.lAlphaGcWeighted = nil
             self.mAlphaGcWeighted = nil
 
-            let fracLocCoeff = safeGc / (pfKind.cw * safeEll)
+            let fracLocCoeff = safeGc / (compiledLaw.cw * safeEll)
             var at1Force = [Double](repeating: 0.0, count: mesh.nNodes)
             for nd in 0..<mesh.nNodes {
                 at1Force[nd] = fracLocCoeff * mesh.nodalAreaWeights[nd]
             }
             self.at1LinearAlphaForce = at1Force
 
-            // Constant coupled stiffness: (2 * Gc * ell / c_w) * L_alpha + (AT2: 2 * Gc / (c_w * ell) * M_alpha) + kFound * M_u
+            // Constant coupled stiffness: (2 * Gc * ell / c_w) * L_alpha + kFound * M_u
             var kc = SparseSymmetricCSC(pattern: mesh.patternCoupled)
-            kc.addScaled(mesh.LAlphaCoupled, scale: (2.0 * safeGc * safeEll) / pfKind.cw)
-            if pfKind == .at2 {
-                kc.addScaled(mesh.MAlphaCoupled, scale: (2.0 * safeGc) / (pfKind.cw * safeEll))
-            }
+            kc.addScaled(mesh.LAlphaCoupled, scale: (2.0 * safeGc * safeEll) / compiledLaw.cw)
             if self.kFound > 0.0 && self.substratePlasticity == .linearElastic {
                 kc.addScaled(mesh.MuCoupled, scale: self.kFound)
             }
@@ -568,18 +572,20 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
             let eGrains = pAssign.elemGrain
             var gcSum = 0.0
             var areaSum = 0.0
-            var minMuE = (pfKind == .at1) ? Double.infinity : 0.0
+            var minMuE = compiledLaw.hasElasticThreshold ? Double.infinity : 0.0
+            let threshPsi = compiledLaw.elasticThresholdPsi(gc: safeGc, ell: safeEll)
             for ei in 0..<mesh.elements.count {
                 var eArea = 0.0
                 for gp in mesh.elements[ei].gaussPoints { eArea += gp.weight }
                 let gcE = self.gcElem[ei]
                 gcSum += eArea * gcE
                 areaSum += eArea
-                if pfKind == .at1 {
+                if compiledLaw.hasElasticThreshold && threshPsi.isFinite {
                     let gMat = hasPolyContrast ? gMats[eGrains[ei]] : material
                     let psiUnit = gMat.evaluate(e11: self.e0_11, e22: self.e0_22, g12: self.e0_g12).psiPlus
                     if psiUnit > 1e-18 {
-                        let cand = sqrt((3.0 * gcE) / (16.0 * safeEll * psiUnit))
+                        let ePsi = compiledLaw.elasticThresholdPsi(gc: gcE, ell: safeEll)
+                        let cand = sqrt(ePsi / psiUnit)
                         if cand < minMuE { minMuE = cand }
                     }
                 }
@@ -608,18 +614,18 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
         } else {
             var isExact = true
             let rawThresh = Self.elasticThresholdMu(
-                material: material, pfKind: pfKind, gc: safeGc, ell: safeEll,
+                material: material, damageLaw: compiledLaw, gc: safeGc, ell: safeEll,
                 e0: (self.e0_11, self.e0_22, self.e0_g12)
             )
-            let p0 = rawThresh.isFinite ? max(0.2, rawThresh * 1.5) : 0.5
+            let p0 = (rawThresh.isFinite && rawThresh > 0.0) ? max(0.2, rawThresh * 1.5) : 0.5
             let probes = [p0, 1.0, 2.0]
             for muProbe in probes {
                 let aHom = Self.homogeneousAlpha(
-                    mu: muProbe, material: material, pfKind: pfKind, gc: safeGc, ell: safeEll,
+                    mu: muProbe, material: material, damageLaw: compiledLaw, gc: safeGc, ell: safeEll,
                     e0: (self.e0_11, self.e0_22, self.e0_g12)
                 )
                 let ev = material.evaluate(e11: muProbe * self.e0_11, e22: muProbe * self.e0_22, g12: muProbe * self.e0_g12)
-                let gVal = (1.0 - aHom) * (1.0 - aHom) + safeKRes
+                let gVal = compiledLaw.evalG(aHom).v + safeKRes
                 let s11 = gVal * ev.sigPlus.0 + ev.sigMinus.0
                 let s22 = gVal * ev.sigPlus.1 + ev.sigMinus.1
                 let s12 = gVal * ev.sigPlus.2 + ev.sigMinus.2
@@ -636,17 +642,17 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
 
     // MARK: - Analytical Homogeneous Branch & Elastic Threshold
 
-    /// Exact AT1 elastic nucleation threshold `mu_e` where `psi+(mu_e * E0) = 3 * Gc / (16 * ell)`
-    /// (returns `0.0` for AT2; uses the minimum grain/element threshold when polycrystal or heterogeneous `G_c` is active).
+    /// Exact elastic nucleation threshold `mu_e` where `psi+(mu_e * E0) = psi+_thresh(g, w)`
+    /// (returns `0.0` when immediate softening occurs from `0+`; uses the minimum grain/element threshold when polycrystal or heterogeneous `G_c` is active).
     public var elasticThresholdMu: Double {
-        guard pfKind == .at1 else { return 0.0 }
+        guard damageLaw.hasElasticThreshold else { return 0.0 }
         if mesh.hasCustomLifting { return 0.0 }
         if let st = polycrystalStorage {
             return st.minElementElasticThresholdMu
         }
         return Self.elasticThresholdMu(
             material: material,
-            pfKind: pfKind,
+            damageLaw: damageLaw,
             gc: hasHeterogeneousGc ? gcMin : gc,
             ell: ell,
             e0: (e0_11, e0_22, e0_g12)
@@ -655,16 +661,17 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
 
     private static func elasticThresholdMu(
         material: ElasticMaterial2D,
-        pfKind: PhaseFieldModelKind,
+        damageLaw: CompiledDamageLaw,
         gc: Double,
         ell: Double,
         e0: (Double, Double, Double)
     ) -> Double {
-        guard pfKind == .at1 else { return 0.0 }
+        guard damageLaw.hasElasticThreshold else { return 0.0 }
+        let threshPsi = damageLaw.elasticThresholdPsi(gc: gc, ell: ell)
+        guard threshPsi.isFinite && threshPsi > 0.0 else { return .infinity }
         let psiUnit = material.evaluate(e11: e0.0, e22: e0.1, g12: e0.2).psiPlus
         guard psiUnit > 1e-18 else { return .infinity }
-        // dE/dalpha = -2*(1 - 0)*psi+(mu E0) + (3*Gc)/(8*ell) = 0 => psi+(mu_e E0) = 3*Gc / (16*ell)
-        return sqrt((3.0 * gc) / (16.0 * ell * psiUnit))
+        return sqrt(threshPsi / psiUnit)
     }
 
     /// Exact homogeneous equilibrium damage `alpha_hom(mu) in [0, 1)` for affine strain `mu * E0`
@@ -673,31 +680,20 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
         let refMat = hasPolycrystalElasticContrast ? voigtAverageMaterial : material
         let refGc = polycrystalStorage?.effectiveGcMean ?? gc
         return Self.homogeneousAlpha(
-            mu: mu, material: refMat, pfKind: pfKind, gc: refGc, ell: ell, e0: (e0_11, e0_22, e0_g12)
+            mu: mu, material: refMat, damageLaw: damageLaw, gc: refGc, ell: ell, e0: (e0_11, e0_22, e0_g12)
         )
     }
 
     private static func homogeneousAlpha(
         mu: Double,
         material: ElasticMaterial2D,
-        pfKind: PhaseFieldModelKind,
+        damageLaw: CompiledDamageLaw,
         gc: Double,
         ell: Double,
         e0: (Double, Double, Double)
     ) -> Double {
         let ev = material.evaluate(e11: mu * e0.0, e22: mu * e0.1, g12: mu * e0.2)
-        let psiP = max(0.0, ev.psiPlus)
-        switch pfKind {
-        case .at2:
-            // -2*(1 - a)*psi+ + (Gc / ell)*a = 0 => a = psi+ / (psi+ + Gc / (2*ell))
-            let denom = psiP + gc / (2.0 * ell)
-            return denom > 1e-30 ? min(1.0 - 1e-12, psiP / denom) : 0.0
-        case .at1:
-            // -2*(1 - a)*psi+ + (3*Gc) / (8*ell) = 0 => a = max(0, 1 - 3*Gc / (16*ell*psi+))
-            let thresh = (3.0 * gc) / (16.0 * ell)
-            if psiP <= thresh { return 0.0 }
-            return min(1.0 - 1e-12, 1.0 - thresh / psiP)
-        }
+        return damageLaw.homogeneousAlpha(psiPlus: ev.psiPlus, gc: gc, ell: ell).alpha
     }
 
     /// Exact homogeneous / Voigt-reference energy density `E_hom(mu)` of `(w = 0, alpha = alpha_hom(mu))`.
@@ -706,9 +702,9 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
         let refGc = polycrystalStorage?.effectiveGcMean ?? gc
         let a = homogeneousAlpha(mu: mu)
         let ev = refMat.evaluate(e11: mu * e0_11, e22: mu * e0_22, g12: mu * e0_g12)
-        let gVal = (1.0 - a) * (1.0 - a) + kRes
-        let wAlpha = (pfKind == .at2) ? (a * a) : a
-        return gVal * ev.psiPlus + ev.psiMinus + (refGc / (pfKind.cw * ell)) * wAlpha
+        let gVal = damageLaw.evalG(a).v + kRes
+        let wAlpha = damageLaw.evalW(a).v
+        return gVal * ev.psiPlus + ev.psiMinus + (refGc / (damageLaw.cw * ell)) * wAlpha
     }
 
     /// Exact homogeneous DOF state `z_hom(mu) = (w = 0, alpha = alpha_hom(mu))`.
@@ -1571,18 +1567,12 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
         var rMuFree = needJac ? [Double](repeating: 0.0, count: nFree) : []
         var kVals = needJac ? kConstCoupled.values : []
 
-        let invCwEll = 1.0 / (pfKind.cw * ell)
-        let ellOverCw = ell / pfKind.cw
+        let invCwEll = 1.0 / (damageLaw.cw * ell)
+        let ellOverCw = ell / damageLaw.cw
 
-        // Linear constant contributions:
-        //   R_const = kConstCoupled * zFree (+ AT1 constant term at1LinearAlphaForce on alpha DOFs)
+        // Linear constant contributions: gradient Laplacian (+ linear Winkler mass on coupled DOFs)
         let rConst = kConstCoupled.matVec(zFree)
         for i in 0..<nFree { rFree[i] = rConst[i] }
-        if pfKind == .at1 {
-            for nd in 0..<mesh.nNodes {
-                rFree[mesh.alphaNodeToCoupled[nd]] += at1LinearAlphaForce[nd]
-            }
-        }
 
         if hasLinearWinklerShift {
             for i in 0..<nFree {
@@ -1672,18 +1662,18 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
 
                 let matE = elementMaterial(ei)
                 let ev = matE.evaluate(e11: e11, e22: e22, g12: g12)
-                let oneMinusA = 1.0 - aVal
-                let gDeg = oneMinusA * oneMinusA + kRes
-                let dgDeg = -2.0 * oneMinusA
-                let ddgDeg = 2.0
+                let gJ = damageLaw.evalG(aVal)
+                let wJ = damageLaw.evalW(aVal)
+                let gDeg = gJ.v + kRes
+                let dgDeg = gJ.d1
+                let ddgDeg = gJ.d2
 
                 let sig11 = gDeg * ev.sigPlus.0 + ev.sigMinus.0
                 let sig22 = gDeg * ev.sigPlus.1 + ev.sigMinus.1
                 let sig12 = gDeg * ev.sigPlus.2 + ev.sigMinus.2
 
                 energyElastic += wt * (gDeg * ev.psiPlus + ev.psiMinus)
-                let wLoc = (pfKind == .at2) ? (aVal * aVal) : aVal
-                let geomDens = invCwEll * wLoc + ellOverCw * (ax * ax + ay * ay)
+                let geomDens = invCwEll * wJ.v + ellOverCw * (ax * ax + ay * ay)
                 geomCrackDensity += wt * geomDens
                 energyFrac += wt * (gcE * geomDens)
                 let wSq = w1Val * w1Val + w2Val * w2Val
@@ -1743,8 +1733,8 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
                     }
                 }
 
-                // Residual elastic + nonlinear substrate + damage-coupling terms
-                let dPsiDa = dgDeg * ev.psiPlus
+                // Residual elastic + nonlinear substrate + damage-coupling + local dissipation terms
+                let dPsiDa = dgDeg * ev.psiPlus + gcE * invCwEll * wJ.d1
                 for a in 0..<m {
                     let dofA = elem.activeCoupledDOFs[a]
                     let slot = elem.activeCoupledSlots[a]
@@ -1785,7 +1775,7 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
                     }
 
                     // Tangent stiffness K_uu, K_ua, K_aa (upper triangle scatter!)
-                    let kAAElas = ddgDeg * ev.psiPlus
+                    let kAAElas = ddgDeg * ev.psiPlus + gcE * invCwEll * wJ.d2
                     var sIdx = 0
                     for a in 0..<m {
                         let slotA = elem.activeCoupledSlots[a]
@@ -1961,7 +1951,9 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
 
                 let baseE = baseStrainAtGP(elemIndex: ei, gpIndex: gIdx)
                 let ev = elementMaterial(ei).evaluate(e11: mu * baseE.0 + w1x, e22: mu * baseE.1 + w2y, g12: mu * baseE.2 + w1y + w2x)
-                let gDeg = (1.0 - aVal) * (1.0 - aVal) + kRes
+                let gDeg = preconditionerFloor
+                    ? max(kRes, damageLaw.evalG(aVal).v + kRes)
+                    : (damageLaw.evalG(aVal).v + kRes)
                 let sig11 = gDeg * ev.sigPlus.0 + ev.sigMinus.0
                 let sig22 = gDeg * ev.sigPlus.1 + ev.sigMinus.1
                 let sig12 = gDeg * ev.sigPlus.2 + ev.sigMinus.2
@@ -2050,8 +2042,8 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
         let nA = mesh.nNodes
         var hVals = [Double](repeating: 0.0, count: mesh.patternAlpha.nnz)
         if let lW = lAlphaGcWeighted, let mW = mAlphaGcWeighted {
-            let gradScale = (2.0 * ell) / pfKind.cw
-            let loc2Scale = 2.0 / (pfKind.cw * ell)
+            let gradScale = (2.0 * ell) / damageLaw.cw
+            let loc2Scale = 2.0 / (damageLaw.cw * ell)
             let lVals = lW.values
             let mVals = mW.values
             if pfKind == .at2 {
@@ -2064,8 +2056,8 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
                 }
             }
         } else {
-            let fracGradCoeff = (2.0 * gc * ell) / pfKind.cw
-            let fracLocCoeff = gc / (pfKind.cw * ell)
+            let fracGradCoeff = (2.0 * gc * ell) / damageLaw.cw
+            let fracLocCoeff = gc / (damageLaw.cw * ell)
             let lVals = mesh.LAlpha.values
             let mVals = mesh.MAlpha.values
             if pfKind == .at2 {
@@ -2131,6 +2123,89 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
         return (SparseSymmetricCSC(pattern: mesh.patternAlpha, values: hVals), rhs)
     }
 
+    /// Evaluate exact damage subproblem `(energy, residual, hessian)` at fixed `uSub` for general `g(α), w(α)`
+    /// (used by Newton-PDAS when `damageLaw` is non-quadratic, and by SPD preconditioners when `spdFloor == true`).
+    public func evalDamageSubproblem(
+        alphaNodes: [Double],
+        uSub: [Double],
+        mu: Double,
+        spdFloor: Bool = false,
+        minReactionFloorScale: Double = 1e-2
+    ) -> (energy: Double, residual: [Double], hessian: SparseSymmetricCSC) {
+        let nA = mesh.nNodes
+        var hVals = [Double](repeating: 0.0, count: mesh.patternAlpha.nnz)
+        if let lW = lAlphaGcWeighted {
+            let gradScale = (2.0 * ell) / damageLaw.cw
+            let lVals = lW.values
+            for i in 0..<hVals.count { hVals[i] = gradScale * lVals[i] }
+        } else {
+            let fracGradCoeff = (2.0 * gc * ell) / damageLaw.cw
+            let lVals = mesh.LAlpha.values
+            for i in 0..<hVals.count { hVals[i] = fracGradCoeff * lVals[i] }
+        }
+
+        let invCwEll = 1.0 / (damageLaw.cw * ell)
+        let ellOverCw = ell / damageLaw.cw
+        var grad = SparseSymmetricCSC(pattern: mesh.patternAlpha, values: hVals).matVec(alphaNodes)
+        var energy = 0.0
+        for i in 0..<nA { energy += 0.5 * alphaNodes[i] * grad[i] }
+
+        for ei in 0..<mesh.elements.count {
+            let elem = mesh.elements[ei]
+            let gcE = gcElem[ei]
+            let locScale = gcE * invCwEll
+            let matE = elementMaterial(ei)
+            let n0 = elem.nodes.0, n1 = elem.nodes.1, n2 = elem.nodes.2, n3 = elem.nodes.3
+            let lU1 = (
+                mesh.u1SubDOF[n0] >= 0 ? uSub[mesh.u1SubDOF[n0]] : 0.0,
+                mesh.u1SubDOF[n1] >= 0 ? uSub[mesh.u1SubDOF[n1]] : 0.0,
+                mesh.u1SubDOF[n2] >= 0 ? uSub[mesh.u1SubDOF[n2]] : 0.0,
+                mesh.u1SubDOF[n3] >= 0 ? uSub[mesh.u1SubDOF[n3]] : 0.0
+            )
+            let lU2 = (
+                mesh.u2SubDOF[n0] >= 0 ? uSub[mesh.u2SubDOF[n0]] : 0.0,
+                mesh.u2SubDOF[n1] >= 0 ? uSub[mesh.u2SubDOF[n1]] : 0.0,
+                mesh.u2SubDOF[n2] >= 0 ? uSub[mesh.u2SubDOF[n2]] : 0.0,
+                mesh.u2SubDOF[n3] >= 0 ? uSub[mesh.u2SubDOF[n3]] : 0.0
+            )
+            let lA = (alphaNodes[n0], alphaNodes[n1], alphaNodes[n2], alphaNodes[n3])
+
+            for (gIdx, gp) in elem.gaussPoints.enumerated() {
+                let wt = gp.weight
+                let w1x = gp.dNdx.0 * lU1.0 + gp.dNdx.1 * lU1.1 + gp.dNdx.2 * lU1.2 + gp.dNdx.3 * lU1.3
+                let w1y = gp.dNdy.0 * lU1.0 + gp.dNdy.1 * lU1.1 + gp.dNdy.2 * lU1.2 + gp.dNdy.3 * lU1.3
+                let w2x = gp.dNdx.0 * lU2.0 + gp.dNdx.1 * lU2.1 + gp.dNdx.2 * lU2.2 + gp.dNdx.3 * lU2.3
+                let w2y = gp.dNdy.0 * lU2.0 + gp.dNdy.1 * lU2.1 + gp.dNdy.2 * lU2.2 + gp.dNdy.3 * lU2.3
+                let aVal = gp.n.0 * lA.0 + gp.n.1 * lA.1 + gp.n.2 * lA.2 + gp.n.3 * lA.3
+
+                let baseE = baseStrainAtGP(elemIndex: ei, gpIndex: gIdx)
+                let ev = matE.evaluate(e11: mu * baseE.0 + w1x, e22: mu * baseE.1 + w2y, g12: mu * baseE.2 + w1y + w2x)
+                let gJ = damageLaw.evalG(aVal)
+                let wJ = damageLaw.evalW(aVal)
+                let psiP = ev.psiPlus
+
+                energy += wt * ((gJ.v + kRes) * psiP + ev.psiMinus + locScale * wJ.v)
+                let rCoeff = gJ.d1 * psiP + locScale * wJ.d1
+                let hRaw = gJ.d2 * psiP + locScale * wJ.d2
+                let hCoeff = spdFloor ? max(minReactionFloorScale * locScale, hRaw) : hRaw
+
+                for a in 0..<4 {
+                    grad[elem.activeAlphaDOFs[a]] += wt * rCoeff * q4Val(gp.n, elem.activeAlphaCorners[a])
+                }
+                var sIdx = 0
+                for a in 0..<4 {
+                    let nAVal = q4Val(gp.n, elem.activeAlphaCorners[a])
+                    for b in a..<4 {
+                        hVals[elem.scatterAlpha[sIdx]] += wt * hCoeff * nAVal * q4Val(gp.n, elem.activeAlphaCorners[b])
+                        sIdx += 1
+                    }
+                }
+            }
+        }
+        _ = ellOverCw
+        return (energy, grad, SparseSymmetricCSC(pattern: mesh.patternAlpha, values: hVals))
+    }
+
     // MARK: - Fast Multi-Core Parallel Energy+Gradient & Block-SPD Preconditioner (for L-BFGS)
 
     /// Lightweight energy + gradient output (zero Jacobian assembly, parallelized across CPU cores for large meshes).
@@ -2166,6 +2241,9 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
         if material.split == .cubicNoTension {
             return (false, "Cubic No-Tension split — auto CPU")
         }
+        if !damageLaw.supportsMetalGPU {
+            return (false, "Custom formula — auto CPU")
+        }
         if mesh.elements.count < minElements {
             return (false, "Mesh < \(minElements) elems — auto CPU")
         }
@@ -2192,12 +2270,12 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
                                 intactAreaFraction: .nan)
         }
 
-        let invCwEll = 1.0 / (pfKind.cw * ell)
-        let ellOverCw = ell / pfKind.cw
+        let invCwEll = 1.0 / (damageLaw.cw * ell)
+        let ellOverCw = ell / damageLaw.cw
         let nElems = mesh.elements.count
 
         // GPU fast path for non-diagnostic evaluations above element threshold (with seamless CPU overlap & fallback)
-        if useGPU && !computeDiagnostics && nElems >= gpuMinElements && material.split != .cubicNoTension && MetalComputeSupport.isAvailable {
+        if useGPU && !computeDiagnostics && nElems >= gpuMinElements && material.split != .cubicNoTension && damageLaw.supportsMetalGPU && MetalComputeSupport.isAvailable {
             if let gpuEval = gpuEvaluatorCache.getOrCreate({ MetalPhaseField3DEvaluator(model: self) }) {
                 var gpuGrad = [Double](repeating: 0.0, count: nFree)
                 var linShiftEnergy = 0.0
@@ -2217,11 +2295,6 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
                                         vDSP_vaddD(dPtr, 1, sPtr, 1, dPtr, 1, vDSP_Length(nFree))
                                     }
                                 }
-                            }
-                        }
-                        if self.pfKind == .at1 {
-                            for nd in 0..<self.mesh.nNodes {
-                                gAccum[self.mesh.alphaNodeToCoupled[nd]] += self.at1LinearAlphaForce[nd]
                             }
                         }
                         if self.hasLinearWinklerShift {
@@ -2263,13 +2336,8 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
             }
         }
 
-        // Constant linear stiffness contribution: kConstCoupled * zFree (+ AT1 constant alpha force + linear Winkler shift)
+        // Constant linear stiffness contribution: kConstCoupled * zFree (+ linear Winkler shift)
         var grad = kConstCoupled.matVec(zFree)
-        if pfKind == .at1 {
-            for nd in 0..<mesh.nNodes {
-                grad[mesh.alphaNodeToCoupled[nd]] += at1LinearAlphaForce[nd]
-            }
-        }
         var linearShiftEnergy = 0.0
         var linearShiftSigma = 0.0
         if hasLinearWinklerShift {
@@ -2312,7 +2380,7 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
             let usePoly = self.hasPolycrystalElasticContrast
             let grainMats = usePoly ? self.grainMaterials : [mat]
             let elemGrains = self.elemGrain
-            let pfK = self.pfKind
+            let dLaw = self.damageLaw
             let kR = self.kRes
             let alphaTh = self.intactAlphaThreshold
             let kF = self.kFound
@@ -2357,17 +2425,17 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
                     let g12 = mu * baseE.2 + w1y + w2x
                     let matE = grainMats[gId]
                     let ev = matE.evaluate(e11: e11, e22: e22, g12: g12)
-                    let oneMinusA = 1.0 - aVal
-                    let gDeg = oneMinusA * oneMinusA + kR
-                    let dgDeg = -2.0 * oneMinusA
+                    let gJ = dLaw.evalG(aVal)
+                    let wJ = dLaw.evalW(aVal)
+                    let gDeg = gJ.v + kR
+                    let dgDeg = gJ.d1
 
                     let sig11 = gDeg * ev.sigPlus.0 + ev.sigMinus.0
                     let sig22 = gDeg * ev.sigPlus.1 + ev.sigMinus.1
                     let sig12 = gDeg * ev.sigPlus.2 + ev.sigMinus.2
 
                     eEl += wt * (gDeg * ev.psiPlus + ev.psiMinus)
-                    let wLoc = (pfK == .at2) ? (aVal * aVal) : aVal
-                    let geomDens = invCwEll * wLoc + ellOverCw * (ax * ax + ay * ay)
+                    let geomDens = invCwEll * wJ.v + ellOverCw * (ax * ax + ay * ay)
                     eFr += wt * (gcE * geomDens)
                     let wSq = w1Val * w1Val + w2Val * w2Val
                     if computeDiagnostics {
@@ -2403,7 +2471,7 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
                         intactAcc.add(weight: wt, s11: sig11, s22: sig22, vm: vm)
                     }
 
-                    let dPsiDa = dgDeg * ev.psiPlus
+                    let dPsiDa = dgDeg * ev.psiPlus + gcE * invCwEll * wJ.d1
                     for a in 0..<m {
                         let dofA = elem.activeCoupledDOFs[a]
                         let slot = elem.activeCoupledSlots[a]
@@ -2550,19 +2618,19 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
         let nU = mesh.nFreeU
         let nA = mesh.nNodes
         if undamaged {
-            // Reference Helmholtz operator: strictly SPD for both AT2 and AT1!
+            // Reference Helmholtz operator: strictly SPD for every damage law!
             var hVals = [Double](repeating: 0.0, count: mesh.patternAlpha.nnz)
             if let lW = lAlphaGcWeighted, let mW = mAlphaGcWeighted {
-                let gradScale = (2.0 * ell) / pfKind.cw
-                let locScale = 2.0 / (pfKind.cw * ell)
+                let gradScale = (2.0 * ell) / damageLaw.cw
+                let locScale = 2.0 / (damageLaw.cw * ell)
                 let lVals = lW.values
                 let mVals = mW.values
                 for i in 0..<hVals.count {
                     hVals[i] = gradScale * lVals[i] + locScale * mVals[i]
                 }
             } else {
-                let fracGradCoeff = (2.0 * gc * ell) / pfKind.cw
-                let fracLocCoeff = (2.0 * gc) / (pfKind.cw * ell)
+                let fracGradCoeff = (2.0 * gc * ell) / damageLaw.cw
+                let fracLocCoeff = (2.0 * gc) / (damageLaw.cw * ell)
                 let lVals = mesh.LAlpha.values
                 let mVals = mesh.MAlpha.values
                 for i in 0..<hVals.count {
@@ -2578,22 +2646,32 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
         } else {
             var uSub = [Double](repeating: 0.0, count: nU)
             for iu in 0..<nU { uSub[iu] = zFree[mesh.uSubToCoupled[iu]] }
-            return assembleDamagePreconditionerFromUSub(uSub: uSub, mu: mu, alphaDiagExtra: alphaDiagExtra)
+            var aNodes = [Double](repeating: 0.0, count: nA)
+            if zFree.count >= mesh.nFree {
+                for nd in 0..<nA { aNodes[nd] = min(1.0, max(0.0, zFree[mesh.alphaNodeToCoupled[nd]])) }
+            }
+            return assembleDamagePreconditionerFromUSub(uSub: uSub, alphaNodes: aNodes, mu: mu, alphaDiagExtra: alphaDiagExtra)
         }
     }
 
     private func assembleDamagePreconditionerFromUSub(
         uSub: [Double],
+        alphaNodes: [Double],
         mu: Double,
         alphaDiagExtra: [Double]?
     ) -> SparseSymmetricCSC {
         let nA = mesh.nNodes
-        var (hAlpha, _) = assembleDamageQuadraticSubproblem(uSub: uSub, mu: mu)
-        // Ensure AT1 Helmholtz block is strictly SPD even when psi+ == 0 at mu == 0 on Natural/Periodic meshes
-        if pfKind == .at1 {
-            for nd in 0..<nA {
-                hAlpha.values[mesh.patternAlpha.diagOffsets[nd]] += 1e-2 * at1LinearAlphaForce[nd]
+        var hAlpha: SparseSymmetricCSC
+        if damageLaw.isStandardQuadraticAT1OrAT2 {
+            hAlpha = assembleDamageQuadraticSubproblem(uSub: uSub, mu: mu).H
+            // Ensure AT1 Helmholtz block is strictly SPD even when psi+ == 0 at mu == 0 on Natural/Periodic meshes
+            if pfKind == .at1 {
+                for nd in 0..<nA {
+                    hAlpha.values[mesh.patternAlpha.diagOffsets[nd]] += 1e-2 * at1LinearAlphaForce[nd]
+                }
             }
+        } else {
+            hAlpha = evalDamageSubproblem(alphaNodes: alphaNodes, uSub: uSub, mu: mu, spdFloor: true).hessian
         }
         if let extra = alphaDiagExtra, extra.count == nA {
             for nd in 0..<nA where extra[nd] > 0.0 {
@@ -2636,7 +2714,7 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
                 substrateHistory: substrateHistory, preconditionerFloor: true
             )
             let hAlpha = assembleDamagePreconditionerFromUSub(
-                uSub: uSub, mu: mu, alphaDiagExtra: alphaDiagExtra
+                uSub: uSub, alphaNodes: aNodes, mu: mu, alphaDiagExtra: alphaDiagExtra
             )
             return (kU, hAlpha)
         }
@@ -2783,7 +2861,7 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
                 let e22 = mu * cE0_22 + w2y
                 let g12 = mu * cE0_g12 + w1y + w2x
                 let ev = matE.evaluate(e11: e11, e22: e22, g12: g12)
-                let gDeg = (1.0 - aC) * (1.0 - aC) + kRes
+                let gDeg = damageLaw.evalG(aC).v + kRes
                 let s11 = gDeg * ev.sigPlus.0 + ev.sigMinus.0
                 let s22 = gDeg * ev.sigPlus.1 + ev.sigMinus.1
                 let s12 = gDeg * ev.sigPlus.2 + ev.sigMinus.2
@@ -2934,7 +3012,7 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
             let e22 = eBar22 + w2y
             let g12 = (2.0 * eBar12) + w1y + w2x
             let ev = matE.evaluate(e11: e11, e22: e22, g12: g12)
-            let gDeg = (1.0 - aC) * (1.0 - aC) + kRes
+            let gDeg = damageLaw.evalG(aC).v + kRes
             let s11 = gDeg * ev.sigPlus.0 + ev.sigMinus.0
             let s22 = gDeg * ev.sigPlus.1 + ev.sigMinus.1
             let s12 = gDeg * ev.sigPlus.2 + ev.sigMinus.2

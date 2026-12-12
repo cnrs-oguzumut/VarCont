@@ -130,33 +130,30 @@ public struct PhaseFieldGrowthRateMap2D: Sendable {
 ///   `sigma(q) = 0  <=>  S(q) = 0  <=>  det H(q) = 0`.
 public enum PhaseFieldStabilityAnalyzer {
 
-    /// Evaluate the homogeneous damage `alpha_0(mu)` for the given constitutive parameters.
+    /// Evaluate the homogeneous damage `alpha_0(mu)` for the given constitutive parameters and damage law.
     public static func homogeneousAlpha(
         mu: Double,
         material: ElasticMaterial2D,
         pfKind: PhaseFieldModelKind,
+        damageLaw: CompiledDamageLaw? = nil,
         gc: Double,
         ell: Double,
         e0: (Double, Double, Double)
     ) -> Double {
         let ev = material.evaluate(e11: mu * e0.0, e22: mu * e0.1, g12: mu * e0.2)
         let psiP = max(0.0, ev.psiPlus)
-        switch pfKind {
-        case .at2:
-            let denom = psiP + gc / (2.0 * ell)
-            return denom > 1e-30 ? min(1.0 - 1e-12, psiP / denom) : 0.0
-        case .at1:
-            let thresh = (3.0 * gc) / (16.0 * ell)
-            if psiP <= thresh { return 0.0 }
-            return min(1.0 - 1e-12, 1.0 - thresh / psiP)
-        }
+        let law = damageLaw ?? CompiledDamageLaw.resolve(
+            config: .standardQuadratic, pfKind: pfKind, youngE: material.youngE, gc: gc, ell: ell
+        )
+        return law.homogeneousAlpha(psiPlus: psiP, gc: gc, ell: ell).alpha
     }
 
     /// Precomputed homogeneous-state coefficients at fixed `mu` so `(qx, qy)` queries are O(1) flops.
     public struct HomogeneousPointState: Sendable {
         public let mu: Double
         public let alpha0: Double
-        public let hAA0: Double        // 2*psi+ + (2*Gc/(cw*ell))*delta_AT2
+        public let g0: Double          // g(alpha_0) + k_res
+        public let hAA0: Double        // g''(a0)*psi+ + (Gc/(cw*ell))*w''(a0)
         public let hAAGrad: Double     // (2*Gc*ell)/cw
         public let tau11: Double       // g'(a0) * sig+_11
         public let tau22: Double       // g'(a0) * sig+_22
@@ -171,6 +168,7 @@ public enum PhaseFieldStabilityAnalyzer {
             mu: Double,
             material: ElasticMaterial2D,
             pfKind: PhaseFieldModelKind,
+            damageLaw: CompiledDamageLaw? = nil,
             gc: Double,
             ell: Double,
             kRes: Double,
@@ -182,37 +180,32 @@ public enum PhaseFieldStabilityAnalyzer {
             self.kFound = max(0.0, kFound)
             let ev = material.evaluate(e11: mu * e0.0, e22: mu * e0.1, g12: mu * e0.2)
             let psiP = max(0.0, ev.psiPlus)
-            let a0: Double
-            let belowAT1: Bool
-            switch pfKind {
-            case .at2:
-                let denom = psiP + gc / (2.0 * ell)
-                a0 = denom > 1e-30 ? min(1.0 - 1e-12, psiP / denom) : 0.0
-                belowAT1 = false
-            case .at1:
-                let thresh = (3.0 * gc) / (16.0 * ell)
-                if psiP <= thresh {
-                    a0 = 0.0
-                    belowAT1 = true
-                } else {
-                    a0 = min(1.0 - 1e-12, 1.0 - thresh / psiP)
-                    belowAT1 = false
-                }
-            }
+            let law = damageLaw ?? CompiledDamageLaw.resolve(
+                config: .standardQuadratic, pfKind: pfKind, youngE: material.youngE, gc: gc, ell: ell
+            )
+            let hom = law.homogeneousAlpha(psiPlus: psiP, gc: gc, ell: ell)
+            let a0 = hom.immediateLocalInstability ? 0.0 : hom.alpha
             self.alpha0 = a0
-            self.isBelowAT1Threshold = belowAT1
+            self.isBelowAT1Threshold = hom.belowThreshold
 
-            let oneMinusA = 1.0 - a0
-            let g0 = oneMinusA * oneMinusA + kRes
-            let dg0 = -2.0 * oneMinusA
+            let gJet = law.evalG(a0)
+            let wJet = law.evalW(a0)
+            let g0Val = gJet.v + kRes
+            let dg0 = gJet.d1
+            let ddg0 = gJet.d2
+            self.g0 = g0Val
 
-            let localTerm = (pfKind == .at2) ? ((2.0 * gc) / (pfKind.cw * ell)) : 0.0
-            self.hAA0 = 2.0 * psiP + localTerm
-            self.hAAGrad = (2.0 * gc * ell) / pfKind.cw
+            var h0 = ddg0 * psiP + (gc / (law.cw * ell)) * wJet.d2
+            if hom.immediateLocalInstability {
+                let hAtZero = law.evalG(0.0).d2 * psiP + (gc / (law.cw * ell)) * law.evalW(0.0).d2
+                h0 = min(h0, hAtZero)
+            }
+            self.hAA0 = h0
+            self.hAAGrad = (2.0 * gc * ell) / law.cw
             self.tau11 = dg0 * ev.sigPlus.0
             self.tau22 = dg0 * ev.sigPlus.1
             self.tau12 = dg0 * ev.sigPlus.2
-            self.cEff = ev.cPlus.combined(scaleA: g0, with: ev.cMinus, scaleB: 1.0)
+            self.cEff = ev.cPlus.combined(scaleA: g0Val, with: ev.cMinus, scaleB: 1.0)
 
             if let sub = bilayerSubstrate {
                 let subT = sub.continuumTangent(e11: mu * e0.0, e22: mu * e0.1, g12: mu * e0.2)
@@ -379,7 +372,7 @@ public enum PhaseFieldStabilityAnalyzer {
         nRadii: Int = 96
     ) -> (schurMin: Double, qMag: Double, theta: Double) {
         if state.isBelowAT1Threshold {
-            return (state.hAA0, 0.0, 0.0)
+            return (max(1e-30, state.hAA0), 0.0, 0.0)
         }
         let safeQMin = max(1e-6, qMin)
         let safeQMax = max(safeQMin * 2.0, qMax)
@@ -455,7 +448,7 @@ public enum PhaseFieldStabilityAnalyzer {
         qMax: Double
     ) -> (schurMin: Double, qMag: Double) {
         if state.isBelowAT1Threshold {
-            return (state.hAA0, 0.0)
+            return (max(1e-30, state.hAA0), 0.0)
         }
         let safeQMin = max(1e-6, qMin)
         let safeQMax = max(safeQMin * 2.0, qMax)
@@ -904,7 +897,7 @@ public enum PhaseFieldStabilityAnalyzer {
         maxIters: Int = 45
     ) -> (lambdaCone: Double, fwhmWidth: Double) {
         if state.isBelowAT1Threshold {
-            return (state.hAA0, .nan)
+            return (max(1e-30, state.hAA0), .nan)
         }
         if !hasFinite && domainSize == nil {
             if state.subVoigtWeighted != nil {
@@ -1094,7 +1087,7 @@ public enum PhaseFieldStabilityAnalyzer {
         lyEff: Double
     ) -> (schurMin: Double, qMag: Double, theta: Double) {
         if state.isBelowAT1Threshold {
-            return (state.hAA0, 0.0, 0.0)
+            return (max(1e-30, state.hAA0), 0.0, 0.0)
         }
         let invX = (2.0 * Double.pi) / max(1e-6, lxEff)
         let invY = (2.0 * Double.pi) / max(1e-6, lyEff)
@@ -1126,6 +1119,7 @@ public enum PhaseFieldStabilityAnalyzer {
     public static func computeStabilityMap(
         material: ElasticMaterial2D,
         pfKind: PhaseFieldModelKind,
+        damageLaw: CompiledDamageLaw? = nil,
         gc: Double,
         ell: Double,
         kRes: Double,
@@ -1143,9 +1137,12 @@ public enum PhaseFieldStabilityAnalyzer {
         let safeGridN = max(17, min(129, gridN))
         let safeEll = max(1e-5, ell)
         let safeGc = max(1e-8, gc)
+        let law = damageLaw ?? CompiledDamageLaw.resolve(
+            config: .standardQuadratic, pfKind: pfKind, youngE: material.youngE, gc: safeGc, ell: safeEll
+        )
         let hasFoundation = kFound > 1e-12
         let isBilayer = (bilayerSubstrate != nil && hasFoundation)
-        let effectiveIrreversible = (pfKind == .at1) ? true : irreversible
+        let effectiveIrreversible = law.requiresIrreversibility ? true : irreversible
 
         // Characteristic wavenumber scale: q_char ~ (k_found / (C * ell^2))^(1/4), plus bilayer shear-lag scale q_lag
         let psiUnit = max(1e-14, material.evaluate(e11: e0.0, e22: e0.1, g12: e0.2).psiPlus)
@@ -1178,24 +1175,35 @@ public enum PhaseFieldStabilityAnalyzer {
         }
         let fixedConicDomainNoFoundation: (Double, Double)? = (!hasFoundation) ? domainBox() : nil
 
-        // Characteristic homogeneous strain scale & AT1 elastic nucleation threshold mu_e
-        let muScale = sqrt(safeGc / max(1e-18, 2.0 * safeEll * psiUnit))
-        let muElastic = (pfKind == .at1) ? sqrt((3.0 * safeGc) / max(1e-18, 16.0 * safeEll * psiUnit)) : 0.0
-        let muStart: Double
-        if pfKind == .at1 {
-            muStart = muElastic * (1.0 + 1e-7)
-        } else {
-            muStart = 1e-3 * muScale
+        // Characteristic homogeneous strain scale & elastic nucleation threshold mu_e for any (g, w)
+        let psiThresh = law.elasticThresholdPsi(gc: safeGc, ell: safeEll)
+        if !psiThresh.isFinite {
+            return PhaseFieldGrowthRateMap2D(
+                gridN: safeGridN, qMax: max(1e-3, max(qChar, qLag) * 2.0),
+                sigmaGrid: [Double](repeating: -1.0, count: safeGridN * safeGridN),
+                muElasticThreshold: .infinity,
+                muThreshold: .nan,
+                muUnilateral: .nan, lambdaUnilateral: .nan, widthUnilateral: .nan, irreversible: effectiveIrreversible,
+                muEval: .nan,
+                qThreshold: .nan, lambdaThreshold: .nan, angleThresholdDeg: 0.0,
+                qGrowth: .nan, lambdaGrowth: .nan, angleGrowthDeg: 0.0,
+                maxGrowthRate: .nan, hasFiniteWavelength: hasFoundation,
+                isOriented: false, zenerRatio: material.zenerRatio, peakSpots: [],
+                isBilayer: isBilayer, substrateYielded: false
+            )
         }
+        let muElastic = (psiThresh > 0.0) ? sqrt(psiThresh / psiUnit) : 0.0
+        let muScale = max(muElastic, sqrt(safeGc / max(1e-18, law.cw * safeEll * psiUnit)))
+        let muStart: Double = (muElastic > 0.0) ? (muElastic * (1.0 + 1e-7)) : (1e-3 * muScale)
 
         func effectiveCScale(for st: HomogeneousPointState) -> Double {
-            let oneMinusA = max(1e-3, 1.0 - st.alpha0)
-            return hasFoundation ? max(qSearchMax, 12.0 * sqrt(kFound / (oneMinusA * oneMinusA * cScale))) : qSearchMax
+            let gFloor = max(1e-6, st.g0)
+            return hasFoundation ? max(qSearchMax, 12.0 * sqrt(kFound / (gFloor * cScale))) : qSearchMax
         }
 
         func minContinuumSchurAt(_ mu: Double, nAngles: Int = 90, nRadii: Int = 64) -> (st: HomogeneousPointState, res: (schurMin: Double, qMag: Double, theta: Double), isTypeI: Bool) {
             let st = HomogeneousPointState(
-                mu: mu, material: material, pfKind: pfKind, gc: safeGc, ell: safeEll,
+                mu: mu, material: material, pfKind: pfKind, damageLaw: law, gc: safeGc, ell: safeEll,
                 kRes: kRes, kFound: kFound, e0: e0, bilayerSubstrate: bilayerSubstrate
             )
             if !hasFoundation, let dom = fixedConicDomainNoFoundation {
@@ -1288,7 +1296,7 @@ public enum PhaseFieldStabilityAnalyzer {
         if isBilayer && !hasFinite, let dom = effectiveConicDomain {
             func discSchurAt(_ mu: Double) -> (st: HomogeneousPointState, res: (schurMin: Double, qMag: Double, theta: Double)) {
                 let st = HomogeneousPointState(
-                    mu: mu, material: material, pfKind: pfKind, gc: safeGc, ell: safeEll,
+                    mu: mu, material: material, pfKind: pfKind, damageLaw: law, gc: safeGc, ell: safeEll,
                     kRes: kRes, kFound: kFound, e0: e0, bilayerSubstrate: bilayerSubstrate
                 )
                 return (st, minDiscreteLatticeSchur(state: st, lxEff: dom.0, lyEff: dom.1))
@@ -1338,7 +1346,7 @@ public enum PhaseFieldStabilityAnalyzer {
         var lambdaUnilateral = Double.nan
         var widthUnilateral = Double.nan
         if effectiveIrreversible {
-            if pfKind == .at2 && irreversibilityMode == .crackSetThreshold && stThresh.alpha0 > 1e-6 && stThresh.alpha0 < crackLockThreshold - 1e-6 {
+            if !law.requiresIrreversibility && irreversibilityMode == .crackSetThreshold && stThresh.alpha0 > 1e-6 && stThresh.alpha0 < crackLockThreshold - 1e-6 {
                 // Interior crack-set mode is unconstrained/bilateral around alpha_0(mu_b) until alpha >= crackLockThreshold
                 muUnilateral = muThreshold
                 lambdaUnilateral = lambdaThresh
@@ -1386,7 +1394,7 @@ public enum PhaseFieldStabilityAnalyzer {
 
                 func evalConeAt(_ mu: Double, fine: Bool) -> (lambdaCone: Double, fwhmWidth: Double, qDominant: Double, hasFinite: Bool) {
                     let st = HomogeneousPointState(
-                        mu: mu, material: material, pfKind: pfKind, gc: safeGc, ell: safeEll,
+                        mu: mu, material: material, pfKind: pfKind, damageLaw: law, gc: safeGc, ell: safeEll,
                         kRes: kRes, kFound: kFound, e0: e0, bilayerSubstrate: bilayerSubstrate
                     )
                     let cls = classifyState(st)
@@ -1462,7 +1470,7 @@ public enum PhaseFieldStabilityAnalyzer {
                         muUnilateral = b
                         widthUnilateral = fwhmB
                         let stUni = HomogeneousPointState(
-                            mu: b, material: material, pfKind: pfKind, gc: safeGc, ell: safeEll,
+                            mu: b, material: material, pfKind: pfKind, damageLaw: law, gc: safeGc, ell: safeEll,
                             kRes: kRes, kFound: kFound, e0: e0, bilayerSubstrate: bilayerSubstrate
                         )
                         let clsUni = classifyState(stUni)
@@ -1486,7 +1494,7 @@ public enum PhaseFieldStabilityAnalyzer {
             isTypeI: Bool
         ) {
             let st = HomogeneousPointState(
-                mu: muVal, material: material, pfKind: pfKind, gc: safeGc, ell: safeEll,
+                mu: muVal, material: material, pfKind: pfKind, damageLaw: law, gc: safeGc, ell: safeEll,
                 kRes: kRes, kFound: kFound, e0: e0, bilayerSubstrate: bilayerSubstrate
             )
             let qHi = effectiveCScale(for: st)
@@ -2231,6 +2239,7 @@ extension PhaseFieldFracture2DModel {
         PhaseFieldStabilityAnalyzer.computeStabilityMap(
             material: hasPolycrystalElasticContrast ? voigtAverageMaterial : material,
             pfKind: pfKind,
+            damageLaw: damageLaw,
             gc: gc,
             ell: ell,
             kRes: kRes,
@@ -2270,7 +2279,7 @@ extension PhaseFieldFracture2DModel {
             )
         }
 
-        if pfKind == .at1 && hasTrivialBranch && mu < elasticThresholdMu * (1.0 - 1e-12) && !computeSpectrumWhenStable {
+        if damageLaw.hasElasticThreshold && elasticThresholdMu > 0.0 && hasTrivialBranch && mu < elasticThresholdMu * (1.0 - 1e-12) && !computeSpectrumWhenStable {
             var maxAlphaZ = 0.0
             for nd in 0..<nNodes {
                 let a = zFree[mesh.alphaNodeToCoupled[nd]]
@@ -2294,7 +2303,7 @@ extension PhaseFieldFracture2DModel {
         let inactive = PhaseFieldStabilityAnalyzer.classifyInactiveDamageSet(
             mesh: mesh, zFree: zFree, residual: st.residual, stiffness: kFull,
             alphaLower: alphaLower, maxEqResDensity: maxEqResDensity,
-            gc: gc, cw: pfKind.cw, ell: ell,
+            gc: gc, cw: damageLaw.cw, ell: ell,
             irreversible: irreversible, irreversibilityMode: irreversibilityMode, crackLockThreshold: crackLockThreshold
         )
 
@@ -2333,6 +2342,7 @@ extension BilayerFracture2DModel {
         PhaseFieldStabilityAnalyzer.computeStabilityMap(
             material: film.hasPolycrystalElasticContrast ? film.voigtAverageMaterial : film.material,
             pfKind: film.pfKind,
+            damageLaw: film.damageLaw,
             gc: film.gc,
             ell: film.ell,
             kRes: film.kRes,
@@ -2385,7 +2395,7 @@ extension BilayerFracture2DModel {
             residual = ge.gradient
         }
 
-        if film.pfKind == .at1 && film.hasTrivialBranch && mu < film.elasticThresholdMu * (1.0 - 1e-12) && !computeSpectrumWhenStable {
+        if film.damageLaw.hasElasticThreshold && film.elasticThresholdMu > 0.0 && film.hasTrivialBranch && mu < film.elasticThresholdMu * (1.0 - 1e-12) && !computeSpectrumWhenStable {
             var maxAlphaZ = 0.0
             var allAlphaResPos = true
             for nd in 0..<nNodes {
@@ -2423,7 +2433,7 @@ extension BilayerFracture2DModel {
         let inactive = PhaseFieldStabilityAnalyzer.classifyInactiveDamageSet(
             mesh: fMesh, zFree: zFree, residual: residual, stiffness: kFull,
             alphaLower: alphaLower, maxEqResDensity: maxEqResDensity,
-            gc: film.gc, cw: film.pfKind.cw, ell: film.ell,
+            gc: film.gc, cw: film.damageLaw.cw, ell: film.ell,
             irreversible: film.irreversible, irreversibilityMode: film.irreversibilityMode, crackLockThreshold: film.crackLockThreshold
         )
 
@@ -2474,7 +2484,7 @@ extension BilayerFracture2DModel {
         }
 
         // Exact analytical lock below AT1 homogeneous elastic threshold only when state is genuinely elastic & alpha residual > 0
-        if film.pfKind == .at1 && film.hasTrivialBranch && mu < film.elasticThresholdMu * (1.0 - 1e-12) {
+        if film.damageLaw.hasElasticThreshold && film.elasticThresholdMu > 0.0 && film.hasTrivialBranch && mu < film.elasticThresholdMu * (1.0 - 1e-12) {
             var maxAlphaZ = 0.0
             var allAlphaResidualPos = true
             for nd in 0..<nNodes {
@@ -2519,7 +2529,7 @@ extension BilayerFracture2DModel {
                 if rD > maxEqResDensity { maxEqResDensity = rD }
             }
         }
-        let fracScale = film.gc / max(1e-8, film.pfKind.cw * film.ell)
+        let fracScale = film.gc / max(1e-8, film.damageLaw.cw * film.ell)
         let kktTol = max(1e-9 * fracScale, 12.0 * maxEqResDensity)
 
         var coneKind = [UInt8](repeating: 1, count: nNodes)
@@ -2811,8 +2821,8 @@ extension PhaseFieldFracture2DModel {
             )
         }
 
-        // Exact analytical lock below AT1 homogeneous elastic threshold when alpha == 0 everywhere
-        if pfKind == .at1 && hasTrivialBranch && mu < elasticThresholdMu * (1.0 - 1e-12) {
+        // Exact analytical lock below elastic threshold when alpha == 0 everywhere
+        if damageLaw.hasElasticThreshold && elasticThresholdMu > 0.0 && hasTrivialBranch && mu < elasticThresholdMu * (1.0 - 1e-12) {
             var maxAlphaZ = 0.0
             for nd in 0..<nNodes {
                 let a = zFree[mesh.alphaNodeToCoupled[nd]]
@@ -2843,7 +2853,7 @@ extension PhaseFieldFracture2DModel {
                 if rD > maxEqResDensity { maxEqResDensity = rD }
             }
         }
-        let fracScale = gc / max(1e-8, pfKind.cw * ell)
+        let fracScale = gc / max(1e-8, damageLaw.cw * ell)
         let kktTol = max(1e-9 * fracScale, 12.0 * maxEqResDensity)
 
         // Classify per-node admissible perturbation cone using exact KKT optimality at bounds

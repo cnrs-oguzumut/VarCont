@@ -425,6 +425,9 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
         if let bi = bilayer, (!bi.isMatchedConformal || bi.subMesh.elements.count != film.mesh.elements.count) {
             return (false, "Patterned / non-conformal island — auto CPU")
         }
+        if !film.damageLaw.supportsMetalGPU {
+            return (false, "Custom formula — auto CPU")
+        }
         if film.mesh.elements.count < minElements {
             return (false, "Mesh \(film.mesh.elements.count) < \(minElements) elems — auto CPU")
         }
@@ -467,7 +470,7 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
         let iHist: SubstratePlasticHistory? = (usesPlasticSubstrateHistory && intSlipHistory?.count == nGP)
             ? intSlipHistory : nil
 
-        if useGPU && !computeDiagnostics && nElems >= gpuMinElements && film.material.split != .cubicNoTension && pMesh.nFree > 0 && (!isBilayer || fusedSub) && MetalComputeSupport.isAvailable {
+        if useGPU && !computeDiagnostics && nElems >= gpuMinElements && film.material.split != .cubicNoTension && film.damageLaw.supportsMetalGPU && pMesh.nFree > 0 && (!isBilayer || fusedSub) && MetalComputeSupport.isAvailable {
             var gpuGrad = [Double](repeating: 0.0, count: nTot)
             var linShiftE = 0.0
             var linShiftSig = 0.0
@@ -482,11 +485,6 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
                                 vDSP_vaddD(dPtr, 1, sPtr, 1, dPtr, 1, vDSP_Length(self.nFilmDOFs))
                             }
                         }
-                    }
-                }
-                if self.film.pfKind == .at1 {
-                    for nd in 0..<fMesh.nNodes {
-                        gAccum[fMesh.alphaNodeToCoupled[nd]] += self.film.at1LinearAlphaForce[nd]
                     }
                 }
                 if self.bilayer == nil && self.film.hasLinearWinklerShift {
@@ -590,14 +588,9 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
         let zFilm = Array(zFree[0..<nFilmDOFs])
         var grad = [Double](repeating: 0.0, count: nTot)
 
-        // Constant fracture Laplacian/mass + (in singleLayer linear Winkler) film mass + AT1 linear force
+        // Constant fracture Laplacian + (in singleLayer linear Winkler) film mass
         let gConstFilm = film.kConstCoupled.matVec(zFilm)
         for i in 0..<nFilmDOFs { grad[i] = gConstFilm[i] }
-        if film.pfKind == .at1 {
-            for nd in 0..<film.mesh.nNodes {
-                grad[film.mesh.alphaNodeToCoupled[nd]] += film.at1LinearAlphaForce[nd]
-            }
-        }
         var linearShiftEnergy = 0.0
         var linearShiftSigma = 0.0
         if bilayer == nil && film.hasLinearWinklerShift {
@@ -1103,9 +1096,10 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
         let ax = pGP.dNdx.0 * aLoc.0 + pGP.dNdx.1 * aLoc.1 + pGP.dNdx.2 * aLoc.2 + pGP.dNdx.3 * aLoc.3
         let ay = pGP.dNdy.0 * aLoc.0 + pGP.dNdy.1 * aLoc.1 + pGP.dNdy.2 * aLoc.2 + pGP.dNdy.3 * aLoc.3
 
-        let oneMinusA = 1.0 - aVal
-        let gDeg = oneMinusA * oneMinusA + film.kRes
-        let dgDeg = -2.0 * oneMinusA
+        let gJ = film.damageLaw.evalG(aVal)
+        let wJ = film.damageLaw.evalW(aVal)
+        let gDeg = gJ.v + film.kRes
+        let dgDeg = gJ.d1
         let degradeB = outOfPlane.degradeBending
         let gBend = degradeB ? gDeg : 1.0
         let dgBend = degradeB ? dgDeg : 0.0
@@ -1128,9 +1122,8 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
             : 0.0
 
         acc.eMem += wt * (gDeg * ev.psiPlus + ev.psiMinus)
-        let pfK = film.pfKind
-        let wLoc = (pfK == .at2) ? (aVal * aVal) : aVal
-        let geomDens = (wLoc / (pfK.cw * film.ell)) + (film.ell / pfK.cw) * (ax * ax + ay * ay)
+        let dLaw = film.damageLaw
+        let geomDens = (wJ.v / (dLaw.cw * film.ell)) + (film.ell / dLaw.cw) * (ax * ax + ay * ay)
         acc.eFrac += wt * (gcE * geomDens)
         if computeDiagnostics {
             let sigPrinMin = 0.5 * (sig11 + sig22) - hypot(0.5 * (sig11 - sig22), sig12)
@@ -1165,7 +1158,7 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
             wt: wt, wf1Val: wf1Val, wf2Val: wf2Val, aVal: aVal,
             sig11: sig11, sig22: sig22, sig12: sig12, sigVM: sigVM,
             wzx: wzx, wzy: wzy, gBend: gBend,
-            dPsiDa: dgDeg * ev.psiPlus + dgBend * (psiBend + psiShear + fvkStrainStress),
+            dPsiDa: dgDeg * ev.psiPlus + dgBend * (psiBend + psiShear + fvkStrainStress) + (gcE / (dLaw.cw * film.ell)) * wJ.d1,
             gshX: gBend * kShE * gamX, gshY: gBend * kShE * gamY,
             fEvalD1: fEval.d1,
             mom0: mom.0, mom1: mom.1, mom2: mom.2
@@ -1538,7 +1531,7 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
             for gp in pe.gaussPoints {
                 let wt = gp.weight
                 let aVal = gp.n.0 * aN.0 + gp.n.1 * aN.1 + gp.n.2 * aN.2 + gp.n.3 * aN.3
-                let gb = degradeB ? max(gbFloor, (1.0 - aVal) * (1.0 - aVal) + film.kRes) : 1.0
+                let gb = degradeB ? max(gbFloor, film.damageLaw.evalG(aVal).v + film.kRes) : 1.0
 
                 let wzVal = gp.n.0 * qPlate[0] + gp.n.1 * qPlate[1] + gp.n.2 * qPlate[2] + gp.n.3 * qPlate[3]
                 var kPerpEff = kPerpBase
@@ -1592,7 +1585,8 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
                         gamY += gp.bGammaY[s] * qPlate[s]
                     }
                     let psiShear = 0.5 * kShE * (gamX * gamX + gamY * gamY)
-                    let twoPsiB = 2.0 * (psiBend + psiShear)
+                    let ddg = max(0.0, film.damageLaw.evalG(aVal).d2)
+                    let twoPsiB = ddg * (psiBend + psiShear)
                     if twoPsiB > 0.0 {
                         var sAIdx = 0
                         for a in 0..<4 {
@@ -1616,6 +1610,8 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
         let kSh = effectiveShearModulus
         let nPlanar = nPlanarDOFs
         let usePoly = film.hasPolycrystalElasticContrast
+        let aDOF = fMesh.alphaNodeToCoupled
+        let dLaw = film.damageLaw
         var qPlate = [Double](repeating: 0.0, count: 12)
         var dtx = [Double](repeating: 0.0, count: 4)
         var dty = [Double](repeating: 0.0, count: 4)
@@ -1623,6 +1619,13 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
         for ei in 0..<pMesh.elements.count {
             let pe = pMesh.elements[ei]
             let fElem = fMesh.elements[ei]
+            let nds = fElem.nodes
+            let aN = (
+                min(1.0, max(0.0, zUse[aDOF[nds.0]])),
+                min(1.0, max(0.0, zUse[aDOF[nds.1]])),
+                min(1.0, max(0.0, zUse[aDOF[nds.2]])),
+                min(1.0, max(0.0, zUse[aDOF[nds.3]]))
+            )
             for s in 0..<12 {
                 let pd = pe.plateDOFs[s]
                 qPlate[s] = pd >= 0 ? zUse[nPlanar + pd] : 0.0
@@ -1648,7 +1651,9 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
                     gamY += gp.bGammaY[s] * qPlate[s]
                 }
                 let psiShear = 0.5 * kShE * (gamX * gamX + gamY * gamY)
-                let twoPsiB = 2.0 * (psiBend + psiShear)
+                let aVal = gp.n.0 * aN.0 + gp.n.1 * aN.1 + gp.n.2 * aN.2 + gp.n.3 * aN.3
+                let g2Bend = max(0.0, dLaw.evalG(aVal).d2)
+                let twoPsiB = g2Bend * (psiBend + psiShear)
                 if twoPsiB > 0.0 {
                     var sAIdx = 0
                     for a in 0..<4 {
@@ -1845,7 +1850,7 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
                 let wzx = gx.0 * wzNodes[i00] + gx.1 * wzNodes[i10] + gx.2 * wzNodes[i11] + gx.3 * wzNodes[i01]
                 let wzy = gy.0 * wzNodes[i00] + gy.1 * wzNodes[i10] + gy.2 * wzNodes[i11] + gy.3 * wzNodes[i01]
                 let aC = 0.25 * (aN[i00] + aN[i10] + aN[i11] + aN[i01])
-                let gDeg = (1.0 - aC) * (1.0 - aC) + film.kRes
+                let gDeg = film.damageLaw.evalG(aC).v + film.kRes
                 let gBend = outOfPlane.degradeBending ? gDeg : 1.0
 
                 let cE0_11: Double
@@ -1964,7 +1969,7 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
             let wzx = gx.0 * wzGrid[i00] + gx.1 * wzGrid[i10] + gx.2 * wzGrid[i11] + gx.3 * wzGrid[i01]
             let wzy = gy.0 * wzGrid[i00] + gy.1 * wzGrid[i10] + gy.2 * wzGrid[i11] + gy.3 * wzGrid[i01]
             let aC = 0.25 * (aG[i00] + aG[i10] + aG[i11] + aG[i01])
-            let gDeg = (1.0 - aC) * (1.0 - aC) + film.kRes
+            let gDeg = film.damageLaw.evalG(aC).v + film.kRes
             let gBend = outOfPlane.degradeBending ? gDeg : 1.0
 
             let e11 = eBar11 + w1x + 0.5 * gBend * wzx * wzx

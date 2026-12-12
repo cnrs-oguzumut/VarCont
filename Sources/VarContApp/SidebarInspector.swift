@@ -66,11 +66,20 @@ public struct SidebarInspector: View {
         .onChange(of: vm.ny2D) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.transverseBC2D) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfKind) { _, newKind in
-            if !vm.isSuppressingPresetEdits && newKind == .at1 && !vm.pfIrreversible {
+            if !vm.isSuppressingPresetEdits && (newKind == .at1 || vm.pf2DRequiresIrreversibility) && !vm.pfIrreversible {
                 vm.pfIrreversible = true
             }
             vm.noteUserConfigEdit()
             vm.refreshPotentialPreview()
+        }
+        .onChange(of: vm.pfDamageLaw) { _, _ in
+            if !vm.isSuppressingPresetEdits && vm.pf2DRequiresIrreversibility && !vm.pfIrreversible {
+                vm.pfIrreversible = true
+            }
+            vm.noteUserConfigEdit()
+            if vm.activeSheet != .damageLaw2D {
+                vm.refreshPotentialPreview()
+            }
         }
         .onChange(of: vm.pfIrreversible) { _, _ in vm.noteUserConfigEdit(); vm.refreshPotentialPreview() }
         .onChange(of: vm.pfIrreversibilityMode) { _, _ in vm.noteUserConfigEdit(); if vm.isPhaseField2DMode { vm.refreshPotentialPreview() } }
@@ -208,7 +217,13 @@ public struct SidebarInspector: View {
         .onChange(of: vm.pf1DSolverMode) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pf1DSweepDirection) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pf1DKind) { _, newKind in
-            if !vm.isSuppressingPresetEdits && newKind == .at1 && !vm.pf1DIrreversible {
+            if !vm.isSuppressingPresetEdits && (newKind == .at1 || vm.pf1DRequiresIrreversibility) && !vm.pf1DIrreversible {
+                vm.pf1DIrreversible = true
+            }
+            vm.noteUserConfigEdit()
+        }
+        .onChange(of: vm.pf1DDamageLaw) { _, _ in
+            if !vm.isSuppressingPresetEdits && vm.pf1DRequiresIrreversibility && !vm.pf1DIrreversible {
                 vm.pf1DIrreversible = true
             }
             vm.noteUserConfigEdit()
@@ -369,16 +384,34 @@ public struct SidebarInspector: View {
                     cSym: 0.0,
                     eulerianParam: vm.eulerianParam,
                     pfKind: vm.pf1DKind,
-                    pfIrreversible: vm.pf1DKind == .at1 || vm.pf1DIrreversible,
+                    damageLawConfig: vm.pf1DDamageLaw,
+                    damageLawCw: vm.compiled1DDamageLaw.cw,
+                    pfIrreversible: vm.pf1DRequiresIrreversibility || vm.pf1DIrreversible,
                     pf1DSplit: vm.pf1DSplit,
                     pf1DBC: vm.pf1DBC,
                     pf1DSubstrateMode: vm.pf1DSubstrateMode
                 )
 
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Model")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    HStack(spacing: 6) {
+                        Text("Model")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 4)
+                        Button {
+                            vm.presentSheet(.damageLaw1D)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "function")
+                                Text(vm.pf1DDamageLaw.kind == .standardQuadratic ? "Law: Quad…" : vm.pf1DDamageLaw.shortBadge)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .tint((vm.pf1DDamageLaw.kind == .custom && vm.formulaError != nil) ? Color.red : (vm.pf1DDamageLaw.kind == .standardQuadratic ? nil : Color.accentColor))
+                        .help("Open Damage & Dissipation Law Studio (Borden, Wu PF-CZM, Lorentz/Hu–Dolbow, KKL, or Custom symbolic formulas)")
+                    }
                     Picker("Model", selection: $vm.pf1DKind) {
                         ForEach(PhaseFieldModelKind.allCases) { kind in
                             Text(kind == .at1 ? "AT1 (Linear)" : "AT2 (Quad)").tag(kind)
@@ -387,6 +420,14 @@ public struct SidebarInspector: View {
                     .labelsHidden()
                     .pickerStyle(.segmented)
                     .controlSize(.small)
+                    .disabled(vm.pf1DDamageLaw.overridesDissipation)
+                    .help(vm.pf1DDamageLaw.overridesDissipation ? "Locked because the active damage law defines w(α) directly." : "Choose standard AT1 (linear w=α) or AT2 (quadratic w=α²) dissipation.")
+                    if vm.isPhaseField1DMode, let err = vm.formulaError {
+                        Label(err, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.red)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
 
                 VStack(alignment: .leading, spacing: 4) {
@@ -403,11 +444,11 @@ public struct SidebarInspector: View {
                     .controlSize(.small)
                 }
 
-                Toggle("Irreversible damage (α̇ ≥ 0)", isOn: vm.pf1DKind == .at1 ? .constant(true) : $vm.pf1DIrreversible)
+                Toggle("Irreversible damage (α̇ ≥ 0)", isOn: vm.pf1DRequiresIrreversibility ? .constant(true) : $vm.pf1DIrreversible)
                     .font(.callout)
-                    .disabled(vm.pf1DKind == .at1)
+                    .disabled(vm.pf1DRequiresIrreversibility)
 
-                if vm.pf1DKind == .at1 || vm.pf1DIrreversible {
+                if vm.pf1DRequiresIrreversibility || vm.pf1DIrreversible {
                     Picker("Constraint", selection: $vm.pf1DIrreversibilityMode) {
                         ForEach(PhaseFieldIrreversibilityMode.allCases) { mode in
                             Text(mode.rawValue).tag(mode)
@@ -428,12 +469,23 @@ public struct SidebarInspector: View {
                     let E = max(1e-8, vm.pf1DYoungE)
                     let Gc = max(0.0, vm.pf1DGc)
                     let ell = max(1e-8, vm.pf1DEll)
-                    if vm.pf1DKind == .at1 {
-                        let epsC = sqrt(3.0 * Gc / (8.0 * E * ell))
-                        return String(format: "AT1 nucleation ε_c ≈ %.4f · σ_c ≈ %.4f", epsC, E * epsC)
-                    } else {
+                    let compiled1D = vm.compiled1DDamageLaw
+                    let lawLabel: String = {
+                        if vm.pf1DDamageLaw.overridesDissipation { return vm.pf1DDamageLaw.shortBadge }
+                        let baseTag = (vm.pf1DKind == .at1) ? "AT1" : "AT2"
+                        return vm.pf1DDamageLaw.kind == .standardQuadratic ? baseTag : "\(baseTag)·\(vm.pf1DDamageLaw.shortBadge)"
+                    }()
+                    let psiT = compiled1D.elasticThresholdPsi(gc: Gc, ell: ell)
+                    if psiT > 1e-12 && psiT.isFinite {
+                        let epsC = sqrt(2.0 * psiT / E)
+                        return String(format: "%@ threshold ε_c ≈ %.4f · σ_c ≈ %.4f", lawLabel, epsC, E * epsC)
+                    } else if !psiT.isFinite {
+                        return String(format: "%@ barrier (ψ_thresh = ∞) · ℓ/L = %.3f", lawLabel, ell / max(1e-6, vm.pf1DLengthL))
+                    } else if compiled1D.isStandardQuadraticAT1OrAT2 {
                         let epsP = sqrt(Gc / (3.0 * E * ell))
                         return String(format: "AT2 peak ε_p ≈ %.4f · ℓ/L = %.3f", epsP, ell / max(1e-6, vm.pf1DLengthL))
+                    } else {
+                        return String(format: "%@ smooth · c_w=%.4g · ℓ/L = %.3f", lawLabel, compiled1D.cw, ell / max(1e-6, vm.pf1DLengthL))
                     }
                 }()
                 Text(critStr)
@@ -595,8 +647,10 @@ public struct SidebarInspector: View {
                     cSym: 0.0,
                     eulerianParam: vm.eulerianParam,
                     pfKind: vm.pfKind,
+                    damageLawConfig: vm.pfDamageLaw,
+                    damageLawCw: vm.compiled2DDamageLaw.cw,
                     pfSplit: vm.pfSplit,
-                    pfIrreversible: vm.pfKind == .at1 || vm.pfIrreversible,
+                    pfIrreversible: vm.pf2DRequiresIrreversibility || vm.pfIrreversible,
                     pfBCX: vm.pfBCX,
                     pfBCY: vm.pfBCY,
                     pfUseOutOfPlane: vm.pfUseOutOfPlane,
@@ -604,9 +658,25 @@ public struct SidebarInspector: View {
                 )
 
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Damage Model")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    HStack(spacing: 6) {
+                        Text("Damage Model")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 4)
+                        Button {
+                            vm.presentSheet(.damageLaw2D)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "function")
+                                Text(vm.pfDamageLaw.kind == .standardQuadratic ? "Law: Quad…" : vm.pfDamageLaw.shortBadge)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .tint((vm.pfDamageLaw.kind == .custom && vm.formulaError != nil) ? Color.red : (vm.pfDamageLaw.kind == .standardQuadratic ? nil : Color.accentColor))
+                        .help("Open Damage & Dissipation Law Studio (Standard, Borden, Wu PF-CZM, Lorentz/Hu–Dolbow, KKL, or Custom symbolic Jet2 formulas)")
+                    }
                     Picker("Damage Model", selection: $vm.pfKind) {
                         Text("AT2 (Smooth)").tag(PhaseFieldModelKind.at2)
                         Text("AT1 (Threshold)").tag(PhaseFieldModelKind.at1)
@@ -614,14 +684,22 @@ public struct SidebarInspector: View {
                     .labelsHidden()
                     .pickerStyle(.segmented)
                     .controlSize(.small)
+                    .disabled(vm.pfDamageLaw.overridesDissipation)
+                    .help(vm.pfDamageLaw.overridesDissipation ? "Locked because the active damage law defines w(α) directly." : "Choose standard AT1 (linear w=α) or AT2 (quadratic w=α²) dissipation.")
+                    if vm.isPhaseField2DMode, let err = vm.formulaError {
+                        Label(err, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.red)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
 
-                Toggle("Irreversibility (α̇ ≥ 0)", isOn: vm.pfKind == .at1 ? .constant(true) : $vm.pfIrreversible)
+                Toggle("Irreversibility (α̇ ≥ 0)", isOn: vm.pf2DRequiresIrreversibility ? .constant(true) : $vm.pfIrreversible)
                     .font(.callout)
-                    .disabled(vm.pfKind == .at1)
-                    .help(vm.pfKind == .at1 ? "AT1 fracture is always irreversible (α̇ ≥ 0)." : "Enforce unilateral damage irreversibility α̇(x) ≥ 0.")
+                    .disabled(vm.pf2DRequiresIrreversibility)
+                    .help(vm.pf2DRequiresIrreversibility ? "This dissipation law (w'(0) > 0) requires irreversibility (α̇ ≥ 0)." : "Enforce unilateral damage irreversibility α̇(x) ≥ 0.")
 
-                if vm.pfIrreversible || vm.pfKind == .at1 {
+                if vm.pfIrreversible || vm.pf2DRequiresIrreversibility {
                     Picker("Irreversibility Law", selection: $vm.pfIrreversibilityMode) {
                         Text("Pointwise (α̇ ≥ 0)").tag(PhaseFieldIrreversibilityMode.monotoneEverywhere)
                         Text("Crack-Set (α ≥ 0.95)").tag(PhaseFieldIrreversibilityMode.crackSetThreshold)
@@ -824,7 +902,7 @@ public struct SidebarInspector: View {
                             Text(String(format: "k_int = %.2f · yield slip w_y = %.3g", ks, wy))
                                 .font(.system(size: 9.5, design: .monospaced))
                                 .foregroundStyle(.secondary)
-                            if !vm.pfUseBilayerSubstrate && vm.pfSubstratePlasticity == .elastoplastic && vm.pfSolverMode == .continuation && !vm.pfIrreversible && vm.pfKind == .at2 {
+                            if !vm.pfUseBilayerSubstrate && vm.pfSubstratePlasticity == .elastoplastic && vm.pfSolverMode == .continuation && !vm.pfIrreversible && !vm.pf2DRequiresIrreversibility {
                                 Text("Reversible continuation uses Huber; use L-BFGS or Irreversible for J₂ history.")
                                     .font(.system(size: 9))
                                     .foregroundStyle(.orange)
@@ -931,13 +1009,13 @@ public struct SidebarInspector: View {
                             .clipShape(RoundedRectangle(cornerRadius: 6))
                             .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.primary.opacity(0.10), lineWidth: 1))
 
-                        let showIrrev = vm.pfIrreversible || vm.pfKind == .at1
+                        let showIrrev = vm.pfIrreversible || vm.pf2DRequiresIrreversibility
                         let biTag = stabMap.isBilayer ? (stabMap.substrateYielded ? " · 5-DOF J₂" : " · 5-DOF") : ""
                         if showIrrev {
                             let uniStr = stabMap.muUnilateral.isFinite
                                 ? String(format: "%.4g", stabMap.muUnilateral)
                                 : "∞"
-                            if vm.pfKind == .at1 {
+                            if stabMap.muElasticThreshold > 0.0 && stabMap.muElasticThreshold.isFinite {
                                 let at1Text = (stabMap.muThreshold > stabMap.muElasticThreshold * 1.005)
                                     ? String(format: "ε̄_e=%.4g · ε̄_b=%.4g · ε̄_s=%@%@", stabMap.muElasticThreshold, stabMap.muThreshold, uniStr, biTag)
                                     : String(format: "ε̄_e=ε̄_b=%.4g · ε̄_s=%@ (δα≥0)%@", stabMap.muElasticThreshold, uniStr, biTag)
@@ -946,7 +1024,7 @@ public struct SidebarInspector: View {
                                     .foregroundStyle(.secondary)
                                     .lineLimit(2)
                                     .fixedSize(horizontal: false, vertical: true)
-                                    .help("ε̄_e: AT1 elastic damage nucleation threshold. ε̄_b: rate-bifurcation strain where min_q S(q; ε̄) = 0. ε̄_s: unilateral fixed-load stability limit where F₂[δα; ε̄] ≤ 0 first admits δα(x) ≥ 0 despite S(0) > 0.")
+                                    .help("ε̄_e: elastic damage nucleation threshold (where α = 0 loses local optimality). ε̄_b: rate-bifurcation strain where min_q S(q; ε̄) = 0. ε̄_s: unilateral fixed-load stability limit where F₂[δα; ε̄] ≤ 0 first admits δα(x) ≥ 0 despite S(0) > 0.")
                             } else {
                                 Text(String(format: "ε̄_b=%.4g · ε̄_s=%@ (δα≥0)%@", stabMap.muThreshold, uniStr, biTag))
                                     .font(.system(size: 9.5, weight: .medium, design: .monospaced))
@@ -1833,14 +1911,14 @@ public struct SidebarInspector: View {
     private var recursionAndContinuationSection: some View {
         let bilayerActive2D = vm.useElasticFoundation && vm.pfUseBilayerSubstrate
         let is2DPDAS = vm.isPhaseField2DMode && !vm.pfUseOutOfPlane && vm.pfSolverMode == .continuation
-            && (vm.pfIrreversible || vm.pfKind == .at1 || bilayerActive2D)
-        let isReversibleBilayerPDAS = is2DPDAS && bilayerActive2D && !(vm.pfIrreversible || vm.pfKind == .at1)
+            && (vm.pfIrreversible || vm.pf2DRequiresIrreversibility || bilayerActive2D)
+        let isReversibleBilayerPDAS = is2DPDAS && bilayerActive2D && !(vm.pfIrreversible || vm.pf2DRequiresIrreversibility)
         let is2DPFLBFGS = vm.isPhaseField2DMode && vm.pfSolverMode == .quasiStaticLBFGS
         let is1DPFLBFGS = vm.isPhaseField1DMode && vm.effectivePF1DSolverMode == .quasiStaticLBFGS
         let is1DElasticLBFGS = vm.is1DElasticMode && vm.oneDSolverMode == .quasiStaticLBFGS
         let isLBFGS = is2DPFLBFGS || is1DPFLBFGS || is1DElasticLBFGS
         let isIrrevPDAS = is2DPDAS
-            || (vm.isPhaseField1DMode && vm.effectivePF1DSolverMode == .continuation && (vm.pf1DIrreversible || vm.pf1DKind == .at1))
+            || (vm.isPhaseField1DMode && vm.effectivePF1DSolverMode == .continuation && (vm.pf1DIrreversible || vm.pf1DRequiresIrreversibility))
         let cardTitle = isLBFGS
             ? "Quasi-Static L-BFGS Solver"
             : (isIrrevPDAS ? (isReversibleBilayerPDAS ? "Quasi-Static PDAS Solver" : "Irreversible PDAS Solver") : "Continuation Engine")
@@ -1851,7 +1929,7 @@ public struct SidebarInspector: View {
                 if vm.isPhaseField2DMode {
                     let bilayerActive = vm.useElasticFoundation && vm.pfUseBilayerSubstrate
                     let mustUseLBFGS = vm.pfUseOutOfPlane
-                    let leftSegmentLabel = (!vm.pfUseOutOfPlane && (vm.pfIrreversible || vm.pfKind == .at1 || bilayerActive))
+                    let leftSegmentLabel = (!vm.pfUseOutOfPlane && (vm.pfIrreversible || vm.pf2DRequiresIrreversibility || bilayerActive))
                         ? "PDAS"
                         : "Continuation"
                     Picker("Solver Mode", selection: $vm.pfSolverMode) {
@@ -1964,7 +2042,9 @@ public struct SidebarInspector: View {
                             .foregroundStyle(.secondary)
                     } else if vm.pfUseGPUAcceleration {
                         let gpuStatusText: String = {
-                            if vm.pfLiveInnerPreview || vm.pfRecordInnerSteps {
+                            if !vm.pfDamageLaw.kind.supportsMetalGPU {
+                                return "Custom damage law — auto CPU"
+                            } else if vm.pfLiveInnerPreview || vm.pfRecordInnerSteps {
                                 return "Inner-step preview/recording — auto CPU"
                             } else if vm.pfSplit == .cubicNoTension {
                                 return "Cubic No-Tension split — auto CPU"
@@ -2516,10 +2596,10 @@ private struct RunFooterBar: View {
                                 || (vm.is1DElasticMode && vm.oneDSolverMode == .quasiStaticLBFGS) {
                                 return "Run Quasi-Static L-BFGS"
                             } else if vm.isPhaseField2DMode && !vm.pfUseOutOfPlane && vm.pfSolverMode == .continuation
-                                && (vm.pfIrreversible || vm.pfKind == .at1 || bilayer2D) {
-                                return (vm.pfIrreversible || vm.pfKind == .at1) ? "Run Irreversible PDAS" : "Run Quasi-Static PDAS"
+                                && (vm.pfIrreversible || vm.pf2DRequiresIrreversibility || bilayer2D) {
+                                return (vm.pfIrreversible || vm.pf2DRequiresIrreversibility) ? "Run Irreversible PDAS" : "Run Quasi-Static PDAS"
                             } else if vm.isPhaseField1DMode && vm.effectivePF1DSolverMode == .continuation
-                                && (vm.pf1DIrreversible || vm.pf1DKind == .at1) {
+                                && (vm.pf1DIrreversible || vm.pf1DRequiresIrreversibility) {
                                 return "Run Irreversible PDAS"
                             } else {
                                 return "Run Continuation"
@@ -2917,6 +2997,8 @@ struct EnergyFunctionalFormulaCard: View {
     var transverseBC2D: TransverseBC2D = .natural
     var loadingThetaDeg2D: Double = 0.0
     var pfKind: PhaseFieldModelKind = .at2
+    var damageLawConfig: PhaseFieldDamageLawConfig = .standardQuadratic
+    var damageLawCw: Double? = nil
     var pfSplit: ElasticEnergySplit = .isotropic
     var pfIrreversible: Bool = false
     var pfBCX: EdgeBC2D = .dirichlet
@@ -2935,6 +3017,35 @@ struct EnergyFunctionalFormulaCard: View {
     }
     private func sup(_ s: String) -> Text {
         Text(s).font(.system(size: 7.5, weight: .medium, design: .serif)).baselineOffset(4.0)
+    }
+
+    private func dissipationTermAndCwLabel() -> (wTerm: Text, cwLabel: String) {
+        switch damageLawConfig.kind {
+        case .wuPFCZM:
+            return (base("(2α−α") + sup("2") + base(")/ℓ"), "π")
+        case .lorentzHuDolbow:
+            return (base("α/ℓ"), "8/3")
+        case .custom where damageLawConfig.customWMode == .wuQuadratic:
+            return (base("(2α−α") + sup("2") + base(")/ℓ"), "π")
+        case .custom where damageLawConfig.customWMode == .customFormula:
+            let cwStr = damageLawCw.map { String(format: "%.4g", $0) } ?? "c_w"
+            return (base("w(α)/ℓ"), cwStr)
+        default:
+            let wTerm = (pfKind == .at2) ? (base("α") + sup("2") + base("/ℓ")) : base("α/ℓ")
+            let cwLabel = (pfKind == .at2) ? "2" : "8/3"
+            return (wTerm, cwLabel)
+        }
+    }
+
+    private func damageBadgeLabel() -> String {
+        if damageLawConfig.overridesDissipation {
+            return damageLawConfig.shortBadge
+        }
+        let baseTag = (pfKind == .at1) ? "AT1" : "AT2"
+        if damageLawConfig.kind == .standardQuadratic {
+            return baseTag
+        }
+        return "\(baseTag) · \(damageLawConfig.shortBadge)"
     }
 
     private var equationText: Text {
@@ -2957,8 +3068,7 @@ struct EnergyFunctionalFormulaCard: View {
                 return core + base(" ] dX")
             }
         case .phaseField2D:
-            let wTerm = (pfKind == .at2) ? (base("α") + sup("2") + base("/ℓ")) : base("α/ℓ")
-            let cwLabel = (pfKind == .at2) ? "2" : "8/3"
+            let (wTerm, cwLabel) = dissipationTermAndCwLabel()
             let lhs: Text = (useElasticFoundation && pfUseBilayerSubstrate)
                 ? (base("E[w") + sub("f") + base(",α,w") + sub("s") + base("]"))
                 : base("E[u,α]")
@@ -2977,8 +3087,7 @@ struct EnergyFunctionalFormulaCard: View {
             }
             return core + base(" ] dX")
         case .phaseField1D:
-            let wTerm = (pfKind == .at2) ? (base("α") + sup("2") + base("/ℓ")) : base("α/ℓ")
-            let cwLabel = (pfKind == .at2) ? "2" : "8/3"
+            let (wTerm, cwLabel) = dissipationTermAndCwLabel()
             let elasticTerm: Text = (pf1DSplit == .isotropic)
                 ? (base(" [ ½ g(α) E ε") + sup("2"))
                 : (base(" [ g(α)ψ") + sup("+") + base("(ε) + ψ") + sup("−") + base("(ε)"))
@@ -3021,7 +3130,7 @@ struct EnergyFunctionalFormulaCard: View {
             let irrev = pfIrreversible ? "Irrev (α̇≥0)" : "Reversible"
             let biTag = (useElasticFoundation && pfUseBilayerSubstrate) ? " · Bilayer 5-DOF" : ""
             let oopTag = pfUseOutOfPlane ? " · FvK+MITC4" : ""
-            return "\(pfKind == .at1 ? "AT1" : "AT2") · \(pfSplit.rawValue) · \(irrev) · \(pfBCX.rawValue)×\(pfBCY.rawValue)\(biTag)\(oopTag)"
+            return "\(damageBadgeLabel()) · \(pfSplit.rawValue) · \(irrev) · \(pfBCX.rawValue)×\(pfBCY.rawValue)\(biTag)\(oopTag)"
         case .phaseField1D:
             let irrev = pfIrreversible ? "Irrev (α̇≥0)" : "Reversible"
             let splitLabel = (pf1DSplit == .isotropic) ? "No Split" : "Tension Split"
@@ -3032,7 +3141,7 @@ struct EnergyFunctionalFormulaCard: View {
                 case .deformableContinuum: return "Deformable Sub."
                 }
             }()
-            return "\(pfKind == .at1 ? "AT1" : "AT2") · \(splitLabel) · \(irrev) · \(pf1DBC.rawValue) · \(subLabel)"
+            return "\(damageBadgeLabel()) · \(splitLabel) · \(irrev) · \(pf1DBC.rawValue) · \(subLabel)"
         case .eulerian:
             let paramText = (eulerianParam == .meanAntiStrainP) ? "μ=1/λ" : "μ=λ"
             return "X(0)=0, X(λ)=1 · η=X'>0 · \(paramText) · P=dJ/dλ"
