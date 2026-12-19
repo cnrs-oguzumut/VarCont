@@ -7,9 +7,12 @@ import VarContCore
 final class VarContProjectLaunchCoordinator {
     static let shared = VarContProjectLaunchCoordinator()
     private var pendingURL: URL? = nil
+    private var pendingSweepURL: URL? = nil
     private var lastDeliveredURL: URL? = nil
     private var lastDeliveredAt: Date = .distantPast
     weak var activeViewModel: StudioViewModel? = nil
+    weak var activeSweepCoordinator: ParameterSweepCoordinator? = nil
+    var openSweepWindowAction: (() -> Void)? = nil
 
     func enqueueOrOpen(_ url: URL) {
         let stdURL = url.standardizedFileURL
@@ -20,6 +23,16 @@ final class VarContProjectLaunchCoordinator {
         lastDeliveredURL = stdURL
         lastDeliveredAt = now
 
+        if stdURL.pathExtension.lowercased() == SweepStudyDocument.fileExtension {
+            if let sweep = activeSweepCoordinator {
+                openSweepWindowAction?()
+                sweep.openStudy(from: url)
+            } else {
+                pendingSweepURL = url
+            }
+            return
+        }
+
         if let vm = activeViewModel {
             VarContProjectIO.loadProject(vm: vm, from: url)
         } else {
@@ -27,11 +40,19 @@ final class VarContProjectLaunchCoordinator {
         }
     }
 
-    func attach(_ vm: StudioViewModel) {
+    func attach(_ vm: StudioViewModel, sweepCoordinator: ParameterSweepCoordinator? = nil) {
         activeViewModel = vm
+        if let sweepCoordinator {
+            activeSweepCoordinator = sweepCoordinator
+        }
         if let url = pendingURL {
             pendingURL = nil
             VarContProjectIO.loadProject(vm: vm, from: url)
+        }
+        if let sweepURL = pendingSweepURL, let sweep = activeSweepCoordinator {
+            pendingSweepURL = nil
+            openSweepWindowAction?()
+            sweep.openStudy(from: sweepURL)
         }
     }
 }
@@ -41,6 +62,15 @@ final class VarContAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApplication.shared.setActivationPolicy(.regular)
         NSApplication.shared.activate(ignoringOtherApps: true)
+        Task { @MainActor in
+            ParameterSweepCoordinator.pruneStaleSpillDirectories()
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        MainActor.assumeIsolated {
+            VarContProjectLaunchCoordinator.shared.activeSweepCoordinator?.cleanupTempSpills()
+        }
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
@@ -55,25 +85,136 @@ final class VarContAppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+struct OpenSweepWindowCommandView: View {
+    @Environment(\.openWindow) private var openWindow
+    let vm: StudioViewModel
+    let sweepCoordinator: ParameterSweepCoordinator
+
+    var body: some View {
+        Button("Parameter Sweep Pipeline…") {
+            if !sweepCoordinator.hasInitialized {
+                sweepCoordinator.captureFromStudio(vm, resetStudy: true)
+            }
+            openWindow(id: "sweep-pipeline")
+        }
+        .keyboardShortcut("p", modifiers: [.command, .option])
+    }
+}
+
+struct FocusedOpenCommandView: View {
+    let vm: StudioViewModel
+    @FocusedValue(\.activeSweepCoordinator) private var focusedSweep
+
+    var body: some View {
+        Button(focusedSweep != nil ? "Open Study (.vcsweep)…" : "Open Project (.vc)…") {
+            if let sweep = focusedSweep {
+                sweep.openStudyPanel()
+            } else {
+                VarContProjectIO.openProjectPanel(vm: vm)
+            }
+        }
+        .keyboardShortcut("o", modifiers: .command)
+        .disabled(focusedSweep?.isRunning ?? (vm.isSolving || vm.isExporting))
+    }
+}
+
+struct FocusedSaveCommandView: View {
+    let vm: StudioViewModel
+    @FocusedValue(\.activeSweepCoordinator) private var focusedSweep
+
+    var body: some View {
+        Button(focusedSweep != nil ? "Save Study" : "Save Project") {
+            if let sweep = focusedSweep {
+                sweep.saveStudy(forceSaveAs: false)
+            } else {
+                VarContProjectIO.saveProject(vm: vm, forceSaveAs: false)
+            }
+        }
+        .keyboardShortcut("s", modifiers: .command)
+        .disabled(focusedSweep != nil ? !(focusedSweep?.hasInitialized ?? false) : (vm.isSolving || vm.isExporting))
+
+        Button(focusedSweep != nil ? "Save Study As…" : "Save Project As…") {
+            if let sweep = focusedSweep {
+                sweep.saveStudy(forceSaveAs: true)
+            } else {
+                VarContProjectIO.saveProject(vm: vm, forceSaveAs: true)
+            }
+        }
+        .keyboardShortcut("s", modifiers: [.command, .shift])
+        .disabled(focusedSweep != nil ? !(focusedSweep?.hasInitialized ?? false) : (vm.isSolving || vm.isExporting))
+    }
+}
+
+struct FocusedRunCommandView: View {
+    let vm: StudioViewModel
+    @FocusedValue(\.activeSweepCoordinator) private var focusedSweep
+
+    var body: some View {
+        let sweepPausedResumable = (focusedSweep?.isPaused == true) && ((focusedSweep?.completedRunCount ?? 0) < (focusedSweep?.totalRunCount ?? 0))
+        let runTitle: String = {
+            if focusedSweep != nil {
+                return sweepPausedResumable ? "Resume Sweep" : "Run Sweep"
+            }
+            return "Run Continuation"
+        }()
+        Button(runTitle) {
+            if let sweep = focusedSweep {
+                if sweepPausedResumable {
+                    sweep.resumePaused()
+                } else {
+                    sweep.startSweep(onlyIncomplete: false)
+                }
+            } else {
+                vm.runContinuation()
+            }
+        }
+        .keyboardShortcut("r", modifiers: .command)
+        .disabled(
+            focusedSweep != nil
+                ? ((focusedSweep?.isRunning ?? false) || (focusedSweep?.showLicenseSheet ?? false) || (focusedSweep?.runs.isEmpty ?? true) || (focusedSweep?.generationError != nil))
+                : (vm.isSolving || vm.isExporting || vm.formulaError != nil)
+        )
+
+        Button(focusedSweep != nil ? "Cancel Sweep" : "Cancel Run") {
+            if let sweep = focusedSweep {
+                sweep.cancelSweep()
+            } else {
+                vm.cancelSolve()
+            }
+        }
+        .keyboardShortcut(".", modifiers: .command)
+        .disabled(focusedSweep != nil ? !(focusedSweep?.isRunning ?? false) : !vm.isSolving)
+    }
+}
+
 @main
 struct VarContApp: App {
     @NSApplicationDelegateAdaptor(VarContAppDelegate.self) private var appDelegate
     @State private var vm = StudioViewModel()
+    @State private var sweepCoordinator = ParameterSweepCoordinator()
     #if VARCONT_USE_SPARKLE
     @State private var updaterController = SparkleUpdaterController()
     #endif
 
     var body: some Scene {
         Window("VarCont — Variational Continuation Studio", id: "main") {
-            VarContRootView(vm: vm)
+            VarContRootView(vm: vm, sweepCoordinator: sweepCoordinator)
                 .frame(minWidth: 1120, minHeight: 720)
                 #if VARCONT_USE_SPARKLE
                 .onAppear {
                     let viewModel = vm
-                    updaterController.isBusySolving = { [weak viewModel] in viewModel?.isSolving ?? false }
+                    let sweep = sweepCoordinator
+                    updaterController.isBusySolving = { [weak viewModel, weak sweep] in
+                        (viewModel?.isSolving ?? false) || (sweep?.isRunning ?? false)
+                    }
+                    sweep.onRunStateChanged = { [weak updaterController] running in
+                        if !running {
+                            updaterController?.notifySolveFinished()
+                        }
+                    }
                 }
                 .onChange(of: vm.isSolving) { _, solving in
-                    if !solving {
+                    if !solving && !sweepCoordinator.isRunning {
                         updaterController.notifySolveFinished()
                     }
                 }
@@ -87,39 +228,19 @@ struct VarContApp: App {
             }
             #endif
             CommandGroup(replacing: .newItem) {
-                Button("Open Project (.vc)…") {
-                    VarContProjectIO.openProjectPanel(vm: vm)
-                }
-                .keyboardShortcut("o", modifiers: .command)
-                .disabled(vm.isSolving || vm.isExporting)
+                FocusedOpenCommandView(vm: vm)
             }
 
             CommandGroup(replacing: .saveItem) {
-                Button("Save Project") {
-                    VarContProjectIO.saveProject(vm: vm, forceSaveAs: false)
-                }
-                .keyboardShortcut("s", modifiers: .command)
-                .disabled(vm.isSolving || vm.isExporting)
-
-                Button("Save Project As…") {
-                    VarContProjectIO.saveProject(vm: vm, forceSaveAs: true)
-                }
-                .keyboardShortcut("s", modifiers: [.command, .shift])
-                .disabled(vm.isSolving || vm.isExporting)
+                FocusedSaveCommandView(vm: vm)
             }
 
             CommandMenu("Continuation") {
-                Button("Run Continuation") {
-                    vm.runContinuation()
-                }
-                .keyboardShortcut("r", modifiers: .command)
-                .disabled(vm.isSolving || vm.isExporting || vm.formulaError != nil)
+                FocusedRunCommandView(vm: vm)
 
-                Button("Cancel Run") {
-                    vm.cancelSolve()
-                }
-                .keyboardShortcut(".", modifiers: .command)
-                .disabled(!vm.isSolving)
+                Divider()
+
+                OpenSweepWindowCommandView(vm: vm, sweepCoordinator: sweepCoordinator)
 
                 Divider()
 
@@ -250,11 +371,37 @@ struct VarContApp: App {
                 }
             }
         }
+
+        Window("VarCont — Parameter Sweep Pipeline", id: "sweep-pipeline") {
+            ParameterSweepWindowView(coordinator: sweepCoordinator, vm: vm)
+                .frame(minWidth: 1100, minHeight: 700)
+                .onAppear {
+                    VarContProjectLaunchCoordinator.shared.attach(vm, sweepCoordinator: sweepCoordinator)
+                    #if VARCONT_USE_SPARKLE
+                    let viewModel = vm
+                    let sweep = sweepCoordinator
+                    updaterController.isBusySolving = { [weak viewModel, weak sweep] in
+                        (viewModel?.isSolving ?? false) || (sweep?.isRunning ?? false)
+                    }
+                    sweep.onRunStateChanged = { [weak updaterController] running in
+                        if !running {
+                            updaterController?.notifySolveFinished()
+                        }
+                    }
+                    #endif
+                }
+                .onOpenURL { url in
+                    VarContProjectLaunchCoordinator.shared.enqueueOrOpen(url)
+                }
+        }
+        .defaultSize(width: 1280, height: 820)
     }
 }
 
 struct VarContRootView: View {
     @Bindable var vm: StudioViewModel
+    let sweepCoordinator: ParameterSweepCoordinator
+    @Environment(\.openWindow) private var openWindow
     @AppStorage("varcont.hasSeenOnboarding.v1") private var hasSeenOnboarding: Bool = false
     @State private var lastPresentedSheet: ActiveStudioSheet? = nil
 
@@ -266,7 +413,7 @@ struct VarContRootView: View {
             }
 
             VSplitView {
-                BifurcationWorkspaceView(vm: vm)
+                BifurcationWorkspaceView(vm: vm, sweepCoordinator: sweepCoordinator)
                     .frame(minHeight: 380, maxHeight: .infinity)
                     .layoutPriority(1)
 
@@ -287,7 +434,10 @@ struct VarContRootView: View {
         }
         .navigationTitle(vm.windowTitle)
         .onAppear {
-            VarContProjectLaunchCoordinator.shared.attach(vm)
+            VarContProjectLaunchCoordinator.shared.openSweepWindowAction = { [openWindow] in
+                openWindow(id: "sweep-pipeline")
+            }
+            VarContProjectLaunchCoordinator.shared.attach(vm, sweepCoordinator: sweepCoordinator)
             if !hasSeenOnboarding {
                 vm.presentSheet(.onboarding)
             }

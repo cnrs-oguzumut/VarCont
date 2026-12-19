@@ -550,6 +550,8 @@ public final class StudioViewModel {
     public var activeNe: Int = 140
     public var currentProjectURL: URL? = nil
     public var hasUnsavedProjectChanges: Bool = false
+    /// Tracks the sweep run ID currently displayed in Main Studio so the Pipeline drift indicator does not false-positive.
+    public var loadedSweepRunID: UUID? = nil
     public var windowTitle: String {
         let baseTitle: String
         if let url = currentProjectURL {
@@ -1514,12 +1516,7 @@ public final class StudioViewModel {
     }
 
     private nonisolated static func formatLBFGSConvergenceSuffix(_ st: PhaseFieldLBFGSStats) -> String {
-        let gmgTag = st.usedGeometricMultigrid ? " · GMG" : ""
-        let cutbackTag = st.rejectedLoadSteps > 0 ? " · \(st.rejectedLoadSteps) cutbacks" : ""
-        guard st.maxStepGradNorm.isFinite else { return gmgTag + cutbackTag }
-        let nPts = st.totalLoadSteps + 1
-        let convTag = st.unconvergedSteps == 0 ? "all conv ✓" : "⚠ \(st.unconvergedSteps)/\(nPts) unconv"
-        return String(format: "%@%@ · max ‖g‖_P=%.2e (%@)", gmgTag, cutbackTag, st.maxStepGradNorm, convTag)
+        SimulationModelConfig.formatLBFGSConvergenceSuffix(st)
     }
 
     public func noteUserConfigEdit() {
@@ -1527,6 +1524,7 @@ public final class StudioViewModel {
             if selectedPreset != nil {
                 selectedPreset = nil
             }
+            loadedSweepRunID = nil
             hasUnsavedProjectChanges = true
         }
     }
@@ -2138,6 +2136,102 @@ public final class StudioViewModel {
 
         currentProjectURL = url
         hasUnsavedProjectChanges = false
+        loadedSweepRunID = nil
+        refreshPotentialPreview()
+    }
+
+    /// Loads a completed Parameter Sweep run into Main Studio without overwriting `currentProjectURL`
+    /// and without resetting Main Studio's `WorkspaceDisplayState`.
+    /// Clears `currentProjectURL` and leaves `hasUnsavedProjectChanges = true` so `⌘S` prompts Save As.
+    public func loadSweepRun(
+        runID: UUID,
+        config: SimulationModelConfig,
+        tree newTree: BifurcationTree,
+        continuationOptions: ContinuationOptions,
+        formulation: FormulationKind,
+        paramLabel: String,
+        ne: Int,
+        statusLabel: String,
+        rebuiltModel: (any VariationalModel)?
+    ) {
+        guard !isExporting else { return }
+        if isSolving {
+            cancelSolve()
+        }
+        presetSuppressionCount &+= 1
+        defer {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                guard let self else { return }
+                // Keep hasUnsavedProjectChanges = true and currentProjectURL = nil so Cmd+S always opens Save As.
+                self.hasUnsavedProjectChanges = true
+                self.presetSuppressionCount = max(0, self.presetSuppressionCount - 1)
+            }
+        }
+
+        stopTimelinePlayback()
+        applyModelConfig(config)
+
+        liveInnerSnapshot = nil
+        liveInnerRecord = nil
+        innerRecords = []
+        innerFrames = []
+        selectedInnerFrameIndex = 0
+        inspectingInnerSteps = false
+        playbackMode = .loadStepsOnly
+        conicInspection = nil
+        conicAutoSwitchToken = 0
+        progressFraction = 1.0
+        hiddenBranchIDs.removeAll()
+        inspection.hovered = nil
+        inspection.pinned = nil
+        resetAllZooms()
+
+        lastSolvedConfig = config
+        activeModel = rebuiltModel
+        activeContinuationOptions = continuationOptions
+        activeFormulation = formulation
+        activeParamLabel = paramLabel
+        activeNe = ne
+        tree = newTree
+
+        if let pf1D = rebuiltModel as? PhaseField1DModel {
+            switch pf1DProfileDisplayMode {
+            case .subPlasticStrain where !pf1D.usesSubstratePlasticHistory:
+                pf1DProfileDisplayMode = .damageAndStrain
+            case .interfaceSlip where !pf1D.usesInterfaceSlipHistory:
+                pf1DProfileDisplayMode = .damageAndStrain
+            case .toughnessGc where !pf1D.hasHeterogeneousGc:
+                pf1DProfileDisplayMode = .damageAndStrain
+            default:
+                break
+            }
+        }
+        if let pfModel = rebuiltModel as? any PhaseField2DInspectable {
+            field2DShowWireframe = (pfModel.mesh.quadIndices.count / 4) <= 3600
+        }
+
+        if let br = newTree.branches.first, let lastPt = br.points.last {
+            inspection.pinned = HoverInspectionState.Target(
+                branchID: br.id,
+                branchLabel: br.label,
+                pointIndex: br.points.count - 1,
+                point: lastPt,
+                colorIndex: 0
+            )
+        } else if let firstTriv = newTree.trivialSamples.first {
+            inspection.pinned = HoverInspectionState.Target(
+                branchID: nil,
+                branchLabel: "Trivial",
+                pointIndex: 0,
+                point: firstTriv,
+                colorIndex: 0
+            )
+        }
+
+        currentProjectURL = nil
+        hasUnsavedProjectChanges = true
+        loadedSweepRunID = runID
+        statusText = "\(statusLabel) — ⌘S to Save As .vc"
         refreshPotentialPreview()
     }
 
@@ -2234,6 +2328,7 @@ public final class StudioViewModel {
         }
         cancelConicCheck()
         conicInspection = nil
+        loadedSweepRunID = nil
 
         selectedPreset = preset
         hasUnsavedProjectChanges = markDirty
@@ -3806,78 +3901,16 @@ public final class StudioViewModel {
     }
 
     public func buildExplorerOptions() -> ExplorerOptions {
-        var lo = min(muMin, muMax)
-        var hi = max(muMin, muMax)
-        if !lo.isFinite { lo = formulation == .eulerian ? 0.1 : -1.0 }
-        if !hi.isFinite { hi = lo + 2.0 }
-        if formulation == .eulerian {
-            lo = max(1e-6, lo)
-        }
-        if hi <= lo + 1e-6 {
-            hi = lo + max(0.5, abs(lo) * 0.5)
-        }
-
-        var scanLo = min(muScanMin, muScanMax)
-        var scanHi = max(muScanMin, muScanMax)
-        if !scanLo.isFinite { scanLo = lo }
-        if !scanHi.isFinite { scanHi = hi }
-        if formulation == .eulerian {
-            scanLo = max(1e-6, scanLo)
-        }
-        if scanHi <= scanLo + 1e-6 {
-            scanLo = lo
-            scanHi = hi
-        }
-
-        let safeMaxSteps = max(50, min(20_000, maxSteps))
-        let safeDsInit = max(1e-4, dsInit.isFinite ? dsInit : 0.05)
-        let safeDsMax = max(safeDsInit, max(1e-3, dsMax.isFinite ? dsMax : 0.25))
-        let safeTheta = max(1e-4, thetaMu.isFinite ? thetaMu : 0.5)
-        let safeInitMu = (initialMuUnfolded.isFinite && initialMuUnfolded >= lo && initialMuUnfolded <= hi)
-            ? initialMuUnfolded
-            : 0.5 * (scanLo + scanHi)
-
-        let cont = ContinuationOptions(
-            muMin: lo,
-            muMax: hi,
-            dsInit: safeDsInit,
-            dsMin: 1e-5,
-            dsMax: safeDsMax,
-            maxSteps: safeMaxSteps,
-            thetaMu: safeTheta,
-            stopOnReconnect: true,
-            computeH1: computeH1,
-            refineFolds: true,
-            refineMaxwells: true,
-            trackedEigsCount: 10
-        )
         let clampedLoadSteps = max(4, min(5000, pfLBFGSLoadSteps))
         if clampedLoadSteps != pfLBFGSLoadSteps { pfLBFGSLoadSteps = clampedLoadSteps }
-        let irrevSteps: Int? = ((formulation == .phaseField2D && (pf2DRequiresIrreversibility || pfIrreversible || (useElasticFoundation && pfUseBilayerSubstrate)))
-            || (formulation == .phaseField1D && (pf1DRequiresIrreversibility || pf1DIrreversible || pf1DRequiresLBFGS))) ? clampedLoadSteps : nil
-        return ExplorerOptions(
-            muScanMin: scanLo,
-            muScanMax: scanHi,
-            nScanTrivial: 220,
-            maxPrimaryModes: max(1, min(16, maxPrimaryModes)),
-            maxDepth: max(1, min(3, maxDepth)),
-            maxTotalBranches: max(1, min(60, maxTotalBranches)),
-            traceBothSignsForEvenModes: traceBothSignsEven,
-            traceBothSignsForOddModes: traceBothSignsOdd,
-            traceBothSignsForSecondary: traceBothSignsSecondary,
-            deduplicateMirrorTwins: deduplicateMirrorTwins,
-            autoPinEvenInteriorModes: autoPinEvenInterior,
-            continuation: cont,
-            initialMuForNoTrivial: safeInitMu,
-            irreversibleLoadSteps: irrevSteps,
-            enableDiscreteConicStability: pfPDASConicStability
-        )
+        return captureModelConfig().buildExplorerOptions()
     }
 
     public func runContinuation() {
         NSApp?.keyWindow?.makeFirstResponder(nil)
         cancelSolve()
         conicInspection = nil
+        loadedSweepRunID = nil
         guard let model = buildModel() else {
             statusText = formulaError ?? "Invalid model configuration."
             return
@@ -3900,44 +3933,16 @@ public final class StudioViewModel {
         let isLBFGS1DElastic = (is1DElasticMode && oneDSolverMode == .quasiStaticLBFGS)
         let isLBFGS1DPF = (formulation == .phaseField1D && effectivePF1DSolverMode == .quasiStaticLBFGS)
         let isLBFGSMode = isLBFGS2D || isLBFGS1DElastic || isLBFGS1DPF
-        let lbfgsOpts = PhaseFieldLBFGSOptions(
-            muMin: expOpts.continuation.muMin,
-            muMax: expOpts.continuation.muMax,
-            nLoadSteps: max(4, min(5000, pfLBFGSLoadSteps)),
-            backend: pfLBFGSBackend,
-            preconditioner: pfLBFGSPreconditioner,
-            historyM: max(3, min(40, pfLBFGSHistoryM)),
-            maxLBFGSIters: 600,
-            gradTol: max(1e-9, min(1e-2, pfLBFGSGradTol.isFinite ? pfLBFGSGradTol : 1e-5)),
-            alMaxOuter: 8,
-            alConstraintTol: 1e-5,
-            noiseAmplitude: max(0.0, min(0.25, pfLBFGSNoiseAmp.isFinite ? pfLBFGSNoiseAmp : 0.01)),
-            noiseSeed: UInt64(max(0, pfLBFGSNoiseSeed)),
-            computeStability: pfLBFGSComputeStability,
-            enableAlgorithm3Escape: pfLBFGSAlgorithm3Escape,
-            recordInnerHistory: pfRecordInnerSteps,
-            innerFrameStride: strideVal,
-            emitLiveInnerStates: pfLiveInnerPreview,
-            useGPUAcceleration: pfUseGPUAcceleration,
-            adaptiveLoadStepping: pfAdaptiveLoadStepping
+        let lbfgsOpts = runConfig.buildLBFGSOptions(
+            expOpts: expOpts,
+            forceCPU: false,
+            recordInner: pfRecordInnerSteps,
+            livePreview: pfLiveInnerPreview
         )
-        let oneDLBFGSOpts = OneDLBFGSOptions(
-            backend: pfLBFGSBackend,
-            preconditioner: pfLBFGSPreconditioner,
-            muStart: expOpts.continuation.muMin,
-            muEnd: expOpts.continuation.muMax,
-            sweepDirection: (formulation == .phaseField1D) ? pf1DSweepDirection : oneDSweepDirection,
-            nSteps: max(4, min(5000, is1DElasticMode ? oneDLBFGSLoadSteps : pfLBFGSLoadSteps)),
-            historyM: max(3, min(40, pfLBFGSHistoryM)),
-            maxItersPerStep: 1500,
-            gradTol: max(1e-10, min(1e-2, is1DElasticMode ? oneDLBFGSGradTol : pfLBFGSGradTol)),
-            alConstraintTol: 1e-5,
-            noiseAmplitude: max(0.0, min(0.25, is1DElasticMode ? oneDLBFGSNoiseAmp : pfLBFGSNoiseAmp)),
-            noiseSeed: UInt64(max(0, pfLBFGSNoiseSeed)),
-            computeStability: is1DElasticMode ? pfLBFGSComputeStability : (pfLBFGSComputeStability && !pf1DRequiresLBFGS),
-            recordInnerHistory: pfRecordInnerSteps,
-            innerFrameStride: strideVal,
-            emitLiveInnerStates: pfLiveInnerPreview
+        let oneDLBFGSOpts = runConfig.buildOneDLBFGSOptions(
+            expOpts: expOpts,
+            recordInner: pfRecordInnerSteps,
+            livePreview: pfLiveInnerPreview
         )
         solveGeneration &+= 1
         let gen = solveGeneration

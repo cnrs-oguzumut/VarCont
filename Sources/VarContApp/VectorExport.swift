@@ -136,7 +136,7 @@ public enum VectorExporter {
 
     // MARK: - Shared PDF & PNG Rasterization Helpers
 
-    nonisolated private static func makePDFData(pageSize: CGSize, drawFlipped: (CGContext) -> Void) -> Data? {
+    nonisolated static func makePDFData(pageSize: CGSize, drawFlipped: (CGContext) -> Void) -> Data? {
         let pdfData = NSMutableData()
         var mediaBox = CGRect(origin: .zero, size: pageSize)
         guard let consumer = CGDataConsumer(data: pdfData as CFMutableData),
@@ -152,7 +152,7 @@ public enum VectorExporter {
         return pdfData as Data
     }
 
-    nonisolated private static func makePNGData(pageSize: CGSize, scale: CGFloat = 3.0, drawFlipped: (CGContext) -> Void) -> Data? {
+    nonisolated static func makePNGData(pageSize: CGSize, scale: CGFloat = 3.0, drawFlipped: (CGContext) -> Void) -> Data? {
         let pxW = max(16, Int((pageSize.width * scale).rounded()))
         let pxH = max(16, Int((pageSize.height * scale).rounded()))
         guard let rep = NSBitmapImageRep(

@@ -5,9 +5,12 @@ import VarContCore
 /// instant zero-recompute X/Y measure switching, drag-to-zoom, and 120 fps linked crosshairs.
 public struct BifurcationWorkspaceView: View {
     @Bindable var vm: StudioViewModel
+    var sweepCoordinator: ParameterSweepCoordinator? = nil
+    @Environment(\.openWindow) private var openWindow
 
-    public init(vm: StudioViewModel) {
+    public init(vm: StudioViewModel, sweepCoordinator: ParameterSweepCoordinator? = nil) {
         self.vm = vm
+        self.sweepCoordinator = sweepCoordinator
     }
 
     public var body: some View {
@@ -87,6 +90,34 @@ public struct BifurcationWorkspaceView: View {
             }
             .buttonStyle(.borderless)
             .help("Reset Zoom on All Panels")
+
+            if let sweep = sweepCoordinator {
+                Button {
+                    if !sweep.hasInitialized {
+                        sweep.captureFromStudio(vm, resetStudy: true)
+                    }
+                    openWindow(id: "sweep-pipeline")
+                } label: {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 4) {
+                            if sweep.isRunning {
+                                ProgressView().controlSize(.mini)
+                                Text("\(sweep.completedRunCount)/\(sweep.totalRunCount)")
+                                    .font(.caption.monospacedDigit().weight(.medium))
+                            } else {
+                                Label("Pipeline", systemImage: "square.stack.3d.up")
+                                    .font(.caption.weight(.medium))
+                            }
+                        }
+                        Image(systemName: sweep.isRunning ? "square.stack.3d.up.fill" : "square.stack.3d.up")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(sweep.isRunning ? Color.accentColor : Color.primary)
+                    }
+                }
+                .buttonStyle(.borderless)
+                .fixedSize()
+                .help("Open Parameter Sweep Pipeline (⌥⌘P)")
+            }
 
             Spacer(minLength: 4)
 
