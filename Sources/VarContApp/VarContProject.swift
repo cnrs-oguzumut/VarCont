@@ -724,6 +724,591 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
             }
         }
     }
+
+    // MARK: - Semantic Equivalence (ignores UUIDs & UI-only preview/recording flags)
+
+    public func isPhysicallyEquivalent(to other: SimulationModelConfig) -> Bool {
+        func sameD(_ a: Double, _ b: Double) -> Bool {
+            (a.isNaN && b.isNaN) || a == b
+        }
+        func samePt(_ a: Point2D, _ b: Point2D) -> Bool {
+            sameD(a.x, b.x) && sameD(a.y, b.y)
+        }
+        func samePts(_ a: [Point2D], _ b: [Point2D]) -> Bool {
+            guard a.count == b.count else { return false }
+            return zip(a, b).allSatisfy(samePt)
+        }
+        func sameNamedParams(_ a: [NamedParameterItem], _ b: [NamedParameterItem]) -> Bool {
+            guard a.count == b.count else { return false }
+            for (x, y) in zip(a, b) {
+                if x.name != y.name || !sameD(x.value, y.value) { return false }
+            }
+            return true
+        }
+        func sameDamageLaw(_ a: PhaseFieldDamageLawConfig?, _ b: PhaseFieldDamageLawConfig?) -> Bool {
+            let x = a ?? .standardQuadratic
+            let y = b ?? .standardQuadratic
+            if x.kind != y.kind || !sameD(x.bordenS, y.bordenS) || !sameD(x.wuSigmaC, y.wuSigmaC) || x.wuSoftening != y.wuSoftening ||
+                x.lorentzMode != y.lorentzMode || !sameD(x.lorentzPsiC, y.lorentzPsiC) || !sameD(x.lorentzM, y.lorentzM) || !sameD(x.lorentzP, y.lorentzP) ||
+                x.customGFormula != y.customGFormula || x.customWMode != y.customWMode || x.customWFormula != y.customWFormula {
+                return false
+            }
+            guard x.customParameters.count == y.customParameters.count else { return false }
+            for (px, py) in zip(x.customParameters, y.customParameters) {
+                if px.name != py.name || !sameD(px.value, py.value) { return false }
+            }
+            return true
+        }
+        func samePoly(_ a: PolycrystalConfig2D?, _ b: PolycrystalConfig2D?) -> Bool {
+            let x = a ?? PolycrystalConfig2D()
+            let y = b ?? PolycrystalConfig2D()
+            return x.enabled == y.enabled && x.orientationMode == y.orientationMode &&
+                x.grainCount == y.grainCount && sameD(x.minMisorientationDeg, y.minMisorientationDeg) &&
+                sameD(x.gbToughnessRatio, y.gbToughnessRatio) && x.seed == y.seed && x.snapMeshToGB == y.snapMeshToGB
+        }
+        func sameOOP(_ a: OutOfPlanePlateConfig2D?, _ b: OutOfPlanePlateConfig2D?) -> Bool {
+            let x = a ?? OutOfPlanePlateConfig2D()
+            let y = b ?? OutOfPlanePlateConfig2D()
+            return x.enabled == y.enabled && sameD(x.thicknessHf, y.thicknessHf) &&
+                x.foundationKind == y.foundationKind && sameD(x.kPerp, y.kPerp) &&
+                sameD(x.cohesiveGamma, y.cohesiveGamma) && sameD(x.contactPenaltyRatio, y.contactPenaltyRatio) &&
+                x.degradeBending == y.degradeBending && sameD(x.imperfectionAmp, y.imperfectionAmp)
+        }
+        func sameBCRules(_ a: [GeometryBCRule2D], _ b: [GeometryBCRule2D]) -> Bool {
+            guard a.count == b.count else { return false }
+            for (x, y) in zip(a, b) {
+                if x.enabled != y.enabled || x.selector != y.selector || x.kind != y.kind ||
+                    !sameD(x.u1Value, y.u1Value) || !sameD(x.u2Value, y.u2Value) || x.fixWz != y.fixWz || !sameD(x.tol, y.tol) ||
+                    !sameD(x.boxXMin, y.boxXMin) || !sameD(x.boxXMax, y.boxXMax) || !sameD(x.boxYMin, y.boxYMin) || !sameD(x.boxYMax, y.boxYMax) ||
+                    !sameD(x.circleCx, y.circleCx) || !sameD(x.circleCy, y.circleCy) || !sameD(x.circleR, y.circleR) {
+                    return false
+                }
+            }
+            return true
+        }
+        func sameGeometry(_ a: MacroscopicGeometryConfig2D?, _ b: MacroscopicGeometryConfig2D?) -> Bool {
+            let x = a ?? MacroscopicGeometryConfig2D()
+            let y = b ?? MacroscopicGeometryConfig2D()
+            if x.enabled != y.enabled || x.preset != y.preset || x.shape != y.shape ||
+                !sameD(x.cornerRadius, y.cornerRadius) || !sameD(x.dogboneGaugeFraction, y.dogboneGaugeFraction) ||
+                !sameD(x.dogboneGaugeWidthRatio, y.dogboneGaugeWidthRatio) || !sameD(x.dogboneFilletRadius, y.dogboneFilletRadius) ||
+                !sameD(x.lCutFractionX, y.lCutFractionX) || !sameD(x.lCutFractionY, y.lCutFractionY) ||
+                !sameD(x.tStemWidthRatio, y.tStemWidthRatio) || !sameD(x.tFlangeHeightRatio, y.tFlangeHeightRatio) ||
+                !sameD(x.diskRadius, y.diskRadius) || !samePts(x.polygonVertices, y.polygonVertices) ||
+                x.filmBCMode != y.filmBCMode || x.bilayerMode != y.bilayerMode ||
+                x.snapBoundaryToSDF != y.snapBoundaryToSDF || x.sdfSmoothPasses != y.sdfSmoothPasses {
+                return false
+            }
+            guard x.cutouts.count == y.cutouts.count, x.preCracks.count == y.preCracks.count else { return false }
+            for (cx, cy) in zip(x.cutouts, y.cutouts) {
+                if cx.kind != cy.kind || cx.enabled != cy.enabled || !sameD(cx.cx, cy.cx) || !sameD(cx.cy, cy.cy) ||
+                    !sameD(cx.rx, cy.rx) || !sameD(cx.ry, cy.ry) || !sameD(cx.cornerRadius, cy.cornerRadius) || !sameD(cx.rotationDeg, cy.rotationDeg) ||
+                    cx.edge != cy.edge || !samePts(cx.vertices, cy.vertices) {
+                    return false
+                }
+            }
+            for (px, py) in zip(x.preCracks, y.preCracks) {
+                if px.enabled != py.enabled || px.mode != py.mode || !sameD(px.x1, py.x1) || !sameD(px.y1, py.y1) ||
+                    !sameD(px.x2, py.x2) || !sameD(px.y2, py.y2) || !sameD(px.pinRadiusFactor, py.pinRadiusFactor) {
+                    return false
+                }
+            }
+            return sameBCRules(x.bcRules, y.bcRules) && sameBCRules(x.filmBCRules, y.filmBCRules)
+        }
+
+        let defaultJitA = (useElasticFoundation && pfUseBilayerSubstrate && pfGeometry?.enabled != true) ? 42 : 12345
+        let defaultJitB = (other.useElasticFoundation && other.pfUseBilayerSubstrate && other.pfGeometry?.enabled != true) ? 42 : 12345
+
+        // Compare ignoring UI-only fields: selectedPreset, pfIsotropicPreset, pfCubicPreset, GeometryBCRule2D.label,
+        // pfLiveInnerPreview, pfRecordInnerSteps, pfInnerFrameStride, UUIDs
+        return formulation == other.formulation &&
+            potentialSelection == other.potentialSelection &&
+            customFormula == other.customFormula &&
+            sameNamedParams(customParameters, other.customParameters) &&
+            sameD(lam1, other.lam1) &&
+            useElasticFoundation == other.useElasticFoundation &&
+            sameD(lam2, other.lam2) &&
+            potential2DSelection == other.potential2DSelection &&
+            customFormula2D == other.customFormula2D &&
+            sameNamedParams(customParameters2D, other.customParameters2D) &&
+            sameD(muY2D, other.muY2D) &&
+            sameD(couplingC2D, other.couplingC2D) &&
+            sameD(lx2D, other.lx2D) &&
+            sameD(ly2D, other.ly2D) &&
+            nx2D == other.nx2D &&
+            ny2D == other.ny2D &&
+            transverseBC2D == other.transverseBC2D &&
+            sameD(loadingThetaDeg2D, other.loadingThetaDeg2D) &&
+            pfKind == other.pfKind &&
+            pfIrreversible == other.pfIrreversible &&
+            pfIrreversibilityMode == other.pfIrreversibilityMode &&
+            pfPlaneKind == other.pfPlaneKind &&
+            pfSplit == other.pfSplit &&
+            pfNormalizeIsoE == other.pfNormalizeIsoE &&
+            sameD(pfYoungE, other.pfYoungE) &&
+            sameD(pfPoissonNu, other.pfPoissonNu) &&
+            sameD(pfCubicC11, other.pfCubicC11) &&
+            sameD(pfCubicC12, other.pfCubicC12) &&
+            sameD(pfCubicC44, other.pfCubicC44) &&
+            pfNormalizeCubicByE == other.pfNormalizeCubicByE &&
+            sameD(pfCubicTextureF, other.pfCubicTextureF) &&
+            sameD(pfCubicAngleDeg, other.pfCubicAngleDeg) &&
+            samePoly(pfPolycrystal, other.pfPolycrystal) &&
+            sameGeometry(pfGeometry, other.pfGeometry) &&
+            sameD(pfGc, other.pfGc) &&
+            pfUseGcDisorder == other.pfUseGcDisorder &&
+            sameD(pfGcDisorderSigma, other.pfGcDisorderSigma) &&
+            sameD(pfGcCorrelationLength, other.pfGcCorrelationLength) &&
+            pfGcDisorderSeed == other.pfGcDisorderSeed &&
+            sameD(pfEll, other.pfEll) &&
+            sameD(pfKRes, other.pfKRes) &&
+            sameD(pfIntactAlphaThreshold ?? 0.10, other.pfIntactAlphaThreshold ?? 0.10) &&
+            sameDamageLaw(pfDamageLaw, other.pfDamageLaw) &&
+            pfSubstratePlasticity == other.pfSubstratePlasticity &&
+            sameD(pfSubstrateYieldStress, other.pfSubstrateYieldStress) &&
+            sameD(pfSubstrateHardeningH, other.pfSubstrateHardeningH) &&
+            pfUseBilayerSubstrate == other.pfUseBilayerSubstrate &&
+            (pfBilayerFreeFilmEdges ?? false) == (other.pfBilayerFreeFilmEdges ?? false) &&
+            pfSubLaw == other.pfSubLaw &&
+            sameD(pfSubYoungE, other.pfSubYoungE) &&
+            sameD(pfSubPoissonNu, other.pfSubPoissonNu) &&
+            sameD(pfSubThicknessRatio, other.pfSubThicknessRatio) &&
+            sameD(pfSubYieldStress, other.pfSubYieldStress) &&
+            sameD(pfSubHardeningH, other.pfSubHardeningH) &&
+            sameOOP(pfOutOfPlane, other.pfOutOfPlane) &&
+            pfLoadingKind == other.pfLoadingKind &&
+            sameD(pfCustomE11, other.pfCustomE11) &&
+            sameD(pfCustomE22, other.pfCustomE22) &&
+            sameD(pfCustomE12, other.pfCustomE12) &&
+            pfNotchKind == other.pfNotchKind &&
+            pfPinholeCount == other.pfPinholeCount &&
+            sameD(pfPinholeRadius, other.pfPinholeRadius) &&
+            pfPinholeSeed == other.pfPinholeSeed &&
+            pfBCX == other.pfBCX &&
+            pfBCY == other.pfBCY &&
+            sameD(pfLx, other.pfLx) &&
+            sameD(pfLy, other.pfLy) &&
+            pfNx == other.pfNx &&
+            pfNy == other.pfNy &&
+            pfUseMeshJitter == other.pfUseMeshJitter &&
+            sameD(pfMeshJitter, other.pfMeshJitter) &&
+            (pfMeshJitterSeed ?? defaultJitA) == (other.pfMeshJitterSeed ?? defaultJitB) &&
+            pfSolverMode == other.pfSolverMode &&
+            pfLBFGSBackend == other.pfLBFGSBackend &&
+            pfLBFGSPreconditioner == other.pfLBFGSPreconditioner &&
+            pfLBFGSLoadSteps == other.pfLBFGSLoadSteps &&
+            pfLBFGSHistoryM == other.pfLBFGSHistoryM &&
+            sameD(pfLBFGSGradTol, other.pfLBFGSGradTol) &&
+            sameD(pfLBFGSNoiseAmp, other.pfLBFGSNoiseAmp) &&
+            pfLBFGSNoiseSeed == other.pfLBFGSNoiseSeed &&
+            pfLBFGSComputeStability == other.pfLBFGSComputeStability &&
+            (pfLBFGSAlgorithm3Escape ?? false) == (other.pfLBFGSAlgorithm3Escape ?? false) &&
+            (pfPDASConicStability ?? true) == (other.pfPDASConicStability ?? true) &&
+            (pfUseGPUAcceleration ?? false) == (other.pfUseGPUAcceleration ?? false) &&
+            (pfAdaptiveLoadStepping ?? false) == (other.pfAdaptiveLoadStepping ?? false) &&
+            oneDSolverMode == other.oneDSolverMode &&
+            oneDSweepDirection == other.oneDSweepDirection &&
+            oneDLBFGSLoadSteps == other.oneDLBFGSLoadSteps &&
+            sameD(oneDLBFGSGradTol, other.oneDLBFGSGradTol) &&
+            sameD(oneDLBFGSNoiseAmp, other.oneDLBFGSNoiseAmp) &&
+            pf1DSolverMode == other.pf1DSolverMode &&
+            pf1DKind == other.pf1DKind &&
+            sameDamageLaw(pf1DDamageLaw, other.pf1DDamageLaw) &&
+            pf1DSplit == other.pf1DSplit &&
+            pf1DIrreversible == other.pf1DIrreversible &&
+            pf1DIrreversibilityMode == other.pf1DIrreversibilityMode &&
+            sameD(pf1DYoungE, other.pf1DYoungE) &&
+            sameD(pf1DGc, other.pf1DGc) &&
+            sameD(pf1DEll, other.pf1DEll) &&
+            sameD(pf1DKRes, other.pf1DKRes) &&
+            sameD(pf1DLengthL, other.pf1DLengthL) &&
+            pf1DNe == other.pf1DNe &&
+            pf1DBC == other.pf1DBC &&
+            pf1DSubstrateMode == other.pf1DSubstrateMode &&
+            pf1DInterfaceLaw == other.pf1DInterfaceLaw &&
+            sameD(pf1DInterfaceYieldStress, other.pf1DInterfaceYieldStress) &&
+            sameD(pf1DInterfaceHardeningH, other.pf1DInterfaceHardeningH) &&
+            pf1DSubLaw == other.pf1DSubLaw &&
+            sameD(pf1DSubYoungE, other.pf1DSubYoungE) &&
+            sameD(pf1DSubThicknessRatio, other.pf1DSubThicknessRatio) &&
+            sameD(pf1DSubYieldStress, other.pf1DSubYieldStress) &&
+            sameD(pf1DSubHardeningH, other.pf1DSubHardeningH) &&
+            pf1DNotchKind == other.pf1DNotchKind &&
+            pf1DUseGcDisorder == other.pf1DUseGcDisorder &&
+            sameD(pf1DGcDisorderSigma, other.pf1DGcDisorderSigma) &&
+            sameD(pf1DGcCorrelationLength, other.pf1DGcCorrelationLength) &&
+            pf1DGcDisorderSeed == other.pf1DGcDisorderSeed &&
+            pf1DSweepDirection == other.pf1DSweepDirection &&
+            sameD(alpha, other.alpha) &&
+            sameD(cSym, other.cSym) &&
+            eulerianParam == other.eulerianParam &&
+            sameD(twoWellA, other.twoWellA) &&
+            sameD(initialMuUnfolded, other.initialMuUnfolded) &&
+            ne == other.ne &&
+            sameD(meshBeta, other.meshBeta) &&
+            meshCenterGraded == other.meshCenterGraded &&
+            sameD(muScanMin, other.muScanMin) &&
+            sameD(muScanMax, other.muScanMax) &&
+            sameD(muMin, other.muMin) &&
+            sameD(muMax, other.muMax) &&
+            maxPrimaryModes == other.maxPrimaryModes &&
+            maxDepth == other.maxDepth &&
+            maxTotalBranches == other.maxTotalBranches &&
+            traceBothSignsEven == other.traceBothSignsEven &&
+            traceBothSignsOdd == other.traceBothSignsOdd &&
+            traceBothSignsSecondary == other.traceBothSignsSecondary &&
+            deduplicateMirrorTwins == other.deduplicateMirrorTwins &&
+            autoPinEvenInterior == other.autoPinEvenInterior &&
+            computeH1 == other.computeH1 &&
+            sameD(thetaMu, other.thetaMu) &&
+            sameD(dsInit, other.dsInit) &&
+            sameD(dsMax, other.dsMax) &&
+            maxSteps == other.maxSteps
+    }
+
+    // MARK: - Single-Source-of-Truth Solver Option Builders & Headless Execution
+
+    public var is1DElasticMode: Bool {
+        formulation == .lagrangian || formulation == .eulerian
+    }
+
+    public var effectivePF1DSolverMode: PhaseFieldSolverMode {
+        pf1DRequiresLBFGS ? .quasiStaticLBFGS : pf1DSolverMode
+    }
+
+    public var pf2DRequiresIrreversibility: Bool {
+        let law2D = pfDamageLaw ?? .standardQuadratic
+        return CompiledDamageLaw.resolve(
+            config: law2D,
+            pfKind: pfKind,
+            youngE: max(1e-6, pfYoungE.isFinite ? pfYoungE : 1.0),
+            gc: max(1e-8, pfGc.isFinite ? pfGc : 0.5),
+            ell: max(1e-4, pfEll.isFinite ? pfEll : 0.08)
+        ).requiresIrreversibility
+    }
+
+    public var pf1DRequiresIrreversibility: Bool {
+        let law1D = pf1DDamageLaw ?? .standardQuadratic
+        return CompiledDamageLaw.resolve(
+            config: law1D,
+            pfKind: pf1DKind,
+            youngE: max(1e-6, pf1DYoungE.isFinite ? pf1DYoungE : 1.0),
+            gc: max(1e-7, pf1DGc.isFinite ? pf1DGc : 0.1),
+            ell: max(1e-4, pf1DEll.isFinite ? pf1DEll : 0.04)
+        ).requiresIrreversibility
+    }
+
+    public func buildExplorerOptions() -> ExplorerOptions {
+        var lo = min(muMin, muMax)
+        var hi = max(muMin, muMax)
+        if !lo.isFinite { lo = formulation == .eulerian ? 0.1 : -1.0 }
+        if !hi.isFinite { hi = lo + 2.0 }
+        if formulation == .eulerian {
+            lo = max(1e-6, lo)
+        }
+        if hi <= lo + 1e-6 {
+            hi = lo + max(0.5, abs(lo) * 0.5)
+        }
+
+        var scanLo = min(muScanMin, muScanMax)
+        var scanHi = max(muScanMin, muScanMax)
+        if !scanLo.isFinite { scanLo = lo }
+        if !scanHi.isFinite { scanHi = hi }
+        if formulation == .eulerian {
+            scanLo = max(1e-6, scanLo)
+        }
+        // Clamp scan interval into continuation bounds [lo, hi] so sweeping muMin/muMax never scans out of range.
+        scanLo = max(lo, scanLo)
+        scanHi = min(hi, scanHi)
+        if scanHi <= scanLo + 1e-6 {
+            scanLo = lo
+            scanHi = hi
+        }
+
+        let safeMaxSteps = max(50, min(20_000, maxSteps))
+        let safeDsInit = max(1e-4, dsInit.isFinite ? dsInit : 0.05)
+        let safeDsMax = max(safeDsInit, max(1e-3, dsMax.isFinite ? dsMax : 0.25))
+        let safeTheta = max(1e-4, thetaMu.isFinite ? thetaMu : 0.5)
+        let safeInitMu = (initialMuUnfolded.isFinite && initialMuUnfolded >= lo && initialMuUnfolded <= hi)
+            ? initialMuUnfolded
+            : 0.5 * (scanLo + scanHi)
+
+        let cont = ContinuationOptions(
+            muMin: lo,
+            muMax: hi,
+            dsInit: safeDsInit,
+            dsMin: 1e-5,
+            dsMax: safeDsMax,
+            maxSteps: safeMaxSteps,
+            thetaMu: safeTheta,
+            stopOnReconnect: true,
+            computeH1: computeH1,
+            refineFolds: true,
+            refineMaxwells: true,
+            trackedEigsCount: 10
+        )
+        let clampedLoadSteps = max(4, min(5000, pfLBFGSLoadSteps))
+        let irrevSteps: Int? = ((formulation == .phaseField2D && (pf2DRequiresIrreversibility || pfIrreversible || (useElasticFoundation && pfUseBilayerSubstrate)))
+            || (formulation == .phaseField1D && (pf1DRequiresIrreversibility || pf1DIrreversible || pf1DRequiresLBFGS))) ? clampedLoadSteps : nil
+        return ExplorerOptions(
+            muScanMin: scanLo,
+            muScanMax: scanHi,
+            nScanTrivial: 220,
+            maxPrimaryModes: max(1, min(16, maxPrimaryModes)),
+            maxDepth: max(1, min(3, maxDepth)),
+            maxTotalBranches: max(1, min(60, maxTotalBranches)),
+            traceBothSignsForEvenModes: traceBothSignsEven,
+            traceBothSignsForOddModes: traceBothSignsOdd,
+            traceBothSignsForSecondary: traceBothSignsSecondary,
+            deduplicateMirrorTwins: deduplicateMirrorTwins,
+            autoPinEvenInteriorModes: autoPinEvenInterior,
+            continuation: cont,
+            initialMuForNoTrivial: safeInitMu,
+            irreversibleLoadSteps: irrevSteps,
+            enableDiscreteConicStability: pfPDASConicStability ?? true
+        )
+    }
+
+    public func buildLBFGSOptions(
+        expOpts: ExplorerOptions,
+        forceCPU: Bool = false,
+        recordInner: Bool? = nil,
+        livePreview: Bool? = nil
+    ) -> PhaseFieldLBFGSOptions {
+        let strideVal = max(1, min(50, pfInnerFrameStride))
+        let gradTol = pfLBFGSGradTol.isFinite ? pfLBFGSGradTol : 1e-5
+        let noiseAmp = pfLBFGSNoiseAmp.isFinite ? pfLBFGSNoiseAmp : 0.01
+        return PhaseFieldLBFGSOptions(
+            muMin: expOpts.continuation.muMin,
+            muMax: expOpts.continuation.muMax,
+            nLoadSteps: max(4, min(5000, pfLBFGSLoadSteps)),
+            backend: pfLBFGSBackend,
+            preconditioner: pfLBFGSPreconditioner,
+            historyM: max(3, min(40, pfLBFGSHistoryM)),
+            maxLBFGSIters: 600,
+            gradTol: max(1e-9, min(1e-2, gradTol)),
+            alMaxOuter: 8,
+            alConstraintTol: 1e-5,
+            noiseAmplitude: max(0.0, min(0.25, noiseAmp)),
+            noiseSeed: UInt64(max(0, pfLBFGSNoiseSeed)),
+            computeStability: pfLBFGSComputeStability,
+            enableAlgorithm3Escape: pfLBFGSAlgorithm3Escape ?? false,
+            recordInnerHistory: recordInner ?? pfRecordInnerSteps,
+            innerFrameStride: strideVal,
+            emitLiveInnerStates: livePreview ?? pfLiveInnerPreview,
+            useGPUAcceleration: forceCPU ? false : (pfUseGPUAcceleration ?? false),
+            adaptiveLoadStepping: pfAdaptiveLoadStepping ?? false
+        )
+    }
+
+    public func buildOneDLBFGSOptions(
+        expOpts: ExplorerOptions,
+        recordInner: Bool? = nil,
+        livePreview: Bool? = nil
+    ) -> OneDLBFGSOptions {
+        let strideVal = max(1, min(50, pfInnerFrameStride))
+        let elastic = is1DElasticMode
+        let rawGrad = elastic ? oneDLBFGSGradTol : pfLBFGSGradTol
+        let safeGrad = rawGrad.isFinite ? rawGrad : 1e-5
+        let rawNoise = elastic ? oneDLBFGSNoiseAmp : pfLBFGSNoiseAmp
+        let safeNoise = rawNoise.isFinite ? rawNoise : 0.01
+        return OneDLBFGSOptions(
+            backend: pfLBFGSBackend,
+            preconditioner: pfLBFGSPreconditioner,
+            muStart: expOpts.continuation.muMin,
+            muEnd: expOpts.continuation.muMax,
+            sweepDirection: (formulation == .phaseField1D) ? pf1DSweepDirection : oneDSweepDirection,
+            nSteps: max(4, min(5000, elastic ? oneDLBFGSLoadSteps : pfLBFGSLoadSteps)),
+            historyM: max(3, min(40, pfLBFGSHistoryM)),
+            maxItersPerStep: 1500,
+            gradTol: max(1e-10, min(1e-2, safeGrad)),
+            alConstraintTol: 1e-5,
+            noiseAmplitude: max(0.0, min(0.25, safeNoise)),
+            noiseSeed: UInt64(max(0, pfLBFGSNoiseSeed)),
+            computeStability: elastic ? pfLBFGSComputeStability : (pfLBFGSComputeStability && !pf1DRequiresLBFGS),
+            recordInnerHistory: recordInner ?? pfRecordInnerSteps,
+            innerFrameStride: strideVal,
+            emitLiveInnerStates: livePreview ?? pfLiveInnerPreview
+        )
+    }
+
+    public struct HeadlessSolveOutput: Sendable {
+        public let normalizedConfig: SimulationModelConfig
+        public let tree: BifurcationTree
+        public let activeContinuationOptions: ContinuationOptions
+        public let activeFormulation: FormulationKind
+        public let activeParamLabel: String
+        public let activeNe: Int
+        public let statusText: String
+        public let elapsedSeconds: Double
+        public let wasCancelled: Bool
+    }
+
+    public enum HeadlessSolveError: Error, Sendable, LocalizedError {
+        case invalidModel(String)
+
+        public var errorDescription: String? {
+            switch self {
+            case .invalidModel(let msg): return msg
+            }
+        }
+    }
+
+    public static func formatLBFGSConvergenceSuffix(_ st: PhaseFieldLBFGSStats) -> String {
+        let gmgTag = st.usedGeometricMultigrid ? " · GMG" : ""
+        let cutbackTag = st.rejectedLoadSteps > 0 ? " · \(st.rejectedLoadSteps) cutbacks" : ""
+        guard st.maxStepGradNorm.isFinite else { return gmgTag + cutbackTag }
+        let nPts = st.totalLoadSteps + 1
+        let convTag = st.unconvergedSteps == 0 ? "all conv ✓" : "⚠ \(st.unconvergedSteps)/\(nPts) unconv"
+        return String(format: "%@%@ · max ‖g‖_P=%.2e (%@)", gmgTag, cutbackTag, st.maxStepGradNorm, convTag)
+    }
+
+    /// Runs any configured 1D/2D model headlessly off-MainActor with full parity to `StudioViewModel.runContinuation()`.
+    /// Never retains `VariationalModel` caches beyond return.
+    public func runHeadless(
+        forceCPU: Bool = false,
+        onProgress: @escaping @Sendable (ExplorationProgress) -> Void = { _ in }
+    ) -> Result<HeadlessSolveOutput, HeadlessSolveError> {
+        let wallStart = Date()
+        let built = self.buildModel()
+        guard let model = built.model else {
+            return .failure(.invalidModel(built.formulaError ?? "Invalid model configuration."))
+        }
+        let norm = built.normalized
+        var expOpts = norm.buildExplorerOptions()
+        expOpts.recordInnerHistory = false
+        expOpts.emitLiveInnerStates = false
+
+        let isLBFGS2D = (norm.formulation == .phaseField2D && norm.pfSolverMode == .quasiStaticLBFGS)
+        let isLBFGS1DElastic = (norm.is1DElasticMode && norm.oneDSolverMode == .quasiStaticLBFGS)
+        let isLBFGS1DPF = (norm.formulation == .phaseField1D && norm.effectivePF1DSolverMode == .quasiStaticLBFGS)
+        let isLBFGSMode = isLBFGS2D || isLBFGS1DElastic || isLBFGS1DPF
+
+        let lbfgsOpts = norm.buildLBFGSOptions(expOpts: expOpts, forceCPU: forceCPU, recordInner: false, livePreview: false)
+        let oneDLBFGSOpts = norm.buildOneDLBFGSOptions(expOpts: expOpts, recordInner: false, livePreview: false)
+
+        let resultTree: BifurcationTree
+        var statusText: String
+
+        if let buckModel = model as? BucklingFracture2DModel {
+            let (t, st) = PhaseFieldLBFGSSolver.runBucklingQuasiStatic(
+                model: buckModel, options: lbfgsOpts, onProgress: onProgress, onInnerEvent: nil
+            )
+            resultTree = t
+            let usedBackend: PhaseFieldLBFGSBackend =
+                (lbfgsOpts.backend == .wolfeMTM && (!PhaseFieldLBFGSBackend.isWolfeBackendAvailable || st.usedGeometricMultigrid))
+                ? .nativeSwift : lbfgsOpts.backend
+            let dofTag = (buckModel.bilayer != nil) ? "8-DOF FvK+MITC4" : "6-DOF FvK+MITC4"
+            let gpuSuffix = st.usedGPUAcceleration ? " · Metal GPU" : ""
+            statusText = String(
+                format: "%@ %@ · %d steps · %d iters · %d P-refreshes · %.2fs%@%@",
+                dofTag, usedBackend.rawValue, st.totalLoadSteps, st.totalLBFGSIters, st.preconditionerRefreshes, st.elapsedSeconds,
+                gpuSuffix, Self.formatLBFGSConvergenceSuffix(st)
+            )
+        } else if let bilayerModel = model as? BilayerFracture2DModel {
+            if isLBFGSMode {
+                let (t, st) = PhaseFieldLBFGSSolver.runBilayerQuasiStatic(
+                    model: bilayerModel, options: lbfgsOpts, onProgress: onProgress, onInnerEvent: nil
+                )
+                resultTree = t
+                let usedBackend: PhaseFieldLBFGSBackend =
+                    (lbfgsOpts.backend == .wolfeMTM && (!PhaseFieldLBFGSBackend.isWolfeBackendAvailable || st.usedGeometricMultigrid))
+                    ? .nativeSwift : lbfgsOpts.backend
+                let gpuSuffix = st.usedGPUAcceleration ? " · Metal GPU" : ""
+                statusText = String(
+                    format: "5-DOF %@ · %d steps · %d iters · %d P-refreshes · %.2fs%@%@",
+                    usedBackend.rawValue, st.totalLoadSteps, st.totalLBFGSIters, st.preconditionerRefreshes, st.elapsedSeconds,
+                    gpuSuffix, Self.formatLBFGSConvergenceSuffix(st)
+                )
+            } else {
+                let tr = PhaseFieldSolvers.runBilayerPDASWithTrace(
+                    model: bilayerModel, options: expOpts, onProgress: onProgress, onInnerEvent: nil
+                )
+                resultTree = tr.tree
+                statusText = String(format: "5-DOF PDAS · %d branches · %.2fs", resultTree.branches.count, resultTree.elapsedSeconds)
+            }
+        } else if let pfModel = model as? PhaseFieldFracture2DModel {
+            if isLBFGSMode {
+                let (t, st) = PhaseFieldLBFGSSolver.runQuasiStatic(
+                    model: pfModel, options: lbfgsOpts, onProgress: onProgress, onInnerEvent: nil
+                )
+                resultTree = t
+                let usedBackend: PhaseFieldLBFGSBackend =
+                    (lbfgsOpts.backend == .wolfeMTM && (!PhaseFieldLBFGSBackend.isWolfeBackendAvailable || st.usedGeometricMultigrid))
+                    ? .nativeSwift : lbfgsOpts.backend
+                let gpuSuffix = st.usedGPUAcceleration ? " · Metal GPU" : ""
+                statusText = String(
+                    format: "%@ · %d steps · %d iters · %d P-refreshes · %.2fs%@%@",
+                    usedBackend.rawValue, st.totalLoadSteps, st.totalLBFGSIters, st.preconditionerRefreshes, st.elapsedSeconds,
+                    gpuSuffix, Self.formatLBFGSConvergenceSuffix(st)
+                )
+            } else if pfModel.irreversible {
+                let tr = PhaseFieldSolvers.runIrreversibleEvolutionWithTrace(
+                    model: pfModel, options: expOpts, onProgress: onProgress, onInnerEvent: nil
+                )
+                resultTree = tr.tree
+                statusText = String(format: "PDAS · %d branches · %.2fs", resultTree.branches.count, resultTree.elapsedSeconds)
+            } else {
+                resultTree = PhaseFieldSolvers.explore(model: pfModel, options: expOpts, onProgress: onProgress)
+                statusText = String(format: "%d branches · %d secondary BPs · %.2fs", resultTree.branches.count, resultTree.secondaryBifurcations.count, resultTree.elapsedSeconds)
+            }
+        } else if let pf1DModel = model as? PhaseField1DModel {
+            if isLBFGS1DPF {
+                let (t, st) = OneDLBFGSSolver.solvePhaseField1DQuasiStaticLBFGS(
+                    model: pf1DModel, options: oneDLBFGSOpts, onProgress: onProgress, onLivePreview: nil
+                )
+                resultTree = t
+                let usedBackend: PhaseFieldLBFGSBackend =
+                    (oneDLBFGSOpts.backend == .wolfeMTM && !PhaseFieldLBFGSBackend.isWolfeBackendAvailable)
+                    ? .nativeSwift : oneDLBFGSOpts.backend
+                statusText = String(
+                    format: "1D Fracture %@ · %d steps · %d iters · %.2fs",
+                    usedBackend.rawValue, st.totalLoadSteps, st.totalLBFGSIters, st.elapsedSeconds
+                )
+            } else {
+                resultTree = PhaseField1DSolvers.explore(
+                    model: pf1DModel, options: expOpts, onProgress: onProgress, onLivePreview: nil
+                )
+                statusText = String(format: "1D PDAS · %d branches · %.2fs", resultTree.branches.count, resultTree.elapsedSeconds)
+            }
+        } else if isLBFGS1DElastic, let m1D = model as? any VariationalModel1D {
+            let (t, st) = OneDLBFGSSolver.solveElastic1DQuasiStaticLBFGS(
+                model: m1D, options: oneDLBFGSOpts, onProgress: onProgress, onLivePreview: nil
+            )
+            resultTree = t
+            let usedBackend: PhaseFieldLBFGSBackend =
+                (oneDLBFGSOpts.backend == .wolfeMTM && !PhaseFieldLBFGSBackend.isWolfeBackendAvailable)
+                ? .nativeSwift : oneDLBFGSOpts.backend
+            statusText = String(
+                format: "1D %@ · %d steps · %d iters · %.2fs",
+                usedBackend.rawValue, st.totalLoadSteps, st.totalLBFGSIters, st.elapsedSeconds
+            )
+        } else {
+            resultTree = RecursiveExplorer.explore(model: model, options: expOpts, onProgress: onProgress)
+            statusText = String(
+                format: "%d branches · %d secondary BPs · %.2fs",
+                resultTree.branches.count, resultTree.secondaryBifurcations.count, resultTree.elapsedSeconds
+            )
+        }
+
+        let cancelled = Task.isCancelled || resultTree.branches.contains(where: { $0.stopReason == "cancelled" })
+        let wallElapsed = Date().timeIntervalSince(wallStart)
+        if cancelled {
+            statusText = "Cancelled"
+        }
+
+        return .success(HeadlessSolveOutput(
+            normalizedConfig: norm,
+            tree: resultTree,
+            activeContinuationOptions: expOpts.continuation,
+            activeFormulation: model.formulation,
+            activeParamLabel: model.parameterLabel,
+            activeNe: model.referenceElementCount,
+            statusText: statusText,
+            elapsedSeconds: wallElapsed,
+            wasCancelled: cancelled
+        ))
+    }
 }
 
 /// Identifies the currently pinned/selected point in the workspace so it restores cleanly on load.
