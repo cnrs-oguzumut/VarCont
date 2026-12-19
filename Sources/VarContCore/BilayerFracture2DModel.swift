@@ -91,6 +91,7 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
     public init(
         material: ElasticMaterial2D = ElasticMaterial2D(),
         pfKind: PhaseFieldModelKind = .at2,
+        damageLawConfig: PhaseFieldDamageLawConfig = .standardQuadratic,
         gc: Double = 0.5,
         ell: Double = 0.08,
         kRes: Double = 1e-6,
@@ -155,6 +156,7 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
         let filmModel = PhaseFieldFracture2DModel(
             material: material,
             pfKind: pfKind,
+            damageLawConfig: damageLawConfig,
             gc: gc,
             ell: ell,
             kRes: kRes,
@@ -532,6 +534,9 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
         if film.material.split == .cubicNoTension {
             return (false, "Cubic No-Tension split — auto CPU")
         }
+        if !film.damageLaw.supportsMetalGPU {
+            return (false, "Custom formula — auto CPU")
+        }
         if film.mesh.elements.count < minElements {
             return (false, "Mesh < \(minElements) elems — auto CPU")
         }
@@ -562,13 +567,13 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
             )
         }
 
-        let invCwEll = 1.0 / (film.pfKind.cw * film.ell)
-        let ellOverCw = film.ell / film.pfKind.cw
+        let invCwEll = 1.0 / (film.damageLaw.cw * film.ell)
+        let ellOverCw = film.ell / film.damageLaw.cw
         let nElems = film.mesh.elements.count
         let nSubElems = subMesh.elements.count
         let fusedSub = isMatchedConformal
 
-        if useGPU && !computeDiagnostics && fusedSub && nElems >= gpuMinElements && film.material.split != .cubicNoTension && MetalComputeSupport.isAvailable {
+        if useGPU && !computeDiagnostics && fusedSub && nElems >= gpuMinElements && film.material.split != .cubicNoTension && film.damageLaw.supportsMetalGPU && MetalComputeSupport.isAvailable {
             if let gpuEval = gpuEvaluatorCache.getOrCreate({ MetalBilayer5DEvaluator(model: self) }) {
                 var gpuGrad = [Double](repeating: 0.0, count: nFree)
                 let pHistGPU = (substrate.isPlastic && subPlasticHistory?.count == 4 * nSubElems) ? subPlasticHistory : nil
@@ -589,11 +594,6 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
                                         vDSP_vaddD(dPtr, 1, sPtr, 1, dPtr, 1, vDSP_Length(self.nFilmDOFs))
                                     }
                                 }
-                            }
-                        }
-                        if self.film.pfKind == .at1 {
-                            for nd in 0..<self.film.mesh.nNodes {
-                                gAccum[self.film.mesh.alphaNodeToCoupled[nd]] += self.film.at1LinearAlphaForce[nd]
                             }
                         }
                     }
@@ -631,11 +631,6 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
         let zFilm = Array(zFree[0..<nFilmDOFs])
         let kConstFilmGrad = film.kConstCoupled.matVec(zFilm)
         for i in 0..<nFilmDOFs { grad[i] = kConstFilmGrad[i] }
-        if film.pfKind == .at1 {
-            for nd in 0..<film.mesh.nNodes {
-                grad[film.mesh.alphaNodeToCoupled[nd]] += film.at1LinearAlphaForce[nd]
-            }
-        }
 
         let useParallel = nElems >= 512
         let nChunks = useParallel ? min(max(2, ProcessInfo.processInfo.activeProcessorCount), max(2, nElems / 128)) : 1
@@ -672,7 +667,7 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
         let subMat = substrate
         let areaRatio = self.subAreaRatio
         let etaEff = substrate.thicknessRatio * areaRatio
-        let pfK = film.pfKind
+        let dLaw = film.damageLaw
         let kR = film.kRes
         let alphaTh = film.intactAlphaThreshold
         let kI = kInt
@@ -755,17 +750,17 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
                     let g12F = mu * baseF.2 + wf1y + wf2x
                     let matE = grainMats[gId]
                     let evF = matE.evaluate(e11: e11F, e22: e22F, g12: g12F)
-                    let oneMinusA = 1.0 - aVal
-                    let gDeg = oneMinusA * oneMinusA + kR
-                    let dgDeg = -2.0 * oneMinusA
+                    let gJ = dLaw.evalG(aVal)
+                    let wJ = dLaw.evalW(aVal)
+                    let gDeg = gJ.v + kR
+                    let dgDeg = gJ.d1
 
                     let sf11 = gDeg * evF.sigPlus.0 + evF.sigMinus.0
                     let sf22 = gDeg * evF.sigPlus.1 + evF.sigMinus.1
                     let sf12 = gDeg * evF.sigPlus.2 + evF.sigMinus.2
 
                     eElF += wt * (gDeg * evF.psiPlus + evF.psiMinus)
-                    let wLoc = (pfK == .at2) ? (aVal * aVal) : aVal
-                    let geomDens = invCwEll * wLoc + ellOverCw * (ax * ax + ay * ay)
+                    let geomDens = invCwEll * wJ.v + ellOverCw * (ax * ax + ay * ay)
                     eFr += wt * (gcE * geomDens)
                     sFilm += wt * (sf11 * baseF.0 + sf22 * baseF.1 + sf12 * baseF.2)
                     if computeDiagnostics {
@@ -807,7 +802,7 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
                         sFilm += wt * (intT1 * du0.0 + intT2 * du0.1)
                     }
 
-                    let dPsiDa = dgDeg * evF.psiPlus
+                    let dPsiDa = dgDeg * evF.psiPlus + gcE * invCwEll * wJ.d1
                     for a in 0..<mFilm {
                         let dofA = elem.activeCoupledDOFs[a]
                         let slot = elem.activeCoupledSlots[a]
@@ -1194,7 +1189,7 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
                     let wf2y = gp.dNdy.0 * wf2.0 + gp.dNdy.1 * wf2.1 + gp.dNdy.2 * wf2.2 + gp.dNdy.3 * wf2.3
                     let aVal = gp.n.0 * aN.0 + gp.n.1 * aN.1 + gp.n.2 * aN.2 + gp.n.3 * aN.3
                     let evF = matE.evaluate(e11: mu * baseF.0 + wf1x, e22: mu * baseF.1 + wf2y, g12: mu * baseF.2 + wf1y + wf2x)
-                    let gDeg = (1.0 - aVal) * (1.0 - aVal) + film.kRes
+                    let gDeg = max(film.kRes, film.damageLaw.evalG(aVal).v + film.kRes)
                     cEffF = evF.cPlus.combined(scaleA: gDeg, with: evF.cMinus, scaleB: 1.0)
                 }
 
@@ -1446,7 +1441,7 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
                     let wf2y = gp.dNdy.0 * wf2.0 + gp.dNdy.1 * wf2.1 + gp.dNdy.2 * wf2.2 + gp.dNdy.3 * wf2.3
                     let aVal = gp.n.0 * aN.0 + gp.n.1 * aN.1 + gp.n.2 * aN.2 + gp.n.3 * aN.3
                     let evF = matE.evaluate(e11: mu * baseF.0 + wf1x, e22: mu * baseF.1 + wf2y, g12: mu * baseF.2 + wf1y + wf2x)
-                    let gDeg = (1.0 - aVal) * (1.0 - aVal) + film.kRes
+                    let gDeg = max(film.kRes, film.damageLaw.evalG(aVal).v + film.kRes)
                     cEffF = evF.cPlus.combined(scaleA: gDeg, with: evF.cMinus, scaleB: 1.0)
                 }
 
@@ -1923,7 +1918,8 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
                 let aVal = gp.n.0 * lA.0 + gp.n.1 * lA.1 + gp.n.2 * lA.2 + gp.n.3 * lA.3
 
                 let evF = matF.evaluate(e11: mu * baseF.0 + wf1x, e22: mu * baseF.1 + wf2y, g12: mu * baseF.2 + wf1y + wf2x)
-                let gDeg = (1.0 - aVal) * (1.0 - aVal) + kR
+                let rawG = film.damageLaw.evalG(aVal).v + kR
+                let gDeg = preconditionerFloor ? max(kR, rawG) : rawG
                 let sf11 = gDeg * evF.sigPlus.0 + evF.sigMinus.0
                 let sf22 = gDeg * evF.sigPlus.1 + evF.sigMinus.1
                 let sf12 = gDeg * evF.sigPlus.2 + evF.sigMinus.2

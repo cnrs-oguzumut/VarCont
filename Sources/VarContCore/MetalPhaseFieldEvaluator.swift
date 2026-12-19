@@ -378,18 +378,159 @@ private final class MetalPhaseFieldContext: @unchecked Sendable {
         return out;
     }
 
+    struct DamageGEval {
+        df g;
+        df dg;
+    };
+
+    struct DamageWEval {
+        df w;
+        df dw;
+    };
+
+    // gKind: 0=standardQuadratic, 1=bordenCubic, 2=wuPFCZM, 3=lorentzHuDolbow, 4=kklQuartic
+    inline DamageGEval eval_damage_g(
+        df a,
+        uint gKind,
+        df kRes,
+        df p0, df p1, df p2, df p3,
+        df g1At0, df g2At0, df g2At1
+    ) {
+        DamageGEval out;
+        df cZero  = { 0.0f, 0.0f };
+        df cHalf  = { 0.5f, 0.0f };
+        df cOne   = { 1.0f, 0.0f };
+        df cTwo   = { 2.0f, 0.0f };
+        df cThree = { 3.0f, 0.0f };
+        df cFour  = { 4.0f, 0.0f };
+
+        df oma = df_sub(cOne, a);
+        df oma2 = df_mul(oma, oma);
+
+        if (gKind == 0u) {
+            out.g = df_add(oma2, kRes);
+            out.dg = df_mul({ -2.0f, 0.0f }, oma);
+            return out;
+        }
+        // Convex C^1/C^2 extension outside [0, 1] for all non-quadratic laws (prevents unbounded AL-LBFGS below zero or > 1)
+        if (df_cmp(a, cZero) < 0) {
+            df d2Ext = (g2At0.hi > 0.0f) ? g2At0 : cZero;
+            df a2 = df_mul(a, a);
+            df val = df_add(cOne, df_add(df_mul(g1At0, a), df_mul(cHalf, df_mul(d2Ext, a2))));
+            df dval = df_add(g1At0, df_mul(d2Ext, a));
+            out.g = df_add(val, kRes);
+            out.dg = dval;
+            return out;
+        }
+        if (df_cmp(a, cOne) > 0) {
+            df d2Ext = (g2At1.hi > 0.0f) ? g2At1 : cZero;
+            df d = df_sub(a, cOne);
+            df val = df_mul(cHalf, df_mul(d2Ext, df_mul(d, d)));
+            df dval = df_mul(d2Ext, d);
+            out.g = df_add(val, kRes);
+            out.dg = dval;
+            return out;
+        }
+        if (gKind == 1u) {
+            // Borden cubic on [0, 1]: (s - 2)(1 - a)^3 + (3 - s)(1 - a)^2
+            df c3 = df_sub(p0, cTwo);
+            df c2 = df_sub(cThree, p0);
+            df val = df_add(df_mul(c3, df_mul(oma2, oma)), df_mul(c2, oma2));
+            df dval = df_neg(df_add(df_mul(df_mul(cThree, c3), oma2), df_mul(df_mul(cTwo, c2), oma)));
+            out.g = df_add(val, kRes);
+            out.dg = dval;
+            return out;
+        }
+        if (gKind == 4u) {
+            // KKL quartic on [0, 1]: (1 - a)^3 * (4 - 3*(1 - a))
+            df val = df_mul(df_mul(oma2, oma), df_sub(cFour, df_mul(cThree, oma)));
+            df dval = df_mul(df_mul({ -12.0f, 0.0f }, a), oma2);
+            out.g = df_add(val, kRes);
+            out.dg = dval;
+            return out;
+        }
+        if (df_cmp(a, cZero) <= 0) {
+            out.g = df_add(cOne, kRes);
+            out.dg = g1At0;
+            return out;
+        }
+        if (df_cmp(a, cOne) >= 0) {
+            out.g = kRes;
+            out.dg = cZero;
+            return out;
+        }
+        if (gKind == 2u) {
+            // Wu PF-CZM: num = (1 - a)^p (p = 2, 2.5, or 4), q = a1 * a * (1 + a2*a + a3*a^2)
+            df num, dnum;
+            float pApprox = p3.hi;
+            if (fabs(pApprox - 2.0f) < 1e-3f) {
+                num = oma2;
+                dnum = df_mul({ -2.0f, 0.0f }, oma);
+            } else if (fabs(pApprox - 4.0f) < 1e-3f) {
+                num = df_mul(oma2, oma2);
+                dnum = df_mul({ -4.0f, 0.0f }, df_mul(oma2, oma));
+            } else {
+                df sOma = df_sqrt(oma);
+                num = df_mul(oma2, sOma);
+                dnum = df_mul({ -2.5f, 0.0f }, df_mul(oma, sOma));
+            }
+            df a2v = df_mul(a, a);
+            df poly = df_add(cOne, df_add(df_mul(p1, a), df_mul(p2, a2v)));
+            df dpoly = df_add(p1, df_mul(cTwo, df_mul(p2, a)));
+            df q = df_mul(p0, df_mul(a, poly));
+            df dq = df_mul(p0, df_add(poly, df_mul(a, dpoly)));
+            df den = df_add(num, q);
+            df den2 = df_mul(den, den);
+            out.g = df_add(df_div(num, den), kRes);
+            out.dg = df_div(df_sub(df_mul(dnum, q), df_mul(num, dq)), den2);
+            return out;
+        }
+        // gKind == 3u: Lorentz / Hu-Dolbow: num = (1 - a)^2, q = m * a * (1 + p*a)
+        {
+            df num = oma2;
+            df dnum = df_mul({ -2.0f, 0.0f }, oma);
+            df poly = df_add(cOne, df_mul(p1, a));
+            df q = df_mul(p0, df_mul(a, poly));
+            df dq = df_mul(p0, df_add(poly, df_mul(p1, a)));
+            df den = df_add(num, q);
+            df den2 = df_mul(den, den);
+            out.g = df_add(df_div(num, den), kRes);
+            out.dg = df_div(df_sub(df_mul(dnum, q), df_mul(num, dq)), den2);
+            return out;
+        }
+    }
+
+    // wKind: 0 = AT2 (a^2), 1 = AT1 (a), 2 = Wu (2a - a^2)
+    inline DamageWEval eval_damage_w(df a, uint wKind) {
+        DamageWEval out;
+        df cOne = { 1.0f, 0.0f };
+        df cTwo = { 2.0f, 0.0f };
+        if (wKind == 1u) {
+            out.w = a;
+            out.dw = cOne;
+        } else if (wKind == 2u) {
+            df a2 = df_mul(a, a);
+            out.w = df_sub(df_mul(cTwo, a), a2);
+            out.dw = df_mul(cTwo, df_sub(cOne, a));
+        } else {
+            out.w = df_mul(a, a);
+            out.dw = df_mul(cTwo, a);
+        }
+        return out;
+    }
+
     struct Params3D {
         uint nElems;
         uint nNodes;
         uint nFree;
         uint splitKind;      // 0: isotropic, 1: cubic, 2: amor, 3: miehe
-        uint isAT1;          // 0: AT2, 1: AT1
+        uint gKind;          // 0: stdQuad, 1: borden, 2: wu, 3: lorentz, 4: kkl
         uint polyActive;     // 0: uniform grain 0, 1: elemGrain lookup
         uint nlSub;          // 0: linear (or none), 1: nonlinear Huber/J2 slip
         uint hasSubHist;     // 0: none/zero, 1: read pHist
         uint hasCustomLift;  // 0: e0, 1: liftGPs
         uint hasDeltaU0;     // 0: zero, 1: duGPs
-        uint _pad0;
+        uint wKind;          // 0: AT2, 1: AT1, 2: Wu (2a-a^2)
         uint _pad1;
 
         df mu;
@@ -405,6 +546,13 @@ private final class MetalPhaseFieldContext: @unchecked Sendable {
         df e0_11;
         df e0_22;
         df e0_g12;
+        df dmgP0;
+        df dmgP1;
+        df dmgP2;
+        df dmgP3;
+        df dmgG1At0;
+        df dmgG2At0;
+        df dmgG2At1;
     };
 
     kernel void pf3d_elem_pass(
@@ -443,7 +591,7 @@ private final class MetalPhaseFieldContext: @unchecked Sendable {
         device const df* cVoigt = grainVoigts + gId * 6u;
 
         df eEl = { 0.0f, 0.0f }, eFr = { 0.0f, 0.0f }, eSub = { 0.0f, 0.0f }, sMac = { 0.0f, 0.0f };
-        df cOne = { 1.0f, 0.0f }, cHalf = { 0.5f, 0.0f }, cNegTwo = { -2.0f, 0.0f };
+        df cOne = { 1.0f, 0.0f }, cHalf = { 0.5f, 0.0f };
         uint nGP = P.nElems * 4u;
         uint gpBase = ei * 4u;
 
@@ -480,18 +628,18 @@ private final class MetalPhaseFieldContext: @unchecked Sendable {
             df g12 = df_add(df_mul(P.mu, b2), df_add(w1y, w2x));
 
             SplitOut ev = eval_film_split(e11, e22, g12, P.splitKind, P.lameLam, P.shearG, P.bulkK2D, cVoigt);
-            df oma = df_sub(cOne, av);
-            df gDeg = df_add(df_mul(oma, oma), P.kRes);
-            df dgDeg = df_mul(cNegTwo, oma);
+            DamageGEval gEv = eval_damage_g(av, P.gKind, P.kRes, P.dmgP0, P.dmgP1, P.dmgP2, P.dmgP3, P.dmgG1At0, P.dmgG2At0, P.dmgG2At1);
+            DamageWEval wEv = eval_damage_w(av, P.wKind);
+            df gDeg = gEv.g;
+            df dgDeg = gEv.dg;
 
             df sig11 = df_add(df_mul(gDeg, ev.sp11), ev.sn11);
             df sig22 = df_add(df_mul(gDeg, ev.sp22), ev.sn22);
             df sig12 = df_add(df_mul(gDeg, ev.sp12), ev.sn12);
 
             eEl = df_add(eEl, df_mul(wt, df_add(df_mul(gDeg, ev.psiPlus), ev.psiMinus)));
-            df wLoc = (P.isAT1 != 0u) ? av : df_mul(av, av);
             df gradSq = df_add(df_mul(ax, ax), df_mul(ay, ay));
-            df geomDens = df_add(df_mul(P.invCwEll, wLoc), df_mul(P.ellOverCw, gradSq));
+            df geomDens = df_add(df_mul(P.invCwEll, wEv.w), df_mul(P.ellOverCw, gradSq));
             eFr = df_add(eFr, df_mul(wt, df_mul(gcE, geomDens)));
 
             df subT1 = { 0.0f, 0.0f }, subT2 = { 0.0f, 0.0f };
@@ -519,7 +667,7 @@ private final class MetalPhaseFieldContext: @unchecked Sendable {
             df sigBase = df_add(df_add(df_mul(sig11, b0), df_mul(sig22, b1)), df_mul(sig12, b2));
             sMac = df_add(sMac, df_mul(wt, sigBase));
 
-            df dPsiDa = df_mul(dgDeg, ev.psiPlus);
+            df dPsiDa = df_add(df_mul(dgDeg, ev.psiPlus), df_mul(df_mul(gcE, P.invCwEll), wEv.dw));
             for (int i = 0; i < 4; ++i) {
                 df c1 = df_add(df_mul(sig11, dNx[i]), df_mul(sig12, dNy[i]));
                 df c2 = df_add(df_mul(sig22, dNy[i]), df_mul(sig12, dNx[i]));
@@ -847,7 +995,7 @@ private final class MetalPhaseFieldContext: @unchecked Sendable {
         uint nSubNodes;
         uint nFilmDOFs;
         uint splitKind;      // 0: isotropic, 1: cubic, 2: amor, 3: miehe
-        uint isAT1;          // 0: AT2, 1: AT1
+        uint gKind;          // 0: stdQuad, 1: borden, 2: wu, 3: lorentz, 4: kkl
         uint polyActive;     // 0: uniform grain 0, 1: elemGrain lookup
         uint intPlastic;     // 0: linearElastic interface, 1: huber/elastoplastic
         uint hasIntHist;     // 0: none/zero, 1: read intHist
@@ -856,7 +1004,7 @@ private final class MetalPhaseFieldContext: @unchecked Sendable {
         uint hasFilmLift;    // 0: e0, 1: filmLiftGPs
         uint hasSubLift;     // 0: e0, 1: subLiftGPs
         uint hasDeltaU0;     // 0: zero, 1: duGPs
-        uint _pad0;
+        uint wKind;          // 0: AT2, 1: AT1, 2: Wu (2a-a^2)
         uint _pad1;
 
         df mu;
@@ -884,6 +1032,13 @@ private final class MetalPhaseFieldContext: @unchecked Sendable {
         df e0_11;
         df e0_22;
         df e0_g12;
+        df dmgP0;
+        df dmgP1;
+        df dmgP2;
+        df dmgP3;
+        df dmgG1At0;
+        df dmgG2At0;
+        df dmgG2At1;
     };
 
     kernel void pf5d_elem_pass(
@@ -937,7 +1092,7 @@ private final class MetalPhaseFieldContext: @unchecked Sendable {
         device const df* cVoigt = grainVoigts + gId * 6u;
 
         df eElF={0,0}, eFr={0,0}, eInt={0,0}, eSub={0,0}, sFilm={0,0}, sSub={0,0};
-        df cOne = { 1.0f, 0.0f }, cHalf = { 0.5f, 0.0f }, cNegTwo = { -2.0f, 0.0f };
+        df cOne = { 1.0f, 0.0f }, cHalf = { 0.5f, 0.0f };
         uint nGP = P.nElems * 4u;
         uint gpBase = ei * 4u;
 
@@ -989,18 +1144,18 @@ private final class MetalPhaseFieldContext: @unchecked Sendable {
             df g12F = df_add(df_mul(P.mu, bf2), df_add(wf1y, wf2x));
 
             SplitOut evF = eval_film_split(e11F, e22F, g12F, P.splitKind, P.lameLam, P.shearG, P.bulkK2D, cVoigt);
-            df oma = df_sub(cOne, av);
-            df gDeg = df_add(df_mul(oma, oma), P.kRes);
-            df dgDeg = df_mul(cNegTwo, oma);
+            DamageGEval gEv = eval_damage_g(av, P.gKind, P.kRes, P.dmgP0, P.dmgP1, P.dmgP2, P.dmgP3, P.dmgG1At0, P.dmgG2At0, P.dmgG2At1);
+            DamageWEval wEv = eval_damage_w(av, P.wKind);
+            df gDeg = gEv.g;
+            df dgDeg = gEv.dg;
 
             df sf11 = df_add(df_mul(gDeg, evF.sp11), evF.sn11);
             df sf22 = df_add(df_mul(gDeg, evF.sp22), evF.sn22);
             df sf12 = df_add(df_mul(gDeg, evF.sp12), evF.sn12);
 
             eElF = df_add(eElF, df_mul(fWt, df_add(df_mul(gDeg, evF.psiPlus), evF.psiMinus)));
-            df wLoc = (P.isAT1 != 0u) ? av : df_mul(av, av);
             df gradSq = df_add(df_mul(ax, ax), df_mul(ay, ay));
-            df geomDens = df_add(df_mul(P.invCwEll, wLoc), df_mul(P.ellOverCw, gradSq));
+            df geomDens = df_add(df_mul(P.invCwEll, wEv.w), df_mul(P.ellOverCw, gradSq));
             eFr = df_add(eFr, df_mul(fWt, df_mul(gcE, geomDens)));
             sFilm = df_add(sFilm, df_mul(fWt, df_add(df_add(df_mul(sf11, bf0), df_mul(sf22, bf1)), df_mul(sf12, bf2))));
 
@@ -1050,7 +1205,7 @@ private final class MetalPhaseFieldContext: @unchecked Sendable {
             df ss11 = df_mul(P.etaEff, evS.sig11);
             df ss22 = df_mul(P.etaEff, evS.sig22);
             df ss12 = df_mul(P.etaEff, evS.sig12);
-            df dPsiDa = df_mul(dgDeg, evF.psiPlus);
+            df dPsiDa = df_add(df_mul(dgDeg, evF.psiPlus), df_mul(df_mul(gcE, P.invCwEll), wEv.dw));
 
             for (int i = 0; i < 4; ++i) {
                 df fc0 = df_add(df_add(df_mul(sf11, fNx[i]), df_mul(sf12, fNy[i])), df_mul(intT1, fN_[i]));
@@ -1292,7 +1447,7 @@ private final class MetalPhaseFieldContext: @unchecked Sendable {
         uint nFilmDOFs;
         uint nPlanarDOFs;
         uint splitKind;
-        uint isAT1;
+        uint gKind;
         uint polyActive;
         uint degradeBending;
         uint oopKind;
@@ -1300,7 +1455,7 @@ private final class MetalPhaseFieldContext: @unchecked Sendable {
         uint hasSubHist;
         uint hasCustomLift;
         uint hasDeltaU0;
-        uint _pad0;
+        uint wKind;
 
         df mu;
         df lameLam;
@@ -1323,6 +1478,13 @@ private final class MetalPhaseFieldContext: @unchecked Sendable {
         df e0_11;
         df e0_22;
         df e0_g12;
+        df dmgP0;
+        df dmgP1;
+        df dmgP2;
+        df dmgP3;
+        df dmgG1At0;
+        df dmgG2At0;
+        df dmgG2At1;
     };
 
     struct Params8D {
@@ -1332,7 +1494,7 @@ private final class MetalPhaseFieldContext: @unchecked Sendable {
         uint nFilmDOFs;
         uint nPlanarDOFs;
         uint splitKind;
-        uint isAT1;
+        uint gKind;
         uint polyActive;
         uint degradeBending;
         uint oopKind;
@@ -1343,7 +1505,7 @@ private final class MetalPhaseFieldContext: @unchecked Sendable {
         uint hasFilmLift;
         uint hasSubLift;
         uint hasDeltaU0;
-        uint _pad0;
+        uint wKind;
 
         df mu;
         df lameLam;
@@ -1378,6 +1540,13 @@ private final class MetalPhaseFieldContext: @unchecked Sendable {
         df e0_11;
         df e0_22;
         df e0_g12;
+        df dmgP0;
+        df dmgP1;
+        df dmgP2;
+        df dmgP3;
+        df dmgG1At0;
+        df dmgG2At0;
+        df dmgG2At1;
     };
 
     kernel void bk6d_elem_pass(
@@ -1402,7 +1571,7 @@ private final class MetalPhaseFieldContext: @unchecked Sendable {
         uint ei [[thread_position_in_grid]]
     ) {
         if (ei >= P.nElems) return;
-        df cZero = { 0.0f, 0.0f }, cHalf = { 0.5f, 0.0f }, cOne = { 1.0f, 0.0f }, cNegTwo = { -2.0f, 0.0f };
+        df cZero = { 0.0f, 0.0f }, cHalf = { 0.5f, 0.0f }, cOne = { 1.0f, 0.0f };
 
         int4 nds = filmNodes[ei];
         int ndArr[4] = { nds.x, nds.y, nds.z, nds.w };
@@ -1482,9 +1651,10 @@ private final class MetalPhaseFieldContext: @unchecked Sendable {
                 kap2  = df_add(kap2,  df_add(df_mul(dNy[i], tx[i]), df_mul(dNx[i], ty[i])));
             }
 
-            df oma = df_sub(cOne, av);
-            df gDeg = df_add(df_mul(oma, oma), P.kRes);
-            df dgDeg = df_mul(cNegTwo, oma);
+            DamageGEval gEv = eval_damage_g(av, P.gKind, P.kRes, P.dmgP0, P.dmgP1, P.dmgP2, P.dmgP3, P.dmgG1At0, P.dmgG2At0, P.dmgG2At1);
+            DamageWEval wEv = eval_damage_w(av, P.wKind);
+            df gDeg = gEv.g;
+            df dgDeg = gEv.dg;
             df gBend = (P.degradeBending != 0u) ? gDeg : cOne;
             df dgBend = (P.degradeBending != 0u) ? dgDeg : cZero;
 
@@ -1503,9 +1673,8 @@ private final class MetalPhaseFieldContext: @unchecked Sendable {
             eMem  = df_add(eMem,  df_mul(wt, df_add(df_mul(gDeg, ev.psiPlus), ev.psiMinus)));
             sFilm = df_add(sFilm, df_mul(wt, df_add(df_add(df_mul(sig11, bf0), df_mul(sig22, bf1)), df_mul(sig12, bf2))));
 
-            df wLoc = (P.isAT1 != 0u) ? av : df_mul(av, av);
             df gradA2 = df_add(df_mul(ax, ax), df_mul(ay, ay));
-            df geomDens = df_add(df_mul(P.invCwEll, wLoc), df_mul(P.ellOverCw, gradA2));
+            df geomDens = df_add(df_mul(P.invCwEll, wEv.w), df_mul(P.ellOverCw, gradA2));
             eFrac = df_add(eFrac, df_mul(wt, df_mul(gcE, geomDens)));
 
             df mom0 = df_add(df_add(df_mul(cB[0], kap0), df_mul(cB[1], kap1)), df_mul(cB[2], kap2));
@@ -1563,8 +1732,9 @@ private final class MetalPhaseFieldContext: @unchecked Sendable {
 
             df fvkSS = df_add(df_mul(cHalf, df_add(df_mul(sig11, df_mul(wzx, wzx)), df_mul(sig22, df_mul(wzy, wzy)))),
                               df_mul(sig12, df_mul(wzx, wzy)));
-            df dPsiDa = df_add(df_mul(dgDeg, ev.psiPlus),
-                               df_mul(dgBend, df_add(df_add(psiBend, psiShear), fvkSS)));
+            df dPsiDa = df_add(df_add(df_mul(dgDeg, ev.psiPlus),
+                                      df_mul(dgBend, df_add(df_add(psiBend, psiShear), fvkSS))),
+                               df_mul(df_mul(gcE, P.invCwEll), wEv.dw));
             df fvkX = df_mul(gBend, df_add(df_mul(sig11, wzx), df_mul(sig12, wzy)));
             df fvkY = df_mul(gBend, df_add(df_mul(sig12, wzx), df_mul(sig22, wzy)));
 
@@ -1646,7 +1816,7 @@ private final class MetalPhaseFieldContext: @unchecked Sendable {
         uint ei [[thread_position_in_grid]]
     ) {
         if (ei >= P.nElems) return;
-        df cZero = { 0.0f, 0.0f }, cHalf = { 0.5f, 0.0f }, cOne = { 1.0f, 0.0f }, cNegTwo = { -2.0f, 0.0f };
+        df cZero = { 0.0f, 0.0f }, cHalf = { 0.5f, 0.0f }, cOne = { 1.0f, 0.0f };
 
         int4 fNds = filmNodes[ei];
         int fnArr[4] = { fNds.x, fNds.y, fNds.z, fNds.w };
@@ -1748,9 +1918,10 @@ private final class MetalPhaseFieldContext: @unchecked Sendable {
                 ws2y  = df_add(ws2y,  df_mul(sNy[i], ws2[i]));
             }
 
-            df oma = df_sub(cOne, av);
-            df gDeg = df_add(df_mul(oma, oma), P.kRes);
-            df dgDeg = df_mul(cNegTwo, oma);
+            DamageGEval gEv = eval_damage_g(av, P.gKind, P.kRes, P.dmgP0, P.dmgP1, P.dmgP2, P.dmgP3, P.dmgG1At0, P.dmgG2At0, P.dmgG2At1);
+            DamageWEval wEv = eval_damage_w(av, P.wKind);
+            df gDeg = gEv.g;
+            df dgDeg = gEv.dg;
             df gBend = (P.degradeBending != 0u) ? gDeg : cOne;
             df dgBend = (P.degradeBending != 0u) ? dgDeg : cZero;
 
@@ -1769,9 +1940,8 @@ private final class MetalPhaseFieldContext: @unchecked Sendable {
             eMem  = df_add(eMem,  df_mul(fWt, df_add(df_mul(gDeg, ev.psiPlus), ev.psiMinus)));
             sFilm = df_add(sFilm, df_mul(fWt, df_add(df_add(df_mul(sig11, bf0), df_mul(sig22, bf1)), df_mul(sig12, bf2))));
 
-            df wLoc = (P.isAT1 != 0u) ? av : df_mul(av, av);
             df gradA2 = df_add(df_mul(ax, ax), df_mul(ay, ay));
-            df geomDens = df_add(df_mul(P.invCwEll, wLoc), df_mul(P.ellOverCw, gradA2));
+            df geomDens = df_add(df_mul(P.invCwEll, wEv.w), df_mul(P.ellOverCw, gradA2));
             eFrac = df_add(eFrac, df_mul(fWt, df_mul(gcE, geomDens)));
 
             df mom0 = df_add(df_add(df_mul(cB[0], kap0), df_mul(cB[1], kap1)), df_mul(cB[2], kap2));
@@ -1857,8 +2027,9 @@ private final class MetalPhaseFieldContext: @unchecked Sendable {
 
             df fvkSS = df_add(df_mul(cHalf, df_add(df_mul(sig11, df_mul(wzx, wzx)), df_mul(sig22, df_mul(wzy, wzy)))),
                               df_mul(sig12, df_mul(wzx, wzy)));
-            df dPsiDa = df_add(df_mul(dgDeg, ev.psiPlus),
-                               df_mul(dgBend, df_add(df_add(psiBend, psiShear), fvkSS)));
+            df dPsiDa = df_add(df_add(df_mul(dgDeg, ev.psiPlus),
+                                      df_mul(dgBend, df_add(df_add(psiBend, psiShear), fvkSS))),
+                               df_mul(df_mul(gcE, P.invCwEll), wEv.dw));
             df fvkX = df_mul(gBend, df_add(df_mul(sig11, wzx), df_mul(sig12, wzy)));
             df fvkY = df_mul(gBend, df_add(df_mul(sig12, wzx), df_mul(sig22, wzy)));
 
@@ -2203,13 +2374,13 @@ internal final class MetalPhaseField3DEvaluator: @unchecked Sendable {
         var nNodes: UInt32
         var nFree: UInt32
         var splitKind: UInt32
-        var isAT1: UInt32
+        var gKind: UInt32
         var polyActive: UInt32
         var nlSub: UInt32
         var hasSubHist: UInt32
         var hasCustomLift: UInt32
         var hasDeltaU0: UInt32
-        var _pad0: UInt32 = 0
+        var wKind: UInt32 = 0
         var _pad1: UInt32 = 0
 
         var mu: DFHost
@@ -2225,6 +2396,13 @@ internal final class MetalPhaseField3DEvaluator: @unchecked Sendable {
         var e0_11: DFHost
         var e0_22: DFHost
         var e0_g12: DFHost
+        var dmgP0: DFHost
+        var dmgP1: DFHost
+        var dmgP2: DFHost
+        var dmgP3: DFHost
+        var dmgG1At0: DFHost
+        var dmgG2At0: DFHost
+        var dmgG2At1: DFHost
     }
 
     private let ctx: MetalPhaseFieldContext
@@ -2356,30 +2534,40 @@ internal final class MetalPhaseField3DEvaluator: @unchecked Sendable {
         self.tmpHiD = [Double](repeating: 0.0, count: bufCap)
         self.tmpLoD = [Double](repeating: 0.0, count: bufCap)
 
+        let dmgDesc = model.damageLaw.gpuDescriptor
+        let cwVal = model.damageLaw.cw
         self.baseParams = Params3DHost(
             nElems: UInt32(nElems),
             nNodes: UInt32(nNodes),
             nFree: UInt32(nFree),
             splitKind: sCode,
-            isAT1: (model.pfKind == .at1) ? 1 : 0,
+            gKind: dmgDesc.gKind,
             polyActive: polyActive ? 1 : 0,
             nlSub: model.hasNonlinearSubstrate ? 1 : 0,
             hasSubHist: 0,
             hasCustomLift: (model.mesh.elemGPLiftingStrain?.count == nGP) ? 1 : 0,
             hasDeltaU0: (model.mesh.elemGPInterfaceDeltaU0?.count == nGP) ? 1 : 0,
+            wKind: dmgDesc.wKind,
             mu: .zero,
             lameLam: dfHost(model.material.lameLambda),
             shearG: dfHost(model.material.shearG),
             bulkK2D: dfHost(model.material.bulkK2D),
             kRes: dfHost(model.kRes),
-            invCwEll: dfHost(1.0 / (model.pfKind.cw * model.ell)),
-            ellOverCw: dfHost(model.ell / model.pfKind.cw),
+            invCwEll: dfHost(1.0 / (cwVal * model.ell)),
+            ellOverCw: dfHost(model.ell / cwVal),
             kFound: dfHost(model.kFound),
             tauY: dfHost(model.substrateYieldStress),
             hardH: dfHost(model.substrateHardeningH),
             e0_11: dfHost(model.e0_11),
             e0_22: dfHost(model.e0_22),
-            e0_g12: dfHost(model.e0_g12)
+            e0_g12: dfHost(model.e0_g12),
+            dmgP0: dfHost(dmgDesc.p0),
+            dmgP1: dfHost(dmgDesc.p1),
+            dmgP2: dfHost(dmgDesc.p2),
+            dmgP3: dfHost(dmgDesc.p3),
+            dmgG1At0: dfHost(dmgDesc.g1At0),
+            dmgG2At0: dfHost(dmgDesc.g2At0),
+            dmgG2At1: dfHost(dmgDesc.g2At1)
         )
     }
 
@@ -2521,7 +2709,7 @@ internal final class MetalBilayer5DEvaluator: @unchecked Sendable {
         var nSubNodes: UInt32
         var nFilmDOFs: UInt32
         var splitKind: UInt32
-        var isAT1: UInt32
+        var gKind: UInt32
         var polyActive: UInt32
         var intPlastic: UInt32
         var hasIntHist: UInt32
@@ -2530,7 +2718,7 @@ internal final class MetalBilayer5DEvaluator: @unchecked Sendable {
         var hasFilmLift: UInt32
         var hasSubLift: UInt32
         var hasDeltaU0: UInt32
-        var _pad0: UInt32 = 0
+        var wKind: UInt32 = 0
         var _pad1: UInt32 = 0
 
         var mu: DFHost
@@ -2558,6 +2746,13 @@ internal final class MetalBilayer5DEvaluator: @unchecked Sendable {
         var e0_11: DFHost
         var e0_22: DFHost
         var e0_g12: DFHost
+        var dmgP0: DFHost
+        var dmgP1: DFHost
+        var dmgP2: DFHost
+        var dmgP3: DFHost
+        var dmgG1At0: DFHost
+        var dmgG2At0: DFHost
+        var dmgG2At1: DFHost
     }
 
     private let ctx: MetalPhaseFieldContext
@@ -2733,13 +2928,15 @@ internal final class MetalBilayer5DEvaluator: @unchecked Sendable {
         }
         let elV = model.substrate.elasticVoigt
 
+        let dmgDesc = model.film.damageLaw.gpuDescriptor
+        let cwVal = model.film.damageLaw.cw
         self.baseParams = Params5DHost(
             nElems: UInt32(nElems),
             nFilmNodes: UInt32(model.film.mesh.nNodes),
             nSubNodes: UInt32(model.subMesh.nNodes),
             nFilmDOFs: UInt32(model.nFilmDOFs),
             splitKind: sCode,
-            isAT1: (model.film.pfKind == .at1) ? 1 : 0,
+            gKind: dmgDesc.gKind,
             polyActive: polyActive ? 1 : 0,
             intPlastic: (model.interfacePlasticity != .linearElastic) ? 1 : 0,
             hasIntHist: 0,
@@ -2748,13 +2945,14 @@ internal final class MetalBilayer5DEvaluator: @unchecked Sendable {
             hasFilmLift: (model.film.mesh.elemGPLiftingStrain?.count == nGP) ? 1 : 0,
             hasSubLift: (model.subMesh.elemGPLiftingStrain?.count == nGP) ? 1 : 0,
             hasDeltaU0: (model.film.mesh.elemGPInterfaceDeltaU0?.count == nGP) ? 1 : 0,
+            wKind: dmgDesc.wKind,
             mu: .zero,
             lameLam: dfHost(model.film.material.lameLambda),
             shearG: dfHost(model.film.material.shearG),
             bulkK2D: dfHost(model.film.material.bulkK2D),
             kRes: dfHost(model.film.kRes),
-            invCwEll: dfHost(1.0 / (model.film.pfKind.cw * model.film.ell)),
-            ellOverCw: dfHost(model.film.ell / model.film.pfKind.cw),
+            invCwEll: dfHost(1.0 / (cwVal * model.film.ell)),
+            ellOverCw: dfHost(model.film.ell / cwVal),
             kInt: dfHost(model.kInt),
             intTauY: dfHost(model.interfaceYieldStress),
             intHardH: dfHost(model.interfaceHardeningH),
@@ -2772,7 +2970,14 @@ internal final class MetalBilayer5DEvaluator: @unchecked Sendable {
             subElC22: dfHost(elV.c22),
             e0_11: dfHost(model.film.e0_11),
             e0_22: dfHost(model.film.e0_22),
-            e0_g12: dfHost(model.film.e0_g12)
+            e0_g12: dfHost(model.film.e0_g12),
+            dmgP0: dfHost(dmgDesc.p0),
+            dmgP1: dfHost(dmgDesc.p1),
+            dmgP2: dfHost(dmgDesc.p2),
+            dmgP3: dfHost(dmgDesc.p3),
+            dmgG1At0: dfHost(dmgDesc.g1At0),
+            dmgG2At0: dfHost(dmgDesc.g2At0),
+            dmgG2At1: dfHost(dmgDesc.g2At1)
         )
     }
 
@@ -3141,7 +3346,7 @@ internal final class MetalBuckling6DEvaluator: @unchecked Sendable {
         var nFilmDOFs: UInt32
         var nPlanarDOFs: UInt32
         var splitKind: UInt32
-        var isAT1: UInt32
+        var gKind: UInt32
         var polyActive: UInt32
         var degradeBending: UInt32
         var oopKind: UInt32
@@ -3149,7 +3354,7 @@ internal final class MetalBuckling6DEvaluator: @unchecked Sendable {
         var hasSubHist: UInt32
         var hasCustomLift: UInt32
         var hasDeltaU0: UInt32
-        var _pad0: UInt32 = 0
+        var wKind: UInt32 = 0
 
         var mu: DFHost
         var lameLam: DFHost
@@ -3172,6 +3377,13 @@ internal final class MetalBuckling6DEvaluator: @unchecked Sendable {
         var e0_11: DFHost
         var e0_22: DFHost
         var e0_g12: DFHost
+        var dmgP0: DFHost
+        var dmgP1: DFHost
+        var dmgP2: DFHost
+        var dmgP3: DFHost
+        var dmgG1At0: DFHost
+        var dmgG2At0: DFHost
+        var dmgG2At1: DFHost
     }
 
     private let ctx: MetalPhaseFieldContext
@@ -3288,13 +3500,15 @@ internal final class MetalBuckling6DEvaluator: @unchecked Sendable {
 
         let oop = buildOOPParamValues(model)
         let film = model.film
+        let dmgDesc = film.damageLaw.gpuDescriptor
+        let cwVal = film.damageLaw.cw
         self.baseParams = Params6DHost(
             nElems: UInt32(nElems),
             nNodes: UInt32(nNodes),
             nFilmDOFs: UInt32(model.nFilmDOFs),
             nPlanarDOFs: UInt32(model.nPlanarDOFs),
             splitKind: sCode,
-            isAT1: (film.pfKind == .at1) ? 1 : 0,
+            gKind: dmgDesc.gKind,
             polyActive: film.hasPolycrystalElasticContrast ? 1 : 0,
             degradeBending: model.outOfPlane.degradeBending ? 1 : 0,
             oopKind: oop.oopKind,
@@ -3302,13 +3516,14 @@ internal final class MetalBuckling6DEvaluator: @unchecked Sendable {
             hasSubHist: 0,
             hasCustomLift: (film.mesh.elemGPLiftingStrain?.count == nGP) ? 1 : 0,
             hasDeltaU0: (film.mesh.elemGPInterfaceDeltaU0?.count == nGP) ? 1 : 0,
+            wKind: dmgDesc.wKind,
             mu: .zero,
             lameLam: dfHost(film.material.lameLambda),
             shearG: dfHost(film.material.shearG),
             bulkK2D: dfHost(film.material.bulkK2D),
             kRes: dfHost(film.kRes),
-            invCwEll: dfHost(1.0 / (film.pfKind.cw * film.ell)),
-            ellOverCw: dfHost(film.ell / film.pfKind.cw),
+            invCwEll: dfHost(1.0 / (cwVal * film.ell)),
+            ellOverCw: dfHost(film.ell / cwVal),
             kFound: dfHost(film.kFound),
             tauY: dfHost(film.substrateYieldStress),
             hardH: dfHost(film.substrateHardeningH),
@@ -3322,7 +3537,14 @@ internal final class MetalBuckling6DEvaluator: @unchecked Sendable {
             wM: oop.wM,
             e0_11: dfHost(film.e0_11),
             e0_22: dfHost(film.e0_22),
-            e0_g12: dfHost(film.e0_g12)
+            e0_g12: dfHost(film.e0_g12),
+            dmgP0: dfHost(dmgDesc.p0),
+            dmgP1: dfHost(dmgDesc.p1),
+            dmgP2: dfHost(dmgDesc.p2),
+            dmgP3: dfHost(dmgDesc.p3),
+            dmgG1At0: dfHost(dmgDesc.g1At0),
+            dmgG2At0: dfHost(dmgDesc.g2At0),
+            dmgG2At1: dfHost(dmgDesc.g2At1)
         )
     }
 
@@ -3475,7 +3697,7 @@ internal final class MetalBuckling8DEvaluator: @unchecked Sendable {
         var nFilmDOFs: UInt32
         var nPlanarDOFs: UInt32
         var splitKind: UInt32
-        var isAT1: UInt32
+        var gKind: UInt32
         var polyActive: UInt32
         var degradeBending: UInt32
         var oopKind: UInt32
@@ -3486,7 +3708,7 @@ internal final class MetalBuckling8DEvaluator: @unchecked Sendable {
         var hasFilmLift: UInt32
         var hasSubLift: UInt32
         var hasDeltaU0: UInt32
-        var _pad0: UInt32 = 0
+        var wKind: UInt32 = 0
 
         var mu: DFHost
         var lameLam: DFHost
@@ -3521,6 +3743,13 @@ internal final class MetalBuckling8DEvaluator: @unchecked Sendable {
         var e0_11: DFHost
         var e0_22: DFHost
         var e0_g12: DFHost
+        var dmgP0: DFHost
+        var dmgP1: DFHost
+        var dmgP2: DFHost
+        var dmgP3: DFHost
+        var dmgG1At0: DFHost
+        var dmgG2At0: DFHost
+        var dmgG2At1: DFHost
     }
 
     private let ctx: MetalPhaseFieldContext
@@ -3679,6 +3908,8 @@ internal final class MetalBuckling8DEvaluator: @unchecked Sendable {
         let elV = bi.substrate.elasticVoigt
         let oop = buildOOPParamValues(model)
         let film = model.film
+        let dmgDesc = film.damageLaw.gpuDescriptor
+        let cwVal = film.damageLaw.cw
 
         self.baseParams = Params8DHost(
             nElems: UInt32(nElems),
@@ -3687,7 +3918,7 @@ internal final class MetalBuckling8DEvaluator: @unchecked Sendable {
             nFilmDOFs: UInt32(model.nFilmDOFs),
             nPlanarDOFs: UInt32(model.nPlanarDOFs),
             splitKind: sCode,
-            isAT1: (film.pfKind == .at1) ? 1 : 0,
+            gKind: dmgDesc.gKind,
             polyActive: film.hasPolycrystalElasticContrast ? 1 : 0,
             degradeBending: model.outOfPlane.degradeBending ? 1 : 0,
             oopKind: oop.oopKind,
@@ -3698,13 +3929,14 @@ internal final class MetalBuckling8DEvaluator: @unchecked Sendable {
             hasFilmLift: (film.mesh.elemGPLiftingStrain?.count == nGP) ? 1 : 0,
             hasSubLift: (bi.subMesh.elemGPLiftingStrain?.count == nGP) ? 1 : 0,
             hasDeltaU0: (film.mesh.elemGPInterfaceDeltaU0?.count == nGP) ? 1 : 0,
+            wKind: dmgDesc.wKind,
             mu: .zero,
             lameLam: dfHost(film.material.lameLambda),
             shearG: dfHost(film.material.shearG),
             bulkK2D: dfHost(film.material.bulkK2D),
             kRes: dfHost(film.kRes),
-            invCwEll: dfHost(1.0 / (film.pfKind.cw * film.ell)),
-            ellOverCw: dfHost(film.ell / film.pfKind.cw),
+            invCwEll: dfHost(1.0 / (cwVal * film.ell)),
+            ellOverCw: dfHost(film.ell / cwVal),
             kInt: dfHost(bi.kInt),
             intTauY: dfHost(bi.interfaceYieldStress),
             intHardH: dfHost(bi.interfaceHardeningH),
@@ -3730,7 +3962,14 @@ internal final class MetalBuckling8DEvaluator: @unchecked Sendable {
             wM: oop.wM,
             e0_11: dfHost(film.e0_11),
             e0_22: dfHost(film.e0_22),
-            e0_g12: dfHost(film.e0_g12)
+            e0_g12: dfHost(film.e0_g12),
+            dmgP0: dfHost(dmgDesc.p0),
+            dmgP1: dfHost(dmgDesc.p1),
+            dmgP2: dfHost(dmgDesc.p2),
+            dmgP3: dfHost(dmgDesc.p3),
+            dmgG1At0: dfHost(dmgDesc.g1At0),
+            dmgG2At0: dfHost(dmgDesc.g2At0),
+            dmgG2At1: dfHost(dmgDesc.g2At1)
         )
     }
 

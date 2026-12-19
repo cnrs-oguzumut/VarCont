@@ -30,6 +30,8 @@ public enum PhaseField1DNotchKind: String, CaseIterable, Identifiable, Sendable,
 public struct PhaseField1DModel: VariationalModel {
     public let youngE: Double
     public let pfKind: PhaseFieldModelKind
+    public let damageLawConfig: PhaseFieldDamageLawConfig
+    public let damageLaw: CompiledDamageLaw
     public let splitKind: PhaseField1DSplitKind
     public let gc: Double
     public let ell: Double
@@ -77,7 +79,7 @@ public struct PhaseField1DModel: VariationalModel {
     public let parameterLabel: String = "ε̄"
     public let fieldLabel: String = "α(X)"
     public let forceLabel: String = "σ"
-    public var hasTrivialBranch: Bool { pfKind == .at2 && !irreversible && notchKind == .none && !hasHeterogeneousGc && !usesPlasticHistory }
+    public var hasTrivialBranch: Bool { !damageLaw.requiresIrreversibility && !irreversible && notchKind == .none && !hasHeterogeneousGc && !usesPlasticHistory }
     public let supportsGoldstoneTranslation: Bool = false
     public var hasPeriodicTransverseSymmetry: Bool { mesh.bc == .periodic && !hasHeterogeneousGc && notchKind == .none }
     public var periodicMultiplicityCap: Int { mesh.bc == .periodic ? 2 : 1 }
@@ -97,6 +99,7 @@ public struct PhaseField1DModel: VariationalModel {
     public init(
         youngE: Double = 1.0,
         pfKind: PhaseFieldModelKind = .at2,
+        damageLawConfig: PhaseFieldDamageLawConfig = .standardQuadratic,
         splitKind: PhaseField1DSplitKind = .isotropic,
         gc: Double = 0.1,
         ell: Double = 0.04,
@@ -129,6 +132,15 @@ public struct PhaseField1DModel: VariationalModel {
 
         self.youngE = safeE
         self.pfKind = pfKind
+        self.damageLawConfig = damageLawConfig
+        let compiledLaw = CompiledDamageLaw.resolve(
+            config: damageLawConfig,
+            pfKind: pfKind,
+            youngE: safeE,
+            gc: safeGc,
+            ell: safeEll
+        )
+        self.damageLaw = compiledLaw
         self.splitKind = splitKind
         self.gc = safeGc
         self.ell = safeEll
@@ -140,7 +152,7 @@ public struct PhaseField1DModel: VariationalModel {
         self.interfaceYieldStress = max(1e-8, interfaceYieldStress.isFinite ? interfaceYieldStress : 0.2)
         self.interfaceHardeningH = max(0.0, interfaceHardeningH.isFinite ? interfaceHardeningH : 0.0)
         self.substrate = substrate
-        self.irreversible = irreversible
+        self.irreversible = compiledLaw.requiresIrreversibility ? true : irreversible
         self.irreversibilityMode = irreversibilityMode
         self.crackLockThreshold = min(0.999, max(0.5, crackLockThreshold.isFinite ? crackLockThreshold : 0.95))
         self.notchKind = notchKind
@@ -199,9 +211,10 @@ public struct PhaseField1DModel: VariationalModel {
         self.gcElem = elemGc
         self.gcNodes = nodeGc
 
-        // Constant film fracture stiffness matrix (+ linear elastic Winkler term on stiff substrate)
-        let ellOverCw = safeEll / pfKind.cw
-        let invCwEll = 1.0 / (pfKind.cw * safeEll)
+        // Constant film fracture gradient stiffness matrix (+ linear elastic Winkler term on stiff substrate)
+        // Note: local dissipation w'(alpha), w''(alpha) is evaluated at Gauss points for general g(alpha), w(alpha).
+        let ellOverCw = safeEll / compiledLaw.cw
+        let invCwEll = 1.0 / (compiledLaw.cw * safeEll)
         var kC = SparseSymmetricCSC(pattern: filmMesh.patternCoupled)
         var kCBand = (bc == .dirichlet) ? UpperBandedMatrix(n: nf, bw: 3) : nil
         var fAt1 = [Double](repeating: 0.0, count: nf)
@@ -210,8 +223,7 @@ public struct PhaseField1DModel: VariationalModel {
             let elem = filmMesh.elements[e]
             let gcE = elemGc[e]
             let cGradA = 2.0 * gcE * ellOverCw
-            let cMassA = (pfKind == .at2) ? (2.0 * gcE * invCwEll) : 0.0
-            let linF = (pfKind == .at1) ? (gcE * invCwEll) : 0.0
+            let linF = gcE * invCwEll
             let kWink = (substrateMode == .stiffWinkler && interfacePlasticity == .linearElastic) ? safeKInt : 0.0
 
             for gp in elem.gaussPoints {
@@ -219,13 +231,11 @@ public struct PhaseField1DModel: VariationalModel {
                 let nArr = [gp.n0, gp.n1]
                 let dArr = [gp.dNdx0, gp.dNdx1]
 
-                if pfKind == .at1 {
-                    for a in 0..<elem.activeCoupledDOFs.count {
-                        let slot = elem.activeCoupledSlots[a]
-                        if slot >= 2 {
-                            let dofA = elem.activeCoupledDOFs[a]
-                            fAt1[dofA] += wt * linF * nArr[slot - 2]
-                        }
+                for a in 0..<elem.activeCoupledDOFs.count {
+                    let slot = elem.activeCoupledSlots[a]
+                    if slot >= 2 {
+                        let dofA = elem.activeCoupledDOFs[a]
+                        fAt1[dofA] += wt * linF * nArr[slot - 2]
                     }
                 }
 
@@ -247,7 +257,7 @@ public struct PhaseField1DModel: VariationalModel {
                         if compA == 0 {
                             val = wt * kWink * nArr[locA] * nArr[locB]
                         } else {
-                            val = wt * (cGradA * dArr[locA] * dArr[locB] + cMassA * nArr[locA] * nArr[locB])
+                            val = wt * (cGradA * dArr[locA] * dArr[locB])
                         }
                         if val != 0.0 {
                             kC.values[idx] += val
@@ -403,16 +413,7 @@ public struct PhaseField1DModel: VariationalModel {
 
     public func homogeneousAlpha(mu: Double) -> Double {
         let ev = evalFilmPoint(eps: mu)
-        let psiP = max(0.0, ev.psiPlus)
-        switch pfKind {
-        case .at2:
-            let denom = psiP + gc / (2.0 * ell)
-            return denom > 1e-30 ? min(1.0 - 1e-12, psiP / denom) : 0.0
-        case .at1:
-            let thresh = (3.0 * gc) / (16.0 * ell)
-            if psiP <= thresh { return 0.0 }
-            return min(1.0 - 1e-12, 1.0 - thresh / psiP)
-        }
+        return damageLaw.homogeneousAlpha(psiPlus: ev.psiPlus, gc: gc, ell: ell).alpha
     }
 
     public func homogeneousState(mu: Double) -> [Double] {
@@ -429,9 +430,9 @@ public struct PhaseField1DModel: VariationalModel {
     public func homogeneousEnergy(mu: Double) -> Double {
         let a = homogeneousAlpha(mu: mu)
         let evF = evalFilmPoint(eps: mu)
-        let gVal = (1.0 - a) * (1.0 - a) + kRes
-        let wAlpha = (pfKind == .at2) ? (a * a) : a
-        var e = gVal * evF.psiPlus + evF.psiMinus + (gc / (pfKind.cw * ell)) * wAlpha
+        let gVal = damageLaw.evalG(a).v + kRes
+        let wAlpha = damageLaw.evalW(a).v
+        var e = gVal * evF.psiPlus + evF.psiMinus + (gc / (damageLaw.cw * ell)) * wAlpha
         if isDeformableSubstrate {
             let evS = substrate.evaluate(eps: mu, epOld: 0.0, pOld: 0.0)
             e += substrate.thicknessRatio * evS.energy
@@ -505,8 +506,8 @@ public struct PhaseField1DModel: VariationalModel {
             )
         }
 
-        let invCwEll = 1.0 / (pfKind.cw * ell)
-        let ellOverCw = ell / pfKind.cw
+        let invCwEll = 1.0 / (damageLaw.cw * ell)
+        let ellOverCw = ell / damageLaw.cw
         let nElems = mesh.elements.count
         let nGP = LineMesh1D.nGauss * nElems
         let pHist = (usesSubstratePlasticHistory && subPlasticHistory?.count == nGP) ? subPlasticHistory : nil
@@ -516,9 +517,6 @@ public struct PhaseField1DModel: VariationalModel {
         let zFilm = (nSubDOFs > 0) ? Array(zFree[0..<nFilmDOFs]) : zFree
         let kConstGrad = kConstFilm.matVec(zFilm)
         for i in 0..<nFilmDOFs { grad[i] = kConstGrad[i] }
-        if pfKind == .at1 {
-            for i in 0..<nFilmDOFs { grad[i] += at1LinearAlphaForce[i] }
-        }
 
         var eElF = 0.0, eFr = 0.0, eSub = 0.0, eInt = 0.0
         var sFilm = 0.0, sSub = 0.0, gCrk = 0.0, nW2 = 0.0
@@ -561,20 +559,20 @@ public struct PhaseField1DModel: VariationalModel {
                 let aX = gp.dNdx0 * a0 + gp.dNdx1 * a1
 
                 let evF = evalFilmPoint(eps: mu + wfX)
-                let oneMinusA = 1.0 - aVal
-                let gDeg = oneMinusA * oneMinusA + kRes
-                let dgDeg = -2.0 * oneMinusA
+                let gJ = damageLaw.evalG(aVal)
+                let wJ = damageLaw.evalW(aVal)
+                let gDeg = gJ.v + kRes
+                let dgDeg = gJ.d1
 
                 let sigF = gDeg * evF.sigPlus + evF.sigMinus
                 eElF += wt * (gDeg * evF.psiPlus + evF.psiMinus)
-                let wLoc = (pfKind == .at2) ? (aVal * aVal) : aVal
-                let geomDens = invCwEll * wLoc + ellOverCw * (aX * aX)
+                let geomDens = invCwEll * wJ.v + ellOverCw * (aX * aX)
                 gCrk += wt * geomDens
                 eFr += wt * (gcE * geomDens)
                 sFilm += wt * sigF
                 nW2 += wt * (wfVal * wfVal)
 
-                let dPsiDa = dgDeg * evF.psiPlus
+                let dPsiDa = dgDeg * evF.psiPlus + gcE * invCwEll * wJ.d1
 
                 var intT = 0.0
                 if substrateMode == .stiffWinkler && kInt > 0.0 {
@@ -712,6 +710,8 @@ public struct PhaseField1DModel: VariationalModel {
 
             for ei in 0..<nElems {
                 let elem = mesh.elements[ei]
+                let gcE = gcElem[ei]
+                let locScale1D = gcE / (damageLaw.cw * ell)
                 let n0 = elem.leftNode
                 let n1 = elem.rightNode
                 let wf0 = fuDOF[n0] >= 0 ? zFree[fuDOF[n0]] : 0.0
@@ -733,13 +733,14 @@ public struct PhaseField1DModel: VariationalModel {
                     let wfX = gp.dNdx0 * wf0 + gp.dNdx1 * wf1
                     let aVal = gp.n0 * a0 + gp.n1 * a1
                     let evF = evalFilmPoint(eps: mu + wfX)
-                    let oneMinusA = 1.0 - aVal
-                    let gDeg = oneMinusA * oneMinusA + kRes
-                    let dgDeg = -2.0 * oneMinusA
+                    let gJ = damageLaw.evalG(aVal)
+                    let wJ = damageLaw.evalW(aVal)
+                    let gDeg = gJ.v + kRes
+                    let dgDeg = gJ.d1
 
                     let kEE = gDeg * evF.cPlus + evF.cMinus
                     let kEA = dgDeg * evF.sigPlus
-                    let kAA = 2.0 * evF.psiPlus
+                    let kAA = gJ.d2 * evF.psiPlus + locScale1D * wJ.d2
 
                     let fDOFs = [fuDOF[n0], fuDOF[n1]]
                     let aDOFs = [faDOF[n0], faDOF[n1]]
@@ -913,8 +914,8 @@ public struct PhaseField1DModel: VariationalModel {
         var kUsBand = (isDeformableSubstrate && isDirichlet) ? UpperBandedMatrix(n: nUs, bw: 1) : UpperBandedMatrix(n: 0, bw: 1)
         var kUsSparse = SparseSymmetricCSC(pattern: subMesh?.patternU ?? mesh.patternU)
 
-        let invCwEll = 1.0 / (pfKind.cw * ell)
-        let ellOverCw = ell / pfKind.cw
+        let invCwEll = 1.0 / (damageLaw.cw * ell)
+        let ellOverCw = ell / damageLaw.cw
         let etaH = substrate.thicknessRatio
         let nElems = mesh.elements.count
         let nGP = LineMesh1D.nGauss * nElems
@@ -944,7 +945,8 @@ public struct PhaseField1DModel: VariationalModel {
             let ws1 = (!undamaged && suSubDOF != nil && suSubDOF![n1] >= 0) ? zFree[nFilmDOFs + suSubDOF![n1]] : 0.0
 
             let cGradA = 2.0 * gcE * ellOverCw
-            let cMassA = (pfKind == .at2) ? (2.0 * gcE * invCwEll) : (1e-4 * gcE * invCwEll)
+            let locScale = gcE * invCwEll
+            let cMassA = undamaged ? (2.0 * locScale) : 0.0
             let gpBase = ei * LineMesh1D.nGauss
 
             for gIdx in 0..<elem.gaussPoints.count {
@@ -957,11 +959,13 @@ public struct PhaseField1DModel: VariationalModel {
                 let wfVal = gp.n0 * wf0 + gp.n1 * wf1
                 let wfX = gp.dNdx0 * wf0 + gp.dNdx1 * wf1
                 let aVal = gp.n0 * a0 + gp.n1 * a1
-                let gDeg = (1.0 - aVal) * (1.0 - aVal) + kRes
+                let gJ = damageLaw.evalG(aVal)
+                let wJ = damageLaw.evalW(aVal)
+                let gDeg = max(kRes, gJ.v + kRes)
 
                 let evF = evalFilmPoint(eps: undamaged ? 1.0 : (mu + wfX))
                 let cFilmEff = undamaged ? youngE : max(cFloor, gDeg * evF.cPlus + evF.cMinus)
-                let hReact = cMassA + (undamaged ? 0.0 : 2.0 * max(0.0, evF.psiPlus))
+                let hReact = undamaged ? cMassA : max(1e-2 * locScale, gJ.d2 * max(0.0, evF.psiPlus) + locScale * wJ.d2)
 
                 var kIntTan = kInt
                 if substrateMode != .none && kInt > 0.0 && !undamaged && interfacePlasticity != .linearElastic {
@@ -1045,6 +1049,66 @@ public struct PhaseField1DModel: VariationalModel {
             : nil
 
         return (kUfFactor, kUsFactor, hAFactor)
+    }
+
+    /// Evaluate exact 1D damage subproblem `(energy, residual, hessian)` at fixed displacement `zFull`
+    /// (used by Newton-PDAS when `damageLaw` is non-quadratic or `w(alpha)` is general).
+    public func evalDamageSubproblem1D(
+        alphaNodes: [Double],
+        zFull: [Double],
+        mu: Double,
+        spdFloor: Bool = false,
+        minReactionFloorScale: Double = 1e-2
+    ) -> (energy: Double, residual: [Double], hessian: SparseSymmetricCSC) {
+        let nNodes = mesh.nNodes
+        var H = SparseSymmetricCSC(pattern: mesh.patternAlpha)
+        var rhs = [Double](repeating: 0.0, count: nNodes)
+        var energy = 0.0
+
+        let invCwEll = 1.0 / (damageLaw.cw * ell)
+        let ellOverCw = ell / damageLaw.cw
+        let fuDOF = mesh.uDOF
+
+        for ei in 0..<mesh.elements.count {
+            let elem = mesh.elements[ei]
+            let gcE = gcElem[ei]
+            let locScale = gcE * invCwEll
+            let cGradA = 2.0 * gcE * ellOverCw
+            let n0 = elem.leftNode, n1 = elem.rightNode
+            let wf0 = fuDOF[n0] >= 0 ? zFull[fuDOF[n0]] : 0.0
+            let wf1 = fuDOF[n1] >= 0 ? zFull[fuDOF[n1]] : 0.0
+            let a0 = alphaNodes[n0], a1 = alphaNodes[n1]
+            let nodesLoc = [n0, n1]
+
+            for gp in elem.gaussPoints {
+                let wt = gp.weight
+                let wfX = gp.dNdx0 * wf0 + gp.dNdx1 * wf1
+                let aVal = gp.n0 * a0 + gp.n1 * a1
+                let aX = gp.dNdx0 * a0 + gp.dNdx1 * a1
+                let evF = evalFilmPoint(eps: mu + wfX)
+                let psiP = evF.psiPlus
+                let gJ = damageLaw.evalG(aVal)
+                let wJ = damageLaw.evalW(aVal)
+
+                energy += wt * ((gJ.v + kRes) * psiP + evF.psiMinus + locScale * wJ.v + gcE * ellOverCw * aX * aX)
+                let rCoeff = gJ.d1 * psiP + locScale * wJ.d1
+                let hRaw = gJ.d2 * psiP + locScale * wJ.d2
+                let hCoeff = spdFloor ? max(minReactionFloorScale * locScale, hRaw) : hRaw
+
+                let nArr = [gp.n0, gp.n1]
+                let dArr = [gp.dNdx0, gp.dNdx1]
+                for i in 0..<2 {
+                    let gGrad = (i == 0 ? gp.dNdx0 : gp.dNdx1) * cGradA * aX
+                    rhs[nodesLoc[i]] += wt * (rCoeff * nArr[i] + gGrad)
+                    for j in i..<2 {
+                        let val = wt * (cGradA * dArr[i] * dArr[j] + hCoeff * nArr[i] * nArr[j])
+                        let r = min(nodesLoc[i], nodesLoc[j]), c = max(nodesLoc[i], nodesLoc[j])
+                        H[r, c] += val
+                    }
+                }
+            }
+        }
+        return (energy, rhs, H)
     }
 
     // MARK: - Incremental History Commits & Nodal Inspection

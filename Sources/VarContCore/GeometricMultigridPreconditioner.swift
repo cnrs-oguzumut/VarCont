@@ -1216,14 +1216,21 @@ public final class StructuredBlockGMG: @unchecked Sendable {
         let nElems = mesh.elements.count
         let nU = mesh.nFreeU
         var uSubMut = [Double](repeating: 0.0, count: nU)
+        var aNodesMut = [Double](repeating: 0.0, count: mesh.nNodes)
         if !undamaged && zFilm.count == mesh.nFree {
             for iu in 0..<nU { uSubMut[iu] = zFilm[mesh.uSubToCoupled[iu]] }
+            for nd in 0..<mesh.nNodes {
+                aNodesMut[nd] = min(1.0, max(0.0, zFilm[mesh.alphaNodeToCoupled[nd]]))
+            }
         }
         let uSub = uSubMut
+        let aNodes = aNodesMut
 
         let colors = elementColorBuckets(mesh: mesh)
-        let gradScale = (2.0 * model.ell) / model.pfKind.cw
-        let locCoeffBase = (undamaged || model.pfKind == .at2) ? (2.0 / (model.pfKind.cw * model.ell)) : 0.0
+        let dLaw = model.damageLaw
+        let gradScale = (2.0 * model.ell) / dLaw.cw
+        let invCwEll = 1.0 / (dLaw.cw * model.ell)
+        let locCoeffBase = undamaged ? (2.0 * invCwEll) : 0.0
         let foldBuckling = (!undamaged && buckling != nil && buckling!.outOfPlane.degradeBending && zFull != nil)
         let pMesh = buckling?.plateMesh
         let zUse = zFull ?? []
@@ -1249,8 +1256,9 @@ public final class StructuredBlockGMG: @unchecked Sendable {
 
                         let lU1: (Double, Double, Double, Double)
                         let lU2: (Double, Double, Double, Double)
+                        let lA: (Double, Double, Double, Double)
                         if undamaged {
-                            lU1 = (0, 0, 0, 0); lU2 = (0, 0, 0, 0)
+                            lU1 = (0, 0, 0, 0); lU2 = (0, 0, 0, 0); lA = (0, 0, 0, 0)
                         } else {
                             lU1 = (
                                 mesh.u1SubDOF[n0] >= 0 ? uSub[mesh.u1SubDOF[n0]] : 0.0,
@@ -1264,6 +1272,7 @@ public final class StructuredBlockGMG: @unchecked Sendable {
                                 mesh.u2SubDOF[n2] >= 0 ? uSub[mesh.u2SubDOF[n2]] : 0.0,
                                 mesh.u2SubDOF[n3] >= 0 ? uSub[mesh.u2SubDOF[n3]] : 0.0
                             )
+                            lA = (aNodes[n0], aNodes[n1], aNodes[n2], aNodes[n3])
                         }
 
                         var qPlate = [Double](repeating: 0.0, count: 12)
@@ -1297,11 +1306,20 @@ public final class StructuredBlockGMG: @unchecked Sendable {
                                 let w1y = gp.dNdy.0 * lU1.0 + gp.dNdy.1 * lU1.1 + gp.dNdy.2 * lU1.2 + gp.dNdy.3 * lU1.3
                                 let w2x = gp.dNdx.0 * lU2.0 + gp.dNdx.1 * lU2.1 + gp.dNdx.2 * lU2.2 + gp.dNdx.3 * lU2.3
                                 let w2y = gp.dNdy.0 * lU2.0 + gp.dNdy.1 * lU2.1 + gp.dNdy.2 * lU2.2 + gp.dNdy.3 * lU2.3
+                                let aVal = gp.n.0 * lA.0 + gp.n.1 * lA.1 + gp.n.2 * lA.2 + gp.n.3 * lA.3
                                 let baseE = model.baseStrainAtGP(elemIndex: ei, gpIndex: gIdx)
                                 let psiP = matE.evaluate(e11: mu * baseE.0 + w1x, e22: mu * baseE.1 + w2y, g12: mu * baseE.2 + w1y + w2x).psiPlus
-                                twoPsi += 2.0 * psiP
+                                if dLaw.isStandardQuadraticAT1OrAT2 {
+                                    twoPsi = 2.0 * psiP + (model.pfKind == .at2 ? 2.0 * gce * invCwEll : 0.0)
+                                } else {
+                                    let gJ = dLaw.evalG(aVal)
+                                    let wJ = dLaw.evalW(aVal)
+                                    let locScaleE = gce * invCwEll
+                                    twoPsi = max(1e-2 * locScaleE, gJ.d2 * psiP + locScaleE * wJ.d2)
+                                }
 
                                 if let pe = pElem {
+                                    let gJ2 = dLaw.isStandardQuadraticAT1OrAT2 ? 2.0 : max(0.0, dLaw.evalG(aVal).d2)
                                     let pgp = pe.gaussPoints[gIdx]
                                     let kap0 = pgp.dNdx.0 * dtx0 + pgp.dNdx.1 * dtx1 + pgp.dNdx.2 * dtx2 + pgp.dNdx.3 * dtx3
                                     let kap1 = pgp.dNdy.0 * dty0 + pgp.dNdy.1 * dty1 + pgp.dNdy.2 * dty2 + pgp.dNdy.3 * dty3
@@ -1315,7 +1333,7 @@ public final class StructuredBlockGMG: @unchecked Sendable {
                                         gamY += pgp.bGammaY[s] * qPlate[s]
                                     }
                                     let psiShear = 0.5 * kShE * (gamX * gamX + gamY * gamY)
-                                    let twoPsiB = 2.0 * (psiBend + psiShear)
+                                    let twoPsiB = gJ2 * (psiBend + psiShear)
                                     if twoPsiB > 0.0 { twoPsi += twoPsiB }
                                 }
                             }
@@ -1352,11 +1370,12 @@ public final class StructuredBlockGMG: @unchecked Sendable {
             }
         }
 
-        if !undamaged && model.pfKind == .at1 {
+        if !undamaged && dLaw.isStandardQuadraticAT1OrAT2 && model.pfKind == .at1 {
             for nd in 0..<mesh.nNodes {
                 fine.blocks[nd * 5] += 1e-2 * model.at1LinearAlphaForce[nd]
             }
         }
+
         if let extra = alphaDiagExtra, extra.count == mesh.nNodes {
             for nd in 0..<mesh.nNodes where extra[nd] > 0.0 {
                 fine.blocks[nd * 5] += extra[nd]
@@ -1473,7 +1492,7 @@ public final class StructuredBlockGMG: @unchecked Sendable {
                                 let w2y = gp.dNdy.0 * lU2.0 + gp.dNdy.1 * lU2.1 + gp.dNdy.2 * lU2.2 + gp.dNdy.3 * lU2.3
                                 let aVal = gp.n.0 * lA.0 + gp.n.1 * lA.1 + gp.n.2 * lA.2 + gp.n.3 * lA.3
                                 let ev = matE.evaluate(e11: mu * baseE.0 + w1x, e22: mu * baseE.1 + w2y, g12: mu * baseE.2 + w1y + w2x)
-                                let gDeg = (1.0 - aVal) * (1.0 - aVal) + model.kRes
+                                let gDeg = max(model.kRes, model.damageLaw.evalG(aVal).v + model.kRes)
                                 cEff = ev.cPlus.combined(scaleA: gDeg, with: ev.cMinus, scaleB: 1.0)
                                 if nlSub {
                                     let flatGP = gpBase + gIdx
@@ -1685,7 +1704,7 @@ public final class StructuredBlockGMG: @unchecked Sendable {
                                 let wf2y = gp.dNdy.0 * wf2.0 + gp.dNdy.1 * wf2.1 + gp.dNdy.2 * wf2.2 + gp.dNdy.3 * wf2.3
                                 let aVal = gp.n.0 * aN.0 + gp.n.1 * aN.1 + gp.n.2 * aN.2 + gp.n.3 * aN.3
                                 let evF = matE.evaluate(e11: mu * baseF.0 + wf1x, e22: mu * baseF.1 + wf2y, g12: mu * baseF.2 + wf1y + wf2x)
-                                let gDeg = (1.0 - aVal) * (1.0 - aVal) + model.film.kRes
+                                let gDeg = max(model.film.kRes, model.film.damageLaw.evalG(aVal).v + model.film.kRes)
                                 cEffF = evF.cPlus.combined(scaleA: gDeg, with: evF.cMinus, scaleB: 1.0)
 
                                 if model.interfacePlasticity == .linearElastic {

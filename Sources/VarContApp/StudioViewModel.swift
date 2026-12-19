@@ -290,6 +290,19 @@ public final class StudioViewModel {
 
     // 2D Vectorial Phase-Field Fracture parameters
     public var pfKind: PhaseFieldModelKind = .at2
+    public var pfDamageLaw: PhaseFieldDamageLawConfig = .standardQuadratic
+    public var compiled2DDamageLaw: CompiledDamageLaw {
+        CompiledDamageLaw.resolve(
+            config: pfDamageLaw,
+            pfKind: pfKind,
+            youngE: max(1e-6, pfYoungE.isFinite ? pfYoungE : 1.0),
+            gc: max(1e-8, pfGc.isFinite ? pfGc : 0.5),
+            ell: max(1e-4, pfEll.isFinite ? pfEll : 0.08)
+        )
+    }
+    public var pf2DRequiresIrreversibility: Bool {
+        compiled2DDamageLaw.requiresIrreversibility
+    }
     public var pfIrreversible: Bool = false
     public var pfIrreversibilityMode: PhaseFieldIrreversibilityMode = .monotoneEverywhere
     public var pfPlaneKind: PlaneElasticityKind = .planeStress
@@ -385,6 +398,19 @@ public final class StudioViewModel {
     // 1D Phase-Field Fracture parameters
     public var pf1DSolverMode: PhaseFieldSolverMode = .continuation
     public var pf1DKind: PhaseFieldModelKind = .at2
+    public var pf1DDamageLaw: PhaseFieldDamageLawConfig = .standardQuadratic
+    public var compiled1DDamageLaw: CompiledDamageLaw {
+        CompiledDamageLaw.resolve(
+            config: pf1DDamageLaw,
+            pfKind: pf1DKind,
+            youngE: max(1e-6, pf1DYoungE.isFinite ? pf1DYoungE : 1.0),
+            gc: max(1e-7, pf1DGc.isFinite ? pf1DGc : 0.1),
+            ell: max(1e-4, pf1DEll.isFinite ? pf1DEll : 0.04)
+        )
+    }
+    public var pf1DRequiresIrreversibility: Bool {
+        compiled1DDamageLaw.requiresIrreversibility
+    }
     public var pf1DSplit: PhaseField1DSplitKind = .isotropic
     public var pf1DIrreversible: Bool = false
     public var pf1DIrreversibilityMode: PhaseFieldIrreversibilityMode = .monotoneEverywhere
@@ -864,8 +890,10 @@ public final class StudioViewModel {
             }()
             let cubMat = solvedCubicMat ?? resolvedCurrentCubicMaterial
             params = [
-                "damageModel": pfKind.rawValue,
-                "irreversible": "\((pfKind == .at1) ? true : pfIrreversible)",
+                "damageModel": pfDamageLaw.overridesDissipation ? pfDamageLaw.shortBadge : pfKind.rawValue,
+                "damageLaw": pfDamageLaw.shortBadge,
+                "damageLawCw": String(format: "%.6g", compiled2DDamageLaw.cw),
+                "irreversible": "\(pf2DRequiresIrreversibility || pfIrreversible)",
                 "irreversibilityMode": pfIrreversibilityMode.rawValue,
                 "planeElasticity": pfPlaneKind.rawValue,
                 "energySplit": pfSplit.rawValue,
@@ -882,6 +910,9 @@ public final class StudioViewModel {
                 "muMin": String(format: "%.6g", muMin),
                 "muMax": String(format: "%.6g", muMax)
             ]
+            if pfDamageLaw.kind != .standardQuadratic {
+                appendDamageLawReceiptFields(pfDamageLaw, into: &params)
+            }
             if useElasticFoundation && pfSubstratePlasticity != .linearElastic {
                 params["substrateYieldStressTauY"] = String(format: "%.6g", pfSubstrateYieldStress)
                 params["substrateHardeningH"] = String(format: "%.6g", pfSubstrateHardeningH)
@@ -988,7 +1019,7 @@ public final class StudioViewModel {
                 params["gradTol"] = String(format: "%.3e", pfLBFGSGradTol)
                 params["noiseAmp"] = String(format: "%.4g", pfLBFGSNoiseAmp)
                 params["noiseSeed"] = "\(pfLBFGSNoiseSeed)"
-            } else if pfIrreversible || pfKind == .at1 || (useElasticFoundation && pfUseBilayerSubstrate) {
+            } else if pfIrreversible || pf2DRequiresIrreversibility || (useElasticFoundation && pfUseBilayerSubstrate) {
                 params["loadSteps"] = "\(pfLBFGSLoadSteps)"
                 params["pdasDiscreteConicQ1"] = "\(pfPDASConicStability)"
             }
@@ -1023,9 +1054,11 @@ public final class StudioViewModel {
                 "bc": pf1DBC.rawValue
             ]
             params = [
-                "damageModel": pf1DKind.rawValue,
+                "damageModel": pf1DDamageLaw.overridesDissipation ? pf1DDamageLaw.shortBadge : pf1DKind.rawValue,
+                "damageLaw": pf1DDamageLaw.shortBadge,
+                "damageLawCw": String(format: "%.6g", compiled1DDamageLaw.cw),
                 "energySplit": pf1DSplit.rawValue,
-                "irreversible": "\((pf1DKind == .at1) ? true : pf1DIrreversible)",
+                "irreversible": "\(pf1DRequiresIrreversibility || pf1DIrreversible)",
                 "irreversibilityMode": pf1DIrreversibilityMode.rawValue,
                 "youngE": String(format: "%.6g", pf1DYoungE),
                 "toughnessGc": String(format: "%.6g", pf1DGc),
@@ -1050,6 +1083,9 @@ public final class StudioViewModel {
                 "muMin": String(format: "%.6g", muMin),
                 "muMax": String(format: "%.6g", muMax)
             ]
+            if pf1DDamageLaw.kind != .standardQuadratic {
+                appendDamageLawReceiptFields(pf1DDamageLaw, into: &params)
+            }
             if effectiveSolver == .quasiStaticLBFGS {
                 params["lbfgsBackend"] = pfLBFGSBackend.rawValue
                 params["lbfgsPreconditioner"] = pfLBFGSPreconditioner.rawValue
@@ -1556,6 +1592,7 @@ public final class StudioViewModel {
             pfEll: pfEll,
             pfKRes: pfKRes,
             pfIntactAlphaThreshold: pfIntactAlphaThreshold,
+            pfDamageLaw: pfDamageLaw,
             pfSubstratePlasticity: pfSubstratePlasticity,
             pfSubstrateYieldStress: pfSubstrateYieldStress,
             pfSubstrateHardeningH: pfSubstrateHardeningH,
@@ -1618,6 +1655,7 @@ public final class StudioViewModel {
             oneDLBFGSNoiseAmp: oneDLBFGSNoiseAmp,
             pf1DSolverMode: pf1DSolverMode,
             pf1DKind: pf1DKind,
+            pf1DDamageLaw: pf1DDamageLaw,
             pf1DSplit: pf1DSplit,
             pf1DIrreversible: pf1DIrreversible,
             pf1DIrreversibilityMode: pf1DIrreversibilityMode,
@@ -1692,6 +1730,7 @@ public final class StudioViewModel {
         transverseBC2D = c.transverseBC2D
         loadingThetaDeg2D = c.loadingThetaDeg2D
         pfKind = c.pfKind
+        pfDamageLaw = c.pfDamageLaw ?? .standardQuadratic
         pfIrreversible = c.pfIrreversible
         pfIrreversibilityMode = c.pfIrreversibilityMode
         pfPlaneKind = c.pfPlaneKind
@@ -1809,6 +1848,7 @@ public final class StudioViewModel {
         oneDLBFGSNoiseAmp = c.oneDLBFGSNoiseAmp
         pf1DSolverMode = c.pf1DSolverMode
         pf1DKind = c.pf1DKind
+        pf1DDamageLaw = c.pf1DDamageLaw ?? .standardQuadratic
         pf1DSplit = c.pf1DSplit
         pf1DIrreversible = c.pf1DIrreversible
         pf1DIrreversibilityMode = c.pf1DIrreversibilityMode
@@ -2204,6 +2244,8 @@ public final class StudioViewModel {
         meshCenterGraded = false
         deduplicateMirrorTwins = false
         computeH1 = false
+        pfDamageLaw = .standardQuadratic
+        pf1DDamageLaw = .standardQuadratic
         useElasticFoundation = false
         pfSubstratePlasticity = .linearElastic
         pfUseBilayerSubstrate = false
@@ -3399,22 +3441,75 @@ public final class StudioViewModel {
         captureModelConfig().resolvePotential2D()
     }
 
+    private func appendDamageLawReceiptFields(_ cfg: PhaseFieldDamageLawConfig, into params: inout [String: String]) {
+        params["damageLawKind"] = cfg.kind.rawValue
+        switch cfg.kind {
+        case .standardQuadratic, .kklQuartic:
+            break
+        case .bordenCubic:
+            params["damageLawBordenS"] = String(format: "%.6g", cfg.bordenS)
+        case .wuPFCZM:
+            params["damageLawWuSoftening"] = cfg.wuSoftening.rawValue
+            params["damageLawWuSigmaC"] = String(format: "%.6g", cfg.wuSigmaC)
+        case .lorentzHuDolbow:
+            params["damageLawLorentzMode"] = cfg.lorentzMode.rawValue
+            params["damageLawLorentzPsiC"] = String(format: "%.6g", cfg.lorentzPsiC)
+            params["damageLawLorentzM"] = String(format: "%.6g", cfg.lorentzM)
+            params["damageLawLorentzP"] = String(format: "%.6g", cfg.lorentzP)
+        case .custom:
+            params["damageLawCustomG"] = cfg.customGFormula
+            params["damageLawCustomWMode"] = cfg.customWMode.rawValue
+            if cfg.customWMode == .customFormula {
+                params["damageLawCustomW"] = cfg.customWFormula
+            }
+            if !cfg.customParameters.isEmpty {
+                params["damageLawCustomParams"] = cfg.customParameters
+                    .map { "\($0.name)=\(String(format: "%.6g", $0.value))" }
+                    .joined(separator: ", ")
+            }
+        }
+    }
+
     /// Recomputes `formulaError`, `formulaWarnings`, and cached preview data outside `View.body`.
     public func refreshPotentialPreview() {
         if formulation == .phaseField1D {
-            formulaError = nil
-            formulaWarnings = []
+            let compiled = compiled1DDamageLaw
+            if pf1DDamageLaw.kind == .custom {
+                let safeE = max(1e-6, pf1DYoungE.isFinite ? pf1DYoungE : 1.0)
+                let safeGc = max(1e-7, pf1DGc.isFinite ? pf1DGc : 0.1)
+                let safeEll = max(1e-4, pf1DEll.isFinite ? pf1DEll : 0.04)
+                let val = compiled.validate(youngE: safeE, gc: safeGc, ell: safeEll)
+                formulaError = val.isValid ? nil : val.errors.joined(separator: " ")
+                formulaWarnings = val.warnings
+            } else {
+                formulaError = nil
+                formulaWarnings = []
+            }
             potentialPreview = nil
             spinodalMap2D = nil
             pfStabilityMap = nil
             return
         }
         if formulation == .phaseField2D {
-            formulaError = nil
-            formulaWarnings = []
+            let compiled = compiled2DDamageLaw
+            if pfDamageLaw.kind == .custom {
+                let safeE = max(1e-6, pfYoungE.isFinite ? pfYoungE : 1.0)
+                let safeGc = max(1e-8, pfGc.isFinite ? pfGc : 0.5)
+                let safeEll = max(1e-4, pfEll.isFinite ? pfEll : 0.08)
+                let val = compiled.validate(youngE: safeE, gc: safeGc, ell: safeEll)
+                formulaError = val.isValid ? nil : val.errors.joined(separator: " ")
+                formulaWarnings = val.warnings
+            } else {
+                formulaError = nil
+                formulaWarnings = []
+            }
             potentialPreview = nil
             spinodalMap2D = nil
-            refreshPhaseFieldStabilityPreview()
+            if formulaError != nil {
+                pfStabilityMap = nil
+            } else {
+                refreshPhaseFieldStabilityPreview()
+            }
             return
         }
         pfStabilityMap = nil
@@ -3638,7 +3733,7 @@ public final class StudioViewModel {
             mat = rawMat
         }
         let e0 = resolvedNonCustomE0(for: mat)
-        let effectiveIrrev = (pfKind == .at1) ? true : pfIrreversible
+        let effectiveIrrev = pf2DRequiresIrreversibility ? true : pfIrreversible
         if pfGeometry.enabled || nonCustomZeroLoadWarning != nil {
             pfStabilityMap = nil
             return
@@ -3646,6 +3741,7 @@ public final class StudioViewModel {
         pfStabilityMap = PhaseFieldStabilityAnalyzer.computeStabilityMap(
             material: mat,
             pfKind: pfKind,
+            damageLaw: compiled2DDamageLaw,
             gc: safeGc,
             ell: safeEll,
             kRes: safeKRes,
@@ -3703,6 +3799,9 @@ public final class StudioViewModel {
                 self.presetSuppressionCount = max(0, self.presetSuppressionCount - 1)
             }
         }
+        if built.model == nil, let err = built.formulaError {
+            formulaError = err
+        }
         return built.model
     }
 
@@ -3754,8 +3853,8 @@ public final class StudioViewModel {
         )
         let clampedLoadSteps = max(4, min(5000, pfLBFGSLoadSteps))
         if clampedLoadSteps != pfLBFGSLoadSteps { pfLBFGSLoadSteps = clampedLoadSteps }
-        let irrevSteps: Int? = ((formulation == .phaseField2D && (pfKind == .at1 || pfIrreversible || (useElasticFoundation && pfUseBilayerSubstrate)))
-            || (formulation == .phaseField1D && (pf1DKind == .at1 || pf1DIrreversible || pf1DRequiresLBFGS))) ? clampedLoadSteps : nil
+        let irrevSteps: Int? = ((formulation == .phaseField2D && (pf2DRequiresIrreversibility || pfIrreversible || (useElasticFoundation && pfUseBilayerSubstrate)))
+            || (formulation == .phaseField1D && (pf1DRequiresIrreversibility || pf1DIrreversible || pf1DRequiresLBFGS))) ? clampedLoadSteps : nil
         return ExplorerOptions(
             muScanMin: scanLo,
             muScanMax: scanHi,

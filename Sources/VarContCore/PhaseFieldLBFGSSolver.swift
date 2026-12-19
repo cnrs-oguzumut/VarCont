@@ -2725,7 +2725,7 @@ public enum PhaseFieldLBFGSSolver {
                 let aH = model.homogeneousAlpha(mu: mu)
                 let eH = model.homogeneousEnergy(mu: mu)
                 let evH = model.material.evaluate(e11: mu * model.e0_11, e22: mu * model.e0_22, g12: mu * model.e0_g12)
-                let gH = (1.0 - aH) * (1.0 - aH) + model.kRes
+                let gH = model.damageLaw.evalG(aH).v + model.kRes
                 let sigH = (gH * evH.sigPlus.0 + evH.sigMinus.0) * model.e0_11
                          + (gH * evH.sigPlus.1 + evH.sigMinus.1) * model.e0_22
                          + (gH * evH.sigPlus.2 + evH.sigMinus.2) * model.e0_g12
@@ -2737,8 +2737,8 @@ public enum PhaseFieldLBFGSSolver {
                     gDeg: gH, ev: evH, s11: sig11H, s22: sig22H, s12: sig12H
                 )
                 let isIntactH = (aH < model.intactAlphaThreshold)
-                let wLoc = (model.pfKind == .at2) ? (aH * aH) : aH
-                let eFrac = (model.gc / (model.pfKind.cw * model.ell)) * wLoc
+                let wLoc = model.damageLaw.evalW(aH).v
+                let eFrac = (model.gc / (model.damageLaw.cw * model.ell)) * wLoc
                 let extra = StateExtra(
                     eHom: eH, dE: 0.0, maxField: aH, minField: aH, phiL1: aH, normL2: 0.0,
                     fieldLeft: aH, fieldRight: aH, fieldMid: aH, lam: 1.0, p: mu, deviceForceP: sigH,
@@ -2792,7 +2792,10 @@ public enum PhaseFieldLBFGSSolver {
         let irrevTag = model.irreversible
             ? (model.irreversibilityMode == .crackSetThreshold ? "Irrev(α≥0.95)" : "Irrev")
             : "Rev"
-        let modeTag = "\(model.pfKind == .at1 ? "AT1" : "AT2") \(irrevTag) \(effectiveBackend.rawValue) (\(options.preconditioner.rawValue))"
+        let lawTag = model.damageLaw.isStandardQuadraticAT1OrAT2
+            ? (model.pfKind == .at1 ? "AT1" : "AT2")
+            : model.damageLaw.shortBadge
+        let modeTag = "\(lawTag) \(irrevTag) \(effectiveBackend.rawValue) (\(options.preconditioner.rawValue))"
         var branch = Branch(label: modeTag, depth: 1, modeN: 1, sign: 1, muStart: muLo)
 
         let nSteps = nBaseSteps
@@ -2864,7 +2867,7 @@ public enum PhaseFieldLBFGSSolver {
             let isNearHomogeneous = model.hasTrivialBranch && (curMaxA - curMinA) < 1e-3 && !model.hasNotch
             if isNearHomogeneous {
                 let aHom = model.homogeneousAlpha(mu: muCur)
-                let allowNoise = (model.pfKind == .at2 || abs(muCur) >= 0.9 * model.elasticThresholdMu)
+                let allowNoise = (!model.damageLaw.hasElasticThreshold || aHom > 0.0 || abs(muCur) >= 0.9 * model.elasticThresholdMu)
                 for nd in 0..<mesh.nNodes {
                     let da = mesh.alphaNodeToCoupled[nd]
                     let pert = (noiseAmp > 0.0 && muCur > 1e-6 && allowNoise) ? (noiseAmp * noise[nd]) : 0.0
@@ -4556,7 +4559,10 @@ public enum PhaseFieldLBFGSSolver {
         let irrevTag = film.irreversible
             ? (film.irreversibilityMode == .crackSetThreshold ? "Irrev(α≥0.95)" : "Irrev")
             : "Rev"
-        let modeTag = "Bilayer5DOF \(film.pfKind == .at1 ? "AT1" : "AT2") \(irrevTag) \(effectiveBackend.rawValue) (\(options.preconditioner.rawValue))"
+        let lawTag5 = film.damageLaw.isStandardQuadraticAT1OrAT2
+            ? (film.pfKind == .at1 ? "AT1" : "AT2")
+            : film.damageLaw.shortBadge
+        let modeTag = "Bilayer5DOF \(lawTag5) \(irrevTag) \(effectiveBackend.rawValue) (\(options.preconditioner.rawValue))"
         var branch = Branch(label: modeTag, depth: 1, modeN: 1, sign: 1, muStart: muLo)
 
         let nSteps = nBaseSteps
@@ -4631,7 +4637,7 @@ public enum PhaseFieldLBFGSSolver {
             let isNearHomogeneous = film.hasTrivialBranch && (curMaxA - curMinA) < 1e-3 && !film.hasNotch
             if isNearHomogeneous {
                 let aHom = film.homogeneousAlpha(mu: muCur)
-                let allowNoise = (film.pfKind == .at2 || abs(muCur) >= 0.9 * film.elasticThresholdMu)
+                let allowNoise = (!film.damageLaw.hasElasticThreshold || aHom > 0.0 || abs(muCur) >= 0.9 * film.elasticThresholdMu)
                 for nd in 0..<fMesh.nNodes {
                     let da = fMesh.alphaNodeToCoupled[nd]
                     let pert = (noiseAmp > 0.0 && muCur > 1e-6 && allowNoise) ? (noiseAmp * noise[nd]) : 0.0
@@ -6523,7 +6529,10 @@ public enum PhaseFieldLBFGSSolver {
 
         let dofTag = (model.bilayer != nil) ? "8-DOF Bilayer FvK+MITC4" : "6-DOF FvK+MITC4"
         let irrevTag = film.irreversible ? (film.irreversibilityMode == .crackSetThreshold ? "Irrev(α≥0.95)" : "Irrev") : "Rev"
-        let modeTag = "\(dofTag) \(film.pfKind == .at1 ? "AT1" : "AT2") \(irrevTag) \(effectiveBackend.rawValue) (\(options.preconditioner.rawValue))"
+        let lawTagB = film.damageLaw.isStandardQuadraticAT1OrAT2
+            ? (film.pfKind == .at1 ? "AT1" : "AT2")
+            : film.damageLaw.shortBadge
+        let modeTag = "\(dofTag) \(lawTagB) \(irrevTag) \(effectiveBackend.rawValue) (\(options.preconditioner.rawValue))"
         var branch = Branch(label: modeTag, depth: 1, modeN: 1, sign: 1, muStart: muStartVal)
 
         var muPrev = muStartVal
@@ -6594,7 +6603,7 @@ public enum PhaseFieldLBFGSSolver {
             let isNearHomogeneous = film.hasTrivialBranch && (curMaxA - curMinA) < 1e-3 && !film.hasNotch && maxAbsW < 1e-3 * model.thicknessHf
             if isNearHomogeneous {
                 let aHom = film.homogeneousAlpha(mu: muCur)
-                let allowNoise = (film.pfKind == .at2 || aHom > 0.0 || abs(muCur) >= 0.9 * film.elasticThresholdMu)
+                let allowNoise = (!film.damageLaw.hasElasticThreshold || aHom > 0.0 || abs(muCur) >= 0.9 * film.elasticThresholdMu)
                 for nd in 0..<fMesh.nNodes {
                     let da = fMesh.alphaNodeToCoupled[nd]
                     let pert = (noiseAmp > 0.0 && abs(muCur) > 1e-6 && allowNoise) ? (noiseAmp * noise[nd]) : 0.0

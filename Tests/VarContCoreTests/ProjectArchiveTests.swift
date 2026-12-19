@@ -700,4 +700,48 @@ struct ProjectArchiveTests {
         #expect(snapOrig.substrateVonMises == snapDec.substrateVonMises)
         #expect(snapOrig.substrateSlip == snapDec.substrateSlip)
     }
+
+    @Test("PhaseFieldDamageLawConfig JSON & archive round-trip plus legacy nil compatibility")
+    func testDamageLawConfigCodableAndLegacyFallback() throws {
+        struct LegacyProjectMock: Codable, Equatable {
+            var pfKind: PhaseFieldModelKind
+            var pfDamageLaw: PhaseFieldDamageLawConfig? = nil
+        }
+
+        let configs: [PhaseFieldDamageLawConfig] = [
+            .standardQuadratic,
+            PhaseFieldDamageLawConfig(kind: .bordenCubic, bordenS: 0.25),
+            PhaseFieldDamageLawConfig(kind: .wuPFCZM, wuSigmaC: 1.45, wuSoftening: .cornelissen),
+            PhaseFieldDamageLawConfig(kind: .lorentzHuDolbow, lorentzMode: .physicalPsiC, lorentzPsiC: 0.42, lorentzP: 2.0),
+            PhaseFieldDamageLawConfig(kind: .kklQuartic),
+            PhaseFieldDamageLawConfig(
+                kind: .custom,
+                customGFormula: "(1 - a)^2 / ((1 - a)^2 + m*a*(1 + p*a))",
+                customWMode: .customFormula,
+                customWFormula: "2*a - a^2",
+                customParameters: [
+                    DamageLawParameter(name: "m", value: 4.5),
+                    DamageLawParameter(name: "p", value: 1.25)
+                ]
+            )
+        ]
+
+        let enc = JSONEncoder()
+        let dec = JSONDecoder()
+        for cfg in configs {
+            let json = try enc.encode(cfg)
+            let round = try dec.decode(PhaseFieldDamageLawConfig.self, from: json)
+            #expect(round == cfg)
+
+            let archived = try VarContArchiveCodec.encode(cfg, compress: true)
+            let restored = try VarContArchiveCodec.decode(PhaseFieldDamageLawConfig.self, from: archived)
+            #expect(restored == cfg)
+        }
+
+        // Legacy JSON missing pfDamageLaw decodes safely to nil -> defaults to standardQuadratic
+        let legacyJSON = Data("{\"pfKind\":\"\(PhaseFieldModelKind.at1.rawValue)\"}".utf8)
+        let decodedLegacy = try dec.decode(LegacyProjectMock.self, from: legacyJSON)
+        #expect(decodedLegacy.pfKind == .at1)
+        #expect(decodedLegacy.pfDamageLaw == nil)
+    }
 }

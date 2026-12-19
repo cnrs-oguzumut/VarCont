@@ -22,7 +22,7 @@ public enum PhaseFieldSolvers {
         // Reversible AT2 smooth Keller continuation + recursive tree.
         // Note: AT1 models always enforce irreversible = true in PhaseFieldFracture2DModel.init;
         // runReversibleAT1Exploration remains exposed for direct reversible-cone benchmarks.
-        if model.pfKind == .at1 {
+        if model.damageLaw.requiresIrreversibility {
             return runReversibleAT1Exploration(model: model, options: options, onProgress: onProgress)
         }
         return RecursiveExplorer.explore(model: model, options: options, onProgress: onProgress)
@@ -133,6 +133,121 @@ public enum PhaseFieldSolvers {
         }
 
         return projectedGaussSeidelQP(H: H, rhs: rhs, aInit: a, lower: lower, upper: upper, maxSweeps: 120)
+    }
+
+    /// Damped semi-smooth Newton–PDAS solver for general nonlinear degradation `g(α)` and dissipation `w(α)`
+    /// (Hu, Guilleminot & Dolbow 2020, Appendix B Algorithm 2 with SPD-guarded inner QP + Armijo backtracking).
+    public static func solveDamageNonlinearPDAS(
+        n: Int,
+        aInit: [Double],
+        lower: [Double],
+        upper: Double = 1.0,
+        maxNewton: Int = 15,
+        tol: Double = 1e-10,
+        evalSubproblem: (_ a: [Double], _ spdFloor: Bool, _ floorScale: Double) -> (energy: Double, residual: [Double], hessian: SparseSymmetricCSC),
+        evalEnergyOnly: (_ a: [Double]) -> Double
+    ) -> [Double] {
+        guard n > 0, aInit.count == n, lower.count == n else { return aInit }
+        var a = [Double](repeating: 0.0, count: n)
+        for i in 0..<n {
+            a[i] = min(upper, max(lower[i], aInit[i]))
+        }
+
+        var e0 = evalEnergyOnly(a)
+        var floorScale = 1e-4
+
+        for _ in 0..<maxNewton {
+            let sub = evalSubproblem(a, true, floorScale)
+            let res = sub.residual
+            let H = sub.hessian
+
+            // Check projected KKT residual before solving QP
+            var maxKKTViol = 0.0
+            for i in 0..<n {
+                let r = res[i]
+                let lb = lower[i]
+                let v: Double
+                if lb >= upper - 1e-12 {
+                    v = 0.0
+                } else if a[i] <= lb + 1e-12 {
+                    v = max(0.0, -r)
+                } else if a[i] >= upper - 1e-12 {
+                    v = max(0.0, r)
+                } else {
+                    v = abs(r)
+                }
+                if v > maxKKTViol { maxKKTViol = v }
+            }
+            if maxKKTViol < tol { break }
+
+            var rhs = H.matVec(a)
+            for i in 0..<n { rhs[i] -= res[i] }
+
+            var aTrial = solveDamagePDAS(
+                H: H, rhs: rhs, aInit: a, lower: lower, upper: upper, maxIter: 25, tol: 1e-11
+            )
+            var d = [Double](repeating: 0.0, count: n)
+            var dirDeriv = 0.0
+            var maxD = 0.0
+            for i in 0..<n {
+                let di = aTrial[i] - a[i]
+                d[i] = di
+                dirDeriv += res[i] * di
+                let ad = abs(di)
+                if ad > maxD { maxD = ad }
+            }
+            if maxD < 1e-11 { break }
+
+            if dirDeriv >= 0.0 && floorScale < 4e-2 {
+                // Retry with stronger SPD regularization if nearly flat/indefinite
+                floorScale = 5e-2
+                let subReg = evalSubproblem(a, true, floorScale)
+                var rhsReg = subReg.hessian.matVec(a)
+                for i in 0..<n { rhsReg[i] -= subReg.residual[i] }
+                aTrial = solveDamagePDAS(
+                    H: subReg.hessian, rhs: rhsReg, aInit: a, lower: lower, upper: upper, maxIter: 25, tol: 1e-11
+                )
+                dirDeriv = 0.0
+                maxD = 0.0
+                for i in 0..<n {
+                    let di = aTrial[i] - a[i]
+                    d[i] = di
+                    dirDeriv += res[i] * di
+                    let ad = abs(di)
+                    if ad > maxD { maxD = ad }
+                }
+            }
+            if dirDeriv >= 0.0 || maxD < 1e-11 { break }
+
+            // Armijo backtracking line search along feasible segment a + tau * d
+            var tau = 1.0
+            var accepted = false
+            var aNext = a
+            for _ in 0..<12 {
+                for i in 0..<n {
+                    aNext[i] = min(upper, max(lower[i], a[i] + tau * d[i]))
+                }
+                let eTry = evalEnergyOnly(aNext)
+                if eTry.isFinite && eTry <= e0 + 1e-4 * tau * dirDeriv + 1e-13 * max(1.0, abs(e0)) {
+                    a = aNext
+                    e0 = eTry
+                    accepted = true
+                    break
+                }
+                tau *= 0.5
+            }
+            if !accepted {
+                if floorScale < 4e-2 {
+                    // Retry this outer iteration once with stronger SPD shift
+                    floorScale = 5e-2
+                    continue
+                }
+                break
+            }
+            floorScale = 1e-4
+            if tau * maxD < 1e-10 { break }
+        }
+        return a
     }
 
     /// Guaranteed-monotone projected coordinate descent fallback for convex box-constrained QP.
@@ -440,8 +555,31 @@ public enum PhaseFieldSolvers {
             let uNext = solveDisplacementFixedAlpha(
                 model: model, uInit: uSub, alphaNodes: alpha, mu: mu, substrateHistory: substrateHistory
             )
-            let (H, rhs) = model.assembleDamageQuadraticSubproblem(uSub: uNext, mu: mu)
-            let aNext = solveDamagePDAS(H: H, rhs: rhs, aInit: alpha, lower: alphaLower, upper: 1.0)
+            let aNext: [Double]
+            if model.damageLaw.isStandardQuadraticAT1OrAT2 {
+                let (H, rhs) = model.assembleDamageQuadraticSubproblem(uSub: uNext, mu: mu)
+                aNext = solveDamagePDAS(H: H, rhs: rhs, aInit: alpha, lower: alphaLower, upper: 1.0)
+            } else {
+                aNext = solveDamageNonlinearPDAS(
+                    n: mesh.nNodes,
+                    aInit: alpha,
+                    lower: alphaLower,
+                    upper: 1.0,
+                    evalSubproblem: { aCand, spdFloor, floorScale in
+                        model.evalDamageSubproblem(
+                            alphaNodes: aCand, uSub: uNext, mu: mu,
+                            spdFloor: spdFloor, minReactionFloorScale: floorScale
+                        )
+                    },
+                    evalEnergyOnly: { aCand in
+                        let zTry = packCoupled(mesh: mesh, uSub: uNext, alphaNodes: aCand)
+                        let ge = model.evalEnergyAndGradient(
+                            zFree: zTry, mu: mu, substrateHistory: substrateHistory, computeDiagnostics: false
+                        )
+                        return ge.valid ? ge.energy : .infinity
+                    }
+                )
+            }
 
             var maxDA = 0.0
             for nd in 0..<mesh.nNodes {
@@ -683,7 +821,9 @@ public enum PhaseFieldSolvers {
             zCur[da] = max(alphaLower[nd], zCur[da])
         }
 
-        let pfTag = (model.pfKind == .at1) ? "AT1" : "AT2"
+        let pfTag = model.damageLaw.isStandardQuadraticAT1OrAT2
+            ? ((model.pfKind == .at1) ? "AT1" : "AT2")
+            : model.damageLaw.shortBadge
         let irrevDesc = (model.irreversibilityMode == .crackSetThreshold) ? "Irreversible (α ≥ 0.95)" : "Irreversible (α̇ ≥ 0)"
         var branch = Branch(
             label: "\(pfTag) \(irrevDesc)",
@@ -722,7 +862,7 @@ public enum PhaseFieldSolvers {
             let frac = Double(stepIdx) / Double(max(1, nSteps))
             onProgress?(ExplorationProgress(
                 fraction: 0.05 + 0.90 * frac,
-                statusText: String(format: "Irreversible %@ step %d/%d (ε̄ = %.3f)...", model.pfKind == .at1 ? "AT1" : "AT2", stepIdx, nSteps, muCur),
+                statusText: String(format: "Irreversible %@ step %d/%d (ε̄ = %.3f)...", pfTag, stepIdx, nSteps, muCur),
                 branchesFound: 1,
                 secondaryBPsFound: 0
             ))
@@ -1600,8 +1740,33 @@ public enum PhaseFieldSolvers {
                 uFilmInit: uFilm, uSubInit: uSub, alphaNodes: alpha, mu: mu,
                 subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory
             )
-            let (H, rhs) = model.film.assembleDamageQuadraticSubproblem(uSub: uFilmNext, mu: mu)
-            let aNext = solveDamagePDAS(H: H, rhs: rhs, aInit: alpha, lower: alphaLower, upper: 1.0)
+            let aNext: [Double]
+            if model.film.damageLaw.isStandardQuadraticAT1OrAT2 {
+                let (H, rhs) = model.film.assembleDamageQuadraticSubproblem(uSub: uFilmNext, mu: mu)
+                aNext = solveDamagePDAS(H: H, rhs: rhs, aInit: alpha, lower: alphaLower, upper: 1.0)
+            } else {
+                aNext = solveDamageNonlinearPDAS(
+                    n: fMesh.nNodes,
+                    aInit: alpha,
+                    lower: alphaLower,
+                    upper: 1.0,
+                    evalSubproblem: { aCand, spdFloor, floorScale in
+                        model.film.evalDamageSubproblem(
+                            alphaNodes: aCand, uSub: uFilmNext, mu: mu,
+                            spdFloor: spdFloor, minReactionFloorScale: floorScale
+                        )
+                    },
+                    evalEnergyOnly: { aCand in
+                        let zTry = packBilayerCoupled(model: model, uFilm: uFilmNext, alphaNodes: aCand, uSub: uSubNext)
+                        let ge = model.evalEnergyAndGradient(
+                            zFree: zTry, mu: mu,
+                            subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory,
+                            computeDiagnostics: false
+                        )
+                        return ge.valid ? ge.energy : .infinity
+                    }
+                )
+            }
 
             var maxDA = 0.0
             for nd in 0..<fMesh.nNodes {
@@ -1831,7 +1996,9 @@ public enum PhaseFieldSolvers {
             zCur[da] = max(alphaLower[nd], zCur[da])
         }
 
-        let pfTag = (film.pfKind == .at1) ? "AT1" : "AT2"
+        let pfTag = film.damageLaw.isStandardQuadraticAT1OrAT2
+            ? ((film.pfKind == .at1) ? "AT1" : "AT2")
+            : film.damageLaw.shortBadge
         let irrevDesc: String
         if !film.irreversible {
             irrevDesc = "Reversible"
