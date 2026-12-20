@@ -31,6 +31,11 @@ private final class Field2DMeshCache {
     private var lastFFTKey: Int?
     private var cachedFFT: AlphaFourierSpectrum2D?
 
+    private var lastTopoKey: Int?
+    private var cachedTopo: CrackTopologyResult2D?
+    private var lastTopoOverlayKey: Int?
+    private var cachedTopoOverlay: MeshTopologyOverlay?
+
     private var lastSpatialKey: (geomID: String, ver: Int, deformBits: UInt32)?
     private var cachedSpatialIndex: QuadSpatialIndex?
 
@@ -73,7 +78,8 @@ private final class Field2DMeshCache {
         for snap: FieldSnapshot2D,
         mode: Field2DDisplayMode,
         includeCrackOverlay: Bool,
-        version: Int
+        version: Int,
+        elementFragmentID: [Int32]? = nil
     ) -> (MeshValues, Float, Float) {
         if version == lastValKey, let v = cachedValues {
             return v
@@ -82,7 +88,8 @@ private final class Field2DMeshCache {
             for: snap,
             mode: mode,
             version: version,
-            includeCrackOverlay: includeCrackOverlay
+            includeCrackOverlay: includeCrackOverlay,
+            elementFragmentID: elementFragmentID
         )
         lastValKey = version
         cachedValues = built
@@ -139,6 +146,42 @@ private final class Field2DMeshCache {
         cachedFFT = built
         return built
     }
+
+    func topology(
+        for snap: FieldSnapshot2D,
+        alphaThreshold: Double,
+        version: Int
+    ) -> CrackTopologyResult2D? {
+        guard snap.isPhaseField else { return nil }
+        var hasher = Hasher()
+        hasher.combine(version)
+        hasher.combine(Int(round(alphaThreshold * 100)))
+        let tKey = hasher.finalize()
+        if tKey == lastTopoKey {
+            return cachedTopo
+        }
+        let built = CrackTopologyAnalyzer2D.analyze(
+            snapshot: snap,
+            options: CrackTopologyOptions(alphaThreshold: alphaThreshold)
+        )
+        lastTopoKey = tKey
+        cachedTopo = built
+        return built
+    }
+
+    func topologyOverlay(
+        from result: CrackTopologyResult2D,
+        snap: FieldSnapshot2D,
+        version: Int
+    ) -> MeshTopologyOverlay {
+        if version == lastTopoOverlayKey, let ov = cachedTopoOverlay {
+            return ov
+        }
+        let built = Field2DMeshBuilder.buildTopologyOverlay(from: result, snap: snap, version: version)
+        lastTopoOverlayKey = version
+        cachedTopoOverlay = built
+        return built
+    }
 }
 
 /// Interactive GPU Metal 2D FEM Field Inspector synced at 120 fps with hovered/pinned bifurcation points.
@@ -158,11 +201,21 @@ public struct Field2DInspectorView: View {
     var stabilityMap: PhaseFieldGrowthRateMap2D? = nil
     var autoSelectConicToken: Int = 0
     var suppressAutoDisplaySync: Bool = false
+    var paramLabel: String = "ε̄"
+    var branchEvolutionKey: Int = 0
+    var computeTopologyEvolution: (@MainActor (Double) async -> [CrackTopologyEvolutionPoint2D])? = nil
 
     @State private var boxZoomActive: Bool = false
     @State private var fitToken: Int = 0
     @State private var zoomInToken: Int = 0
     @State private var zoomOutToken: Int = 0
+    @State private var showTopology: Bool = false
+    @State private var topologyAlphaTh: Double = 0.5
+    @State private var showSkeletonOverlay: Bool = true
+    @State private var evolutionPoints: [CrackTopologyEvolutionPoint2D] = []
+    @State private var isComputingEvolution: Bool = false
+    @State private var evolutionGeneration: Int = 0
+    @State private var evolutionTask: Task<Void, Never>? = nil
     @State private var hud = Field2DHUDState()
     @State private var cache = Field2DMeshCache()
 
@@ -180,7 +233,10 @@ public struct Field2DInspectorView: View {
         fftLogScale: Binding<Bool> = .constant(true),
         stabilityMap: PhaseFieldGrowthRateMap2D? = nil,
         autoSelectConicToken: Int = 0,
-        suppressAutoDisplaySync: Bool = false
+        suppressAutoDisplaySync: Bool = false,
+        paramLabel: String = "ε̄",
+        branchEvolutionKey: Int = 0,
+        computeTopologyEvolution: (@MainActor (Double) async -> [CrackTopologyEvolutionPoint2D])? = nil
     ) {
         self.snapshot = snapshot
         self.snapshotKey = snapshotKey
@@ -196,6 +252,9 @@ public struct Field2DInspectorView: View {
         self.stabilityMap = stabilityMap
         self.autoSelectConicToken = autoSelectConicToken
         self.suppressAutoDisplaySync = suppressAutoDisplaySync
+        self.paramLabel = paramLabel
+        self.branchEvolutionKey = branchEvolutionKey
+        self.computeTopologyEvolution = computeTopologyEvolution
     }
 
     private var availableModes: [Field2DDisplayMode] {
@@ -221,19 +280,34 @@ public struct Field2DInspectorView: View {
         let activeSnapKey = activeKeyHasher.finalize()
         let effDeform = activeSnap.isPhaseField ? Float(deformScale) : 0.0
         let hasGrainGeometry = (activeSnap.grainID != nil || activeSnap.grainOrientation != nil)
-        let supportsCrackOverlay = activeSnap.isPhaseField && (mode == .grainOrientation || mode == .grainModulus)
+        let supportsCrackOverlay = activeSnap.isPhaseField && (mode == .grainOrientation || mode == .grainModulus || mode == .fragmentID)
         let includeCrackOverlay = showCrackOverlay && supportsCrackOverlay
+        let needTopology = snapshot.isPhaseField && (showTopology || mode == .fragmentID)
+        let topoResult: CrackTopologyResult2D? = needTopology
+            ? cache.topology(for: snapshot, alphaThreshold: topologyAlphaTh, version: snapshotKey)
+            : nil
+        let topoOverlay: MeshTopologyOverlay? = (showTopology && showSkeletonOverlay && topoResult != nil && filmOutlineSource == nil)
+            ? cache.topologyOverlay(
+                from: topoResult!,
+                snap: snapshot,
+                version: snapshotKey &+ Int(round(topologyAlphaTh * 100)) &* 31
+            )
+            : nil
         let geometry = cache.geometry(for: activeSnap, filmOutlineSource: filmOutlineSource)
         var valHasher = Hasher()
         valHasher.combine(activeSnapKey)
         valHasher.combine(mode)
         valHasher.combine(includeCrackOverlay)
+        if mode == .fragmentID {
+            valHasher.combine(Int(round(topologyAlphaTh * 100)))
+        }
         let valVersion = valHasher.finalize()
         let (values, vmin, vmax) = cache.values(
             for: activeSnap,
             mode: mode,
             includeCrackOverlay: includeCrackOverlay,
-            version: valVersion
+            version: valVersion,
+            elementFragmentID: (mode == .fragmentID) ? topoResult?.elementFragmentID : nil
         )
         let displacements = cache.displacements(for: activeSnap, version: activeSnapKey, filmOutlineSource: filmOutlineSource)
         let quiver: MeshQuiver? = showQuiver
@@ -330,6 +404,14 @@ public struct Field2DInspectorView: View {
                 }
 
                 if snapshot.isPhaseField {
+                    Toggle("Topology", isOn: $showTopology)
+                        .toggleStyle(.checkbox)
+                        .font(.caption)
+                        .fixedSize()
+                        .help("Analyze crack-network fragmentation, medial-axis skeleton, spacing, tips, T/Y junctions, and orientation rose diagram.")
+                }
+
+                if snapshot.isPhaseField {
                     HStack(spacing: 4) {
                         Text("Deform")
                             .font(.caption)
@@ -367,7 +449,8 @@ public struct Field2DInspectorView: View {
                     cache: cache,
                     displayMode: mode,
                     deformScale: effDeform,
-                    hud: hud
+                    hud: hud,
+                    topoResult: topoResult
                 )
             }
             .padding(.horizontal, 10)
@@ -383,6 +466,7 @@ public struct Field2DInspectorView: View {
                         values: values,
                         displacements: displacements,
                         quiver: quiver,
+                        topologyOverlay: topoOverlay,
                         appearance: appearance,
                         fitToken: fitToken,
                         zoomInToken: zoomInToken,
@@ -432,7 +516,55 @@ public struct Field2DInspectorView: View {
                     .frame(width: 248)
                     .background(Color(nsColor: .windowBackgroundColor))
                 }
+
+                if snapshot.isPhaseField && showTopology, let topo = topoResult {
+                    Divider()
+                    CrackTopologyPanelView(
+                        result: topo,
+                        alphaThreshold: $topologyAlphaTh,
+                        showSkeletonOverlay: $showSkeletonOverlay,
+                        paramLabel: paramLabel,
+                        canComputeEvolution: computeTopologyEvolution != nil,
+                        evolutionPoints: $evolutionPoints,
+                        isComputingEvolution: $isComputingEvolution,
+                        onComputeEvolution: {
+                            guard let fn = computeTopologyEvolution, !isComputingEvolution else { return }
+                            let th = topologyAlphaTh
+                            evolutionGeneration &+= 1
+                            let gen = evolutionGeneration
+                            evolutionTask?.cancel()
+                            isComputingEvolution = true
+                            evolutionTask = Task { @MainActor in
+                                let pts = await fn(th)
+                                guard evolutionGeneration == gen, !Task.isCancelled else { return }
+                                evolutionPoints = pts
+                                isComputingEvolution = false
+                            }
+                        }
+                    )
+                    .frame(width: 258)
+                    .background(Color(nsColor: .windowBackgroundColor))
+                }
             }
+        }
+        .onChange(of: branchEvolutionKey) { _, _ in
+            evolutionGeneration &+= 1
+            evolutionTask?.cancel()
+            evolutionTask = nil
+            isComputingEvolution = false
+            evolutionPoints = []
+        }
+        .onChange(of: topologyAlphaTh) { _, _ in
+            evolutionGeneration &+= 1
+            evolutionTask?.cancel()
+            evolutionTask = nil
+            isComputingEvolution = false
+            evolutionPoints = []
+        }
+        .onDisappear {
+            evolutionGeneration &+= 1
+            evolutionTask?.cancel()
+            evolutionTask = nil
         }
         .onAppear {
             syncDefaultDisplayMode(forceReset: false)
@@ -612,10 +744,39 @@ private struct Field2DHoverReadoutView: View {
     let displayMode: Field2DDisplayMode
     let deformScale: Float
     let hud: Field2DHUDState
+    var topoResult: CrackTopologyResult2D? = nil
 
     var body: some View {
         if let pt = hud.hoveredWorld,
-           let val = cache.sample(snap: snapshot, version: snapshotKey, field: displayMode.values(from: snapshot), at: pt, deformScale: deformScale) {
+           displayMode == .fragmentID,
+           let topo = topoResult {
+            let fragField = topo.elementFragmentID.map(Double.init)
+            let sampledID = cache.sample(snap: snapshot, version: snapshotKey, field: fragField, at: pt, deformScale: deformScale)
+            let aVal = snapshot.alpha.flatMap { cache.sample(snap: snapshot, version: snapshotKey, field: $0, at: pt, deformScale: deformScale) }
+            HStack(spacing: 6) {
+                Text(String(format: "(%.3f, %.3f)", pt.x, pt.y))
+                if let fidRaw = sampledID {
+                    let fid = Int(fidRaw.rounded())
+                    if fid < 0 {
+                        Text("Cracked")
+                            .fontWeight(.semibold)
+                            .foregroundStyle(.red)
+                    } else if fid < topo.fragments.count {
+                        let area = topo.fragments[fid].area
+                        Text(String(format: "Frag #%d (A=%.3g)", fid, area))
+                            .fontWeight(.semibold)
+                    }
+                }
+                if let aVal {
+                    Text(String(format: "α=%.2f", aVal))
+                        .foregroundStyle(.primary)
+                }
+            }
+            .font(.system(size: 10.5, design: .monospaced))
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+        } else if let pt = hud.hoveredWorld,
+                  let val = cache.sample(snap: snapshot, version: snapshotKey, field: displayMode.values(from: snapshot), at: pt, deformScale: deformScale) {
             HStack(spacing: 6) {
                 Text(String(format: "(%.3f, %.3f)", pt.x, pt.y))
                 Text("\(displayMode.shortLabel(for: snapshot))=\(String(format: "%.4g", val))")

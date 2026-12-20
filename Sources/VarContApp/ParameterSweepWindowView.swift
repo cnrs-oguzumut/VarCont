@@ -26,11 +26,13 @@ public struct ParameterSweepWindowView: View {
         case curves = "Overlaid Curves"
         case metric = "Metric / Heatmap"
         case table = "Results Table"
+        case compare = "Compare"
         var id: String { rawValue }
     }
 
     @State private var activeTab: ResultsTab = .curves
     @State private var tableSortOrder = [KeyPathComparator(\SweepTableRow.index)]
+    @State private var compareState = SweepCompareState()
 
     public init(coordinator: ParameterSweepCoordinator, vm: StudioViewModel) {
         self.coordinator = coordinator
@@ -734,7 +736,7 @@ public struct ParameterSweepWindowView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(width: 360)
+                .frame(width: 430)
 
                 Spacer()
 
@@ -757,6 +759,8 @@ public struct ParameterSweepWindowView: View {
                 SweepMetricPlotView(coordinator: coordinator, vm: vm, openMainWindow: { openWindow(id: "main") })
             case .table:
                 resultsTableView
+            case .compare:
+                SweepCompareView(coordinator: coordinator, state: compareState)
             }
         }
     }
@@ -792,6 +796,10 @@ public struct ParameterSweepWindowView: View {
         let branches: Int
         let folds: Int
         let elapsed: SortableDouble
+        let fragmentCount: Int
+        let crackSpacing: SortableDouble
+        let sortFragOrTime: SortableDouble
+        let topoTooltip: String
         let hasFields: Bool
         let isCompleted: Bool
     }
@@ -801,6 +809,13 @@ public struct ParameterSweepWindowView: View {
             let errMsg: String? = { if case .failed(let m) = r.status { return m }; return nil }()
             let isFail = (errMsg != nil)
             let isCanc = (r.status == .cancelled)
+            let sum = r.summary
+            let tipParts: String = {
+                guard let s = sum, s.finalFragmentCount > 0 || s.meanCrackSpacing.isFinite else { return "" }
+                let sp = s.meanCrackSpacing.isFinite ? SweepCSVFormatter.formatDouble(s.meanCrackSpacing) : "—"
+                let s2 = s.crackOrientationOrder.isFinite ? String(format: "%.2f", s.crackOrientationOrder) : "—"
+                return "Fragments: \(s.finalFragmentCount) · λ: \(sp) · Tips: \(s.crackTipCount) · T/Y: \(s.tJunctionCount)/\(s.yJunctionCount) · S₂: \(s2)"
+            }()
             return SweepTableRow(
                 id: r.id,
                 index: r.index + 1,
@@ -809,16 +824,20 @@ public struct ParameterSweepWindowView: View {
                 statusError: errMsg,
                 isFailed: isFail,
                 isCancelled: isCanc,
-                peakForce: SortableDouble(raw: r.summary?.peakForce ?? .nan),
-                muAtPeak: SortableDouble(raw: r.summary?.muAtPeakForce ?? .nan),
-                firstBifMu: SortableDouble(raw: r.summary?.firstBifurcationMu ?? .nan),
-                nucleationMu: SortableDouble(raw: r.summary?.nucleationMu ?? .nan),
-                finalCrackLength: SortableDouble(raw: r.summary?.finalCrackLength ?? .nan),
-                minDE: SortableDouble(raw: r.summary?.minDeltaEnergy ?? .nan),
-                convergedPct: SortableDouble(raw: r.summary?.convergedStepPercent ?? .nan),
-                branches: r.summary?.branchCount ?? 0,
-                folds: r.summary?.foldCount ?? 0,
-                elapsed: SortableDouble(raw: r.summary?.elapsedSeconds ?? .nan),
+                peakForce: SortableDouble(raw: sum?.peakForce ?? .nan),
+                muAtPeak: SortableDouble(raw: sum?.muAtPeakForce ?? .nan),
+                firstBifMu: SortableDouble(raw: sum?.firstBifurcationMu ?? .nan),
+                nucleationMu: SortableDouble(raw: sum?.nucleationMu ?? .nan),
+                finalCrackLength: SortableDouble(raw: sum?.finalCrackLength ?? .nan),
+                minDE: SortableDouble(raw: sum?.minDeltaEnergy ?? .nan),
+                convergedPct: SortableDouble(raw: sum?.convergedStepPercent ?? .nan),
+                branches: sum?.branchCount ?? 0,
+                folds: sum?.foldCount ?? 0,
+                elapsed: SortableDouble(raw: sum?.elapsedSeconds ?? .nan),
+                fragmentCount: sum?.finalFragmentCount ?? 0,
+                crackSpacing: SortableDouble(raw: sum?.meanCrackSpacing ?? .nan),
+                sortFragOrTime: SortableDouble(raw: coordinator.activeFormulation == .phaseField2D ? Double(sum?.finalFragmentCount ?? 0) : (sum?.elapsedSeconds ?? .nan)),
+                topoTooltip: tipParts,
                 hasFields: r.hasFullSpatialFields,
                 isCompleted: r.status.isCompleted
             )
@@ -846,11 +865,12 @@ public struct ParameterSweepWindowView: View {
                 .width(min: 140, ideal: 190)
 
                 TableColumn("Status", value: \.status) { row in
-                    Text(row.status).font(.caption)
+                    let timeSuffix = (form == .phaseField2D && row.elapsed.raw.isFinite) ? String(format: " · %.1fs", row.elapsed.raw) : ""
+                    Text(row.status + timeSuffix).font(.caption)
                         .foregroundStyle(row.isCompleted ? Color.green : (row.isFailed ? Color.red : (row.isCancelled ? Color.orange : Color.secondary)))
                         .help(row.statusError ?? "")
                 }
-                .width(min: 70, ideal: 80, max: 96)
+                .width(min: 74, ideal: 94, max: 118)
 
                 TableColumn("σ_peak", value: \.peakForce) { row in
                     Text(fmt(row.peakForce)).font(.system(size: 11, design: .monospaced))
@@ -878,11 +898,18 @@ public struct ParameterSweepWindowView: View {
                 }
                 .width(min: 54, ideal: 62)
 
-                TableColumn("Time (s)", value: \.elapsed) { row in
-                    Text(row.elapsed.raw.isFinite ? String(format: "%.2f", row.elapsed.raw) : "—")
-                        .font(.system(size: 11, design: .monospaced))
+                TableColumn(form == .phaseField2D ? "Frag / λ" : "Time (s)", value: \.sortFragOrTime) { row in
+                    if form == .phaseField2D {
+                        let sp = row.crackSpacing.raw.isFinite ? String(format: "%.2g", row.crackSpacing.raw) : "—"
+                        Text(row.isCompleted ? "\(row.fragmentCount) / \(sp)" : "—")
+                            .font(.system(size: 11, design: .monospaced))
+                            .help(row.topoTooltip)
+                    } else {
+                        Text(row.elapsed.raw.isFinite ? String(format: "%.2f", row.elapsed.raw) : "—")
+                            .font(.system(size: 11, design: .monospaced))
+                    }
                 }
-                .width(min: 58, ideal: 68)
+                .width(min: 66, ideal: 82)
 
                 TableColumn("Actions") { row in
                     HStack(spacing: 6) {

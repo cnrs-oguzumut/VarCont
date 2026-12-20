@@ -1925,7 +1925,10 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
                 maxAbsU2: base.maxAbsU2,
                 maxAbsWz: maxAbsW,
                 meshKindLabel: base.meshKindLabel + " + FvK",
-                meshGeometryTag: base.meshGeometryTag
+                meshGeometryTag: base.meshGeometryTag,
+                periodicX: base.periodicX,
+                periodicY: base.periodicY,
+                pfEll: base.pfEll
             )
         }
 
@@ -2045,7 +2048,10 @@ public struct BucklingFracture2DModel: PhaseField2DInspectable {
             maxAbsU2: base.maxAbsU2,
             maxAbsWz: maxAbsW,
             meshKindLabel: base.meshKindLabel + " + FvK",
-            meshGeometryTag: base.meshGeometryTag
+            meshGeometryTag: base.meshGeometryTag,
+            periodicX: base.periodicX,
+            periodicY: base.periodicY,
+            pfEll: base.pfEll
         )
     }
 }

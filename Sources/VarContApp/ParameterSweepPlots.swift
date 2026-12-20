@@ -638,6 +638,9 @@ private struct MetricPlotScene {
     let selectedRunID: UUID?
     let hoveredRunID: UUID?
     let lightTheme: Bool
+    let fitKind: SweepFitModelKind
+    let contourMode: SweepHeatmapContourMode
+    let contourThreshold: Double
 
     func plotRect(for size: CGSize) -> CGRect {
         let rightPad: CGFloat = isHeatmap ? 94 : 26
@@ -702,6 +705,65 @@ private struct MetricPlotScene {
         cg.setStrokeColor(axisCol.cgColor)
         cg.setLineWidth(1.0)
         cg.stroke(rect)
+
+        // Marching-squares iso-contour / regime-boundary overlay
+        if contourMode != .off && nx >= 2 && ny >= 2 {
+            var grid = [[Double]](repeating: [Double](repeating: .nan, count: nx), count: ny)
+            for cell in heatmapCells where cell.iy >= 0 && cell.iy < ny && cell.ix >= 0 && cell.ix < nx {
+                grid[cell.iy][cell.ix] = cell.value
+            }
+            let levels: [Double] = (contourMode == .auto)
+                ? SweepHeatmapContourExtractor.autoLevels(grid: grid, count: 5)
+                : (contourThreshold.isFinite ? [contourThreshold] : [])
+            let contours = SweepHeatmapContourExtractor.extractContours(grid: grid, levels: levels)
+            let isThresh = (contourMode == .threshold)
+            cg.saveGState()
+            cg.clip(to: rect)
+            for contour in contours {
+                // Dark halo for contrast on bright viridis/turbo cells
+                cg.setStrokeColor(NSColor.black.withAlphaComponent(0.60).cgColor)
+                cg.setLineWidth(isThresh ? 3.8 : 2.2)
+                if isThresh { cg.setLineDash(phase: 0, lengths: [7, 4]) }
+                cg.beginPath()
+                for seg in contour.segments {
+                    let p0 = CGPoint(x: rect.minX + CGFloat(seg.0.0) * cw, y: rect.maxY - CGFloat(seg.0.1) * ch)
+                    let p1 = CGPoint(x: rect.minX + CGFloat(seg.1.0) * cw, y: rect.maxY - CGFloat(seg.1.1) * ch)
+                    cg.move(to: p0)
+                    cg.addLine(to: p1)
+                }
+                cg.strokePath()
+
+                cg.setStrokeColor((isThresh ? NSColor.systemYellow : NSColor.white).withAlphaComponent(0.95).cgColor)
+                cg.setLineWidth(isThresh ? 2.0 : 1.1)
+                cg.beginPath()
+                for seg in contour.segments {
+                    let p0 = CGPoint(x: rect.minX + CGFloat(seg.0.0) * cw, y: rect.maxY - CGFloat(seg.0.1) * ch)
+                    let p1 = CGPoint(x: rect.minX + CGFloat(seg.1.0) * cw, y: rect.maxY - CGFloat(seg.1.1) * ch)
+                    cg.move(to: p0)
+                    cg.addLine(to: p1)
+                }
+                cg.strokePath()
+                cg.setLineDash(phase: 0, lengths: [])
+
+                if let mid = contour.segments.element(at: contour.segments.count / 2) {
+                    let rawMX = rect.minX + CGFloat(0.5 * (mid.0.0 + mid.1.0)) * cw
+                    let rawMY = rect.maxY - CGFloat(0.5 * (mid.0.1 + mid.1.1)) * ch
+                    let txt = SweepCGDraw.fmt(contour.value)
+                    let font = NSFont.systemFont(ofSize: 8.5, weight: .semibold)
+                    let txtSize = (txt as NSString).size(withAttributes: [.font: font])
+                    let pw = max(24, txtSize.width + 8)
+                    let ph: CGFloat = 14
+                    let inner = rect.insetBy(dx: 4, dy: 4)
+                    let mx = min(max(inner.minX + pw * 0.5, rawMX), max(inner.minX + pw * 0.5, inner.maxX - pw * 0.5))
+                    let my = min(max(inner.minY + ph * 0.5, rawMY), max(inner.minY + ph * 0.5, inner.maxY - ph * 0.5))
+                    let pill = CGRect(x: mx - pw * 0.5, y: my - ph * 0.5, width: pw, height: ph)
+                    cg.setFillColor(NSColor.black.withAlphaComponent(0.68).cgColor)
+                    cg.fill(pill)
+                    SweepCGDraw.drawText(txt, at: CGPoint(x: mx, y: my), in: cg, size: 8.5, weight: .semibold, color: isThresh ? .systemYellow : .white, align: .center)
+                }
+            }
+            cg.restoreGState()
+        }
 
         for (ix, lbl) in xLabels.enumerated() {
             let stride = max(1, Int(ceil(Double(nx) / 10.0)))
@@ -816,11 +878,74 @@ private struct MetricPlotScene {
             cg.strokeEllipse(in: CGRect(x: pt.x - r, y: pt.y - r, width: 2 * r, height: 2 * r))
         }
 
+        var activeFit: SweepCurveFitResult? = nil
+        if !isEnsemble && fitKind != .none,
+           let fit = SweepAnalyticsFitter.fit(kind: fitKind, xs: sorted.map(\.x), ys: sorted.map(\.y)) {
+            activeFit = fit
+            let domLoRaw = logX ? pow(10.0, xLo) : xLo
+            let domHi = logX ? pow(10.0, xHi) : xHi
+            // Never extrapolate power/invSqrt below positive data domain into near-zero singularity (prevents CG dash freeze).
+            let minPosX = sorted.first(where: { $0.x > 0 })?.x ?? domLoRaw
+            let domLo: Double = (fitKind == .powerLaw || fitKind == .inverseSqrt)
+                ? max(domLoRaw, minPosX)
+                : (logX ? max(domLoRaw, minPosX) : domLoRaw)
+            let samples = fit.sampleCurve(xMin: domLo, xMax: max(domHi, sorted.last!.x), logX: logX, count: 96)
+            if samples.count >= 2 {
+                let yBandLo = yLo - 2.0 * (yHi - yLo)
+                let yBandHi = yHi + 2.0 * (yHi - yLo)
+                let fitCol = lightTheme ? NSColor.systemRed : NSColor(red: 1.0, green: 0.62, blue: 0.18, alpha: 0.96)
+                cg.setStrokeColor(fitCol.cgColor)
+                cg.setLineWidth(2.0)
+                cg.setLineDash(phase: 0, lengths: [6, 4])
+                cg.beginPath()
+                var penDown = false
+                for sp in samples {
+                    guard sp.0.isFinite, sp.1.isFinite, (!logX || sp.0 > 0), sp.1 >= yBandLo, sp.1 <= yBandHi else {
+                        penDown = false
+                        continue
+                    }
+                    let pt = CGPoint(x: mapX(sp.0), y: mapY(sp.1))
+                    guard pt.x.isFinite && pt.y.isFinite else { penDown = false; continue }
+                    if !penDown { cg.move(to: pt); penDown = true } else { cg.addLine(to: pt) }
+                }
+                cg.strokePath()
+                cg.setLineDash(phase: 0, lengths: [])
+            }
+        }
+
         cg.restoreGState()
 
         cg.setStrokeColor(axisCol.cgColor)
         cg.setLineWidth(1.0)
         cg.stroke(rect)
+
+        if !isEnsemble && fitKind != .none {
+            let badgeText: String
+            let strokeCol: NSColor
+            if let fit = activeFit {
+                let r2Str = String(format: "%.4f", locale: Locale(identifier: "en_US_POSIX"), fit.rSquared)
+                badgeText = "\(fit.formulaLabel)   R² = \(r2Str)"
+                strokeCol = lightTheme ? .systemRed : .systemOrange
+            } else {
+                badgeText = "Fit N/A for current data"
+                strokeCol = .secondaryLabelColor
+            }
+            let font = NSFont.systemFont(ofSize: 10, weight: .semibold)
+            let measured = (badgeText as NSString).size(withAttributes: [.font: font])
+            let bw = min(rect.width - 12, max(120, measured.width + 18))
+            let bx = max(rect.minX + 6, rect.maxX - bw - 8)
+            let badgeRect = CGRect(x: bx, y: rect.minY + 8, width: bw, height: 22)
+            let bFill = lightTheme ? NSColor.white.withAlphaComponent(0.92) : NSColor.black.withAlphaComponent(0.70)
+            cg.setFillColor(bFill.cgColor)
+            let path = CGPath(roundedRect: badgeRect, cornerWidth: 5, cornerHeight: 5, transform: nil)
+            cg.addPath(path)
+            cg.fillPath()
+            cg.setStrokeColor(strokeCol.withAlphaComponent(0.75).cgColor)
+            cg.setLineWidth(1.0)
+            cg.addPath(path)
+            cg.strokePath()
+            SweepCGDraw.drawText(badgeText, at: CGPoint(x: badgeRect.midX, y: badgeRect.midY), in: cg, size: 10, weight: .semibold, color: strokeCol, align: .center)
+        }
 
         SweepCGDraw.drawText(logX ? "log \(xTitle)" : xTitle, at: CGPoint(x: rect.midX, y: size.height - 14), in: cg, size: 11.5, weight: .semibold, color: txtCol, align: .center)
         cg.saveGState()
@@ -908,7 +1033,10 @@ public struct SweepMetricPlotView: View {
                 colormap: coordinator.plotColormap == .categorical ? .viridis : coordinator.plotColormap,
                 selectedRunID: coordinator.selectedRunID,
                 hoveredRunID: hoveredInfo?.runID,
-                lightTheme: lightTheme
+                lightTheme: lightTheme,
+                fitKind: .none,
+                contourMode: coordinator.heatmapContourMode,
+                contourThreshold: coordinator.heatmapThresholdValue
             )
         } else {
             let xID = coordinator.activeParameterColumns.first
@@ -936,7 +1064,10 @@ public struct SweepMetricPlotView: View {
                 colormap: coordinator.plotColormap,
                 selectedRunID: coordinator.selectedRunID,
                 hoveredRunID: hoveredInfo?.runID,
-                lightTheme: lightTheme
+                lightTheme: lightTheme,
+                fitKind: isEns ? .none : coordinator.plotFitKind,
+                contourMode: .off,
+                contourThreshold: 0.0
             )
         }
     }
@@ -963,6 +1094,16 @@ public struct SweepMetricPlotView: View {
                     Toggle("Log X", isOn: $coordinator.plotLogX)
                         .toggleStyle(.checkbox)
                         .font(.caption)
+                    Divider().frame(height: 14)
+                    Text("Fit:").font(.caption).foregroundStyle(.secondary)
+                    Picker("", selection: $coordinator.plotFitKind) {
+                        ForEach(SweepFitModelKind.allCases) { fk in
+                            Text(fk.rawValue).tag(fk)
+                        }
+                    }
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .frame(width: 126)
                 } else {
                     Picker("", selection: Binding(
                         get: { coordinator.plotColormap == .categorical ? .viridis : coordinator.plotColormap },
@@ -973,6 +1114,33 @@ public struct SweepMetricPlotView: View {
                         }
                     }
                     .labelsHidden().frame(width: 100)
+                    Divider().frame(height: 14)
+                    Text("Contours:").font(.caption).foregroundStyle(.secondary)
+                    Picker("", selection: Binding(
+                        get: { coordinator.heatmapContourMode },
+                        set: { newMode in
+                            coordinator.heatmapContourMode = newMode
+                            if newMode == .threshold {
+                                let metric = coordinator.plotMetric
+                                let finite = coordinator.runs.compactMap { $0.summary.map { metric.value(from: $0) } }.filter(\.isFinite)
+                                if let lo = finite.min(), let hi = finite.max(), hi > lo,
+                                   (!coordinator.heatmapThresholdValue.isFinite || coordinator.heatmapThresholdValue < lo || coordinator.heatmapThresholdValue > hi) {
+                                    coordinator.heatmapThresholdValue = 0.5 * (lo + hi)
+                                }
+                            }
+                        }
+                    )) {
+                        ForEach(SweepHeatmapContourMode.allCases) { cm in
+                            Text(cm.rawValue).tag(cm)
+                        }
+                    }
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .frame(width: 90)
+                    if coordinator.heatmapContourMode == .threshold {
+                        HeatmapThresholdField(value: $coordinator.heatmapThresholdValue)
+                            .frame(width: 64)
+                    }
                 }
 
                 Spacer()
@@ -1050,6 +1218,45 @@ public struct SweepMetricPlotView: View {
                     }
                 }
             }
+        }
+    }
+}
+
+private extension Array {
+    func element(at index: Int) -> Element? {
+        guard index >= 0 && index < count else { return nil }
+        return self[index]
+    }
+}
+
+/// Strict POSIX dot-notation numeric field for heatmap contour threshold.
+private struct HeatmapThresholdField: View {
+    @Binding var value: Double
+    @State private var text: String = ""
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        TextField("0.5", text: $text)
+            .textFieldStyle(.roundedBorder)
+            .font(.system(size: 11, design: .monospaced))
+            .controlSize(.small)
+            .focused($isFocused)
+            .onAppear { text = SweepCSVFormatter.formatDouble(value) }
+            .onChange(of: value) { _, nv in if !isFocused { text = SweepCSVFormatter.formatDouble(nv) } }
+            .onChange(of: text) { _, nv in
+                if let d = SweepAxisGenerator.parsePOSIXDouble(nv) {
+                    value = d
+                }
+            }
+            .onSubmit { commit() }
+            .onChange(of: isFocused) { _, f in if !f { commit() } }
+    }
+
+    private func commit() {
+        if let d = SweepAxisGenerator.parsePOSIXDouble(text) {
+            value = d
+        } else {
+            text = SweepCSVFormatter.formatDouble(value)
         }
     }
 }

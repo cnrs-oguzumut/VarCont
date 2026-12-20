@@ -427,6 +427,9 @@ public struct FieldSnapshot2D: Sendable, Equatable {
     public let maxAbsWz: Double          // Max |w_z| across grid for buckling HUD & color range
     public let meshKindLabel: String     // "C¹ B-spline" or "C⁰ Q1 FEM"
     public let meshGeometryTag: String   // Cache-invalidation tag for non-uniform/unstructured mesh geometry
+    public let periodicX: Bool           // True iff structured mesh with periodic BC in X
+    public let periodicY: Bool           // True iff structured mesh with periodic BC in Y
+    public let pfEll: Double             // Phase-field regularization length ℓ (0.0 for scalar models)
 
     public var isPhaseField: Bool { alpha != nil }
     public var isUnstructured: Bool { quadIndices != nil }
@@ -489,7 +492,10 @@ public struct FieldSnapshot2D: Sendable, Equatable {
         maxAbsU2: Double = 0.0,
         maxAbsWz: Double = 0.0,
         meshKindLabel: String = "C¹ B-spline",
-        meshGeometryTag: String = ""
+        meshGeometryTag: String = "",
+        periodicX: Bool = false,
+        periodicY: Bool = false,
+        pfEll: Double = 0.0
     ) {
         self.nx = nx
         self.ny = ny
@@ -537,6 +543,9 @@ public struct FieldSnapshot2D: Sendable, Equatable {
         self.maxAbsWz = maxAbsWz
         self.meshKindLabel = meshKindLabel
         self.meshGeometryTag = meshGeometryTag
+        self.periodicX = periodicX
+        self.periodicY = periodicY
+        self.pfEll = pfEll
     }
 }
 

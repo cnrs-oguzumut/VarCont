@@ -35,7 +35,7 @@ public enum VectorExporter {
                 if validScalar.contains(mode) { return (mode, colormap) }
                 return (.gradNorm, Field2DDisplayMode.gradNorm.defaultColormap)
             case .phaseField2D:
-                var validPF: [Field2DDisplayMode] = [.damageAlpha, .vonMises, .psiPlus, .dispMag, .dispU1, .dispU2]
+                var validPF: [Field2DDisplayMode] = [.damageAlpha, .fragmentID, .vonMises, .psiPlus, .dispMag, .dispU1, .dispU2]
                 if let pf = model as? any PhaseField2DInspectable {
                     if pf.hasHeterogeneousGc { validPF.append(.toughnessGc) }
                     if pf.hasPolycrystal {
@@ -502,7 +502,10 @@ public enum VectorExporter {
         showCrackOverlay: Bool = true,
         showQuiver: Bool,
         deformScale: Float,
-        rasterScale: CGFloat = 3.0
+        rasterScale: CGFloat = 3.0,
+        forcedRange: (Float, Float)? = nil,
+        forcedValues: MeshValues? = nil,
+        colorbarLabelOverride: String? = nil
     ) {
         let localSize = targetRect?.size ?? pageSize
         cg.saveGState()
@@ -541,14 +544,26 @@ public enum VectorExporter {
             }
             return Field2DMeshBuilder.buildGeometry(for: renderSnap, filmOutlineSource: filmOutlineSource)
         }()
-        let supportsCrackOverlay = renderSnap.isPhaseField && (mode == .grainOrientation || mode == .grainModulus)
+        let supportsCrackOverlay = renderSnap.isPhaseField && (mode == .grainOrientation || mode == .grainModulus || mode == .fragmentID)
         let includeCrackOverlay = showCrackOverlay && supportsCrackOverlay
-        let (values, vmin, vmax) = Field2DMeshBuilder.buildValues(
-            for: renderSnap,
-            mode: mode,
-            version: 1,
-            includeCrackOverlay: includeCrackOverlay
-        )
+        let (values, vmin, vmax): (MeshValues, Float, Float) = {
+            if let fv = forcedValues {
+                let lo = forcedRange?.0 ?? 0.0
+                let hi = forcedRange?.1 ?? 1.0
+                return (fv, lo, hi)
+            }
+            let fragIDs: [Int32]? = (mode == .fragmentID)
+                ? CrackTopologyAnalyzer2D.analyze(snapshot: renderSnap)?.elementFragmentID
+                : nil
+            let built = Field2DMeshBuilder.buildValues(
+                for: renderSnap,
+                mode: mode,
+                version: 1,
+                includeCrackOverlay: includeCrackOverlay,
+                elementFragmentID: fragIDs
+            )
+            return (built.values, forcedRange?.0 ?? built.vmin, forcedRange?.1 ?? built.vmax)
+        }()
         let disps = renderSnap.isPhaseField ? Field2DMeshBuilder.buildDisplacements(for: renderSnap, version: 1, filmOutlineSource: filmOutlineSource) : nil
         let quiver = showQuiver ? Field2DMeshBuilder.buildStrainQuiver(for: renderSnap, version: 1, deformScale: deformScale) : nil
 
@@ -809,7 +824,7 @@ public enum VectorExporter {
         cg.restoreGState()
 
         let barRect = CGRect(x: plotRect.maxX + 16, y: plotRect.minY + 14, width: 76, height: max(40, plotRect.height - 20))
-        drawVerticalColorbar(cg: cg, barRect: barRect, colormap: colormap, label: mode.shortLabel(for: snapshot), vmin: Double(vmin), vmax: Double(vmax), textColor: .black)
+        drawVerticalColorbar(cg: cg, barRect: barRect, colormap: colormap, label: colorbarLabelOverride ?? mode.shortLabel(for: snapshot), vmin: Double(vmin), vmax: Double(vmax), textColor: .black)
 
         NSGraphicsContext.restoreGraphicsState()
         cg.restoreGState()
@@ -2983,6 +2998,226 @@ public enum VectorExporter {
                 await MainActor.run {
                     vmBox.value?.isExporting = false
                     vmBox.value?.statusText = "Inner frames export failed: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    /// Exports a synchronized side-by-side (A | B) or 3-panel (A | B | Δ = A − B) H.264 `.mp4` comparison movie.
+    public static func exportSideBySideComparisonMP4(
+        labelA: String,
+        labelB: String,
+        modelA: any VariationalModel,
+        modelB: any VariationalModel,
+        pointsA: [BranchPoint],
+        pointsB: [BranchPoint],
+        syncByMu: Bool,
+        includeDiff: Bool,
+        mode: Field2DDisplayMode,
+        colormap: MeshColormap,
+        showWireframe: Bool,
+        deformScale: Float,
+        lockColorRange: Bool,
+        paramLabel: String,
+        onStatus: @MainActor @escaping (String) -> Void,
+        onFinished: @MainActor @escaping () -> Void = {}
+    ) {
+        guard !pointsA.isEmpty, !pointsB.isEmpty else {
+            onStatus("Both comparison slots need at least one branch point.")
+            onFinished()
+            return
+        }
+        guard modelA.spatialDimension == 2, modelB.spatialDimension == 2 else {
+            onStatus("Side-by-side .mp4 export currently supports 2D spatial fields.")
+            onFinished()
+            return
+        }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.mpeg4Movie]
+        panel.canCreateDirectories = true
+        panel.nameFieldStringValue = "varcont_compare.mp4"
+        panel.title = "Export Synchronized Comparison Movie (.mp4)"
+        guard panel.runModal() == .OK, let url = panel.url else {
+            onFinished()
+            return
+        }
+
+        // Build matched (ptA, ptB, muLabel) frame sequence on MainActor before spawning detached encode
+        let finiteA = pointsA.filter { $0.mu.isFinite }
+        let finiteB = pointsB.filter { $0.mu.isFinite }
+        var fallbackNotice = ""
+        let pairs: [(a: BranchPoint, b: BranchPoint, label: String)] = {
+            if syncByMu && !finiteA.isEmpty && !finiteB.isEmpty {
+                let loA = finiteA.map(\.mu).min()!, hiA = finiteA.map(\.mu).max()!
+                let loB = finiteB.map(\.mu).min()!, hiB = finiteB.map(\.mu).max()!
+                let lo = max(loA, loB)
+                let hi = min(hiA, hiB)
+                let descending = finiteA.last!.mu < finiteA.first!.mu
+                let nFrames = max(2, min(120, max(finiteA.count, finiteB.count)))
+                func nearest(_ pts: [BranchPoint], to target: Double) -> BranchPoint {
+                    pts.min(by: { abs($0.mu - target) < abs($1.mu - target) }) ?? pts[0]
+                }
+                if hi > lo + 1e-12 {
+                    return (0..<nFrames).map { i in
+                        let t = Double(i) / Double(nFrames - 1)
+                        let mu = descending ? (hi - (hi - lo) * t) : (lo + (hi - lo) * t)
+                        return (nearest(finiteA, to: mu), nearest(finiteB, to: mu), String(format: "%@ = %.4g", paramLabel, mu))
+                    }
+                } else {
+                    fallbackNotice = " (disjoint \(paramLabel) — paired by step)"
+                }
+            }
+            let nFrames = min(120, max(pointsA.count, pointsB.count))
+            return (0..<nFrames).map { i in
+                let iA = min(pointsA.count - 1, Int(Double(i) / Double(max(1, nFrames - 1)) * Double(pointsA.count - 1)))
+                let iB = min(pointsB.count - 1, Int(Double(i) / Double(max(1, nFrames - 1)) * Double(pointsB.count - 1)))
+                let pa = pointsA[iA], pb = pointsB[iB]
+                return (pa, pb, String(format: "step %d/%d", i + 1, nFrames))
+            }
+        }()
+
+        onStatus("Encoding \(url.lastPathComponent) (\(pairs.count) frames)\(fallbackNotice)…")
+        Task.detached(priority: .userInitiated) {
+            let scopedFile = url.startAccessingSecurityScopedResource()
+            defer { if scopedFile { url.stopAccessingSecurityScopedResource() } }
+
+            func snap2D(model: any VariationalModel, pt: BranchPoint) -> FieldSnapshot2D? {
+                if let pf = model as? any PhaseField2DInspectable {
+                    return pf.fieldSnapshot2D(
+                        zFree: pt.w,
+                        mu: pt.mu,
+                        nodalSubstrateSlip: pt.substrateSlip,
+                        nodalSubstratePlasticStrain: pt.substratePlasticStrain,
+                        nodalSubstrateVonMises: pt.substrateVonMises
+                    )
+                }
+                if case .field2D(let s) = model.spatialSnapshot(wFree: pt.w, mu: pt.mu) {
+                    return s
+                }
+                return nil
+            }
+
+            do {
+                let firstA = snap2D(model: modelA, pt: pairs[0].a)
+                let firstB = snap2D(model: modelB, pt: pairs[0].b)
+                let modeA: Field2DDisplayMode = firstA.map { Field2DDisplayMode.modes(for: $0).contains(mode) ? mode : ($0.isPhaseField ? .damageAlpha : .gradNorm) } ?? mode
+                let modeB: Field2DDisplayMode = firstB.map { Field2DDisplayMode.modes(for: $0).contains(mode) ? mode : ($0.isPhaseField ? .damageAlpha : .gradNorm) } ?? mode
+                let preGeomA: MeshGeometry? = firstA.map {
+                    let ds = Field2DMeshBuilder.displaySnapshot(for: $0, mode: modeA)
+                    let fo: FieldSnapshot2D? = (ds.meshGeometryTag != $0.meshGeometryTag) ? $0 : nil
+                    return Field2DMeshBuilder.buildGeometry(for: ds, filmOutlineSource: fo)
+                }
+                let preGeomB: MeshGeometry? = firstB.map {
+                    let ds = Field2DMeshBuilder.displaySnapshot(for: $0, mode: modeB)
+                    let fo: FieldSnapshot2D? = (ds.meshGeometryTag != $0.meshGeometryTag) ? $0 : nil
+                    return Field2DMeshBuilder.buildGeometry(for: ds, filmOutlineSource: fo)
+                }
+                let logicalSize = includeDiff ? CGSize(width: 1480, height: 490) : CGSize(width: 1080, height: 520)
+                let fps: Int32 = Int32(max(6, min(16, max(1, pairs.count / 5))))
+                let filename = url.lastPathComponent
+
+                try MP4VideoEncoder.encode(
+                    to: url,
+                    logicalSize: logicalSize,
+                    scale: 2.0,
+                    fps: fps,
+                    frameCount: pairs.count,
+                    frameRepeatCounts: nil,
+                    holdFinalTicks: Int(fps),
+                    onProgress: { done, total in
+                        if done == 1 || done == total || done % 10 == 0 {
+                            Task { @MainActor in onStatus("Encoding \(filename) (\(done)/\(total))…") }
+                        }
+                    },
+                    drawFrameFlipped: { fIdx, cg, effSize in
+                        let pair = pairs[fIdx]
+                        cg.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+                        cg.fill(CGRect(origin: .zero, size: effSize))
+                        guard let sA = snap2D(model: modelA, pt: pair.a),
+                              let sB = snap2D(model: modelB, pt: pair.b) else { return }
+
+                        let dsA = Field2DMeshBuilder.displaySnapshot(for: sA, mode: modeA)
+                        let dsB = Field2DMeshBuilder.displaySnapshot(for: sB, mode: modeB)
+                        let fragA: [Int32]? = (modeA == .fragmentID) ? CrackTopologyAnalyzer2D.analyze(snapshot: dsA)?.elementFragmentID : nil
+                        let fragB: [Int32]? = (modeB == .fragmentID) ? CrackTopologyAnalyzer2D.analyze(snapshot: dsB)?.elementFragmentID : nil
+                        let rA = Field2DMeshBuilder.buildValues(for: dsA, mode: modeA, version: fIdx &* 3 &+ 1, elementFragmentID: fragA)
+                        let rB = Field2DMeshBuilder.buildValues(for: dsB, mode: modeB, version: fIdx &* 3 &+ 2, elementFragmentID: fragB)
+                        let sharedRange: (Float, Float)? = (lockColorRange && modeA == modeB)
+                            ? (min(rA.vmin, rB.vmin), max(rA.vmax, rB.vmax))
+                            : nil
+                        let nPanels: CGFloat = includeDiff ? 3.0 : 2.0
+                        let pw = effSize.width / nPanels
+
+                        renderField2DFigure(
+                            cg: cg, pageSize: effSize,
+                            targetRect: CGRect(x: 0, y: 0, width: pw, height: effSize.height),
+                            snapshot: sA, precomputedGeometry: preGeomA,
+                            title: "A: \(labelA) · \(pair.label)",
+                            mode: modeA, colormap: colormap,
+                            showWireframe: showWireframe, showQuiver: false,
+                            deformScale: deformScale, rasterScale: 2.0,
+                            forcedRange: sharedRange ?? (rA.vmin, rA.vmax),
+                            forcedValues: rA.values
+                        )
+                        renderField2DFigure(
+                            cg: cg, pageSize: effSize,
+                            targetRect: CGRect(x: pw, y: 0, width: pw, height: effSize.height),
+                            snapshot: sB, precomputedGeometry: preGeomB,
+                            title: "B: \(labelB) · \(pair.label)",
+                            mode: modeB, colormap: colormap,
+                            showWireframe: showWireframe, showQuiver: false,
+                            deformScale: deformScale, rasterScale: 2.0,
+                            forcedRange: sharedRange ?? (rB.vmin, rB.vmax),
+                            forcedValues: rB.values
+                        )
+                        if includeDiff {
+                            let diffRect = CGRect(x: pw * 2, y: 0, width: pw, height: effSize.height)
+                            if modeA == modeB,
+                               let diff = SweepCompareDiffHelper.computeDiff(
+                                snapA: sA, snapB: sB, mode: modeA,
+                                version: fIdx &* 3 &+ 3,
+                                precomputedA: rA.values.perVertex,
+                                precomputedB: rB.values.perVertex
+                               ) {
+                                let maxD = max(1e-5, diff.maxAbs)
+                                renderField2DFigure(
+                                    cg: cg, pageSize: effSize,
+                                    targetRect: diffRect,
+                                    snapshot: sA, precomputedGeometry: preGeomA,
+                                    title: diff.isResampled ? "Δ = A − B (resampled)" : "Δ = A − B",
+                                    mode: modeA, colormap: .coolwarm,
+                                    showWireframe: false, showQuiver: false,
+                                    deformScale: deformScale, rasterScale: 2.0,
+                                    forcedRange: (-maxD, maxD),
+                                    forcedValues: diff.values,
+                                    colorbarLabelOverride: "Δ\(modeA.shortLabel(for: sA))"
+                                )
+                            } else {
+                                NSGraphicsContext.saveGraphicsState()
+                                NSGraphicsContext.current = NSGraphicsContext(cgContext: cg, flipped: true)
+                                cg.setFillColor(CGColor(red: 0.96, green: 0.97, blue: 0.98, alpha: 1))
+                                cg.fill(diffRect)
+                                let msg = (modeA != modeB) ? "Field modes differ — Δ unavailable" : "Meshes differ — nodal Δ unavailable"
+                                let attrs: [NSAttributedString.Key: Any] = [
+                                    .font: NSFont.systemFont(ofSize: 12, weight: .medium),
+                                    .foregroundColor: NSColor.darkGray
+                                ]
+                                let sz = (msg as NSString).size(withAttributes: attrs)
+                                (msg as NSString).draw(at: CGPoint(x: diffRect.midX - sz.width * 0.5, y: diffRect.midY - sz.height * 0.5), withAttributes: attrs)
+                                NSGraphicsContext.restoreGraphicsState()
+                            }
+                        }
+                    }
+                )
+                await MainActor.run {
+                    onStatus("Exported \(filename) (\(pairs.count) frames)\(fallbackNotice)")
+                    onFinished()
+                    NSWorkspace.shared.activateFileViewerSelecting([url])
+                }
+            } catch {
+                await MainActor.run {
+                    onStatus("Comparison movie failed: \(error.localizedDescription)")
+                    onFinished()
                 }
             }
         }

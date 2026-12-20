@@ -157,6 +157,47 @@ public struct MeshQuiver: Sendable {
     }
 }
 
+/// GPU overlay buffers for 2D crack-network medial-axis skeleton and junction/tip markers.
+public struct MeshTopologyOverlay: Sendable {
+    public var version: Int
+    public var skeletonLines: [SIMD2<Float>]
+    public var skeletonDisp: [SIMD2<Float>]
+    public var tipTriangles: [SIMD2<Float>]
+    public var tipDisp: [SIMD2<Float>]
+    public var tJunctionTriangles: [SIMD2<Float>]
+    public var tJunctionDisp: [SIMD2<Float>]
+    public var yJunctionTriangles: [SIMD2<Float>]
+    public var yJunctionDisp: [SIMD2<Float>]
+    public var xJunctionTriangles: [SIMD2<Float>]
+    public var xJunctionDisp: [SIMD2<Float>]
+
+    public init(
+        version: Int,
+        skeletonLines: [SIMD2<Float>],
+        skeletonDisp: [SIMD2<Float>] = [],
+        tipTriangles: [SIMD2<Float>],
+        tipDisp: [SIMD2<Float>] = [],
+        tJunctionTriangles: [SIMD2<Float>],
+        tJunctionDisp: [SIMD2<Float>] = [],
+        yJunctionTriangles: [SIMD2<Float>],
+        yJunctionDisp: [SIMD2<Float>] = [],
+        xJunctionTriangles: [SIMD2<Float>],
+        xJunctionDisp: [SIMD2<Float>] = []
+    ) {
+        self.version = version
+        self.skeletonLines = skeletonLines
+        self.skeletonDisp = skeletonDisp
+        self.tipTriangles = tipTriangles
+        self.tipDisp = tipDisp
+        self.tJunctionTriangles = tJunctionTriangles
+        self.tJunctionDisp = tJunctionDisp
+        self.yJunctionTriangles = yJunctionTriangles
+        self.yJunctionDisp = yJunctionDisp
+        self.xJunctionTriangles = xJunctionTriangles
+        self.xJunctionDisp = xJunctionDisp
+    }
+}
+
 public struct MeshAppearance: Equatable, Sendable {
     public var colormap: MeshColormap = .viridis
     public var rangeMin: Float = 0
@@ -233,12 +274,13 @@ public enum Field2DDisplayMode: String, CaseIterable, Identifiable, Sendable, Co
     case minPrincipalStress = "σ_min (Compressive Zone)"
     case conicMode = "δα* (Critical Mode)"
     case escapeEigenmode = "β⁽¹⁾ (Pre-Escape Mode)"
+    case fragmentID = "Fragments (Intact Islands)"
 
     public var id: String { rawValue }
 
     public static func modes(for snap: FieldSnapshot2D) -> [Field2DDisplayMode] {
         if snap.isPhaseField {
-            var list: [Field2DDisplayMode] = [.damageAlpha, .vonMises, .psiPlus, .dispMag, .dispU1, .dispU2]
+            var list: [Field2DDisplayMode] = [.damageAlpha, .fragmentID, .vonMises, .psiPlus, .dispMag, .dispU1, .dispU2]
             if snap.gcField != nil {
                 list.append(.toughnessGc)
             }
@@ -298,6 +340,7 @@ public enum Field2DDisplayMode: String, CaseIterable, Identifiable, Sendable, Co
         case .minPrincipalStress: return "σ_min"
         case .conicMode: return "β⁽¹⁾/δα*"
         case .escapeEigenmode: return "β⁽¹⁾*"
+        case .fragmentID: return "Frag ID"
         }
     }
 
@@ -338,6 +381,7 @@ public enum Field2DDisplayMode: String, CaseIterable, Identifiable, Sendable, Co
         case .grainOrientation: return .cyclic
         case .substrateSlip, .substratePlasticStrain: return .plasma
         case .damageAlpha, .psiPlus, .conicMode: return .inferno
+        case .fragmentID: return .turbo
         case .gx, .gy, .perturbationW, .totalU, .ellipticity, .dispU1, .dispU2, .bucklingWz, .minPrincipalStress, .escapeEigenmode: return .coolwarm
         }
     }
@@ -377,6 +421,7 @@ public enum Field2DDisplayMode: String, CaseIterable, Identifiable, Sendable, Co
         case .minPrincipalStress: return snap.minPrincipalStress ?? snap.w
         case .conicMode: return snap.conicMode ?? snap.w
         case .escapeEigenmode: return snap.escapeEigenmode ?? snap.w
+        case .fragmentID: return snap.alpha ?? snap.w
         }
     }
 }
@@ -1010,13 +1055,63 @@ public enum Field2DMeshBuilder {
         for snap: FieldSnapshot2D,
         mode: Field2DDisplayMode,
         version: Int,
-        includeCrackOverlay: Bool = false
+        includeCrackOverlay: Bool = false,
+        elementFragmentID: [Int32]? = nil
     ) -> (values: MeshValues, vmin: Float, vmax: Float) {
         let gnx = snap.gridNx
         let gny = snap.gridNy
         let cellNx = max(1, gnx - 1)
         let cellNy = max(1, gny - 1)
         let cellCount = snap.isUnstructured ? snap.elementCount : (cellNx * cellNy)
+
+        if mode == .fragmentID, let fragIDs = elementFragmentID, fragIDs.count == cellCount {
+            var perV: [Float] = []
+            perV.reserveCapacity(cellCount * 6)
+            for e in 0..<cellCount {
+                let fid = fragIDs[e]
+                let v: Float
+                if fid < 0 {
+                    v = 0.0
+                } else {
+                    // Deterministic golden-ratio permutation across [0.08, 0.98] for strong adjacent-island contrast.
+                    let frac = (Double(fid) * 0.618033988749895).truncatingRemainder(dividingBy: 1.0)
+                    v = Float(0.08 + 0.90 * frac)
+                }
+                perV.append(contentsOf: [v, v, v, v, v, v])
+            }
+            var alphaOv: [Float]? = nil
+            if includeCrackOverlay, let alphaArr = snap.alpha {
+                if snap.isUnstructured, let quads = snap.quadIndices, alphaArr.count >= snap.vertexCount {
+                    var ov: [Float] = []
+                    ov.reserveCapacity(cellCount * 6)
+                    for e in 0..<cellCount {
+                        let base = 4 * e
+                        let i0 = Int(quads[base]), i1 = Int(quads[base + 1])
+                        let i2 = Int(quads[base + 2]), i3 = Int(quads[base + 3])
+                        let a0 = (i0 >= 0 && i0 < alphaArr.count) ? Float(alphaArr[i0]) : 0
+                        let a1 = (i1 >= 0 && i1 < alphaArr.count) ? Float(alphaArr[i1]) : 0
+                        let a2 = (i2 >= 0 && i2 < alphaArr.count) ? Float(alphaArr[i2]) : 0
+                        let a3 = (i3 >= 0 && i3 < alphaArr.count) ? Float(alphaArr[i3]) : 0
+                        ov.append(contentsOf: [a0, a1, a2, a0, a2, a3])
+                    }
+                    alphaOv = ov
+                } else if !snap.isUnstructured && alphaArr.count >= gnx * gny {
+                    var ov: [Float] = []
+                    ov.reserveCapacity(cellCount * 6)
+                    for iy in 0..<cellNy {
+                        let r0 = iy * gnx, r1 = (iy + 1) * gnx
+                        for ix in 0..<cellNx {
+                            let a00 = Float(alphaArr[r0 + ix]), a10 = Float(alphaArr[r0 + ix + 1])
+                            let a11 = Float(alphaArr[r1 + ix + 1]), a01 = Float(alphaArr[r1 + ix])
+                            ov.append(contentsOf: [a00, a10, a11, a00, a11, a01])
+                        }
+                    }
+                    alphaOv = ov
+                }
+            }
+            return (MeshValues(version: version, perVertex: perV, alphaOverlay: alphaOv), 0.0, 1.0)
+        }
+
         let raw = mode.values(from: snap)
         let isCellCentered = snap.isUnstructured ? (raw.count == cellCount) : (gnx >= 2 && gny >= 2 && raw.count == cellCount)
         if snap.isUnstructured {
@@ -1138,6 +1233,110 @@ public enum Field2DMeshBuilder {
             }
         }
         return (MeshValues(version: version, perVertex: perV, alphaOverlay: alphaOv), lo, hi)
+    }
+
+    /// Builds GPU line and marker buffers for the pruned crack medial-axis skeleton, tips, and junctions,
+    /// including sampled reference-frame displacements so the overlay tracks `deformScale > 0`.
+    public static func buildTopologyOverlay(
+        from result: CrackTopologyResult2D,
+        snap: FieldSnapshot2D,
+        version: Int
+    ) -> MeshTopologyOverlay {
+        let sIdx = snap.isUnstructured ? QuadSpatialIndex(snap: snap, deformScale: 0.0) : nil
+        let hasDisp = snap.isPhaseField && snap.u1 != nil && snap.u2 != nil
+        func sampleDisp(_ x: Float, _ y: Float) -> SIMD2<Float> {
+            guard hasDisp, let u1 = snap.u1, let u2 = snap.u2 else { return .zero }
+            let pt = SIMD2(x, y)
+            let d1 = sample(snap: snap, field: u1, at: pt, deformScale: 0.0, spatialIndex: sIdx) ?? 0.0
+            let d2 = sample(snap: snap, field: u2, at: pt, deformScale: 0.0, spatialIndex: sIdx) ?? 0.0
+            return SIMD2(Float(d1), Float(d2))
+        }
+
+        var skelLines: [SIMD2<Float>] = []
+        var skelDisp: [SIMD2<Float>] = []
+        let halfLX = 0.5 * snap.lx
+        let halfLY = 0.5 * snap.ly
+        for seg in result.skeletonSegments where seg.xs.count >= 2 && seg.ys.count == seg.xs.count {
+            for i in 0..<(seg.xs.count - 1) {
+                let x0 = seg.xs[i], y0 = seg.ys[i]
+                let x1 = seg.xs[i + 1], y1 = seg.ys[i + 1]
+                // Skip periodic wraparound jumps so lines never slash across the domain
+                if (snap.periodicX && abs(x1 - x0) > halfLX) || (snap.periodicY && abs(y1 - y0) > halfLY) {
+                    continue
+                }
+                let p0 = SIMD2(Float(x0), Float(y0))
+                let p1 = SIMD2(Float(x1), Float(y1))
+                skelLines.append(p0)
+                skelLines.append(p1)
+                if hasDisp {
+                    skelDisp.append(sampleDisp(p0.x, p0.y))
+                    skelDisp.append(sampleDisp(p1.x, p1.y))
+                }
+            }
+        }
+
+        let r = Float(max(snap.lx, snap.ly) * 0.011)
+        func appendDiamond(_ dst: inout [SIMD2<Float>], _ dispDst: inout [SIMD2<Float>], cx: Float, cy: Float, rad: Float) {
+            let pT = SIMD2(cx, cy + rad)
+            let pR = SIMD2(cx + rad, cy)
+            let pB = SIMD2(cx, cy - rad)
+            let pL = SIMD2(cx - rad, cy)
+            dst.append(contentsOf: [pT, pR, pB, pT, pB, pL])
+            if hasDisp {
+                let d = sampleDisp(cx, cy)
+                dispDst.append(contentsOf: [d, d, d, d, d, d])
+            }
+        }
+        func appendSquare(_ dst: inout [SIMD2<Float>], _ dispDst: inout [SIMD2<Float>], cx: Float, cy: Float, rad: Float) {
+            let p0 = SIMD2(cx - rad, cy - rad), p1 = SIMD2(cx + rad, cy - rad)
+            let p2 = SIMD2(cx + rad, cy + rad), p3 = SIMD2(cx - rad, cy + rad)
+            dst.append(contentsOf: [p0, p1, p2, p0, p2, p3])
+            if hasDisp {
+                let d = sampleDisp(cx, cy)
+                dispDst.append(contentsOf: [d, d, d, d, d, d])
+            }
+        }
+        func appendTriangle(_ dst: inout [SIMD2<Float>], _ dispDst: inout [SIMD2<Float>], cx: Float, cy: Float, rad: Float) {
+            let p0 = SIMD2(cx, cy + rad * 1.2)
+            let p1 = SIMD2(cx - rad * 1.05, cy - rad * 0.85)
+            let p2 = SIMD2(cx + rad * 1.05, cy - rad * 0.85)
+            dst.append(contentsOf: [p0, p1, p2])
+            if hasDisp {
+                let d = sampleDisp(cx, cy)
+                dispDst.append(contentsOf: [d, d, d])
+            }
+        }
+
+        var tipTris: [SIMD2<Float>] = [], tipDisp: [SIMD2<Float>] = []
+        for t in result.tips where !t.touchesBoundary {
+            appendDiamond(&tipTris, &tipDisp, cx: Float(t.x), cy: Float(t.y), rad: r * 0.85)
+        }
+        var tTris: [SIMD2<Float>] = [], tDisp: [SIMD2<Float>] = []
+        var yTris: [SIMD2<Float>] = [], yDisp: [SIMD2<Float>] = []
+        var xTris: [SIMD2<Float>] = [], xDisp: [SIMD2<Float>] = []
+        for j in result.junctions {
+            switch j.kind {
+            case .tJunction:
+                appendSquare(&tTris, &tDisp, cx: Float(j.x), cy: Float(j.y), rad: r)
+            case .yJunction, .otherTriple:
+                appendTriangle(&yTris, &yDisp, cx: Float(j.x), cy: Float(j.y), rad: r)
+            case .xOrHigher:
+                appendDiamond(&xTris, &xDisp, cx: Float(j.x), cy: Float(j.y), rad: r * 1.25)
+            }
+        }
+        return MeshTopologyOverlay(
+            version: version,
+            skeletonLines: skelLines,
+            skeletonDisp: skelDisp,
+            tipTriangles: tipTris,
+            tipDisp: tipDisp,
+            tJunctionTriangles: tTris,
+            tJunctionDisp: tDisp,
+            yJunctionTriangles: yTris,
+            yJunctionDisp: yDisp,
+            xJunctionTriangles: xTris,
+            xJunctionDisp: xDisp
+        )
     }
 
     /// Pre-tessellates MTM-style halo + foreground 2D quiver arrows representing strain `nabla u` or displacement `w`.
@@ -1450,6 +1649,7 @@ public struct MetalMesh2DView: NSViewRepresentable {
     public var values: MeshValues?
     public var displacements: MeshDisplacements? = nil
     public var quiver: MeshQuiver? = nil
+    public var topologyOverlay: MeshTopologyOverlay? = nil
     public var appearance: MeshAppearance
     public var fitToken: Int = 0
     public var zoomInToken: Int = 0
@@ -1494,6 +1694,7 @@ public struct MetalMesh2DView: NSViewRepresentable {
             values: values,
             displacements: displacements,
             quiver: quiver,
+            topologyOverlay: topologyOverlay,
             appearance: appearance,
             fitToken: fitToken,
             zoomInToken: zoomInToken,
@@ -1677,11 +1878,17 @@ public final class MetalMesh2DRenderer: NSObject, MTKViewDelegate {
     private var quiverArrowBuffer: MTLBuffer?, quiverArrowCount = 0
     private var quiverArrowColor = SIMD4<Float>(0.99, 0.99, 1.0, 0.94)
     private var quiverHaloColor = SIMD4<Float>(0.02, 0.04, 0.09, 0.78)
+    private var topoSkelBuffer: MTLBuffer?, topoSkelDispBuffer: MTLBuffer?, topoSkelCount = 0
+    private var topoTipBuffer: MTLBuffer?, topoTipDispBuffer: MTLBuffer?, topoTipCount = 0
+    private var topoTBuffer: MTLBuffer?, topoTDispBuffer: MTLBuffer?, topoTCount = 0
+    private var topoYBuffer: MTLBuffer?, topoYDispBuffer: MTLBuffer?, topoYCount = 0
+    private var topoXBuffer: MTLBuffer?, topoXDispBuffer: MTLBuffer?, topoXCount = 0
 
     private var geometryID: String?
     private var valuesVersion: Int?
     private var displacementsVersion: Int?
     private var quiverVersion: Int?
+    private var topoVersion: Int?
     private var appearance = MeshAppearance()
     private var fitToken = -1
     private var zoomInToken = 0
@@ -1740,6 +1947,7 @@ public final class MetalMesh2DRenderer: NSObject, MTKViewDelegate {
         values: MeshValues?,
         displacements: MeshDisplacements?,
         quiver: MeshQuiver?,
+        topologyOverlay: MeshTopologyOverlay? = nil,
         appearance newAppearance: MeshAppearance,
         fitToken newFit: Int,
         zoomInToken newZoomIn: Int,
@@ -1798,6 +2006,28 @@ public final class MetalMesh2DRenderer: NSObject, MTKViewDelegate {
             } else {
                 quiverHaloBuffer = nil; quiverHaloCount = 0
                 quiverArrowBuffer = nil; quiverArrowCount = 0
+            }
+            dirty = true
+        }
+        if topologyOverlay?.version != topoVersion {
+            topoVersion = topologyOverlay?.version
+            if let t = topologyOverlay {
+                topoSkelBuffer = makeBuffer(t.skeletonLines); topoSkelCount = t.skeletonLines.count
+                topoSkelDispBuffer = (t.skeletonDisp.count == topoSkelCount) ? makeBuffer(t.skeletonDisp) : nil
+                topoTipBuffer = makeBuffer(t.tipTriangles); topoTipCount = t.tipTriangles.count
+                topoTipDispBuffer = (t.tipDisp.count == topoTipCount) ? makeBuffer(t.tipDisp) : nil
+                topoTBuffer = makeBuffer(t.tJunctionTriangles); topoTCount = t.tJunctionTriangles.count
+                topoTDispBuffer = (t.tJunctionDisp.count == topoTCount) ? makeBuffer(t.tJunctionDisp) : nil
+                topoYBuffer = makeBuffer(t.yJunctionTriangles); topoYCount = t.yJunctionTriangles.count
+                topoYDispBuffer = (t.yJunctionDisp.count == topoYCount) ? makeBuffer(t.yJunctionDisp) : nil
+                topoXBuffer = makeBuffer(t.xJunctionTriangles); topoXCount = t.xJunctionTriangles.count
+                topoXDispBuffer = (t.xJunctionDisp.count == topoXCount) ? makeBuffer(t.xJunctionDisp) : nil
+            } else {
+                topoSkelBuffer = nil; topoSkelDispBuffer = nil; topoSkelCount = 0
+                topoTipBuffer = nil; topoTipDispBuffer = nil; topoTipCount = 0
+                topoTBuffer = nil; topoTDispBuffer = nil; topoTCount = 0
+                topoYBuffer = nil; topoYDispBuffer = nil; topoYCount = 0
+                topoXBuffer = nil; topoXDispBuffer = nil; topoXCount = 0
             }
             dirty = true
         }
@@ -2074,6 +2304,41 @@ public final class MetalMesh2DRenderer: NSObject, MTKViewDelegate {
             enc.setVertexBuffer(ab, offset: 0, index: 3)
             setU(uniforms(quiverArrowColor, hasDisp: false))
             enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: quiverArrowCount)
+        }
+
+        // 5. Crack-network topology skeleton & junction/tip markers (GPU-deformed with mesh)
+        if topoSkelCount + topoTipCount + topoTCount + topoYCount + topoXCount > 0 {
+            enc.setRenderPipelineState(solidPipeline)
+            if let sb = topoSkelBuffer, topoSkelCount > 0 {
+                enc.setVertexBuffer(sb, offset: 0, index: 0)
+                enc.setVertexBuffer(topoSkelDispBuffer ?? sb, offset: 0, index: 3)
+                setU(uniforms(SIMD4(0.05, 0.96, 0.88, 0.96), hasDisp: topoSkelDispBuffer != nil))
+                enc.drawPrimitives(type: .line, vertexStart: 0, vertexCount: topoSkelCount)
+            }
+            if let tb = topoTipBuffer, topoTipCount > 0 {
+                enc.setVertexBuffer(tb, offset: 0, index: 0)
+                enc.setVertexBuffer(topoTipDispBuffer ?? tb, offset: 0, index: 3)
+                setU(uniforms(SIMD4(1.0, 0.92, 0.25, 0.98), hasDisp: topoTipDispBuffer != nil))
+                enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: topoTipCount)
+            }
+            if let jb = topoTBuffer, topoTCount > 0 {
+                enc.setVertexBuffer(jb, offset: 0, index: 0)
+                enc.setVertexBuffer(topoTDispBuffer ?? jb, offset: 0, index: 3)
+                setU(uniforms(SIMD4(1.0, 0.35, 0.25, 0.98), hasDisp: topoTDispBuffer != nil))
+                enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: topoTCount)
+            }
+            if let yb = topoYBuffer, topoYCount > 0 {
+                enc.setVertexBuffer(yb, offset: 0, index: 0)
+                enc.setVertexBuffer(topoYDispBuffer ?? yb, offset: 0, index: 3)
+                setU(uniforms(SIMD4(0.95, 0.40, 1.0, 0.98), hasDisp: topoYDispBuffer != nil))
+                enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: topoYCount)
+            }
+            if let xb = topoXBuffer, topoXCount > 0 {
+                enc.setVertexBuffer(xb, offset: 0, index: 0)
+                enc.setVertexBuffer(topoXDispBuffer ?? xb, offset: 0, index: 3)
+                setU(uniforms(SIMD4(1.0, 1.0, 1.0, 0.98), hasDisp: topoXDispBuffer != nil))
+                enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: topoXCount)
+            }
         }
 
         enc.endEncoding()
