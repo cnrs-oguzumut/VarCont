@@ -66,8 +66,11 @@ public struct SweepCurveFitResult: Sendable, Equatable {
         let n = max(8, count)
         var out: [(Double, Double)] = []
         out.reserveCapacity(n)
-        if logX && xMin > 0.0 {
-            let lo = log10(xMin)
+        if logX {
+            guard xMax > 0.0 else { return [] }
+            let safeLo = max(xMin, xMax * 1e-6, 1e-12)
+            guard xMax > safeLo else { return [] }
+            let lo = log10(safeLo)
             let hi = log10(xMax)
             for i in 0..<n {
                 let t = Double(i) / Double(n - 1)
@@ -76,7 +79,15 @@ public struct SweepCurveFitResult: Sendable, Equatable {
                 if y.isFinite { out.append((x, y)) }
             }
         } else {
-            let safeLo = (kind == .powerLaw || kind == .inverseSqrt) ? max(xMin, 1e-12) : (kind == .sqrtLaw ? max(xMin, 0.0) : xMin)
+            let safeLo: Double
+            if kind == .powerLaw || kind == .inverseSqrt {
+                guard xMax > 0.0 else { return [] }
+                safeLo = max(xMin, xMax * 1e-3)
+            } else if kind == .sqrtLaw {
+                safeLo = max(xMin, 0.0)
+            } else {
+                safeLo = xMin
+            }
             guard xMax > safeLo else { return [] }
             for i in 0..<n {
                 let t = Double(i) / Double(n - 1)
@@ -188,7 +199,9 @@ public enum SweepAnalyticsFitter {
             ssTot += dev * dev
         }
         let rmse = sqrt(ssRes / Double(n))
-        let r2 = ssTot > 1e-30 ? (1.0 - ssRes / ssTot) : (ssRes <= 1e-30 ? 1.0 : 0.0)
+        let ssScale = max(1e-300, meanY * meanY * Double(n))
+        let r2 = ssTot > 1e-30 * ssScale ? (1.0 - ssRes / ssTot) : (ssRes <= 1e-30 * ssScale ? 1.0 : 0.0)
+        guard rmse.isFinite && r2.isFinite else { return nil }
         return SweepCurveFitResult(
             kind: kind,
             a: a,
@@ -345,8 +358,9 @@ public enum SweepHeatmapContourExtractor {
                     }
                 }
             }
-            if !segs.isEmpty {
-                results.append(SweepContourLevel(value: lvl, segments: segs))
+            let filtered = segs.filter { hypot($0.1.0 - $0.0.0, $0.1.1 - $0.0.1) > 1e-12 }
+            if !filtered.isEmpty {
+                results.append(SweepContourLevel(value: lvl, segments: filtered))
             }
         }
         return results

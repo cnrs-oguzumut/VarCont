@@ -155,6 +155,8 @@ public struct CrackTopologyResult2D: Codable, Sendable, Equatable {
     public let summary: CrackTopologySummary2D
     public let fragments: [FragmentStats2D]
     /// Element-wise fragment ID (`-1` for cracked elements, `0..<fragments.count` sorted descending by area).
+    /// Ordering matches `QuadMesh2D.elements` when called via `analyze(mesh:)` (column-major on structured meshes),
+    /// and matches row-major `(ey * nx + ex)` when called via `analyze(snapshot:)` on structured snapshots.
     public let elementFragmentID: [Int32]
     public let skeletonSegments: [CrackBranchSegment2D]
     public let junctions: [CrackJunction2D]
@@ -229,7 +231,7 @@ public enum CrackTopologyAnalyzer2D {
             quads: quads,
             structuredCellCoords: cellCoords,
             canonicalNodeID: { $0 },
-            alpha: Array(alphaAtNodes.prefix(nNodes)),
+            alpha: alphaAtNodes.prefix(nNodes).map { $0.isFinite ? $0 : 0.0 },
             xMin: mesh.xMin,
             yMin: mesh.yMin,
             lx: mesh.lx,
@@ -237,6 +239,7 @@ public enum CrackTopologyAnalyzer2D {
             periodicX: mesh.isStructured && mesh.bcX == .periodic,
             periodicY: mesh.isStructured && mesh.bcY == .periodic,
             isUnstructured: !mesh.isStructured,
+            hasPerturbedVertices: mesh.hasPerturbedVertices,
             refNx: mesh.isStructured ? mesh.nx : 0,
             refNy: mesh.isStructured ? mesh.ny : 0,
             ell: max(0.0, ell)
@@ -272,7 +275,7 @@ public enum CrackTopologyAnalyzer2D {
                 quads: quads,
                 structuredCellCoords: nil,
                 canonicalNodeID: { $0 },
-                alpha: alpha,
+                alpha: alpha.map { $0.isFinite ? $0 : 0.0 },
                 xMin: snapshot.xMin,
                 yMin: snapshot.yMin,
                 lx: snapshot.lx,
@@ -280,6 +283,7 @@ public enum CrackTopologyAnalyzer2D {
                 periodicX: false,
                 periodicY: false,
                 isUnstructured: true,
+                hasPerturbedVertices: true,
                 refNx: 0,
                 refNy: 0,
                 ell: ell
@@ -347,7 +351,7 @@ public enum CrackTopologyAnalyzer2D {
             quads: quads,
             structuredCellCoords: cellCoords,
             canonicalNodeID: canonical,
-            alpha: alpha,
+            alpha: alpha.map { $0.isFinite ? $0 : 0.0 },
             xMin: snapshot.xMin,
             yMin: snapshot.yMin,
             lx: snapshot.lx,
@@ -355,6 +359,7 @@ public enum CrackTopologyAnalyzer2D {
             periodicX: perX,
             periodicY: perY,
             isUnstructured: false,
+            hasPerturbedVertices: snapshot.vertexX != nil || snapshot.vertexY != nil,
             refNx: nx,
             refNy: ny,
             ell: ell
@@ -413,6 +418,7 @@ public enum CrackTopologyAnalyzer2D {
         let periodicX: Bool
         let periodicY: Bool
         let isUnstructured: Bool
+        let hasPerturbedVertices: Bool
         let refNx: Int
         let refNy: Int
         let ell: Double
@@ -446,7 +452,14 @@ public enum CrackTopologyAnalyzer2D {
         )
     }
 
-    private static func runAnalysis(input: MeshInput, options: CrackTopologyOptions) -> CrackTopologyResult2D {
+    private static func runAnalysis(input: MeshInput, options rawOptions: CrackTopologyOptions) -> CrackTopologyResult2D {
+        // Re-clamp mutable public option fields defensively.
+        let options = CrackTopologyOptions(
+            alphaThreshold: rawOptions.alphaThreshold.isFinite ? rawOptions.alphaThreshold : 0.5,
+            minSpurLengthFactor: rawOptions.minSpurLengthFactor.isFinite ? rawOptions.minSpurLengthFactor : 1.5,
+            maxRasterSide: rawOptions.maxRasterSide,
+            orientationBins: rawOptions.orientationBins
+        )
         let nElem = input.quads.count
         guard nElem > 0, input.lx > 0.0, input.ly > 0.0 else {
             return emptyResult(alphaThreshold: options.alphaThreshold, bins: options.orientationBins)
@@ -456,6 +469,8 @@ public enum CrackTopologyAnalyzer2D {
         var elemArea = [Double](repeating: 0.0, count: nElem)
         var elemCX = [Double](repeating: 0.0, count: nElem)
         var elemCY = [Double](repeating: 0.0, count: nElem)
+        var elemIxx = [Double](repeating: 0.0, count: nElem)
+        var elemIyy = [Double](repeating: 0.0, count: nElem)
         var elemAlpha = [Double](repeating: 0.0, count: nElem)
         var elemIntact = [Bool](repeating: false, count: nElem)
         var totalArea = 0.0
@@ -482,8 +497,16 @@ public enum CrackTopologyAnalyzer2D {
                 (xs.2 * ys.3 - xs.3 * ys.2) +
                 (xs.3 * ys.0 - xs.0 * ys.3)
             )
-            let safeA = max(0.0, a)
+            let safeA = max(0.0, a.isFinite ? a : 0.0)
             elemArea[e] = safeA
+            let minEX = min(min(xs.0, xs.1), min(xs.2, xs.3))
+            let maxEX = max(max(xs.0, xs.1), max(xs.2, xs.3))
+            let minEY = min(min(ys.0, ys.1), min(ys.2, ys.3))
+            let maxEY = max(max(ys.0, ys.1), max(ys.2, ys.3))
+            let exSpan = max(0.0, maxEX - minEX)
+            let eySpan = max(0.0, maxEY - minEY)
+            elemIxx[e] = safeA * (exSpan * exSpan / 12.0)
+            elemIyy[e] = safeA * (eySpan * eySpan / 12.0)
             var cx = 0.25 * (xs.0 + xs.1 + xs.2 + xs.3)
             var cy = 0.25 * (ys.0 + ys.1 + ys.2 + ys.3)
             if input.periodicX {
@@ -616,17 +639,17 @@ public enum CrackTopologyAnalyzer2D {
                     let ae = elemArea[e]
                     let dx = relX[e] - meanX
                     let dy = relY[e] - meanY
-                    ixx += ae * dx * dx
-                    iyy += ae * dy * dy
+                    ixx += ae * dx * dx + elemIxx[e]
+                    iyy += ae * dy * dy + elemIyy[e]
                     ixy += ae * dx * dy
                 }
                 let tr = ixx + iyy
                 let disc = sqrt(max(0.0, (ixx - iyy) * (ixx - iyy) + 4.0 * ixy * ixy))
                 let lamMax = 0.5 * (tr + disc)
                 let lamMin = 0.5 * (tr - disc)
-                if lamMin > 1e-15 * max(1.0, lamMax) {
-                    aspect = sqrt(lamMax / lamMin)
-                } else if lamMax > 0.0 {
+                if lamMax > 1e-30 {
+                    aspect = sqrt(max(1.0, lamMax / max(1e-30 * lamMax, lamMin)))
+                } else {
                     aspect = 1.0
                 }
             }
@@ -750,8 +773,8 @@ public enum CrackTopologyAnalyzer2D {
         let ly = input.ly
         let maxDim = max(lx, ly)
 
-        // Fast exact cell grid when structured & nearly isotropic
-        if !input.isUnstructured && input.refNx > 0 && input.refNy > 0 {
+        // Fast exact cell grid when structured, unperturbed, and nearly isotropic
+        if !input.isUnstructured && !input.hasPerturbedVertices && input.refNx > 0 && input.refNy > 0 {
             let hx = lx / Double(input.refNx)
             let hy = ly / Double(input.refNy)
             let aspect = max(hx, hy) / max(1e-18, min(hx, hy))
@@ -815,10 +838,22 @@ public enum CrackTopologyAnalyzer2D {
             let maxX = max(max(xs.0, xs.1), max(xs.2, xs.3))
             let minY = min(min(ys.0, ys.1), min(ys.2, ys.3))
             let maxY = max(max(ys.0, ys.1), max(ys.2, ys.3))
-            let ix0 = max(0, Int(floor((minX - input.xMin) / dx)))
-            let ix1 = min(w - 1, Int(ceil((maxX - input.xMin) / dx)))
-            let iy0 = max(0, Int(floor((minY - input.yMin) / dy)))
-            let iy1 = min(ht - 1, Int(ceil((maxY - input.yMin) / dy)))
+            guard minX.isFinite && maxX.isFinite && minY.isFinite && maxY.isFinite else { continue }
+            let bboxArea = max(1e-30, (maxX - minX) * (maxY - minY))
+            var ix0 = Int(floor((minX - input.xMin) / dx))
+            var ix1 = Int(ceil((maxX - input.xMin) / dx))
+            var iy0 = Int(floor((minY - input.yMin) / dy))
+            var iy1 = Int(ceil((maxY - input.yMin) / dy))
+            if input.periodicX {
+                if ix1 - ix0 >= w { ix0 = 0; ix1 = w - 1 }
+            } else {
+                ix0 = max(0, ix0); ix1 = min(w - 1, ix1)
+            }
+            if input.periodicY {
+                if iy1 - iy0 >= ht { iy0 = 0; iy1 = ht - 1 }
+            } else {
+                iy0 = max(0, iy0); iy1 = min(ht - 1, iy1)
+            }
             if ix0 > ix1 || iy0 > iy1 { continue }
 
             let am = 0.25 * (input.alpha[n0] + input.alpha[n1] + input.alpha[n2] + input.alpha[n3])
@@ -828,17 +863,19 @@ public enum CrackTopologyAnalyzer2D {
 
             for iy in iy0...iy1 {
                 let py = input.yMin + (Double(iy) + 0.5) * dy
-                let row = iy * w
+                let wy = input.periodicY ? (((iy % ht) + ht) % ht) : iy
+                let row = wy * w
                 for ix in ix0...ix1 {
                     let px = input.xMin + (Double(ix) + 0.5) * dx
-                    if pointInQuad(px: px, py: py, xs: xs, ys: ys) {
-                        domainMask[row + ix] = true
+                    let wx = input.periodicX ? (((ix % w) + w) % w) : ix
+                    if pointInQuad(px: px, py: py, xs: xs, ys: ys, bboxArea: bboxArea) {
+                        domainMask[row + wx] = true
                         if isElemAllHigh {
-                            crackMask[row + ix] = true
+                            crackMask[row + wx] = true
                         } else if !isElemAllLow {
-                            let val = approxQuadAlpha(px: px, py: py, xs: xs, ys: ys, a: aVals, fallback: am)
+                            let val = approxQuadAlpha(px: px, py: py, xs: xs, ys: ys, a: aVals, fallback: am, bboxArea: bboxArea)
                             if val >= alphaThreshold {
-                                crackMask[row + ix] = true
+                                crackMask[row + wx] = true
                             }
                         }
                     }
@@ -858,13 +895,14 @@ public enum CrackTopologyAnalyzer2D {
     private static func pointInQuad(
         px: Double, py: Double,
         xs: (Double, Double, Double, Double),
-        ys: (Double, Double, Double, Double)
+        ys: (Double, Double, Double, Double),
+        bboxArea: Double
     ) -> Bool {
         let c0 = (xs.1 - xs.0) * (py - ys.0) - (ys.1 - ys.0) * (px - xs.0)
         let c1 = (xs.2 - xs.1) * (py - ys.1) - (ys.2 - ys.1) * (px - xs.1)
         let c2 = (xs.3 - xs.2) * (py - ys.2) - (ys.3 - ys.2) * (px - xs.2)
         let c3 = (xs.0 - xs.3) * (py - ys.3) - (ys.0 - ys.3) * (px - xs.3)
-        let eps = -1e-12
+        let eps = -1e-12 * bboxArea
         return (c0 >= eps && c1 >= eps && c2 >= eps && c3 >= eps) ||
                (c0 <= -eps && c1 <= -eps && c2 <= -eps && c3 <= -eps)
     }
@@ -875,17 +913,20 @@ public enum CrackTopologyAnalyzer2D {
         xs: (Double, Double, Double, Double),
         ys: (Double, Double, Double, Double),
         a: (Double, Double, Double, Double),
-        fallback: Double
+        fallback: Double,
+        bboxArea: Double
     ) -> Double {
-        // Inverse-distance weighting over the 4 quad corners (robust for arbitrary convex quads).
-        let d0 = max(1e-12, (px - xs.0) * (px - xs.0) + (py - ys.0) * (py - ys.0))
-        let d1 = max(1e-12, (px - xs.1) * (px - xs.1) + (py - ys.1) * (py - ys.1))
-        let d2 = max(1e-12, (px - xs.2) * (px - xs.2) + (py - ys.2) * (py - ys.2))
-        let d3 = max(1e-12, (px - xs.3) * (px - xs.3) + (py - ys.3) * (py - ys.3))
-        if d0 < 1e-10 { return a.0 }
-        if d1 < 1e-10 { return a.1 }
-        if d2 < 1e-10 { return a.2 }
-        if d3 < 1e-10 { return a.3 }
+        // Scale-relative inverse-distance weighting over the 4 quad corners.
+        let floorD2 = 1e-12 * bboxArea
+        let snapD2 = 1e-10 * bboxArea
+        let d0 = max(floorD2, (px - xs.0) * (px - xs.0) + (py - ys.0) * (py - ys.0))
+        let d1 = max(floorD2, (px - xs.1) * (px - xs.1) + (py - ys.1) * (py - ys.1))
+        let d2 = max(floorD2, (px - xs.2) * (px - xs.2) + (py - ys.2) * (py - ys.2))
+        let d3 = max(floorD2, (px - xs.3) * (px - xs.3) + (py - ys.3) * (py - ys.3))
+        if d0 <= snapD2 { return a.0 }
+        if d1 <= snapD2 { return a.1 }
+        if d2 <= snapD2 { return a.2 }
+        if d3 <= snapD2 { return a.3 }
         let w0 = 1.0 / d0, w1 = 1.0 / d1, w2 = 1.0 / d2, w3 = 1.0 / d3
         let ws = w0 + w1 + w2 + w3
         guard ws > 0.0 else { return fallback }
@@ -1132,13 +1173,36 @@ public enum CrackTopologyAnalyzer2D {
             }
         }
 
-        // Recompute degrees after pruning
+        // Post-pruning redundant deg-2 shortcut cleanup (prevents phantom 2-pixel loops flanking junctions)
+        for _ in 0..<4 {
+            var prunedShortcut = false
+            for idx in 0..<(w * h) where skel[idx] {
+                let nbs = neighbors(idx)
+                guard nbs.count == 2 else { continue }
+                let a = nbs[0], b = nbs[1]
+                var ddx = abs(a % w - b % w)
+                var ddy = abs(a / w - b / w)
+                if periodicX { ddx = min(ddx, w - ddx) }
+                if periodicY { ddy = min(ddy, h - ddy) }
+                if ddx <= 1 && ddy <= 1 {
+                    skel[idx] = false
+                    prunedShortcut = true
+                }
+            }
+            if !prunedShortcut { break }
+        }
+
+        // Recompute degrees after pruning and clear orphan deg==0 specks so spacing scanlines ignore them
         var deg = [Int](repeating: 0, count: w * h)
         var activePixels: [Int] = []
         for idx in 0..<(w * h) where skel[idx] {
             let d = neighbors(idx).count
             deg[idx] = d
-            if d > 0 { activePixels.append(idx) }
+            if d > 0 {
+                activePixels.append(idx)
+            } else {
+                skel[idx] = false
+            }
         }
 
         // Cluster adjacent junction pixels (deg >= 3) into unique junction nodes
@@ -1210,14 +1274,29 @@ public enum CrackTopologyAnalyzer2D {
         var sumSin2 = 0.0
 
         func accumulateOrientation(xs: [Double], ys: [Double]) -> (Double, Double) {
+            guard xs.count >= 2, xs.count == ys.count else { return (0.0, 0.0) }
+            // Unwrap continuously across periodic seams and simplify staircase via Ramer–Douglas–Peucker
+            // so oblique cracks yield unbiased orientation histograms, S₂ ≈ 1, and accurate arc length.
+            var ux = [Double](repeating: 0.0, count: xs.count)
+            var uy = [Double](repeating: 0.0, count: ys.count)
+            ux[0] = xs[0]; uy[0] = ys[0]
+            for i in 1..<xs.count {
+                var dx = xs[i] - xs[i - 1]
+                var dy = ys[i] - ys[i - 1]
+                if periodicX { dx -= (dx / raster.lx).rounded() * raster.lx }
+                if periodicY { dy -= (dy / raster.ly).rounded() * raster.ly }
+                ux[i] = ux[i - 1] + dx
+                uy[i] = uy[i - 1] + dy
+            }
+            let simpIdx = rdpSimplifyIndices(xs: ux, ys: uy, epsilon: 0.65 * hPixel)
+
             var segLen = 0.0
             var lc2 = 0.0
             var ls2 = 0.0
-            for i in 0..<(xs.count - 1) {
-                var dx = xs[i + 1] - xs[i]
-                var dy = ys[i + 1] - ys[i]
-                if periodicX { dx -= (dx / raster.lx).rounded() * raster.lx }
-                if periodicY { dy -= (dy / raster.ly).rounded() * raster.ly }
+            for k in 0..<(simpIdx.count - 1) {
+                let i0 = simpIdx[k], i1 = simpIdx[k + 1]
+                let dx = ux[i1] - ux[i0]
+                let dy = uy[i1] - uy[i0]
                 let ds = hypot(dx, dy)
                 if ds <= 1e-12 { continue }
                 segLen += ds
@@ -1240,9 +1319,10 @@ public enum CrackTopologyAnalyzer2D {
             return (segLen, meanAng)
         }
 
-        func recordOutgoingAngle(jID: Int, fromStart: Bool, xs: [Double], ys: [Double], branchLen: Double) {
+        func recordOutgoingAngle(jID: Int, fromStart: Bool, xs: [Double], ys: [Double], branchLen: Double, isSelfLoop: Bool) {
             guard xs.count >= 2 else { return }
-            let targetArc = min(max(1.5 * hPixel, min(branchLen * 0.6, max(3.0 * ell, 4.0 * hPixel))), max(1.5 * hPixel, branchLen))
+            let fracCap = isSelfLoop ? 0.25 : 0.6
+            let targetArc = min(max(1.5 * hPixel, min(branchLen * fracCap, max(3.0 * ell, 4.0 * hPixel))), max(1.5 * hPixel, branchLen * (isSelfLoop ? 0.45 : 1.0)))
             var acc = 0.0
             let originX = fromStart ? xs[0] : xs[xs.count - 1]
             let originY = fromStart ? ys[0] : ys[ys.count - 1]
@@ -1312,15 +1392,19 @@ public enum CrackTopologyAnalyzer2D {
                 cur = nxt
             }
 
+            // Ignore degenerate micro-self-loops flanking a clustered junction
+            if startJID >= 0 && endJID == startJID && pxList.count <= 4 { return }
+
             let (len, meanAng) = accumulateOrientation(xs: pxList, ys: pyList)
             if len > 1e-12 {
+                let isSelfLoop = (startJID >= 0 && endJID == startJID)
                 totalLength += len
-                segments.append(CrackBranchSegment2D(xs: pxList, ys: pyList, length: len, meanAngleDeg: meanAng))
+                segments.append(CrackBranchSegment2D(xs: pxList, ys: pyList, length: len, meanAngleDeg: meanAng, isClosedLoop: isSelfLoop))
                 if startJID >= 0 {
-                    recordOutgoingAngle(jID: startJID, fromStart: true, xs: pxList, ys: pyList, branchLen: len)
+                    recordOutgoingAngle(jID: startJID, fromStart: true, xs: pxList, ys: pyList, branchLen: len, isSelfLoop: isSelfLoop)
                 }
                 if endJID >= 0 {
-                    recordOutgoingAngle(jID: endJID, fromStart: false, xs: pxList, ys: pyList, branchLen: len)
+                    recordOutgoingAngle(jID: endJID, fromStart: false, xs: pxList, ys: pyList, branchLen: len, isSelfLoop: isSelfLoop)
                 }
             }
         }
@@ -1468,67 +1552,100 @@ public enum CrackTopologyAnalyzer2D {
         let h = raster.height
         let nLines = 32
 
+        func collectScanlineGaps(
+            lineLength n: Int,
+            dStep: Double,
+            period: Double,
+            isPeriodic: Bool,
+            sampleAt: (Int) -> (inDomain: Bool, isSkel: Bool)
+        ) -> [Double] {
+            var gaps: [Double] = []
+            // Partition scanline into contiguous in-domain runs so spacing NEVER bridges across holes/voids.
+            var runs: [[(start: Int, end: Int)]] = []
+            var fullDomain = true
+            var i = 0
+            while i < n {
+                if !sampleAt(i).inDomain {
+                    fullDomain = false
+                    i += 1
+                    continue
+                }
+                let runStart = i
+                var hits: [(start: Int, end: Int)] = []
+                while i < n && sampleAt(i).inDomain {
+                    if sampleAt(i).isSkel {
+                        let hs = i
+                        while i < n && sampleAt(i).inDomain && sampleAt(i).isSkel { i += 1 }
+                        hits.append((hs, i))
+                    } else {
+                        i += 1
+                    }
+                }
+                // Skip completely cracked full-length spans (e.g., α=1 everywhere on periodic mesh)
+                if !(hits.count == 1 && hits[0].start == runStart && hits[0].end == i && (i - runStart) >= n) {
+                    runs.append(hits)
+                }
+            }
+
+            if isPeriodic && fullDomain && runs.count == 1 {
+                var hits = runs[0]
+                // Merge skeleton hit straddling periodic seam (ix == 0 and ix == n-1)
+                if hits.count >= 2 && hits.first!.start == 0 && hits.last!.end == n {
+                    let first = hits.removeFirst()
+                    let last = hits.removeLast()
+                    let mergedLen = (last.end - last.start) + (first.end - first.start)
+                    if mergedLen < 4 && mergedLen < n {
+                        let center = Double(last.start) + 0.5 * Double(mergedLen)
+                        let wrappedPos = (center * dStep).truncatingRemainder(dividingBy: period)
+                        hits.append((Int(wrappedPos / dStep), Int(wrappedPos / dStep) + 1))
+                    }
+                } else {
+                    // Reject wide longitudinal runs tangent to the scanline
+                    hits = hits.filter { ($0.end - $0.start) < 4 }
+                }
+                if hits.count >= 1 {
+                    let centers = hits.map { (0.5 * Double($0.start + $0.end)) * dStep }.sorted()
+                    if centers.count == 1 {
+                        gaps.append(period)
+                    } else {
+                        for k in 0..<(centers.count - 1) {
+                            gaps.append(centers[k + 1] - centers[k])
+                        }
+                        gaps.append((centers[0] + period) - centers[centers.count - 1])
+                    }
+                }
+                return gaps
+            }
+
+            for rawHits in runs {
+                let valid = rawHits.filter { ($0.end - $0.start) < 4 }
+                if valid.count >= 2 {
+                    let centers = valid.map { (0.5 * Double($0.start + $0.end)) * dStep }
+                    for k in 0..<(centers.count - 1) {
+                        gaps.append(centers[k + 1] - centers[k])
+                    }
+                }
+            }
+            return gaps
+        }
+
         // Scanlines along X (measures spacing between vertical/transverse cracks)
         var gapsX: [Double] = []
         for l in 0..<nLines {
             let iy = min(h - 1, Int((Double(l) + 0.5) * Double(h) / Double(nLines)))
             let row = iy * w
-            var hits: [Double] = []
-            var ix = 0
-            while ix < w {
-                if raster.domainMask[row + ix] && skeleton[row + ix] {
-                    let start = ix
-                    while ix < w && skeleton[row + ix] { ix += 1 }
-                    hits.append((0.5 * Double(start + ix)) * raster.dx)
-                } else {
-                    ix += 1
-                }
-            }
-            if periodicX && hits.count >= 1 {
-                if hits.count == 1 {
-                    gapsX.append(raster.lx)
-                } else {
-                    for i in 0..<(hits.count - 1) {
-                        gapsX.append(hits[i + 1] - hits[i])
-                    }
-                    gapsX.append((hits[0] + raster.lx) - hits[hits.count - 1])
-                }
-            } else if hits.count >= 2 {
-                for i in 0..<(hits.count - 1) {
-                    gapsX.append(hits[i + 1] - hits[i])
-                }
-            }
+            gapsX.append(contentsOf: collectScanlineGaps(lineLength: w, dStep: raster.dx, period: raster.lx, isPeriodic: periodicX) { ix in
+                (raster.domainMask[row + ix], skeleton[row + ix])
+            })
         }
 
         // Scanlines along Y (measures spacing between horizontal cracks)
         var gapsY: [Double] = []
         for l in 0..<nLines {
             let ix = min(w - 1, Int((Double(l) + 0.5) * Double(w) / Double(nLines)))
-            var hits: [Double] = []
-            var iy = 0
-            while iy < h {
-                if raster.domainMask[iy * w + ix] && skeleton[iy * w + ix] {
-                    let start = iy
-                    while iy < h && skeleton[iy * w + ix] { iy += 1 }
-                    hits.append((0.5 * Double(start + iy)) * raster.dy)
-                } else {
-                    iy += 1
-                }
-            }
-            if periodicY && hits.count >= 1 {
-                if hits.count == 1 {
-                    gapsY.append(raster.ly)
-                } else {
-                    for i in 0..<(hits.count - 1) {
-                        gapsY.append(hits[i + 1] - hits[i])
-                    }
-                    gapsY.append((hits[0] + raster.ly) - hits[hits.count - 1])
-                }
-            } else if hits.count >= 2 {
-                for i in 0..<(hits.count - 1) {
-                    gapsY.append(hits[i + 1] - hits[i])
-                }
-            }
+            gapsY.append(contentsOf: collectScanlineGaps(lineLength: h, dStep: raster.dy, period: raster.ly, isPeriodic: periodicY) { iy in
+                (raster.domainMask[iy * w + ix], skeleton[iy * w + ix])
+            })
         }
 
         let spX = gapsX.isEmpty ? Double.nan : (gapsX.reduce(0.0, +) / Double(gapsX.count))
@@ -1543,7 +1660,7 @@ public enum CrackTopologyAnalyzer2D {
             let nyDir = sin(normalRad)
             if abs(nxDir) >= abs(nyDir) && !gapsX.isEmpty {
                 primaryGaps = gapsX.map { $0 * max(0.35, abs(nxDir)) }
-            } else if !gapsY.isEmpty {
+            } else if abs(nyDir) > abs(nxDir) && !gapsY.isEmpty {
                 primaryGaps = gapsY.map { $0 * max(0.35, abs(nyDir)) }
             }
         }
@@ -1566,6 +1683,44 @@ public enum CrackTopologyAnalyzer2D {
     }
 
     // MARK: - Small Math Helpers
+
+    /// Iterative Ramer–Douglas–Peucker polyline simplification returning kept vertex indices in ascending order.
+    private static func rdpSimplifyIndices(xs: [Double], ys: [Double], epsilon: Double) -> [Int] {
+        let n = xs.count
+        guard n > 2, epsilon > 0.0 else { return Array(0..<n) }
+        var keep = [Bool](repeating: false, count: n)
+        keep[0] = true
+        keep[n - 1] = true
+        var stack: [(Int, Int)] = [(0, n - 1)]
+        while let (lo, hi) = stack.popLast() {
+            guard hi - lo > 1 else { continue }
+            let x0 = xs[lo], y0 = ys[lo]
+            let dx = xs[hi] - x0, dy = ys[hi] - y0
+            let len = hypot(dx, dy)
+            var maxDist = -1.0
+            var split = lo
+            for i in (lo + 1)..<hi {
+                let d: Double
+                if len > 1e-12 {
+                    d = abs((xs[i] - x0) * dy - (ys[i] - y0) * dx) / len
+                } else {
+                    d = hypot(xs[i] - x0, ys[i] - y0)
+                }
+                if d > maxDist {
+                    maxDist = d
+                    split = i
+                }
+            }
+            if maxDist > epsilon && split > lo && split < hi {
+                keep[split] = true
+                stack.append((lo, split))
+                stack.append((split, hi))
+            }
+        }
+        var out: [Int] = []
+        for i in 0..<n where keep[i] { out.append(i) }
+        return out
+    }
 
     @inline(__always)
     private static func unwrapPeriodic(_ val: Double, ref: Double, period: Double) -> Double {

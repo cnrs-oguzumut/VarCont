@@ -202,6 +202,7 @@ public struct Field2DInspectorView: View {
     var autoSelectConicToken: Int = 0
     var suppressAutoDisplaySync: Bool = false
     var paramLabel: String = "ε̄"
+    var branchEvolutionKey: Int = 0
     var computeTopologyEvolution: (@MainActor (Double) async -> [CrackTopologyEvolutionPoint2D])? = nil
 
     @State private var boxZoomActive: Bool = false
@@ -213,6 +214,8 @@ public struct Field2DInspectorView: View {
     @State private var showSkeletonOverlay: Bool = true
     @State private var evolutionPoints: [CrackTopologyEvolutionPoint2D] = []
     @State private var isComputingEvolution: Bool = false
+    @State private var evolutionGeneration: Int = 0
+    @State private var evolutionTask: Task<Void, Never>? = nil
     @State private var hud = Field2DHUDState()
     @State private var cache = Field2DMeshCache()
 
@@ -232,6 +235,7 @@ public struct Field2DInspectorView: View {
         autoSelectConicToken: Int = 0,
         suppressAutoDisplaySync: Bool = false,
         paramLabel: String = "ε̄",
+        branchEvolutionKey: Int = 0,
         computeTopologyEvolution: (@MainActor (Double) async -> [CrackTopologyEvolutionPoint2D])? = nil
     ) {
         self.snapshot = snapshot
@@ -249,6 +253,7 @@ public struct Field2DInspectorView: View {
         self.autoSelectConicToken = autoSelectConicToken
         self.suppressAutoDisplaySync = suppressAutoDisplaySync
         self.paramLabel = paramLabel
+        self.branchEvolutionKey = branchEvolutionKey
         self.computeTopologyEvolution = computeTopologyEvolution
     }
 
@@ -444,7 +449,8 @@ public struct Field2DInspectorView: View {
                     cache: cache,
                     displayMode: mode,
                     deformScale: effDeform,
-                    hud: hud
+                    hud: hud,
+                    topoResult: topoResult
                 )
             }
             .padding(.horizontal, 10)
@@ -524,13 +530,15 @@ public struct Field2DInspectorView: View {
                         onComputeEvolution: {
                             guard let fn = computeTopologyEvolution, !isComputingEvolution else { return }
                             let th = topologyAlphaTh
+                            evolutionGeneration &+= 1
+                            let gen = evolutionGeneration
+                            evolutionTask?.cancel()
                             isComputingEvolution = true
-                            Task {
+                            evolutionTask = Task { @MainActor in
                                 let pts = await fn(th)
-                                await MainActor.run {
-                                    evolutionPoints = pts
-                                    isComputingEvolution = false
-                                }
+                                guard evolutionGeneration == gen, !Task.isCancelled else { return }
+                                evolutionPoints = pts
+                                isComputingEvolution = false
                             }
                         }
                     )
@@ -538,6 +546,25 @@ public struct Field2DInspectorView: View {
                     .background(Color(nsColor: .windowBackgroundColor))
                 }
             }
+        }
+        .onChange(of: branchEvolutionKey) { _, _ in
+            evolutionGeneration &+= 1
+            evolutionTask?.cancel()
+            evolutionTask = nil
+            isComputingEvolution = false
+            evolutionPoints = []
+        }
+        .onChange(of: topologyAlphaTh) { _, _ in
+            evolutionGeneration &+= 1
+            evolutionTask?.cancel()
+            evolutionTask = nil
+            isComputingEvolution = false
+            evolutionPoints = []
+        }
+        .onDisappear {
+            evolutionGeneration &+= 1
+            evolutionTask?.cancel()
+            evolutionTask = nil
         }
         .onAppear {
             syncDefaultDisplayMode(forceReset: false)
@@ -717,10 +744,39 @@ private struct Field2DHoverReadoutView: View {
     let displayMode: Field2DDisplayMode
     let deformScale: Float
     let hud: Field2DHUDState
+    var topoResult: CrackTopologyResult2D? = nil
 
     var body: some View {
         if let pt = hud.hoveredWorld,
-           let val = cache.sample(snap: snapshot, version: snapshotKey, field: displayMode.values(from: snapshot), at: pt, deformScale: deformScale) {
+           displayMode == .fragmentID,
+           let topo = topoResult {
+            let fragField = topo.elementFragmentID.map(Double.init)
+            let sampledID = cache.sample(snap: snapshot, version: snapshotKey, field: fragField, at: pt, deformScale: deformScale)
+            let aVal = snapshot.alpha.flatMap { cache.sample(snap: snapshot, version: snapshotKey, field: $0, at: pt, deformScale: deformScale) }
+            HStack(spacing: 6) {
+                Text(String(format: "(%.3f, %.3f)", pt.x, pt.y))
+                if let fidRaw = sampledID {
+                    let fid = Int(fidRaw.rounded())
+                    if fid < 0 {
+                        Text("Cracked")
+                            .fontWeight(.semibold)
+                            .foregroundStyle(.red)
+                    } else if fid < topo.fragments.count {
+                        let area = topo.fragments[fid].area
+                        Text(String(format: "Frag #%d (A=%.3g)", fid, area))
+                            .fontWeight(.semibold)
+                    }
+                }
+                if let aVal {
+                    Text(String(format: "α=%.2f", aVal))
+                        .foregroundStyle(.primary)
+                }
+            }
+            .font(.system(size: 10.5, design: .monospaced))
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+        } else if let pt = hud.hoveredWorld,
+                  let val = cache.sample(snap: snapshot, version: snapshotKey, field: displayMode.values(from: snapshot), at: pt, deformScale: deformScale) {
             HStack(spacing: 6) {
                 Text(String(format: "(%.3f, %.3f)", pt.x, pt.y))
                 Text("\(displayMode.shortLabel(for: snapshot))=\(String(format: "%.4g", val))")

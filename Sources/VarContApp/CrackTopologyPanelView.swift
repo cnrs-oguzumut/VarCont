@@ -36,6 +36,7 @@ public struct CrackTopologyPanelView: View {
         self.onComputeEvolution = onComputeEvolution
     }
 
+    @State private var exportMessage: String? = nil
     private static let posixLocale = Locale(identifier: "en_US_POSIX")
     private func fmt(_ v: Double, digits: Int = 3) -> String {
         v.isFinite ? String(format: "%.\(digits)g", locale: Self.posixLocale, v) : "—"
@@ -91,6 +92,7 @@ public struct CrackTopologyPanelView: View {
                         legendItem(color: .yellow, symbol: "◆", text: "Tip")
                         legendItem(color: Color(red: 1.0, green: 0.35, blue: 0.25), symbol: "■", text: "T")
                         legendItem(color: Color(red: 0.95, green: 0.40, blue: 1.0), symbol: "▲", text: "Y")
+                        legendItem(color: .white, symbol: "◆", text: "X+")
                     }
                     .font(.system(size: 9.5))
                     .foregroundStyle(.secondary)
@@ -168,6 +170,12 @@ public struct CrackTopologyPanelView: View {
                     Button("Export CSV") { exportCSV() }
                         .controlSize(.small)
                 }
+                if let msg = exportMessage {
+                    Text(msg)
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
             }
             .padding(10)
         }
@@ -202,8 +210,14 @@ public struct CrackTopologyPanelView: View {
         panel.allowedContentTypes = [.json]
         panel.nameFieldStringValue = "crack_topology.json"
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        if let data = try? CrackTopologyAnalyzer2D.encodeJSON(result) {
-            try? data.write(to: url, options: .atomic)
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        do {
+            let data = try CrackTopologyAnalyzer2D.encodeJSON(result)
+            try data.write(to: url, options: .atomic)
+            exportMessage = "Saved \(url.lastPathComponent)"
+        } catch {
+            exportMessage = "Export failed: \(error.localizedDescription)"
         }
     }
 
@@ -212,8 +226,15 @@ public struct CrackTopologyPanelView: View {
         panel.allowedContentTypes = [.commaSeparatedText]
         panel.nameFieldStringValue = "crack_fragments.csv"
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        let csv = CrackTopologyAnalyzer2D.formatFragmentsCSV(result)
-        try? csv.write(to: url, atomically: true, encoding: .utf8)
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        do {
+            let csv = CrackTopologyAnalyzer2D.formatFragmentsCSV(result)
+            try csv.write(to: url, atomically: true, encoding: .utf8)
+            exportMessage = "Saved \(url.lastPathComponent)"
+        } catch {
+            exportMessage = "Export failed: \(error.localizedDescription)"
+        }
     }
 }
 

@@ -512,7 +512,17 @@ public struct ProfileInspectorView: View {
                         autoSelectConicToken: vm.conicAutoSwitchToken,
                         suppressAutoDisplaySync: vm.isSuppressingPresetEdits,
                         paramLabel: vm.activeParamLabel,
-                        computeTopologyEvolution: vm.activeModel is any PhaseField2DInspectable ? makeTopologyEvolutionRunner() : nil
+                        branchEvolutionKey: {
+                            var h = Hasher()
+                            let bid = vm.inspection.active?.branchID ?? vm.tree.branches.first?.id
+                            h.combine(bid)
+                            let br = vm.tree.branches.first(where: { $0.id == bid }) ?? vm.tree.branches.first
+                            h.combine(br?.points.count ?? 0)
+                            h.combine(br?.points.last?.id)
+                            h.combine(snap.meshGeometryTag)
+                            return h.finalize()
+                        }(),
+                        computeTopologyEvolution: vm.activeModel is any PhaseField2DInspectable ? makeTopologyEvolutionRunner(solvedEll: snap.pfEll) : nil
                     )
                 }
             } else {
@@ -525,7 +535,7 @@ public struct ProfileInspectorView: View {
         }
     }
 
-    private func makeTopologyEvolutionRunner() -> @MainActor (Double) async -> [CrackTopologyEvolutionPoint2D] {
+    private func makeTopologyEvolutionRunner(solvedEll: Double) -> @MainActor (Double) async -> [CrackTopologyEvolutionPoint2D] {
         return { alphaTh in
             guard let pfInspect = vm.activeModel as? any PhaseField2DInspectable,
                   let targetBranchID = vm.inspection.active?.branchID ?? vm.tree.branches.first?.id,
@@ -533,7 +543,7 @@ public struct ProfileInspectorView: View {
                 return []
             }
             let filmMesh = pfInspect.mesh
-            let ell = vm.pfEll
+            let ell = solvedEll > 0.0 ? solvedEll : vm.pfEll
             let pts = branch.points
             return await Task.detached(priority: .userInitiated) {
                 let strideN = max(1, pts.count / 24)

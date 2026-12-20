@@ -197,4 +197,107 @@ struct CrackTopologyTests {
         let jsonData = try CrackTopologyAnalyzer2D.encodeJSON(res)
         #expect(!jsonData.isEmpty)
     }
+
+    @Test("Oblique 22.5° crack: RDP smoothing yields accurate angle, S2, rose peak & arc length")
+    func testObliqueCrackOrientation() {
+        let n = 100, L = 2.0
+        let theta = 22.5 * .pi / 180.0
+        let dx = cos(theta), dy = sin(theta)
+        let cx = 1.0, cy = 1.0
+        let halfLen = 0.72
+        let snap = makeRowMajorSnapshot(nx: n, ny: n, lx: L, ly: L, periodicX: false, periodicY: false, ell: 0.025) { x, y in
+            let vx = x - cx, vy = y - cy
+            let proj = vx * dx + vy * dy
+            let perp = abs(vx * (-dy) + vy * dx)
+            return (abs(proj) <= halfLen && perp <= 0.04) ? 1.0 : 0.0
+        }
+        let res = CrackTopologyAnalyzer2D.analyze(snapshot: snap)!
+        #expect(abs(res.summary.dominantAngleDeg - 22.5) < 4.5)
+        #expect(res.summary.orientationOrderS2 > 0.94)
+        // [20°, 30°) is bin 2 for 18 bins
+        #expect(res.orientationHistogram[2] > 0.5)
+        let trueLen = 2.0 * halfLen
+        // Allow ~10% for Zhang–Suen thinning shortening each open crack end by ~half the crack band width (~0.04).
+        #expect(abs(res.summary.skeletonLength - trueLen) / trueLen < 0.10)
+    }
+
+    @Test("All-intact, all-cracked periodic, NaN alpha, and narrow strip aspectRatio regressions")
+    func testEdgeCasesAndAspectRatio() {
+        let n = 24, L = 1.0
+        // All-intact (α = 0)
+        let intact = makeRowMajorSnapshot(nx: n, ny: n, lx: L, ly: L, periodicX: false, periodicY: false, ell: 0.05) { _, _ in 0.0 }
+        let resIntact = CrackTopologyAnalyzer2D.analyze(snapshot: intact)!
+        #expect(resIntact.summary.fragmentCount == 1)
+        #expect(resIntact.summary.skeletonLength == 0.0)
+        #expect(resIntact.summary.meanCrackSpacing.isNaN)
+
+        // All-cracked doubly-periodic (α = 1): must report 0 fragments and NaN spacing (NOT lx)
+        let cracked = makeRowMajorSnapshot(nx: n, ny: n, lx: L, ly: L, periodicX: true, periodicY: true, ell: 0.05) { _, _ in 1.0 }
+        let resCracked = CrackTopologyAnalyzer2D.analyze(snapshot: cracked)!
+        #expect(resCracked.summary.fragmentCount == 0)
+        #expect(resCracked.summary.meanCrackSpacing.isNaN)
+
+        // NaN alpha handled safely
+        var nanSnap = intact
+        var badAlpha = nanSnap.alpha!
+        badAlpha[0] = .nan
+        nanSnap = FieldSnapshot2D(
+            nx: n, ny: n, subdivisions: 1, lx: L, ly: L,
+            xs: nanSnap.xs, ys: nanSnap.ys, w: nanSnap.w, u: nanSnap.u,
+            gx: nanSnap.gx, gy: nanSnap.gy, gradNorm: nanSnap.gradNorm, minEllipticity: nanSnap.minEllipticity,
+            alpha: badAlpha, periodicX: false, periodicY: false, pfEll: 0.05
+        )
+        let resNaN = CrackTopologyAnalyzer2D.analyze(snapshot: nanSnap)!
+        #expect(resNaN.summary.fragmentCount == 1)
+
+        // Narrow 10×1 intact strip: aspect ratio must reflect elongation (> 6.0), not collapse to 1.0
+        let stripMesh = makeStructuredMesh(nx: 10, ny: 3, lx: 10.0, ly: 3.0, bcX: .natural, bcY: .natural)
+        var stripAlpha = [Double](repeating: 1.0, count: stripMesh.nNodes)
+        for nd in 0..<stripMesh.nNodes {
+            let y = stripMesh.nodeY[nd]
+            if y < 0.1 || (y > 0.9 && y < 1.1) { stripAlpha[nd] = 0.0 }
+        }
+        let resStrip = CrackTopologyAnalyzer2D.analyze(mesh: stripMesh, alphaAtNodes: stripAlpha, ell: 0.5)
+        #expect(resStrip.summary.fragmentCount == 1)
+        #expect(resStrip.fragments[0].aspectRatio > 6.0)
+    }
+
+    @Test("Jittered doubly-periodic mesh rasterizes seam without punching domain holes")
+    func testJitteredPeriodicSeamRaster() {
+        let mesh = QuadMesh2D(nx: 32, ny: 24, lx: 2.0, ly: 1.5, bcX: .periodic, bcY: .periodic, meshJitter: 0.15, meshJitterSeed: 42)
+        var alpha = [Double](repeating: 0.0, count: mesh.nNodes)
+        for nd in 0..<mesh.nNodes {
+            let dx = min(abs(mesh.nodeX[nd] - 0.0), abs(mesh.nodeX[nd] - 2.0))
+            if dx < 0.08 { alpha[nd] = 1.0 }
+        }
+        let res = CrackTopologyAnalyzer2D.analyze(mesh: mesh, alphaAtNodes: alpha, ell: 0.04)
+        #expect(res.summary.fragmentCount == 1)
+        #expect(res.summary.interiorFragmentCount == 1)
+        #expect(res.summary.boundaryTipCount == 0)
+    }
+
+    @Test("Crack spacing never bridges across a circular cutout hole")
+    func testSpacingDoesNotBridgeHole() {
+        var geo = MacroscopicGeometryConfig2D()
+        geo.enabled = true
+        geo.shape = .rectangle
+        geo.cutouts = [GeometryCutout2D(kind: .circle, cx: 0.5, cy: 0.5, rx: 0.16, ry: 0.16)]
+        let built = MacroscopicQuadMesher2D.buildSingleLayer(
+            config: geo,
+            nx: 56, ny: 40, lx: 1.0, ly: 1.0,
+            pinRigidModesIfUnconstrained: false
+        )
+        let mesh = built.mesh
+        // Two cracks on far left (x=0.15) and far right (x=0.85) separated by the central hole (diameter=0.32).
+        // Along rows crossing the hole, domainMask splits into two runs each containing only 1 crack -> no gap across hole!
+        var alpha = [Double](repeating: 0.0, count: mesh.nNodes)
+        for nd in 0..<mesh.nNodes {
+            let x = mesh.nodeX[nd], y = mesh.nodeY[nd]
+            if (abs(x - 0.15) < 0.025 || abs(x - 0.85) < 0.025) && (y > 0.38 && y < 0.62) {
+                alpha[nd] = 1.0
+            }
+        }
+        let res = CrackTopologyAnalyzer2D.analyze(mesh: mesh, alphaAtNodes: alpha, ell: 0.02)
+        #expect(res.summary.spacingX.isNaN)
+    }
 }

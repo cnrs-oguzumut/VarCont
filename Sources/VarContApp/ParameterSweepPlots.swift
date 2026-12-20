@@ -746,11 +746,18 @@ private struct MetricPlotScene {
                 cg.setLineDash(phase: 0, lengths: [])
 
                 if let mid = contour.segments.element(at: contour.segments.count / 2) {
-                    let mx = rect.minX + CGFloat(0.5 * (mid.0.0 + mid.1.0)) * cw
-                    let my = rect.maxY - CGFloat(0.5 * (mid.0.1 + mid.1.1)) * ch
+                    let rawMX = rect.minX + CGFloat(0.5 * (mid.0.0 + mid.1.0)) * cw
+                    let rawMY = rect.maxY - CGFloat(0.5 * (mid.0.1 + mid.1.1)) * ch
                     let txt = SweepCGDraw.fmt(contour.value)
-                    let pill = CGRect(x: mx - 18, y: my - 7, width: 36, height: 14)
-                    cg.setFillColor(NSColor.black.withAlphaComponent(0.65).cgColor)
+                    let font = NSFont.systemFont(ofSize: 8.5, weight: .semibold)
+                    let txtSize = (txt as NSString).size(withAttributes: [.font: font])
+                    let pw = max(24, txtSize.width + 8)
+                    let ph: CGFloat = 14
+                    let inner = rect.insetBy(dx: 4, dy: 4)
+                    let mx = min(max(inner.minX + pw * 0.5, rawMX), max(inner.minX + pw * 0.5, inner.maxX - pw * 0.5))
+                    let my = min(max(inner.minY + ph * 0.5, rawMY), max(inner.minY + ph * 0.5, inner.maxY - ph * 0.5))
+                    let pill = CGRect(x: mx - pw * 0.5, y: my - ph * 0.5, width: pw, height: ph)
+                    cg.setFillColor(NSColor.black.withAlphaComponent(0.68).cgColor)
                     cg.fill(pill)
                     SweepCGDraw.drawText(txt, at: CGPoint(x: mx, y: my), in: cg, size: 8.5, weight: .semibold, color: isThresh ? .systemYellow : .white, align: .center)
                 }
@@ -875,18 +882,31 @@ private struct MetricPlotScene {
         if !isEnsemble && fitKind != .none,
            let fit = SweepAnalyticsFitter.fit(kind: fitKind, xs: sorted.map(\.x), ys: sorted.map(\.y)) {
             activeFit = fit
-            let domLo = logX ? pow(10.0, xLo) : xLo
+            let domLoRaw = logX ? pow(10.0, xLo) : xLo
             let domHi = logX ? pow(10.0, xHi) : xHi
-            let samples = fit.sampleCurve(xMin: domLo, xMax: domHi, logX: logX, count: 96)
+            // Never extrapolate power/invSqrt below positive data domain into near-zero singularity (prevents CG dash freeze).
+            let minPosX = sorted.first(where: { $0.x > 0 })?.x ?? domLoRaw
+            let domLo: Double = (fitKind == .powerLaw || fitKind == .inverseSqrt)
+                ? max(domLoRaw, minPosX)
+                : (logX ? max(domLoRaw, minPosX) : domLoRaw)
+            let samples = fit.sampleCurve(xMin: domLo, xMax: max(domHi, sorted.last!.x), logX: logX, count: 96)
             if samples.count >= 2 {
+                let yBandLo = yLo - 2.0 * (yHi - yLo)
+                let yBandHi = yHi + 2.0 * (yHi - yLo)
                 let fitCol = lightTheme ? NSColor.systemRed : NSColor(red: 1.0, green: 0.62, blue: 0.18, alpha: 0.96)
                 cg.setStrokeColor(fitCol.cgColor)
                 cg.setLineWidth(2.0)
                 cg.setLineDash(phase: 0, lengths: [6, 4])
                 cg.beginPath()
-                for (i, sp) in samples.enumerated() {
+                var penDown = false
+                for sp in samples {
+                    guard sp.0.isFinite, sp.1.isFinite, (!logX || sp.0 > 0), sp.1 >= yBandLo, sp.1 <= yBandHi else {
+                        penDown = false
+                        continue
+                    }
                     let pt = CGPoint(x: mapX(sp.0), y: mapY(sp.1))
-                    if i == 0 { cg.move(to: pt) } else { cg.addLine(to: pt) }
+                    guard pt.x.isFinite && pt.y.isFinite else { penDown = false; continue }
+                    if !penDown { cg.move(to: pt); penDown = true } else { cg.addLine(to: pt) }
                 }
                 cg.strokePath()
                 cg.setLineDash(phase: 0, lengths: [])
@@ -899,21 +919,32 @@ private struct MetricPlotScene {
         cg.setLineWidth(1.0)
         cg.stroke(rect)
 
-        if let fit = activeFit {
-            let r2Str = String(format: "%.4f", locale: Locale(identifier: "en_US_POSIX"), fit.rSquared)
-            let badgeText = "\(fit.formulaLabel)   R² = \(r2Str)"
-            let bw: CGFloat = max(168, CGFloat(badgeText.count) * 6.5 + 18)
-            let badgeRect = CGRect(x: rect.maxX - bw - 8, y: rect.minY + 8, width: bw, height: 22)
-            let bFill = lightTheme ? NSColor.white.withAlphaComponent(0.9) : NSColor.black.withAlphaComponent(0.68)
+        if !isEnsemble && fitKind != .none {
+            let badgeText: String
+            let strokeCol: NSColor
+            if let fit = activeFit {
+                let r2Str = String(format: "%.4f", locale: Locale(identifier: "en_US_POSIX"), fit.rSquared)
+                badgeText = "\(fit.formulaLabel)   R² = \(r2Str)"
+                strokeCol = lightTheme ? .systemRed : .systemOrange
+            } else {
+                badgeText = "Fit N/A for current data"
+                strokeCol = .secondaryLabelColor
+            }
+            let font = NSFont.systemFont(ofSize: 10, weight: .semibold)
+            let measured = (badgeText as NSString).size(withAttributes: [.font: font])
+            let bw = min(rect.width - 12, max(120, measured.width + 18))
+            let bx = max(rect.minX + 6, rect.maxX - bw - 8)
+            let badgeRect = CGRect(x: bx, y: rect.minY + 8, width: bw, height: 22)
+            let bFill = lightTheme ? NSColor.white.withAlphaComponent(0.92) : NSColor.black.withAlphaComponent(0.70)
             cg.setFillColor(bFill.cgColor)
             let path = CGPath(roundedRect: badgeRect, cornerWidth: 5, cornerHeight: 5, transform: nil)
             cg.addPath(path)
             cg.fillPath()
-            cg.setStrokeColor((lightTheme ? NSColor.systemRed : NSColor.systemOrange).withAlphaComponent(0.75).cgColor)
+            cg.setStrokeColor(strokeCol.withAlphaComponent(0.75).cgColor)
             cg.setLineWidth(1.0)
             cg.addPath(path)
             cg.strokePath()
-            SweepCGDraw.drawText(badgeText, at: CGPoint(x: badgeRect.midX, y: badgeRect.midY), in: cg, size: 10, weight: .semibold, color: lightTheme ? .systemRed : .systemOrange, align: .center)
+            SweepCGDraw.drawText(badgeText, at: CGPoint(x: badgeRect.midX, y: badgeRect.midY), in: cg, size: 10, weight: .semibold, color: strokeCol, align: .center)
         }
 
         SweepCGDraw.drawText(logX ? "log \(xTitle)" : xTitle, at: CGPoint(x: rect.midX, y: size.height - 14), in: cg, size: 11.5, weight: .semibold, color: txtCol, align: .center)
@@ -1085,7 +1116,20 @@ public struct SweepMetricPlotView: View {
                     .labelsHidden().frame(width: 100)
                     Divider().frame(height: 14)
                     Text("Contours:").font(.caption).foregroundStyle(.secondary)
-                    Picker("", selection: $coordinator.heatmapContourMode) {
+                    Picker("", selection: Binding(
+                        get: { coordinator.heatmapContourMode },
+                        set: { newMode in
+                            coordinator.heatmapContourMode = newMode
+                            if newMode == .threshold {
+                                let metric = coordinator.plotMetric
+                                let finite = coordinator.runs.compactMap { $0.summary.map { metric.value(from: $0) } }.filter(\.isFinite)
+                                if let lo = finite.min(), let hi = finite.max(), hi > lo,
+                                   (!coordinator.heatmapThresholdValue.isFinite || coordinator.heatmapThresholdValue < lo || coordinator.heatmapThresholdValue > hi) {
+                                    coordinator.heatmapThresholdValue = 0.5 * (lo + hi)
+                                }
+                            }
+                        }
+                    )) {
                         ForEach(SweepHeatmapContourMode.allCases) { cm in
                             Text(cm.rawValue).tag(cm)
                         }
@@ -1199,6 +1243,11 @@ private struct HeatmapThresholdField: View {
             .focused($isFocused)
             .onAppear { text = SweepCSVFormatter.formatDouble(value) }
             .onChange(of: value) { _, nv in if !isFocused { text = SweepCSVFormatter.formatDouble(nv) } }
+            .onChange(of: text) { _, nv in
+                if let d = SweepAxisGenerator.parsePOSIXDouble(nv) {
+                    value = d
+                }
+            }
             .onSubmit { commit() }
             .onChange(of: isFocused) { _, f in if !f { commit() } }
     }

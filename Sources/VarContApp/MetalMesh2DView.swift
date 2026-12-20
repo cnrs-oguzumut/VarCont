@@ -161,25 +161,40 @@ public struct MeshQuiver: Sendable {
 public struct MeshTopologyOverlay: Sendable {
     public var version: Int
     public var skeletonLines: [SIMD2<Float>]
+    public var skeletonDisp: [SIMD2<Float>]
     public var tipTriangles: [SIMD2<Float>]
+    public var tipDisp: [SIMD2<Float>]
     public var tJunctionTriangles: [SIMD2<Float>]
+    public var tJunctionDisp: [SIMD2<Float>]
     public var yJunctionTriangles: [SIMD2<Float>]
+    public var yJunctionDisp: [SIMD2<Float>]
     public var xJunctionTriangles: [SIMD2<Float>]
+    public var xJunctionDisp: [SIMD2<Float>]
 
     public init(
         version: Int,
         skeletonLines: [SIMD2<Float>],
+        skeletonDisp: [SIMD2<Float>] = [],
         tipTriangles: [SIMD2<Float>],
+        tipDisp: [SIMD2<Float>] = [],
         tJunctionTriangles: [SIMD2<Float>],
+        tJunctionDisp: [SIMD2<Float>] = [],
         yJunctionTriangles: [SIMD2<Float>],
-        xJunctionTriangles: [SIMD2<Float>]
+        yJunctionDisp: [SIMD2<Float>] = [],
+        xJunctionTriangles: [SIMD2<Float>],
+        xJunctionDisp: [SIMD2<Float>] = []
     ) {
         self.version = version
         self.skeletonLines = skeletonLines
+        self.skeletonDisp = skeletonDisp
         self.tipTriangles = tipTriangles
+        self.tipDisp = tipDisp
         self.tJunctionTriangles = tJunctionTriangles
+        self.tJunctionDisp = tJunctionDisp
         self.yJunctionTriangles = yJunctionTriangles
+        self.yJunctionDisp = yJunctionDisp
         self.xJunctionTriangles = xJunctionTriangles
+        self.xJunctionDisp = xJunctionDisp
     }
 }
 
@@ -1071,8 +1086,12 @@ public enum Field2DMeshBuilder {
                     ov.reserveCapacity(cellCount * 6)
                     for e in 0..<cellCount {
                         let base = 4 * e
-                        let a0 = Float(alphaArr[Int(quads[base])]), a1 = Float(alphaArr[Int(quads[base + 1])])
-                        let a2 = Float(alphaArr[Int(quads[base + 2])]), a3 = Float(alphaArr[Int(quads[base + 3])])
+                        let i0 = Int(quads[base]), i1 = Int(quads[base + 1])
+                        let i2 = Int(quads[base + 2]), i3 = Int(quads[base + 3])
+                        let a0 = (i0 >= 0 && i0 < alphaArr.count) ? Float(alphaArr[i0]) : 0
+                        let a1 = (i1 >= 0 && i1 < alphaArr.count) ? Float(alphaArr[i1]) : 0
+                        let a2 = (i2 >= 0 && i2 < alphaArr.count) ? Float(alphaArr[i2]) : 0
+                        let a3 = (i3 >= 0 && i3 < alphaArr.count) ? Float(alphaArr[i3]) : 0
                         ov.append(contentsOf: [a0, a1, a2, a0, a2, a3])
                     }
                     alphaOv = ov
@@ -1216,13 +1235,25 @@ public enum Field2DMeshBuilder {
         return (MeshValues(version: version, perVertex: perV, alphaOverlay: alphaOv), lo, hi)
     }
 
-    /// Builds GPU line and marker buffers for the pruned crack medial-axis skeleton, tips, and junctions.
+    /// Builds GPU line and marker buffers for the pruned crack medial-axis skeleton, tips, and junctions,
+    /// including sampled reference-frame displacements so the overlay tracks `deformScale > 0`.
     public static func buildTopologyOverlay(
         from result: CrackTopologyResult2D,
         snap: FieldSnapshot2D,
         version: Int
     ) -> MeshTopologyOverlay {
+        let sIdx = snap.isUnstructured ? QuadSpatialIndex(snap: snap, deformScale: 0.0) : nil
+        let hasDisp = snap.isPhaseField && snap.u1 != nil && snap.u2 != nil
+        func sampleDisp(_ x: Float, _ y: Float) -> SIMD2<Float> {
+            guard hasDisp, let u1 = snap.u1, let u2 = snap.u2 else { return .zero }
+            let pt = SIMD2(x, y)
+            let d1 = sample(snap: snap, field: u1, at: pt, deformScale: 0.0, spatialIndex: sIdx) ?? 0.0
+            let d2 = sample(snap: snap, field: u2, at: pt, deformScale: 0.0, spatialIndex: sIdx) ?? 0.0
+            return SIMD2(Float(d1), Float(d2))
+        }
+
         var skelLines: [SIMD2<Float>] = []
+        var skelDisp: [SIMD2<Float>] = []
         let halfLX = 0.5 * snap.lx
         let halfLY = 0.5 * snap.ly
         for seg in result.skeletonSegments where seg.xs.count >= 2 && seg.ys.count == seg.xs.count {
@@ -1233,55 +1264,78 @@ public enum Field2DMeshBuilder {
                 if (snap.periodicX && abs(x1 - x0) > halfLX) || (snap.periodicY && abs(y1 - y0) > halfLY) {
                     continue
                 }
-                skelLines.append(SIMD2(Float(x0), Float(y0)))
-                skelLines.append(SIMD2(Float(x1), Float(y1)))
+                let p0 = SIMD2(Float(x0), Float(y0))
+                let p1 = SIMD2(Float(x1), Float(y1))
+                skelLines.append(p0)
+                skelLines.append(p1)
+                if hasDisp {
+                    skelDisp.append(sampleDisp(p0.x, p0.y))
+                    skelDisp.append(sampleDisp(p1.x, p1.y))
+                }
             }
         }
 
         let r = Float(max(snap.lx, snap.ly) * 0.011)
-        func appendDiamond(_ dst: inout [SIMD2<Float>], cx: Float, cy: Float, rad: Float) {
+        func appendDiamond(_ dst: inout [SIMD2<Float>], _ dispDst: inout [SIMD2<Float>], cx: Float, cy: Float, rad: Float) {
             let pT = SIMD2(cx, cy + rad)
             let pR = SIMD2(cx + rad, cy)
             let pB = SIMD2(cx, cy - rad)
             let pL = SIMD2(cx - rad, cy)
             dst.append(contentsOf: [pT, pR, pB, pT, pB, pL])
+            if hasDisp {
+                let d = sampleDisp(cx, cy)
+                dispDst.append(contentsOf: [d, d, d, d, d, d])
+            }
         }
-        func appendSquare(_ dst: inout [SIMD2<Float>], cx: Float, cy: Float, rad: Float) {
+        func appendSquare(_ dst: inout [SIMD2<Float>], _ dispDst: inout [SIMD2<Float>], cx: Float, cy: Float, rad: Float) {
             let p0 = SIMD2(cx - rad, cy - rad), p1 = SIMD2(cx + rad, cy - rad)
             let p2 = SIMD2(cx + rad, cy + rad), p3 = SIMD2(cx - rad, cy + rad)
             dst.append(contentsOf: [p0, p1, p2, p0, p2, p3])
+            if hasDisp {
+                let d = sampleDisp(cx, cy)
+                dispDst.append(contentsOf: [d, d, d, d, d, d])
+            }
         }
-        func appendTriangle(_ dst: inout [SIMD2<Float>], cx: Float, cy: Float, rad: Float) {
+        func appendTriangle(_ dst: inout [SIMD2<Float>], _ dispDst: inout [SIMD2<Float>], cx: Float, cy: Float, rad: Float) {
             let p0 = SIMD2(cx, cy + rad * 1.2)
             let p1 = SIMD2(cx - rad * 1.05, cy - rad * 0.85)
             let p2 = SIMD2(cx + rad * 1.05, cy - rad * 0.85)
             dst.append(contentsOf: [p0, p1, p2])
+            if hasDisp {
+                let d = sampleDisp(cx, cy)
+                dispDst.append(contentsOf: [d, d, d])
+            }
         }
 
-        var tipTris: [SIMD2<Float>] = []
+        var tipTris: [SIMD2<Float>] = [], tipDisp: [SIMD2<Float>] = []
         for t in result.tips where !t.touchesBoundary {
-            appendDiamond(&tipTris, cx: Float(t.x), cy: Float(t.y), rad: r * 0.85)
+            appendDiamond(&tipTris, &tipDisp, cx: Float(t.x), cy: Float(t.y), rad: r * 0.85)
         }
-        var tTris: [SIMD2<Float>] = []
-        var yTris: [SIMD2<Float>] = []
-        var xTris: [SIMD2<Float>] = []
+        var tTris: [SIMD2<Float>] = [], tDisp: [SIMD2<Float>] = []
+        var yTris: [SIMD2<Float>] = [], yDisp: [SIMD2<Float>] = []
+        var xTris: [SIMD2<Float>] = [], xDisp: [SIMD2<Float>] = []
         for j in result.junctions {
             switch j.kind {
             case .tJunction:
-                appendSquare(&tTris, cx: Float(j.x), cy: Float(j.y), rad: r)
+                appendSquare(&tTris, &tDisp, cx: Float(j.x), cy: Float(j.y), rad: r)
             case .yJunction, .otherTriple:
-                appendTriangle(&yTris, cx: Float(j.x), cy: Float(j.y), rad: r)
+                appendTriangle(&yTris, &yDisp, cx: Float(j.x), cy: Float(j.y), rad: r)
             case .xOrHigher:
-                appendDiamond(&xTris, cx: Float(j.x), cy: Float(j.y), rad: r * 1.25)
+                appendDiamond(&xTris, &xDisp, cx: Float(j.x), cy: Float(j.y), rad: r * 1.25)
             }
         }
         return MeshTopologyOverlay(
             version: version,
             skeletonLines: skelLines,
+            skeletonDisp: skelDisp,
             tipTriangles: tipTris,
+            tipDisp: tipDisp,
             tJunctionTriangles: tTris,
+            tJunctionDisp: tDisp,
             yJunctionTriangles: yTris,
-            xJunctionTriangles: xTris
+            yJunctionDisp: yDisp,
+            xJunctionTriangles: xTris,
+            xJunctionDisp: xDisp
         )
     }
 
@@ -1824,11 +1878,11 @@ public final class MetalMesh2DRenderer: NSObject, MTKViewDelegate {
     private var quiverArrowBuffer: MTLBuffer?, quiverArrowCount = 0
     private var quiverArrowColor = SIMD4<Float>(0.99, 0.99, 1.0, 0.94)
     private var quiverHaloColor = SIMD4<Float>(0.02, 0.04, 0.09, 0.78)
-    private var topoSkelBuffer: MTLBuffer?, topoSkelCount = 0
-    private var topoTipBuffer: MTLBuffer?, topoTipCount = 0
-    private var topoTBuffer: MTLBuffer?, topoTCount = 0
-    private var topoYBuffer: MTLBuffer?, topoYCount = 0
-    private var topoXBuffer: MTLBuffer?, topoXCount = 0
+    private var topoSkelBuffer: MTLBuffer?, topoSkelDispBuffer: MTLBuffer?, topoSkelCount = 0
+    private var topoTipBuffer: MTLBuffer?, topoTipDispBuffer: MTLBuffer?, topoTipCount = 0
+    private var topoTBuffer: MTLBuffer?, topoTDispBuffer: MTLBuffer?, topoTCount = 0
+    private var topoYBuffer: MTLBuffer?, topoYDispBuffer: MTLBuffer?, topoYCount = 0
+    private var topoXBuffer: MTLBuffer?, topoXDispBuffer: MTLBuffer?, topoXCount = 0
 
     private var geometryID: String?
     private var valuesVersion: Int?
@@ -1959,16 +2013,21 @@ public final class MetalMesh2DRenderer: NSObject, MTKViewDelegate {
             topoVersion = topologyOverlay?.version
             if let t = topologyOverlay {
                 topoSkelBuffer = makeBuffer(t.skeletonLines); topoSkelCount = t.skeletonLines.count
+                topoSkelDispBuffer = (t.skeletonDisp.count == topoSkelCount) ? makeBuffer(t.skeletonDisp) : nil
                 topoTipBuffer = makeBuffer(t.tipTriangles); topoTipCount = t.tipTriangles.count
+                topoTipDispBuffer = (t.tipDisp.count == topoTipCount) ? makeBuffer(t.tipDisp) : nil
                 topoTBuffer = makeBuffer(t.tJunctionTriangles); topoTCount = t.tJunctionTriangles.count
+                topoTDispBuffer = (t.tJunctionDisp.count == topoTCount) ? makeBuffer(t.tJunctionDisp) : nil
                 topoYBuffer = makeBuffer(t.yJunctionTriangles); topoYCount = t.yJunctionTriangles.count
+                topoYDispBuffer = (t.yJunctionDisp.count == topoYCount) ? makeBuffer(t.yJunctionDisp) : nil
                 topoXBuffer = makeBuffer(t.xJunctionTriangles); topoXCount = t.xJunctionTriangles.count
+                topoXDispBuffer = (t.xJunctionDisp.count == topoXCount) ? makeBuffer(t.xJunctionDisp) : nil
             } else {
-                topoSkelBuffer = nil; topoSkelCount = 0
-                topoTipBuffer = nil; topoTipCount = 0
-                topoTBuffer = nil; topoTCount = 0
-                topoYBuffer = nil; topoYCount = 0
-                topoXBuffer = nil; topoXCount = 0
+                topoSkelBuffer = nil; topoSkelDispBuffer = nil; topoSkelCount = 0
+                topoTipBuffer = nil; topoTipDispBuffer = nil; topoTipCount = 0
+                topoTBuffer = nil; topoTDispBuffer = nil; topoTCount = 0
+                topoYBuffer = nil; topoYDispBuffer = nil; topoYCount = 0
+                topoXBuffer = nil; topoXDispBuffer = nil; topoXCount = 0
             }
             dirty = true
         }
@@ -2247,37 +2306,37 @@ public final class MetalMesh2DRenderer: NSObject, MTKViewDelegate {
             enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: quiverArrowCount)
         }
 
-        // 5. Crack-network topology skeleton & junction/tip markers
+        // 5. Crack-network topology skeleton & junction/tip markers (GPU-deformed with mesh)
         if topoSkelCount + topoTipCount + topoTCount + topoYCount + topoXCount > 0 {
             enc.setRenderPipelineState(solidPipeline)
             if let sb = topoSkelBuffer, topoSkelCount > 0 {
                 enc.setVertexBuffer(sb, offset: 0, index: 0)
-                enc.setVertexBuffer(sb, offset: 0, index: 3)
-                setU(uniforms(SIMD4(0.05, 0.96, 0.88, 0.96), hasDisp: false))
+                enc.setVertexBuffer(topoSkelDispBuffer ?? sb, offset: 0, index: 3)
+                setU(uniforms(SIMD4(0.05, 0.96, 0.88, 0.96), hasDisp: topoSkelDispBuffer != nil))
                 enc.drawPrimitives(type: .line, vertexStart: 0, vertexCount: topoSkelCount)
             }
             if let tb = topoTipBuffer, topoTipCount > 0 {
                 enc.setVertexBuffer(tb, offset: 0, index: 0)
-                enc.setVertexBuffer(tb, offset: 0, index: 3)
-                setU(uniforms(SIMD4(1.0, 0.92, 0.25, 0.98), hasDisp: false))
+                enc.setVertexBuffer(topoTipDispBuffer ?? tb, offset: 0, index: 3)
+                setU(uniforms(SIMD4(1.0, 0.92, 0.25, 0.98), hasDisp: topoTipDispBuffer != nil))
                 enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: topoTipCount)
             }
             if let jb = topoTBuffer, topoTCount > 0 {
                 enc.setVertexBuffer(jb, offset: 0, index: 0)
-                enc.setVertexBuffer(jb, offset: 0, index: 3)
-                setU(uniforms(SIMD4(1.0, 0.35, 0.25, 0.98), hasDisp: false))
+                enc.setVertexBuffer(topoTDispBuffer ?? jb, offset: 0, index: 3)
+                setU(uniforms(SIMD4(1.0, 0.35, 0.25, 0.98), hasDisp: topoTDispBuffer != nil))
                 enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: topoTCount)
             }
             if let yb = topoYBuffer, topoYCount > 0 {
                 enc.setVertexBuffer(yb, offset: 0, index: 0)
-                enc.setVertexBuffer(yb, offset: 0, index: 3)
-                setU(uniforms(SIMD4(0.95, 0.40, 1.0, 0.98), hasDisp: false))
+                enc.setVertexBuffer(topoYDispBuffer ?? yb, offset: 0, index: 3)
+                setU(uniforms(SIMD4(0.95, 0.40, 1.0, 0.98), hasDisp: topoYDispBuffer != nil))
                 enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: topoYCount)
             }
             if let xb = topoXBuffer, topoXCount > 0 {
                 enc.setVertexBuffer(xb, offset: 0, index: 0)
-                enc.setVertexBuffer(xb, offset: 0, index: 3)
-                setU(uniforms(SIMD4(1.0, 1.0, 1.0, 0.98), hasDisp: false))
+                enc.setVertexBuffer(topoXDispBuffer ?? xb, offset: 0, index: 3)
+                setU(uniforms(SIMD4(1.0, 1.0, 1.0, 0.98), hasDisp: topoXDispBuffer != nil))
                 enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: topoXCount)
             }
         }

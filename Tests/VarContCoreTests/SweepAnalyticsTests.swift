@@ -76,5 +76,30 @@ struct SweepAnalyticsTests {
         let sCont = SweepHeatmapContourExtractor.extractContours(grid: saddle, levels: [0.5])
         #expect(sCont.count == 1)
         #expect(sCont[0].segments.count >= 4)
+
+        // Exact grid extremum emits no zero-length segments
+        let extCont = SweepHeatmapContourExtractor.extractContours(grid: ramp, levels: [0.0, 6.0])
+        #expect(extCont.isEmpty)
+    }
+
+    @Test("Scaling fit sampleCurve bounds near zero, logX fallback, and tiny-scale R²")
+    func testFitSafetyRegressions() {
+        let xs = [0.05, 0.1, 0.2, 0.5]
+        let ysInv = xs.map { 2.0 / sqrt($0) }
+        let fitInv = SweepAnalyticsFitter.fit(kind: .inverseSqrt, xs: xs, ys: ysInv)!
+        // Negative padded xMin must NOT explode to 1e6 at x=1e-12
+        let samples = fitInv.sampleCurve(xMin: -0.02, xMax: 0.5, logX: false, count: 32)
+        #expect(!samples.isEmpty)
+        #expect(samples.allSatisfy { $0.0 > 0.0 && $0.1.isFinite && $0.1 < 200.0 })
+
+        // logX with xMin <= 0 keeps strictly positive x samples
+        let logSamples = fitInv.sampleCurve(xMin: 0.0, xMax: 0.5, logX: true, count: 24)
+        #expect(!logSamples.isEmpty)
+        #expect(logSamples.allSatisfy { $0.0 > 0.0 && $0.1.isFinite })
+
+        // Tiny-scale noisy data must NOT falsely return R² = 1.0
+        let tinyY = [1e-16, 4e-16, 2e-16, 5e-16]
+        let tinyFit = SweepAnalyticsFitter.fit(kind: .linear, xs: [1, 2, 3, 4], ys: tinyY)!
+        #expect(tinyFit.rSquared < 0.9)
     }
 }
