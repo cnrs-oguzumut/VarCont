@@ -39,9 +39,17 @@ public final class ParameterSweepCoordinator {
     public var selectedRunID: UUID? = nil
     public var isRunning: Bool = false
     public var isPaused: Bool = false
-    public var isSuppressingRebuild: Bool = false
+    private var rebuildSuppressionCount: Int = 0
+    public var isSuppressingRebuild: Bool {
+        get { rebuildSuppressionCount > 0 }
+        set {
+            if newValue { rebuildSuppressionCount &+= 1 }
+            else { rebuildSuppressionCount = max(0, rebuildSuppressionCount - 1) }
+        }
+    }
     public var isLoadingStudy: Bool = false
     public var generationError: String? = nil
+    public var commitPendingEdits: (() -> Void)? = nil
     public var statusText: String = "Ready — capture a Studio configuration to start"
     public var exportStatus: String? = nil
     public var currentStudyURL: URL? = nil
@@ -233,42 +241,92 @@ public final class ParameterSweepCoordinator {
         }
     }
 
+    public var availableOverlayMeasures: [BifurcationMeasure] {
+        switch activeFormulation {
+        case .phaseField2D:
+            return [
+                .mu, .force, .deltaEnergy, .energy, .maxDamage, .crackLength,
+                .elasticEnergy, .fractureEnergy, .filmStress, .maxAbsWz, .bendingEnergy,
+                .intactStress11, .intactVonMises, .intactAreaFraction, .phiL1, .normL2, .solverGradNorm
+            ]
+        case .phaseField1D:
+            return [
+                .mu, .force, .deltaEnergy, .energy, .maxDamage, .crackLength,
+                .elasticEnergy, .fractureEnergy, .filmStress, .phiL1, .ampS, .normL2, .kappaRaw
+            ]
+        case .eulerian:
+            return [
+                .mu, .force, .deltaEnergy, .energy, .phiL1, .ampS, .normL2,
+                .kappaRaw, .kappaH1, .morseIndex, .betaS, .nuS, .maxField, .minField, .contrast
+            ]
+        case .lagrangian:
+            return [
+                .mu, .force, .deltaEnergy, .energy, .ampS, .normL2, .phiL1,
+                .kappaST21, .kappaRaw, .kappaH1, .morseIndex, .maxField, .minField, .contrast
+            ]
+        case .lagrangian2D:
+            return [
+                .mu, .force, .deltaEnergy, .energy, .ampS, .normL2, .transverseNorm,
+                .kappaRaw, .kappaH1, .morseIndex, .maxField, .minField, .contrast
+            ]
+        }
+    }
+
+    private func reconcilePlotSelections() {
+        if !availableMetrics.contains(plotMetric) {
+            plotMetric = .peakForce
+        }
+        let measures = availableOverlayMeasures
+        if !measures.contains(plotXMeasure) {
+            plotXMeasure = .mu
+        }
+        if !measures.contains(plotYMeasure) {
+            plotYMeasure = .force
+        }
+    }
+
+    private func withDeferredSuppressionReset(_ body: () -> Void) {
+        rebuildSuppressionCount &+= 1
+        body()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+            guard let self else { return }
+            self.rebuildSuppressionCount = max(0, self.rebuildSuppressionCount - 1)
+        }
+    }
+
     // MARK: - Studio Sync & Drift Detection
 
     public func captureFromStudio(_ vm: StudioViewModel, resetStudy: Bool = true) {
         let prevFormulation = baseConfig?.formulation
         let cfg = vm.captureModelConfig()
-        isSuppressingRebuild = true
-        defer { isSuppressingRebuild = false }
-
-        baseConfig = cfg
-        isPaused = false
-        if resetStudy || (prevFormulation != nil && prevFormulation != cfg.formulation) {
-            cleanupTempSpills()
-            currentStudyURL = nil
-            selectedRunID = nil
-        }
-        reconcileAxisSelections(forceDefaults: resetStudy || (prevFormulation != nil && prevFormulation != cfg.formulation))
-
-        let validCustomIDs = Set(availableCustomParameters.map(\.id))
-        customColumns.removeAll { !validCustomIDs.contains($0) }
-        if customColumns.isEmpty {
-            if let first = availableParameters.first {
-                customColumns = [first.id]
+        withDeferredSuppressionReset {
+            baseConfig = cfg
+            isPaused = false
+            if resetStudy || (prevFormulation != nil && prevFormulation != cfg.formulation) {
+                cleanupTempSpills()
+                currentStudyURL = nil
+                selectedRunID = nil
             }
-        }
-        if customRows.isEmpty && !customColumns.isEmpty {
-            var vals: [SweepParameterID: SweepParamValue] = [:]
-            for cid in customColumns {
-                vals[cid] = SweepParameterCatalog.readValue(id: cid, from: cfg)
+            reconcileAxisSelections(forceDefaults: resetStudy || (prevFormulation != nil && prevFormulation != cfg.formulation))
+
+            let validCustomIDs = Set(availableCustomParameters.map(\.id))
+            customColumns.removeAll { !validCustomIDs.contains($0) }
+            if customColumns.isEmpty {
+                if let first = availableParameters.first {
+                    customColumns = [first.id]
+                }
             }
-            customRows = [SweepCustomRow(label: "Baseline", values: vals)]
+            if customRows.isEmpty && !customColumns.isEmpty {
+                var vals: [SweepParameterID: SweepParamValue] = [:]
+                for cid in customColumns {
+                    vals[cid] = SweepParameterCatalog.readValue(id: cid, from: cfg)
+                }
+                customRows = [SweepCustomRow(label: "Baseline", values: vals)]
+            }
+            reconcilePlotSelections()
+            rebuildQueue()
+            statusText = "Captured \(baseConfigSummaryBadge) — \(runs.count) runs queued"
         }
-        if !availableMetrics.contains(plotMetric) {
-            plotMetric = .peakForce
-        }
-        rebuildQueue()
-        statusText = "Captured \(baseConfigSummaryBadge) — \(runs.count) runs queued"
     }
 
     public func studioHasDrifted(relativeTo vm: StudioViewModel) -> Bool {
@@ -323,32 +381,36 @@ public final class ParameterSweepCoordinator {
 
     public func applyDefaultRangeToAxis1() {
         guard let cfg = baseConfig else { return }
-        let def = SweepParameterCatalog.defaultAxisRange(for: axis1.parameterID, baseConfig: cfg)
-        let isInt = SweepParameterCatalog.descriptor(for: axis1.parameterID, in: cfg)?.isInteger ?? false
-        axis1.spacing = def.spacing
-        axis1.start = def.start
-        axis1.end = def.end
-        axis1.count = def.count
-        axis1.explicitText = defaultExplicitText(start: def.start, end: def.end, count: def.count, isInteger: isInt)
-        rebuildQueue()
+        withDeferredSuppressionReset {
+            let def = SweepParameterCatalog.defaultAxisRange(for: axis1.parameterID, baseConfig: cfg)
+            let isInt = SweepParameterCatalog.descriptor(for: axis1.parameterID, in: cfg)?.isInteger ?? false
+            axis1.spacing = def.spacing
+            axis1.start = def.start
+            axis1.end = def.end
+            axis1.count = def.count
+            axis1.explicitText = defaultExplicitText(start: def.start, end: def.end, count: def.count, isInteger: isInt)
+            rebuildQueue()
+        }
     }
 
     public func applyDefaultRangeToAxis2() {
         guard let cfg = baseConfig else { return }
-        let def = SweepParameterCatalog.defaultAxisRange(for: axis2.parameterID, baseConfig: cfg)
-        let isInt = SweepParameterCatalog.descriptor(for: axis2.parameterID, in: cfg)?.isInteger ?? false
-        axis2.spacing = def.spacing
-        axis2.start = def.start
-        axis2.end = def.end
-        axis2.count = min(4, def.count)
-        axis2.explicitText = defaultExplicitText(start: def.start, end: def.end, count: min(4, def.count), isInteger: isInt)
-        rebuildQueue()
+        withDeferredSuppressionReset {
+            let def = SweepParameterCatalog.defaultAxisRange(for: axis2.parameterID, baseConfig: cfg)
+            let isInt = SweepParameterCatalog.descriptor(for: axis2.parameterID, in: cfg)?.isInteger ?? false
+            axis2.spacing = def.spacing
+            axis2.start = def.start
+            axis2.end = def.end
+            axis2.count = min(4, def.count)
+            axis2.explicitText = defaultExplicitText(start: def.start, end: def.end, count: min(4, def.count), isInteger: isInt)
+            rebuildQueue()
+        }
     }
 
     private func defaultExplicitText(start: Double, end: Double, count: Int, isInteger: Bool) -> String {
         switch SweepAxisGenerator.generate(spacing: .linear, start: start, end: end, count: count, explicitText: "", isInteger: isInteger) {
         case .success(let vals):
-            return vals.map { isInteger ? String(Int($0.rounded())) : SweepCSVFormatter.formatDouble($0) }.joined(separator: ", ")
+            return vals.map { isInteger ? String(SweepParamValue.safeInt($0)) : SweepCSVFormatter.formatDouble($0) }.joined(separator: ", ")
         case .failure:
             return SweepCSVFormatter.formatDouble(start)
         }
@@ -611,9 +673,9 @@ public final class ParameterSweepCoordinator {
                     let raw = row[m.colIdx]
                     switch m.desc.valueKind {
                     case .integer:
-                        if let d = Double(raw), d.isFinite { vals[m.id] = .int(Int(d.rounded())) }
+                        if let d = SweepAxisGenerator.parsePOSIXOrLocaleDouble(raw) { vals[m.id] = .int(SweepParamValue.safeInt(d)) }
                     case .float:
-                        if let d = Double(raw), d.isFinite { vals[m.id] = .double(d) }
+                        if let d = SweepAxisGenerator.parsePOSIXOrLocaleDouble(raw) { vals[m.id] = .double(d) }
                     case .categorical:
                         vals[m.id] = .string(raw)
                     }
@@ -631,11 +693,14 @@ public final class ParameterSweepCoordinator {
     // MARK: - Execution Engine
 
     public func startSweep(onlyIncomplete: Bool = false) {
+        commitPendingEdits?()
         NSApp?.keyWindow?.makeFirstResponder(nil)
         guard !isRunning else { return }
+        guard generationError == nil else { return }
         if !onlyIncomplete && runs.isEmpty {
             rebuildQueue()
         }
+        guard generationError == nil else { return }
         let targetIndices: [Int] = runs.indices.filter { idx in
             onlyIncomplete ? !runs[idx].status.isCompleted : true
         }
@@ -682,6 +747,9 @@ public final class ParameterSweepCoordinator {
         executionTask = Task { @MainActor [weak self] in
             guard let self else { return }
             var nextCursor = 0
+            #if VARCONT_DIRECT_LICENSING
+            var stoppedByLicenseLimit = false
+            #endif
 
             await withTaskGroup(of: (Int, Result<SimulationModelConfig.HeadlessSolveOutput, SimulationModelConfig.HeadlessSolveError>).self) { group in
                 @MainActor func launchNext() -> Bool {
@@ -695,6 +763,7 @@ public final class ParameterSweepCoordinator {
                     if !DirectLicenseManager.shared.consumeFreeRunIfNeeded() {
                         self.runs[job.index].status = .cancelled
                         self.showLicenseSheet = true
+                        stoppedByLicenseLimit = true
                         return false
                     }
                     #endif
@@ -718,12 +787,13 @@ public final class ParameterSweepCoordinator {
                             if shouldPush { lastPush = now }
                             throttleLock.unlock()
                             guard shouldPush else { return }
+                            let safeFrac = prog.fraction.isFinite ? min(1.0, max(0.0, prog.fraction)) : 0.0
                             Task { @MainActor in
                                 guard let coord = coordBox.value, coord.isRunning,
                                       jobIdx < coord.runs.count,
                                       coord.runs[jobIdx].id == runID,
                                       coord.runs[jobIdx].status == .running else { return }
-                                coord.runs[jobIdx].progress = prog.fraction
+                                coord.runs[jobIdx].progress = safeFrac
                                 coord.runs[jobIdx].statusMessage = prog.statusText
                             }
                         }
@@ -758,6 +828,12 @@ public final class ParameterSweepCoordinator {
             } else if self.isPaused {
                 self.statusText = "Sweep paused (\(self.completedRunCount)/\(self.totalRunCount) completed)"
             } else {
+                #if VARCONT_DIRECT_LICENSING
+                if stoppedByLicenseLimit {
+                    self.statusText = "Sweep stopped — free trial limit reached (\(self.completedRunCount)/\(self.totalRunCount) completed)"
+                    return
+                }
+                #endif
                 let failSuffix = self.failedRunCount > 0 ? " · \(self.failedRunCount) failed" : ""
                 self.statusText = "Sweep complete: \(self.completedRunCount)/\(self.totalRunCount) succeeded\(failSuffix)"
             }
@@ -1099,6 +1175,7 @@ public final class ParameterSweepCoordinator {
             do {
                 let enc = JSONEncoder()
                 enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+                enc.nonConformingFloatEncodingStrategy = .convertToString(positiveInfinity: "Inf", negativeInfinity: "-Inf", nan: "NaN")
                 let data = try enc.encode(doc)
                 try data.write(to: targetURL, options: .atomic)
                 await MainActor.run { [weak self] in
@@ -1135,7 +1212,9 @@ public final class ParameterSweepCoordinator {
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             do {
                 let data = try Data(contentsOf: url)
-                let doc = try JSONDecoder().decode(SweepStudyDocument.self, from: data)
+                let dec = JSONDecoder()
+                dec.nonConformingFloatDecodingStrategy = .convertFromString(positiveInfinity: "Inf", negativeInfinity: "-Inf", nan: "NaN")
+                let doc = try dec.decode(SweepStudyDocument.self, from: data)
                 await MainActor.run { [weak self] in
                     guard let self, self.openStudyToken == token else { return }
                     self.isLoadingStudy = false
@@ -1156,46 +1235,43 @@ public final class ParameterSweepCoordinator {
     }
 
     private func applyStudyDocument(_ doc: SweepStudyDocument, from url: URL) {
-        isSuppressingRebuild = true
-        defer { isSuppressingRebuild = false }
+        withDeferredSuppressionReset {
+            cleanupTempSpills()
+            isPaused = false
+            baseConfig = doc.baseConfig
+            mode = doc.mode
+            axis1 = doc.axis1
+            axis2 = doc.axis2
+            ensemble = doc.ensemble
+            customColumns = doc.customColumns
+            customRows = doc.customRows
+            linkedOptions = doc.linkedOptions
+            maxConcurrency = doc.maxConcurrency
+            currentStudyURL = url
 
-        cleanupTempSpills()
-        isPaused = false
-        baseConfig = doc.baseConfig
-        mode = doc.mode
-        axis1 = doc.axis1
-        axis2 = doc.axis2
-        ensemble = doc.ensemble
-        customColumns = doc.customColumns
-        customRows = doc.customRows
-        linkedOptions = doc.linkedOptions
-        maxConcurrency = doc.maxConcurrency
-        currentStudyURL = url
-
-        // Rebuild configs & attach saved summaries/curves
-        rebuildQueue()
-        let savedByIdx = Dictionary(doc.runs.map { ($0.index, $0) }, uniquingKeysWith: { _, latest in latest })
-        for i in runs.indices {
-            if let rec = savedByIdx[runs[i].index] {
-                runs[i].label = rec.label
-                let sanitizedStatus: SweepRunStatus = (rec.status == .running) ? .cancelled : rec.status
-                runs[i].status = sanitizedStatus
-                runs[i].summary = rec.summary
-                runs[i].scalarTree = rec.scalarTree
-                runs[i].isVisibleInPlots = rec.isVisibleInPlots
-                runs[i].progress = sanitizedStatus.isCompleted ? 1.0 : 0.0
-                if sanitizedStatus.isCompleted {
-                    runs[i].isSummaryOnlyFromFile = true
-                    runs[i].statusMessage = "Loaded from .vcsweep (re-run for full spatial fields)"
+            // Rebuild configs & attach saved summaries/curves
+            rebuildQueue()
+            let savedByIdx = Dictionary(doc.runs.map { ($0.index, $0) }, uniquingKeysWith: { _, latest in latest })
+            for i in runs.indices {
+                if let rec = savedByIdx[runs[i].index] {
+                    runs[i].label = rec.label
+                    let sanitizedStatus: SweepRunStatus = (rec.status == .running) ? .cancelled : rec.status
+                    runs[i].status = sanitizedStatus
+                    runs[i].summary = rec.summary
+                    runs[i].scalarTree = rec.scalarTree
+                    runs[i].isVisibleInPlots = rec.isVisibleInPlots
+                    runs[i].progress = sanitizedStatus.isCompleted ? 1.0 : 0.0
+                    if sanitizedStatus.isCompleted {
+                        runs[i].isSummaryOnlyFromFile = true
+                        runs[i].statusMessage = "Loaded from .vcsweep (re-run for full spatial fields)"
+                    }
                 }
             }
+            reconcilePlotSelections()
+            selectedRunID = runs.first(where: { $0.status.isCompleted })?.id
+            statusText = "Opened \(url.lastPathComponent) — \(completedRunCount)/\(totalRunCount) completed (summary/curves)"
+            exportStatus = "Opened \(url.lastPathComponent)"
         }
-        if !availableMetrics.contains(plotMetric) {
-            plotMetric = .peakForce
-        }
-        selectedRunID = runs.first(where: { $0.status.isCompleted })?.id
-        statusText = "Opened \(url.lastPathComponent) — \(completedRunCount)/\(totalRunCount) completed (summary/curves)"
-        exportStatus = "Opened \(url.lastPathComponent)"
     }
 
     public func exportSummaryCSV() {
@@ -1450,6 +1526,7 @@ public final class ParameterSweepCoordinator {
 
                 let enc = JSONEncoder()
                 enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+                enc.nonConformingFloatEncodingStrategy = .convertToString(positiveInfinity: "Inf", negativeInfinity: "-Inf", nan: "NaN")
                 let docData = try enc.encode(doc)
                 try docData.write(to: folder.appendingPathComponent("study.vcsweep"), options: .atomic)
 

@@ -841,10 +841,8 @@ public enum SweepParameterCatalog {
         case .lam2: cfg.lam2 = d
         case .muMin:
             cfg.muMin = d
-            cfg.muScanMin = d
         case .muMax:
             cfg.muMax = d
-            cfg.muScanMax = d
         case .pfEll: cfg.pfEll = d
         case .pfGc: cfg.pfGc = d
         case .pfPoissonNu: cfg.pfPoissonNu = d
@@ -1067,13 +1065,21 @@ public enum SweepParameterCatalog {
             return (0.05, 0.20, 4, .linear)
         case .pfBordenS, .pf1DBordenS:
             return (0.0, 2.0, 5, .linear)
+        case .pfLBFGSNoiseAmp, .oneDLBFGSNoiseAmp:
+            let hi = min(0.25, max(0.05, current > 0 ? current * 2.0 : 0.05))
+            return (0.0, hi, 5, .linear)
+        case .pfKRes, .pf1DKRes:
+            if current > 0 {
+                return (max(1e-9, current * 0.1), min(0.05, current * 10.0), 5, .logarithmic)
+            }
+            return (1e-7, 1e-3, 5, .logarithmic)
         default:
             break
         }
 
         if desc?.isInteger == true {
             if id.isSeedTarget {
-                let s = max(1, Int(current.rounded()))
+                let s = max(1, SweepParamValue.safeInt(current))
                 return (Double(s), Double(s + 4), 5, .linear)
             }
             let lo = max(10.0, (current * 0.5).rounded())
@@ -1134,14 +1140,17 @@ public struct SweepLinkedOptions: Codable, Equatable, Sendable {
                 let baseRatioY = max(1.0, baseConfig.pfEll / max(1e-9, baseHy))
                 let targetHx = max(1e-6, cfg.pfEll / baseRatioX)
                 let targetHy = max(1e-6, cfg.pfEll / baseRatioY)
-                cfg.pfNx = max(8, min(1024, Int((cfg.pfLx / targetHx).rounded())))
-                cfg.pfNy = max(8, min(1024, Int((cfg.pfLy / targetHy).rounded())))
+                let rawNx = cfg.pfLx / targetHx
+                let rawNy = cfg.pfLy / targetHy
+                cfg.pfNx = rawNx.isFinite ? Int(min(1024.0, max(8.0, rawNx.rounded()))) : baseConfig.pfNx
+                cfg.pfNy = rawNy.isFinite ? Int(min(1024.0, max(8.0, rawNy.rounded()))) : baseConfig.pfNy
             } else if cfg.formulation == .phaseField1D &&
                 (sweptIDs.contains(.pf1DEll) || sweptIDs.contains(.pf1DLengthL)) {
                 let baseH = baseConfig.pf1DLengthL / Double(max(1, baseConfig.pf1DNe))
                 let baseRatio = max(1.0, baseConfig.pf1DEll / max(1e-9, baseH))
                 let targetH = max(1e-6, cfg.pf1DEll / baseRatio)
-                cfg.pf1DNe = max(10, min(1000, Int((cfg.pf1DLengthL / targetH).rounded())))
+                let rawNe = cfg.pf1DLengthL / targetH
+                cfg.pf1DNe = rawNe.isFinite ? Int(min(1000.0, max(10.0, rawNe.rounded()))) : baseConfig.pf1DNe
             }
         }
     }
@@ -1305,7 +1314,7 @@ public enum SweepPreflightValidator {
             warnings.append(String(format: "Mesh jitter %.3g clamped to 0.05", jv))
         }
 
-        let built = config.buildModel()
+        let built = config.normalizedAndValidateFormulas()
         if let err = built.formulaError {
             warnings.append("Invalid model: \(err)")
             return warnings

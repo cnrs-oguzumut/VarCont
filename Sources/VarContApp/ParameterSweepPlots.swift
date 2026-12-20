@@ -411,34 +411,7 @@ public struct SweepOverlayPlotView: View {
     @State private var hoveredInfo: (runID: UUID, label: String, branchLabel: String, x: Double, y: Double)? = nil
 
     private var selectableMeasures: [BifurcationMeasure] {
-        switch coordinator.activeFormulation {
-        case .phaseField2D:
-            return [
-                .mu, .force, .deltaEnergy, .energy, .maxDamage, .crackLength,
-                .elasticEnergy, .fractureEnergy, .filmStress, .maxAbsWz, .bendingEnergy,
-                .intactStress11, .intactVonMises, .intactAreaFraction, .phiL1, .normL2, .solverGradNorm
-            ]
-        case .phaseField1D:
-            return [
-                .mu, .force, .deltaEnergy, .energy, .maxDamage, .crackLength,
-                .elasticEnergy, .fractureEnergy, .filmStress, .phiL1, .ampS, .normL2, .kappaRaw
-            ]
-        case .eulerian:
-            return [
-                .mu, .force, .deltaEnergy, .energy, .phiL1, .ampS, .normL2,
-                .kappaRaw, .kappaH1, .morseIndex, .betaS, .nuS, .maxField, .minField, .contrast
-            ]
-        case .lagrangian:
-            return [
-                .mu, .force, .deltaEnergy, .energy, .ampS, .normL2, .phiL1,
-                .kappaST21, .kappaRaw, .kappaH1, .morseIndex, .maxField, .minField, .contrast
-            ]
-        case .lagrangian2D:
-            return [
-                .mu, .force, .deltaEnergy, .energy, .ampS, .normL2, .transverseNorm,
-                .kappaRaw, .kappaH1, .morseIndex, .maxField, .minField, .contrast
-            ]
-        }
+        coordinator.availableOverlayMeasures
     }
 
     private func buildScene(lightTheme: Bool) -> OverlayPlotScene {
@@ -754,22 +727,28 @@ private struct MetricPlotScene {
         SweepCGDraw.drawColorbar(in: cg, rect: barRect, colormap: colormap, lo: vLo, hi: vHi, title: metricTitle, lightTheme: lightTheme)
     }
 
-    private func draw1D(in cg: CGContext, size: CGSize, rect: CGRect, txtCol: NSColor, axisCol: NSColor, gridCol: NSColor) {
-        let valid = points1D.filter { $0.x.isFinite && $0.y.isFinite && (!logX || $0.x > 0) }
-        guard !valid.isEmpty else {
-            SweepCGDraw.drawText("Run sweep to view metric vs parameter", at: CGPoint(x: rect.midX, y: rect.midY), in: cg, size: 13, color: txtCol, align: .center)
-            return
-        }
-        let sorted = valid.sorted { $0.x < $1.x }
-        let txVals = sorted.map { logX ? log10($0.x) : $0.x }
+    private func bounds1D(valid: [Metric1DPoint]) -> (xLo: Double, xHi: Double, yLo: Double, yHi: Double)? {
+        guard !valid.isEmpty else { return nil }
+        let txVals = valid.map { logX ? log10($0.x) : $0.x }
         var xLo = txVals.min()!, xHi = txVals.max()!
-        var yLo = sorted.map(\.y).min()!, yHi = sorted.map(\.y).max()!
+        var yLo = valid.map(\.y).min()!, yHi = valid.map(\.y).max()!
         if let st = ensembleStats {
             yLo = min(yLo, st.mean - st.std)
             yHi = max(yHi, st.mean + st.std)
         }
         if xHi - xLo < 1e-12 { xLo -= 0.5; xHi += 0.5 } else { let p = (xHi - xLo) * 0.06; xLo -= p; xHi += p }
         if yHi - yLo < 1e-12 { yLo -= 0.5; yHi += 0.5 } else { let p = (yHi - yLo) * 0.1; yLo -= p; yHi += p }
+        return (xLo, xHi, yLo, yHi)
+    }
+
+    private func draw1D(in cg: CGContext, size: CGSize, rect: CGRect, txtCol: NSColor, axisCol: NSColor, gridCol: NSColor) {
+        let valid = points1D.filter { $0.x.isFinite && $0.y.isFinite && (!logX || $0.x > 0) }
+        guard !valid.isEmpty, let b = bounds1D(valid: valid) else {
+            SweepCGDraw.drawText("Run sweep to view metric vs parameter", at: CGPoint(x: rect.midX, y: rect.midY), in: cg, size: 13, color: txtCol, align: .center)
+            return
+        }
+        let sorted = valid.sorted { $0.x < $1.x }
+        let xLo = b.xLo, xHi = b.xHi, yLo = b.yLo, yHi = b.yHi
 
         func mapX(_ x: Double) -> CGFloat {
             let tx = logX ? log10(x) : x
@@ -865,12 +844,8 @@ private struct MetricPlotScene {
             return nil
         } else {
             let valid = points1D.filter { $0.x.isFinite && $0.y.isFinite && (!logX || $0.x > 0) }
-            guard !valid.isEmpty else { return nil }
-            let txVals = valid.map { logX ? log10($0.x) : $0.x }
-            var xLo = txVals.min()!, xHi = txVals.max()!
-            var yLo = valid.map(\.y).min()!, yHi = valid.map(\.y).max()!
-            if xHi - xLo < 1e-12 { xLo -= 0.5; xHi += 0.5 } else { let p = (xHi - xLo) * 0.06; xLo -= p; xHi += p }
-            if yHi - yLo < 1e-12 { yLo -= 0.5; yHi += 0.5 } else { let p = (yHi - yLo) * 0.1; yLo -= p; yHi += p }
+            guard let b = bounds1D(valid: valid) else { return nil }
+            let xLo = b.xLo, xHi = b.xHi, yLo = b.yLo, yHi = b.yHi
             var bestDist: CGFloat = 22
             var best: (UUID, String, Double)? = nil
             for p in valid {

@@ -298,77 +298,88 @@ public struct ParameterSweepWindowView: View {
                     .disabled(coordinator.isRunning)
             }
 
-            Picker("Parameter", selection: axis.parameterID) {
+            Picker("Parameter", selection: Binding(
+                get: { axis.wrappedValue.parameterID },
+                set: { newID in
+                    if newID != axis.wrappedValue.parameterID {
+                        axis.wrappedValue.parameterID = newID
+                        onResetRange()
+                    }
+                }
+            )) {
                 ForEach(params) { p in
                     Text("\(p.displayName) (\(p.symbol))").tag(p.id)
                 }
             }
             .labelsHidden()
             .disabled(coordinator.isRunning)
-            .onChange(of: axis.wrappedValue.parameterID) { _, _ in
-                guard !coordinator.isSuppressingRebuild else { return }
-                onResetRange()
-            }
 
-            Picker("", selection: axis.spacing) {
+            Picker("", selection: Binding(
+                get: { axis.wrappedValue.spacing },
+                set: { newSpacing in
+                    if newSpacing != axis.wrappedValue.spacing {
+                        axis.wrappedValue.spacing = newSpacing
+                        coordinator.rebuildQueue()
+                    }
+                }
+            )) {
                 ForEach(SweepSpacingKind.allCases) { sp in Text(sp.rawValue).tag(sp) }
             }
             .pickerStyle(.segmented)
             .labelsHidden()
             .disabled(coordinator.isRunning)
-            .onChange(of: axis.wrappedValue.spacing) { _, _ in
-                guard !coordinator.isSuppressingRebuild else { return }
-                coordinator.rebuildQueue()
-            }
 
             if axis.wrappedValue.spacing == .explicitList {
-                TextField("e.g. 0.05, 0.1, 0.2, 0.5", text: axis.explicitText)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 11.5, design: .monospaced))
-                    .disabled(coordinator.isRunning)
-                    .onSubmit {
-                        guard !coordinator.isSuppressingRebuild else { return }
+                SweepExplicitListField(
+                    committedText: axis.wrappedValue.explicitText,
+                    disabled: coordinator.isRunning
+                ) { newText in
+                    if newText != axis.wrappedValue.explicitText {
+                        axis.wrappedValue.explicitText = newText
                         coordinator.rebuildQueue()
                     }
+                }
             } else {
                 HStack(spacing: 6) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Start").font(.caption2).foregroundStyle(.secondary)
-                        TextField("Start", value: axis.start, format: .number)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.system(size: 11, design: .monospaced))
-                            .onSubmit {
-                                guard !coordinator.isSuppressingRebuild else { return }
+                        SweepNumericField(
+                            placeholder: "Start",
+                            committedText: SweepCSVFormatter.formatDouble(axis.wrappedValue.start),
+                            disabled: coordinator.isRunning
+                        ) { newVal in
+                            if newVal != axis.wrappedValue.start {
+                                axis.wrappedValue.start = newVal
                                 coordinator.rebuildQueue()
                             }
-                            .onChange(of: axis.wrappedValue.start) { _, _ in
-                                guard !coordinator.isSuppressingRebuild else { return }
-                                coordinator.rebuildQueue()
-                            }
+                        }
                     }
                     VStack(alignment: .leading, spacing: 2) {
                         Text("End").font(.caption2).foregroundStyle(.secondary)
-                        TextField("End", value: axis.end, format: .number)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.system(size: 11, design: .monospaced))
-                            .onSubmit {
-                                guard !coordinator.isSuppressingRebuild else { return }
+                        SweepNumericField(
+                            placeholder: "End",
+                            committedText: SweepCSVFormatter.formatDouble(axis.wrappedValue.end),
+                            disabled: coordinator.isRunning
+                        ) { newVal in
+                            if newVal != axis.wrappedValue.end {
+                                axis.wrappedValue.end = newVal
                                 coordinator.rebuildQueue()
                             }
-                            .onChange(of: axis.wrappedValue.end) { _, _ in
-                                guard !coordinator.isSuppressingRebuild else { return }
-                                coordinator.rebuildQueue()
-                            }
+                        }
                     }
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Count").font(.caption2).foregroundStyle(.secondary)
-                        Stepper(value: axis.count, in: 1...50) {
+                        Stepper(value: Binding(
+                            get: { axis.wrappedValue.count },
+                            set: { newCount in
+                                if newCount != axis.wrappedValue.count {
+                                    axis.wrappedValue.count = newCount
+                                    coordinator.rebuildQueue()
+                                }
+                            }
+                        ), in: 1...50) {
                             Text("\(axis.wrappedValue.count)")
                                 .font(.system(size: 11, design: .monospaced))
-                        }
-                        .onChange(of: axis.wrappedValue.count) { _, _ in
-                            guard !coordinator.isSuppressingRebuild else { return }
-                            coordinator.rebuildQueue()
                         }
                     }
                 }
@@ -393,17 +404,21 @@ public struct ParameterSweepWindowView: View {
                 Text("No stochastic seed parameters for this formulation.")
                     .font(.caption).foregroundStyle(.secondary)
             } else {
-                Picker("Seed Target", selection: $coordinator.ensemble.seedParameterID) {
+                Picker("Seed Target", selection: Binding(
+                    get: { coordinator.ensemble.seedParameterID },
+                    set: { newID in
+                        if newID != coordinator.ensemble.seedParameterID {
+                            coordinator.ensemble.seedParameterID = newID
+                            coordinator.rebuildQueue()
+                        }
+                    }
+                )) {
                     ForEach(targets, id: \.id) { t in
                         Text(t.isEnabled ? t.label : "\(t.label) (OFF)").tag(t.id)
                     }
                 }
                 .labelsHidden()
                 .disabled(coordinator.isRunning)
-                .onChange(of: coordinator.ensemble.seedParameterID) { _, _ in
-                    guard !coordinator.isSuppressingRebuild else { return }
-                    coordinator.rebuildQueue()
-                }
 
                 if let t = selectedTarget, !t.isEnabled {
                     HStack(spacing: 6) {
@@ -423,23 +438,31 @@ public struct ParameterSweepWindowView: View {
                 HStack(spacing: 8) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Start Seed").font(.caption2).foregroundStyle(.secondary)
-                        TextField("1", value: $coordinator.ensemble.startSeed, format: .number)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.system(size: 11, design: .monospaced))
-                            .onChange(of: coordinator.ensemble.startSeed) { _, _ in
-                                guard !coordinator.isSuppressingRebuild else { return }
+                        SweepNumericField(
+                            placeholder: "1",
+                            committedText: String(coordinator.ensemble.startSeed),
+                            disabled: coordinator.isRunning
+                        ) { newVal in
+                            let nextSeed = SweepParamValue.safeInt(newVal)
+                            if nextSeed != coordinator.ensemble.startSeed {
+                                coordinator.ensemble.startSeed = nextSeed
                                 coordinator.rebuildQueue()
                             }
+                        }
                     }
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Realizations").font(.caption2).foregroundStyle(.secondary)
-                        Stepper(value: $coordinator.ensemble.count, in: 1...100) {
+                        Stepper(value: Binding(
+                            get: { coordinator.ensemble.count },
+                            set: { newCount in
+                                if newCount != coordinator.ensemble.count {
+                                    coordinator.ensemble.count = newCount
+                                    coordinator.rebuildQueue()
+                                }
+                            }
+                        ), in: 1...100) {
                             Text("\(coordinator.ensemble.count)")
                                 .font(.system(size: 11, design: .monospaced))
-                        }
-                        .onChange(of: coordinator.ensemble.count) { _, _ in
-                            guard !coordinator.isSuppressingRebuild else { return }
-                            coordinator.rebuildQueue()
                         }
                     }
                 }
@@ -578,29 +601,41 @@ public struct ParameterSweepWindowView: View {
         return VStack(alignment: .leading, spacing: 4) {
             Text("LINKED CONSTRAINTS").font(.system(size: 10.5, weight: .bold)).foregroundStyle(.secondary)
             if coordinator.activeFormulation == .phaseField2D || coordinator.activeFormulation == .lagrangian2D {
-                Toggle("Keep Lx = Ly when sweeping Lx", isOn: $coordinator.linkedOptions.linkLxLy)
+                Toggle("Keep Lx = Ly when sweeping Lx", isOn: Binding(
+                    get: { coordinator.linkedOptions.linkLxLy },
+                    set: { newVal in
+                        if newVal != coordinator.linkedOptions.linkLxLy {
+                            coordinator.linkedOptions.linkLxLy = newVal
+                            coordinator.rebuildQueue()
+                        }
+                    }
+                ))
                     .toggleStyle(.checkbox).font(.caption)
                     .disabled(coordinator.isRunning || lockLxLy)
-                    .onChange(of: coordinator.linkedOptions.linkLxLy) { _, _ in
-                        guard !coordinator.isSuppressingRebuild else { return }
-                        coordinator.rebuildQueue()
+                Toggle("Keep Nx = Ny when sweeping Nx", isOn: Binding(
+                    get: { coordinator.linkedOptions.linkNxNy },
+                    set: { newVal in
+                        if newVal != coordinator.linkedOptions.linkNxNy {
+                            coordinator.linkedOptions.linkNxNy = newVal
+                            coordinator.rebuildQueue()
+                        }
                     }
-                Toggle("Keep Nx = Ny when sweeping Nx", isOn: $coordinator.linkedOptions.linkNxNy)
+                ))
                     .toggleStyle(.checkbox).font(.caption)
                     .disabled(coordinator.isRunning || lockNxNy)
-                    .onChange(of: coordinator.linkedOptions.linkNxNy) { _, _ in
-                        guard !coordinator.isSuppressingRebuild else { return }
-                        coordinator.rebuildQueue()
-                    }
             }
             if coordinator.activeFormulation == .phaseField2D || coordinator.activeFormulation == .phaseField1D {
-                Toggle("Keep ℓ/h fixed when sweeping ℓ/L", isOn: $coordinator.linkedOptions.keepEllOverHConstant)
+                Toggle("Keep ℓ/h fixed when sweeping ℓ/L", isOn: Binding(
+                    get: { coordinator.linkedOptions.keepEllOverHConstant },
+                    set: { newVal in
+                        if newVal != coordinator.linkedOptions.keepEllOverHConstant {
+                            coordinator.linkedOptions.keepEllOverHConstant = newVal
+                            coordinator.rebuildQueue()
+                        }
+                    }
+                ))
                     .toggleStyle(.checkbox).font(.caption)
                     .disabled(coordinator.isRunning || lockEllH)
-                    .onChange(of: coordinator.linkedOptions.keepEllOverHConstant) { _, _ in
-                        guard !coordinator.isSuppressingRebuild else { return }
-                        coordinator.rebuildQueue()
-                    }
             }
         }
         .padding(8)
@@ -975,7 +1010,75 @@ public struct ParameterSweepWindowView: View {
     }
 }
 
-/// Local-buffer numeric text field so typing "-", "0.", "1e-4", or clearing never snaps back mid-keystroke.
+/// Local-buffer POSIX/locale-tolerant numeric text field for Start, End, and Start Seed inputs.
+/// Preserves scientific notation (`1e-6`), avoids grouping spaces, and accepts European single-comma decimals (`0,05`).
+private struct SweepNumericField: View {
+    let placeholder: String
+    let committedText: String
+    let disabled: Bool
+    let onCommit: (Double) -> Void
+
+    @State private var text: String = ""
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        TextField(placeholder, text: $text)
+            .textFieldStyle(.roundedBorder)
+            .font(.system(size: 11, design: .monospaced))
+            .disabled(disabled)
+            .focused($isFocused)
+            .onAppear { text = committedText }
+            .onChange(of: committedText) { _, newVal in
+                if !isFocused { text = newVal }
+            }
+            .onSubmit { commit() }
+            .onChange(of: isFocused) { _, focused in
+                if !focused { commit() }
+            }
+    }
+
+    private func commit() {
+        guard let d = SweepAxisGenerator.parsePOSIXOrLocaleDouble(text) else {
+            text = committedText
+            return
+        }
+        onCommit(d)
+    }
+}
+
+/// Local-buffer explicit list field committing on Return, focus loss, or valid edits so clicking Run Sweep never drops edits.
+private struct SweepExplicitListField: View {
+    let committedText: String
+    let disabled: Bool
+    let onCommit: (String) -> Void
+
+    @State private var text: String = ""
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        TextField("e.g. 0.05, 0.1, 0.2, 0.5  (or 0,05; 0,1)", text: $text)
+            .textFieldStyle(.roundedBorder)
+            .font(.system(size: 11.5, design: .monospaced))
+            .disabled(disabled)
+            .focused($isFocused)
+            .onAppear { text = committedText }
+            .onChange(of: committedText) { _, newVal in
+                if !isFocused { text = newVal }
+            }
+            .onChange(of: text) { _, newVal in
+                // Commit synchronously whenever the draft text parses cleanly so clicking Run Sweep never runs stale values.
+                if case .success = SweepAxisGenerator.generate(spacing: .explicitList, start: 0, end: 1, count: 1, explicitText: newVal) {
+                    onCommit(newVal)
+                }
+            }
+            .onSubmit { onCommit(text) }
+            .onChange(of: isFocused) { _, focused in
+                if !focused { onCommit(text) }
+            }
+    }
+}
+
+/// Local-buffer numeric text field so typing "-", "0.", "1e-4", "0,05", or clearing never snaps back mid-keystroke.
 private struct CustomNumericCellField: View {
     let placeholder: String
     let committedText: String
@@ -1001,8 +1104,7 @@ private struct CustomNumericCellField: View {
     }
 
     private func commit() {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let d = Double(trimmed), d.isFinite else {
+        guard let d = SweepAxisGenerator.parsePOSIXOrLocaleDouble(text) else {
             text = committedText
             return
         }

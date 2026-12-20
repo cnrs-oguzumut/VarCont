@@ -92,7 +92,7 @@ struct OpenSweepWindowCommandView: View {
 
     var body: some View {
         Button("Parameter Sweep Pipeline…") {
-            if !sweepCoordinator.hasInitialized {
+            if !sweepCoordinator.hasInitialized && !sweepCoordinator.isLoadingStudy {
                 sweepCoordinator.captureFromStudio(vm, resetStudy: true)
             }
             openWindow(id: "sweep-pipeline")
@@ -204,12 +204,13 @@ struct VarContApp: App {
                 .onAppear {
                     let viewModel = vm
                     let sweep = sweepCoordinator
-                    updaterController.isBusySolving = { [weak viewModel, weak sweep] in
+                    let updater = updaterController
+                    updater.isBusySolving = { [weak viewModel, weak sweep] in
                         (viewModel?.isSolving ?? false) || (sweep?.isRunning ?? false)
                     }
-                    sweep.onRunStateChanged = { [weak updaterController] running in
+                    sweep.onRunStateChanged = { [weak updater] running in
                         if !running {
-                            updaterController?.notifySolveFinished()
+                            updater?.notifySolveFinished()
                         }
                     }
                 }
@@ -380,12 +381,13 @@ struct VarContApp: App {
                     #if VARCONT_USE_SPARKLE
                     let viewModel = vm
                     let sweep = sweepCoordinator
-                    updaterController.isBusySolving = { [weak viewModel, weak sweep] in
+                    let updater = updaterController
+                    updater.isBusySolving = { [weak viewModel, weak sweep] in
                         (viewModel?.isSolving ?? false) || (sweep?.isRunning ?? false)
                     }
-                    sweep.onRunStateChanged = { [weak updaterController] running in
+                    sweep.onRunStateChanged = { [weak updater] running in
                         if !running {
-                            updaterController?.notifySolveFinished()
+                            updater?.notifySolveFinished()
                         }
                     }
                     #endif

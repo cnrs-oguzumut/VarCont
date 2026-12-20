@@ -530,4 +530,57 @@ struct ParameterSweepTests {
         let vertBand = SweepEnsembleAggregator.aggregateCurves(trees: [vert], xMeasure: .crackLength, yMeasure: .force, nSamples: 9)
         #expect(vertBand?.parameterizedByProgress == true)
     }
+
+    @Test("Locale-tolerant parsing, European comma-decimal lists, axis edge cases, and JSON/CSV edge cases")
+    func testLocaleAndSerializationEdgeCases() throws {
+        // Single-value POSIX + European decimal comma + scientific notation
+        #expect(SweepAxisGenerator.parsePOSIXOrLocaleDouble("0.05") == 0.05)
+        #expect(SweepAxisGenerator.parsePOSIXOrLocaleDouble("0,05") == 0.05)
+        #expect(SweepAxisGenerator.parsePOSIXOrLocaleDouble("-1,5e-3") == -1.5e-3)
+        #expect(SweepAxisGenerator.parsePOSIXOrLocaleDouble("1e-6") == 1e-6)
+        #expect(SweepAxisGenerator.parsePOSIXOrLocaleDouble("abc") == nil)
+        #expect(SweepAxisGenerator.parsePOSIXOrLocaleDouble("") == nil)
+
+        // European decimal-comma list separated by semicolons
+        let euRes = SweepAxisGenerator.generate(spacing: .explicitList, start: 0, end: 1, count: 1, explicitText: "0,05; 0,1; 1,5e-1")
+        guard case .success(let euVals) = euRes else {
+            Issue.record("Expected EU comma-decimal list parse success")
+            return
+        }
+        #expect(euVals.count == 3)
+        #expect(abs(euVals[0] - 0.05) < 1e-12)
+        #expect(abs(euVals[1] - 0.1) < 1e-12)
+        #expect(abs(euVals[2] - 0.15) < 1e-12)
+
+        // Count == 1 & descending linear/log
+        if case .success(let single) = SweepAxisGenerator.generate(spacing: .linear, start: 0.42, end: 1.0, count: 1, explicitText: "") {
+            #expect(single == [0.42])
+        } else { Issue.record("Expected count=1 success") }
+
+        if case .success(let desc) = SweepAxisGenerator.generate(spacing: .linear, start: 2.0, end: 0.0, count: 3, explicitText: "") {
+            #expect(desc == [2.0, 1.0, 0.0])
+        } else { Issue.record("Expected descending linear success") }
+
+        // SweepRunSummary JSON round-trip with .nan fields
+        let sum = SweepRunSummary(peakForce: 1.25, firstBifurcationMu: .nan, nucleationMu: .nan, convergedStepPercent: .nan, branchCount: 2, foldCount: 1, maxwellCount: 1, secondaryBifCount: 3, elapsedSeconds: 0.5)
+        let data = try JSONEncoder().encode(sum)
+        let decoded = try JSONDecoder().decode(SweepRunSummary.self, from: data)
+        #expect(decoded.peakForce == 1.25)
+        #expect(decoded.firstBifurcationMu.isNaN)
+        #expect(decoded.convergedStepPercent.isNaN)
+        #expect(decoded.branchCount == 2 && decoded.maxwellCount == 1 && decoded.secondaryBifCount == 3)
+
+        // CSV parser edge cases: empty input, unterminated quote, doubled quotes
+        if case .failure(.emptyInput) = SweepCSVFormatter.parseCustomTableCSV("   \n\n") {} else {
+            Issue.record("Expected emptyInput error")
+        }
+        if case .failure(.unterminatedQuote(line: 2)) = SweepCSVFormatter.parseCustomTableCSV("a,b\n\"oops,1\n") {} else {
+            Issue.record("Expected unterminatedQuote error")
+        }
+        if case .success(let quoted) = SweepCSVFormatter.parseCustomTableCSV("label,Gc\n\"Say \"\"Hi\"\"\",0.5\n") {
+            #expect(quoted.rows[0][0] == "Say \"Hi\"")
+        } else {
+            Issue.record("Expected doubled-quote CSV success")
+        }
+    }
 }

@@ -93,7 +93,7 @@ public struct BifurcationWorkspaceView: View {
 
             if let sweep = sweepCoordinator {
                 Button {
-                    if !sweep.hasInitialized {
+                    if !sweep.hasInitialized && !sweep.isLoadingStudy {
                         sweep.captureFromStudio(vm, resetStudy: true)
                     }
                     openWindow(id: "sweep-pipeline")

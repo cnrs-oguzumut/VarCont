@@ -252,9 +252,13 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
             let safeL = max(0.05, cfg.pf1DLengthL.isFinite ? cfg.pf1DLengthL : 1.0)
             if safeL != cfg.pf1DLengthL { cfg.pf1DLengthL = safeL }
             let safeE = max(1e-6, cfg.pf1DYoungE.isFinite ? cfg.pf1DYoungE : 1.0)
+            if safeE != cfg.pf1DYoungE { cfg.pf1DYoungE = safeE }
             let safeGc = max(1e-7, cfg.pf1DGc.isFinite ? cfg.pf1DGc : 0.1)
+            if safeGc != cfg.pf1DGc { cfg.pf1DGc = safeGc }
             let safeEll = max(1e-4, cfg.pf1DEll.isFinite ? cfg.pf1DEll : 0.04)
+            if safeEll != cfg.pf1DEll { cfg.pf1DEll = safeEll }
             let safeKRes = max(1e-9, min(0.05, cfg.pf1DKRes.isFinite ? cfg.pf1DKRes : 1e-6))
+            if safeKRes != cfg.pf1DKRes { cfg.pf1DKRes = safeKRes }
             let law1D = cfg.pf1DDamageLaw ?? .standardQuadratic
             let compiled1D = CompiledDamageLaw.resolve(
                 config: law1D,
@@ -722,6 +726,95 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
                 )
                 return (model, cfg, nil)
             }
+        }
+    }
+
+    /// Fast scalar-only normalization and formula/damage-law validation without constructing any FEM mesh or solver matrices.
+    /// Used by `SweepPreflightValidator` so `rebuildQueue()` stays instantaneous on `@MainActor`.
+    public func normalizedAndValidateFormulas() -> (normalized: SimulationModelConfig, formulaError: String?) {
+        var cfg = self
+        switch cfg.formulation {
+        case .phaseField1D:
+            if cfg.pf1DRequiresLBFGS && cfg.pf1DSolverMode != .quasiStaticLBFGS {
+                cfg.pf1DSolverMode = .quasiStaticLBFGS
+            }
+            cfg.pf1DNe = max(10, min(1000, cfg.pf1DNe))
+            cfg.pf1DLengthL = max(0.05, cfg.pf1DLengthL.isFinite ? cfg.pf1DLengthL : 1.0)
+            cfg.pf1DYoungE = max(1e-6, cfg.pf1DYoungE.isFinite ? cfg.pf1DYoungE : 1.0)
+            cfg.pf1DGc = max(1e-7, cfg.pf1DGc.isFinite ? cfg.pf1DGc : 0.1)
+            cfg.pf1DEll = max(1e-4, cfg.pf1DEll.isFinite ? cfg.pf1DEll : 0.04)
+            cfg.pf1DKRes = max(1e-9, min(0.05, cfg.pf1DKRes.isFinite ? cfg.pf1DKRes : 1e-6))
+            let law1D = cfg.pf1DDamageLaw ?? .standardQuadratic
+            let compiled1D = CompiledDamageLaw.resolve(
+                config: law1D,
+                pfKind: cfg.pf1DKind,
+                youngE: cfg.pf1DYoungE,
+                gc: cfg.pf1DGc,
+                ell: cfg.pf1DEll
+            )
+            if law1D.kind == .custom {
+                let val1D = compiled1D.validate(youngE: cfg.pf1DYoungE, gc: cfg.pf1DGc, ell: cfg.pf1DEll)
+                if !val1D.isValid {
+                    return (cfg, val1D.errors.joined(separator: " "))
+                }
+            }
+            if compiled1D.requiresIrreversibility && !cfg.pf1DIrreversible {
+                cfg.pf1DIrreversible = true
+            }
+            return (cfg, nil)
+
+        case .phaseField2D:
+            if cfg.pfOutOfPlane?.enabled == true && cfg.pfSolverMode != .quasiStaticLBFGS {
+                cfg.pfSolverMode = .quasiStaticLBFGS
+            }
+            let customGeomActive = (cfg.pfGeometry?.enabled == true)
+            let minNx = (!customGeomActive && cfg.pfBCX == .periodic) ? 3 : 4
+            let minNy = (!customGeomActive && cfg.pfBCY == .periodic) ? 3 : 4
+            cfg.pfNx = max(minNx, min(1024, cfg.pfNx))
+            cfg.pfNy = max(minNy, min(1024, cfg.pfNy))
+            cfg.pfLx = max(0.05, cfg.pfLx.isFinite ? cfg.pfLx : 1.0)
+            cfg.pfLy = max(0.05, cfg.pfLy.isFinite ? cfg.pfLy : 0.6)
+            cfg.pfYoungE = max(1e-6, cfg.pfYoungE.isFinite ? cfg.pfYoungE : 1.0)
+            let minNu = (cfg.pfSplit == .miehe) ? 0.0 : -0.95
+            cfg.pfPoissonNu = min(0.499, max(minNu, cfg.pfPoissonNu.isFinite ? cfg.pfPoissonNu : 0.25))
+            cfg.pfGc = max(1e-8, cfg.pfGc.isFinite ? cfg.pfGc : 0.5)
+            cfg.pfEll = max(1e-4, cfg.pfEll.isFinite ? cfg.pfEll : 0.08)
+            cfg.pfKRes = max(0.0, min(0.1, cfg.pfKRes.isFinite ? cfg.pfKRes : 1e-6))
+            let law2D = cfg.pfDamageLaw ?? .standardQuadratic
+            let compiled2D = CompiledDamageLaw.resolve(
+                config: law2D,
+                pfKind: cfg.pfKind,
+                youngE: cfg.pfYoungE,
+                gc: cfg.pfGc,
+                ell: cfg.pfEll
+            )
+            if law2D.kind == .custom {
+                let val2D = compiled2D.validate(youngE: cfg.pfYoungE, gc: cfg.pfGc, ell: cfg.pfEll)
+                if !val2D.isValid {
+                    return (cfg, val2D.errors.joined(separator: " "))
+                }
+            }
+            if compiled2D.requiresIrreversibility && !cfg.pfIrreversible {
+                cfg.pfIrreversible = true
+            }
+            return (cfg, nil)
+
+        case .lagrangian2D:
+            if case .failure(let err) = cfg.resolvePotential2D() {
+                return (cfg, err.localizedDescription)
+            }
+            cfg.nx2D = max(4, min(48, cfg.nx2D))
+            cfg.ny2D = max(4, min(48, cfg.ny2D))
+            cfg.lx2D = max(0.05, cfg.lx2D.isFinite ? cfg.lx2D : 1.0)
+            cfg.ly2D = max(0.05, cfg.ly2D.isFinite ? cfg.ly2D : 1.0)
+            return (cfg, nil)
+
+        case .lagrangian, .eulerian:
+            if case .failure(let err) = cfg.resolvePotential() {
+                return (cfg, err.localizedDescription)
+            }
+            cfg.ne = max(20, min(400, cfg.ne))
+            return (cfg, nil)
         }
     }
 
