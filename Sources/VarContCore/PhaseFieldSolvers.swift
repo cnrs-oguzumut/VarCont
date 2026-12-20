@@ -523,11 +523,13 @@ public enum PhaseFieldSolvers {
         zInit: [Double],
         alphaLower: [Double],
         mu: Double,
+        substrateHistory: SubstratePlasticHistory? = nil,
         maxAMIter: Int = 120,
         tol: Double = 1e-6
     ) -> (z: [Double], state: EvalState, fixedMask: [Bool]) {
         solveFixedMuAMImpl(
             model: model, zInit: zInit, alphaLower: alphaLower, mu: mu,
+            substrateHistory: substrateHistory,
             maxAMIter: maxAMIter, tol: tol, loadStep: 0, outerPass: 0, trace: nil
         )
     }
@@ -2279,5 +2281,42 @@ public enum PhaseFieldSolvers {
         tree.branches.append(branch)
         tree.elapsedSeconds = Date().timeIntervalSince(t0)
         return (tree, trace?.records ?? [], trace?.frames ?? [])
+    }
+
+    /// Non-mutating fixed-load 5-DOF bilayer Alternating Minimization probe relaxation for Spectral Stability Studio.
+    public static func probeBilayerFixedMuAM(
+        model: BilayerFracture2DModel,
+        mu: Double,
+        zInit: [Double],
+        alphaLower: [Double],
+        subPlasticHistory: J2PlasticHistory2D? = nil,
+        intSlipHistory: SubstratePlasticHistory? = nil,
+        maxAMIter: Int = 80,
+        tol: Double = 1e-7
+    ) -> (z: [Double], energy: Double, force: Double, converged: Bool) {
+        let subHist = subPlasticHistory ?? model.makeZeroSubstratePlasticHistory()
+        let res = solveBilayerFixedMuAMImpl(
+            model: model, zInit: zInit, alphaLower: alphaLower, mu: mu,
+            subPlasticHistory: subHist, intSlipHistory: intSlipHistory,
+            maxAMIter: maxAMIter, tol: tol
+        )
+        var maxProjRes = Double.infinity
+        if res.state.valid,
+           res.state.energy.isFinite,
+           res.state.force.isFinite,
+           !res.z.isEmpty,
+           res.state.residual.count == res.z.count {
+            maxProjRes = 0.0
+            for i in 0..<res.z.count where i >= res.fixedMask.count || !res.fixedMask[i] {
+                let ar = abs(res.state.residual[i])
+                if !ar.isFinite {
+                    maxProjRes = .infinity
+                    break
+                }
+                if ar > maxProjRes { maxProjRes = ar }
+            }
+        }
+        let didConverge = res.state.valid && !Task.isCancelled && maxProjRes <= max(1e-4, 100.0 * tol)
+        return (res.z, res.state.energy, res.state.force, didConverge)
     }
 }

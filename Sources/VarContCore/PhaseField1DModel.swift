@@ -80,7 +80,9 @@ public struct PhaseField1DModel: VariationalModel {
     public let fieldLabel: String = "α(X)"
     public let forceLabel: String = "σ"
     public var hasTrivialBranch: Bool { !damageLaw.requiresIrreversibility && !irreversible && notchKind == .none && !hasHeterogeneousGc && !usesPlasticHistory }
-    public let supportsGoldstoneTranslation: Bool = false
+    public var supportsGoldstoneTranslation: Bool {
+        mesh.bc == .periodic && !hasHeterogeneousGc && notchKind == .none && !usesPlasticHistory
+    }
     public var hasPeriodicTransverseSymmetry: Bool { mesh.bc == .periodic && !hasHeterogeneousGc && notchKind == .none }
     public var periodicMultiplicityCap: Int { mesh.bc == .periodic ? 2 : 1 }
     public let spinodalInterval1D: (Double, Double)? = nil
@@ -1346,6 +1348,56 @@ public struct PhaseField1DModel: VariationalModel {
         mesh.modeNumberEstimate(v)
     }
 
-    public func translationModes(of wFree: [Double]) -> [[Double]] { [] }
+    public func translationModes(of wFree: [Double]) -> [[Double]] {
+        guard supportsGoldstoneTranslation, wFree.count == nFreeDOFs else { return [] }
+        let n = mesh.nNodes
+        guard n >= 4 else { return [] }
+        var g = [Double](repeating: 0.0, count: nFreeDOFs)
+        func nodalDeriv(_ vals: [Double], _ m: LineMesh1D, _ i: Int) -> Double {
+            let prev = (i + m.nNodes - 1) % m.nNodes
+            let next = (i + 1) % m.nNodes
+            let dx = max(1e-12, m.he[prev] + m.he[i])
+            return (vals[next] - vals[prev]) / dx
+        }
+        var uVals = [Double](repeating: 0.0, count: n)
+        var aVals = [Double](repeating: 0.0, count: n)
+        for nd in 0..<n {
+            let uIdx = mesh.uDOF[nd]
+            uVals[nd] = uIdx >= 0 ? wFree[uIdx] : 0.0
+            aVals[nd] = wFree[mesh.alphaNodeToCoupled[nd]]
+        }
+        var uShift = 0.0
+        if mesh.pinRigidMode {
+            uShift = nodalDeriv(uVals, mesh, 0)
+        }
+        var sShift = 0.0
+        var sVals: [Double] = []
+        if isDeformableSubstrate, let sm = subMesh {
+            sVals = [Double](repeating: 0.0, count: sm.nNodes)
+            for nd in 0..<sm.nNodes {
+                let sIdx = sm.uSubDOF[nd]
+                sVals[nd] = sIdx >= 0 ? wFree[nFilmDOFs + sIdx] : 0.0
+            }
+            if sm.pinRigidMode {
+                sShift = nodalDeriv(sVals, sm, 0)
+            }
+        }
+        for nd in 0..<n {
+            let uIdx = mesh.uDOF[nd]
+            if uIdx >= 0 {
+                g[uIdx] = nodalDeriv(uVals, mesh, nd) - (isDeformableSubstrate ? sShift : uShift)
+            }
+            g[mesh.alphaNodeToCoupled[nd]] = nodalDeriv(aVals, mesh, nd)
+        }
+        if isDeformableSubstrate, let sm = subMesh {
+            for nd in 0..<sm.nNodes {
+                let sIdx = sm.uSubDOF[nd]
+                if sIdx >= 0 {
+                    g[nFilmDOFs + sIdx] = nodalDeriv(sVals, sm, nd) - sShift
+                }
+            }
+        }
+        return [g]
+    }
     public func reflect(_ wFree: [Double]) -> [Double]? { nil }
 }

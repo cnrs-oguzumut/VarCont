@@ -229,7 +229,9 @@ public enum PhaseField1DSolvers {
             for nd in 0..<nNodes { curZ[faDOF[nd]] = aSol[nd] }
         }
 
+        var didConverge = false
         for iter in 0..<maxAMIter {
+            if Task.isCancelled { break }
             let zPrev = z
             for _ in 0..<6 {
                 let stU = model.evalState(
@@ -250,22 +252,68 @@ public enum PhaseField1DSolvers {
                 let d = abs(z[i] - zPrev[i])
                 if d > maxDelta { maxDelta = d }
             }
-            if iter >= 1 && maxDelta < tol { break }
+            if iter >= 1 && maxDelta < tol {
+                didConverge = true
+                break
+            }
         }
 
         let stEnd = model.evalState(
             wFree: z, mu: mu, needJac: true,
             subPlasticHistory: subHistory, intSlipHistory: intHistory
         )
-        var fixed = [Bool](repeating: false, count: model.nFreeDOFs)
-        for nd in 0..<nNodes {
-            let da = fm.alphaNodeToCoupled[nd]
-            let a = z[da]
-            if a <= alphaLower[nd] + 1e-8 || a >= 1.0 - 1e-8 {
-                fixed[da] = true
+        let _ = didConverge
+        let fixed: [Bool]
+        if stEnd.valid, let stiff = stEnd.stiffness, stEnd.residual.count == model.nFreeDOFs {
+            fixed = PhaseFieldStability1DAnalyzer.classifyInactiveDamageSet1D(
+                model: model, zFree: z, residual: stEnd.residual, stiffness: stiff, alphaLower: alphaLower
+            ).fixedMask
+        } else {
+            var fb = [Bool](repeating: false, count: model.nFreeDOFs)
+            for nd in 0..<nNodes {
+                let da = fm.alphaNodeToCoupled[nd]
+                let a = z[da]
+                if a <= alphaLower[nd] + 1e-8 || a >= 1.0 - 1e-8 { fb[da] = true }
             }
+            fixed = fb
         }
         return (z, stEnd, fixed)
+    }
+
+    /// Non-mutating fixed-load Alternating Minimization probe relaxation for Spectral Stability Studio.
+    public static func probeFixedMuAM(
+        model: PhaseField1DModel,
+        mu: Double,
+        zInit: [Double],
+        alphaLower: [Double],
+        subHistory: PlasticHistory1D? = nil,
+        intHistory: InterfaceSlipHistory1D? = nil,
+        maxAMIter: Int = 80,
+        tol: Double = 1e-8
+    ) -> (z: [Double], energy: Double, force: Double, converged: Bool) {
+        let res = solveFixedMuAM(
+            model: model, zInit: zInit, alphaLower: alphaLower, mu: mu,
+            subHistory: subHistory, intHistory: intHistory,
+            maxAMIter: maxAMIter, tol: tol
+        )
+        var maxProjRes = Double.infinity
+        if res.state.valid,
+           res.state.energy.isFinite,
+           res.state.force.isFinite,
+           !res.z.isEmpty,
+           res.state.residual.count == res.z.count {
+            maxProjRes = 0.0
+            for i in 0..<res.z.count where i >= res.fixedMask.count || !res.fixedMask[i] {
+                let ar = abs(res.state.residual[i])
+                if !ar.isFinite {
+                    maxProjRes = .infinity
+                    break
+                }
+                if ar > maxProjRes { maxProjRes = ar }
+            }
+        }
+        let didConverge = res.state.valid && !Task.isCancelled && maxProjRes <= max(1e-4, 100.0 * tol)
+        return (res.z, res.state.energy, res.state.force, didConverge)
     }
 
     public static func runIrreversibleEvolution(

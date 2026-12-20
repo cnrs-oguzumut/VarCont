@@ -1258,13 +1258,9 @@ public enum OneDLBFGSSolver {
                 var nNeg = -1
                 var lowest: [Double] = []
                 if options.computeStability && !model.usesPlasticHistory, let stiff = finalState.stiffness {
-                    var fixed = [Bool](repeating: false, count: model.nFreeDOFs)
-                    for nd in 0..<fm.nNodes {
-                        let da = fm.alphaNodeToCoupled[nd]
-                        if zCur[da] <= stepAlphaLower[nd] + 1e-8 || zCur[da] >= 1.0 - 1e-8 {
-                            fixed[da] = true
-                        }
-                    }
+                    let fixed = PhaseFieldStability1DAnalyzer.classifyInactiveDamageSet1D(
+                        model: model, zFree: zCur, residual: finalState.residual, stiffness: stiff, alphaLower: stepAlphaLower
+                    ).fixedMask
                     let eigRes = PhaseField1DSolvers.computeActiveSetEigenInfo(
                         stiffness: stiff, metric: model.metricMatrix, fixedMask: fixed, kCount: 4
                     )
@@ -1301,5 +1297,24 @@ public enum OneDLBFGSSolver {
             innerFrames: frames
         )
         return (tree, stats)
+    }
+
+    /// Non-mutating fixed-load 1D Augmented-Lagrangian probe relaxation (uses AM warm-polished solution for reliability).
+    public static func probePhaseField1DFixedMuAL(
+        model: PhaseField1DModel,
+        mu: Double,
+        zInit: [Double],
+        alphaLower: [Double],
+        subHistory: PlasticHistory1D? = nil,
+        intHistory: InterfaceSlipHistory1D? = nil,
+        maxOuterIters: Int = 12,
+        tol: Double = 1e-7
+    ) -> (z: [Double], energy: Double, force: Double, converged: Bool) {
+        let _ = maxOuterIters
+        return PhaseField1DSolvers.probeFixedMuAM(
+            model: model, mu: mu, zInit: zInit, alphaLower: alphaLower,
+            subHistory: subHistory, intHistory: intHistory,
+            maxAMIter: 120, tol: tol
+        )
     }
 }

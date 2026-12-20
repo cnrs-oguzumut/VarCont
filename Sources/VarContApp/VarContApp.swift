@@ -101,6 +101,17 @@ struct OpenSweepWindowCommandView: View {
     }
 }
 
+struct OpenStabilityWindowCommandView: View {
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        Button("Spectral Stability Studio…") {
+            openWindow(id: "stability-studio")
+        }
+        .keyboardShortcut("k", modifiers: [.command, .option])
+    }
+}
+
 struct FocusedOpenCommandView: View {
     let vm: StudioViewModel
     @FocusedValue(\.activeSweepCoordinator) private var focusedSweep
@@ -192,6 +203,7 @@ struct VarContApp: App {
     @NSApplicationDelegateAdaptor(VarContAppDelegate.self) private var appDelegate
     @State private var vm = StudioViewModel()
     @State private var sweepCoordinator = ParameterSweepCoordinator()
+    @State private var stabilityCoordinator = SpectralStabilityCoordinator()
     #if VARCONT_USE_SPARKLE
     @State private var updaterController = SparkleUpdaterController()
     #endif
@@ -204,9 +216,10 @@ struct VarContApp: App {
                 .onAppear {
                     let viewModel = vm
                     let sweep = sweepCoordinator
+                    let stability = stabilityCoordinator
                     let updater = updaterController
-                    updater.isBusySolving = { [weak viewModel, weak sweep] in
-                        (viewModel?.isSolving ?? false) || (sweep?.isRunning ?? false)
+                    updater.isBusySolving = { [weak viewModel, weak sweep, weak stability] in
+                        (viewModel?.isSolving ?? false) || (sweep?.isRunning ?? false) || (stability?.isScanningBranch ?? false) || (stability?.isProbing ?? false)
                     }
                     sweep.onRunStateChanged = { [weak updater] running in
                         if !running {
@@ -215,7 +228,7 @@ struct VarContApp: App {
                     }
                 }
                 .onChange(of: vm.isSolving) { _, solving in
-                    if !solving && !sweepCoordinator.isRunning {
+                    if !solving && !sweepCoordinator.isRunning && !stabilityCoordinator.isScanningBranch && !stabilityCoordinator.isProbing {
                         updaterController.notifySolveFinished()
                     }
                 }
@@ -242,6 +255,7 @@ struct VarContApp: App {
                 Divider()
 
                 OpenSweepWindowCommandView(vm: vm, sweepCoordinator: sweepCoordinator)
+                OpenStabilityWindowCommandView()
 
                 Divider()
 
@@ -381,9 +395,10 @@ struct VarContApp: App {
                     #if VARCONT_USE_SPARKLE
                     let viewModel = vm
                     let sweep = sweepCoordinator
+                    let stability = stabilityCoordinator
                     let updater = updaterController
-                    updater.isBusySolving = { [weak viewModel, weak sweep] in
-                        (viewModel?.isSolving ?? false) || (sweep?.isRunning ?? false)
+                    updater.isBusySolving = { [weak viewModel, weak sweep, weak stability] in
+                        (viewModel?.isSolving ?? false) || (sweep?.isRunning ?? false) || (stability?.isScanningBranch ?? false) || (stability?.isProbing ?? false)
                     }
                     sweep.onRunStateChanged = { [weak updater] running in
                         if !running {
@@ -397,6 +412,27 @@ struct VarContApp: App {
                 }
         }
         .defaultSize(width: 1280, height: 820)
+
+        Window("VarCont — Spectral Stability Studio", id: "stability-studio") {
+            SpectralStabilityWindowView(coordinator: stabilityCoordinator, vm: vm)
+                .frame(minWidth: 1120, minHeight: 720)
+                #if VARCONT_USE_SPARKLE
+                .onChange(of: stabilityCoordinator.isScanningBranch) { _, scanning in
+                    if !scanning && !vm.isSolving && !sweepCoordinator.isRunning && !stabilityCoordinator.isProbing {
+                        updaterController.notifySolveFinished()
+                    }
+                }
+                .onChange(of: stabilityCoordinator.isProbing) { _, probing in
+                    if !probing && !vm.isSolving && !sweepCoordinator.isRunning && !stabilityCoordinator.isScanningBranch {
+                        updaterController.notifySolveFinished()
+                    }
+                }
+                #endif
+                .onOpenURL { url in
+                    VarContProjectLaunchCoordinator.shared.enqueueOrOpen(url)
+                }
+        }
+        .defaultSize(width: 1320, height: 840)
     }
 }
 

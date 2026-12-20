@@ -457,6 +457,58 @@ public struct FieldSnapshot2D: Sendable, Equatable {
         return copy
     }
 
+    public func withAlpha(_ newAlpha: [Double]?) -> FieldSnapshot2D {
+        FieldSnapshot2D(
+            nx: nx, ny: ny, subdivisions: subdivisions,
+            lx: lx, ly: ly, xs: xs, ys: ys,
+            w: w, u: u, gx: gx, gy: gy,
+            gradNorm: gradNorm, minEllipticity: minEllipticity,
+            u1: u1, u2: u2, w1: w1, w2: w2,
+            alpha: newAlpha, vonMises: vonMises, psiPlus: psiPlus,
+            gcField: gcField, grainOrientation: grainOrientation,
+            grainOrientationMode: grainOrientationMode, grainModulus: grainModulus,
+            grainID: grainID, substrateSlip: substrateSlip,
+            substratePlasticStrain: substratePlasticStrain,
+            substrateVonMises: substrateVonMises, wz: wz,
+            minPrincipalStress: minPrincipalStress,
+            vertexX: vertexX, vertexY: vertexY,
+            quadIndices: quadIndices, boundaryEdges: boundaryEdges,
+            xMin: xMin, yMin: yMin,
+            substrateOverlay: substrateOverlay,
+            conicMode: conicMode, escapeEigenmode: escapeEigenmode,
+            maxAbsU1: maxAbsU1, maxAbsU2: maxAbsU2, maxAbsWz: maxAbsWz,
+            meshKindLabel: meshKindLabel, meshGeometryTag: meshGeometryTag,
+            periodicX: periodicX, periodicY: periodicY, pfEll: pfEll
+        )
+    }
+
+    public func withPerturbationVector(w1 newW1: [Double], w2 newW2: [Double]) -> FieldSnapshot2D {
+        let max1 = newW1.reduce(0.0) { max($0, abs($1)) }
+        let max2 = newW2.reduce(0.0) { max($0, abs($1)) }
+        let mag = zip(newW1, newW2).map(hypot)
+        return FieldSnapshot2D(
+            nx: nx, ny: ny, subdivisions: subdivisions,
+            lx: lx, ly: ly, xs: xs, ys: ys,
+            w: mag, u: mag, gx: newW1, gy: newW2,
+            gradNorm: mag, minEllipticity: minEllipticity,
+            u1: newW1, u2: newW2, w1: newW1, w2: newW2,
+            alpha: alpha, vonMises: nil, psiPlus: nil,
+            gcField: gcField, grainOrientation: grainOrientation,
+            grainOrientationMode: grainOrientationMode, grainModulus: grainModulus,
+            grainID: grainID, substrateSlip: nil,
+            substratePlasticStrain: nil, substrateVonMises: nil, wz: nil,
+            minPrincipalStress: nil,
+            vertexX: vertexX, vertexY: vertexY,
+            quadIndices: quadIndices, boundaryEdges: boundaryEdges,
+            xMin: xMin, yMin: yMin,
+            substrateOverlay: substrateOverlay,
+            conicMode: conicMode, escapeEigenmode: escapeEigenmode,
+            maxAbsU1: max1, maxAbsU2: max2, maxAbsWz: 0.0,
+            meshKindLabel: meshKindLabel, meshGeometryTag: meshGeometryTag,
+            periodicX: periodicX, periodicY: periodicY, pfEll: pfEll
+        )
+    }
+
     public init(
         nx: Int, ny: Int, subdivisions: Int,
         lx: Double, ly: Double,

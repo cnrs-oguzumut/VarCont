@@ -119,6 +119,22 @@ public struct BifurcationWorkspaceView: View {
                 .help("Open Parameter Sweep Pipeline (⌥⌘P)")
             }
 
+            if vm.activeModel is PhaseField1DModel || vm.activeModel is PhaseFieldFracture2DModel || vm.activeModel is BilayerFracture2DModel || vm.activeModel is BucklingFracture2DModel {
+                Button {
+                    openWindow(id: "stability-studio")
+                } label: {
+                    ViewThatFits(in: .horizontal) {
+                        Label("Stability", systemImage: "bolt.shield")
+                            .font(.caption.weight(.medium))
+                        Image(systemName: "bolt.shield")
+                            .font(.caption.weight(.medium))
+                    }
+                }
+                .buttonStyle(.borderless)
+                .fixedSize()
+                .help("Open Spectral Stability Studio (⌥⌘K)")
+            }
+
             Spacer(minLength: 4)
 
             // Stability key pill: adapts cleanly to available width without ever crowding toolbar ends

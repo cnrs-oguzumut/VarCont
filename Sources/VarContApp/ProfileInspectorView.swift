@@ -4,6 +4,7 @@ import VarContCore
 /// Bottom Spatial Profile & Deformed 1D Bar Inspector synced in real time with `HoverInspectionState`.
 public struct ProfileInspectorView: View {
     @Bindable var vm: StudioViewModel
+    @Environment(\.openWindow) private var openWindow
 
     public init(vm: StudioViewModel) {
         self.vm = vm
@@ -177,6 +178,18 @@ public struct ProfileInspectorView: View {
                     .pickerStyle(.menu)
                     .controlSize(.mini)
                     .fixedSize()
+                    if vm.activeModel is PhaseField1DModel, !vm.isSolving {
+                        Button {
+                            openWindow(id: "stability-studio")
+                        } label: {
+                            Label("Stability Studio", systemImage: "bolt.shield")
+                                .font(.caption2.weight(.medium))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .fixedSize()
+                        .help("Open Spectral Stability Studio (⌥⌘K) to inspect multi-mode eigenpairs, cone stability λ₊(μ), and energy slices")
+                    }
                 } else if !is2DActive {
                     Toggle("Overlay F", isOn: $vm.showStretchFInProfile)
                         .font(.caption)
@@ -234,28 +247,15 @@ public struct ProfileInspectorView: View {
                         }
                     }
                     Button {
-                        vm.runOnDemandConicCheck(incremental: true)
+                        openWindow(id: "stability-studio")
                     } label: {
-                        Label(vm.isCheckingConic ? "Checking..." : "Check Eigenmode β⁽¹⁾", systemImage: "bolt.shield")
+                        Label("Stability Studio", systemImage: "bolt.shield")
                             .font(.caption2.weight(.medium))
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
-                    .disabled(vm.isCheckingConic)
                     .fixedSize()
-                    .help("Evaluate reduced-Hessian inertia (n₋) & lowest eigenmode β⁽¹⁾ on inactive set Nᵢ (León Baldelli & Maurini Algorithm 2)")
-
-                    Button {
-                        vm.runOnDemandConicCheck(incremental: false)
-                    } label: {
-                        Text("Check Conic δα≥0")
-                            .font(.caption2.weight(.medium))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
-                    .disabled(vm.isCheckingConic)
-                    .fixedSize()
-                    .help("Solve discrete Q1 conic Rayleigh problem min_{δα ≥ 0} F₂[δα] on this FEM mesh state and preview δα*(x)")
+                    .help("Open Spectral Stability Studio (⌥⌘K) to inspect multi-mode eigenpairs (Ball Nᵢ), cone stability (δα ≥ 0), spectrum vs. μ, and energy slices")
                 } else if let buckModel = vm.activeModel as? BucklingFracture2DModel, !vm.isSolving {
                     Text(buckModel.bilayer != nil ? "8-DOF FvK+MITC4" : "6-DOF FvK+MITC4")
                         .font(.system(size: 10.5, weight: .semibold, design: .monospaced))

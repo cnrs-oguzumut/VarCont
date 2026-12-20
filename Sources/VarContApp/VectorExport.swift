@@ -298,7 +298,7 @@ public enum VectorExporter {
 
     // MARK: - 2. 2D Spatial Field Publication Renderer (PDF + 3× PNG)
 
-    nonisolated private static func rasterizeTriangleSoupCGImage(
+    nonisolated internal static func rasterizeTriangleSoupCGImage(
         triPositions: [SIMD2<Float>],
         vertexValues: [Float],
         alphaOverlay: [Float]? = nil,
@@ -435,7 +435,7 @@ public enum VectorExporter {
         )
     }
 
-    nonisolated private static func drawVerticalColorbar(
+    nonisolated internal static func drawVerticalColorbar(
         cg: CGContext,
         barRect: CGRect,
         colormap: MeshColormap,
@@ -3341,5 +3341,389 @@ public struct VarContExportMenuContent: View {
             Button("Copy LaTeX Summary Table") { VectorExporter.copyLaTeXToClipboard(vm: vm) }
                 .disabled(vm.tree.branches.isEmpty || vm.isSolving)
         }
+    }
+}
+
+// MARK: - Spectral Stability Studio Thumbnail & Publication Figure Export
+
+extension VectorExporter {
+    /// Fast off-main-thread CPU thumbnail rasterizer for a 2D eigenmode or damage field, reusing a cached `MeshGeometry`.
+    nonisolated internal static func renderSpectralModeThumbnailCGImage(
+        snapshot: FieldSnapshot2D,
+        geometry: MeshGeometry,
+        displayMode: Field2DDisplayMode,
+        colormap: MeshColormap,
+        symmetric: Bool,
+        showGBs: Bool,
+        maxSide: Int = 260
+    ) -> CGImage? {
+        let built = Field2DMeshBuilder.buildValues(for: snapshot, mode: displayMode, version: 1)
+        let vmin: Float
+        let vmax: Float
+        if symmetric {
+            let m = max(1e-6, max(abs(built.vmin), abs(built.vmax)))
+            vmin = -m
+            vmax = m
+        } else {
+            vmin = built.vmin
+            vmax = max(built.vmin + 1e-6, built.vmax)
+        }
+        let xMin = geometry.bounds.min.x
+        let xMax = geometry.bounds.max.x
+        let yMin = geometry.bounds.min.y
+        let yMax = geometry.bounds.max.y
+        let spanX = max(1e-5, xMax - xMin)
+        let spanY = max(1e-5, yMax - yMin)
+        let aspect = spanX / spanY
+        let imgW: Int
+        let imgH: Int
+        if aspect >= 1.0 {
+            imgW = max(32, maxSide)
+            imgH = max(32, Int(round(Double(imgW) / Double(aspect))))
+        } else {
+            imgH = max(32, maxSide)
+            imgW = max(32, Int(round(Double(imgH) * Double(aspect))))
+        }
+        guard let baseImg = rasterizeTriangleSoupCGImage(
+            triPositions: geometry.triPositions,
+            vertexValues: built.values.perVertex,
+            vmin: vmin,
+            vmax: vmax,
+            colormap: colormap,
+            xMin: xMin,
+            xMax: xMax,
+            yMin: yMin,
+            yMax: yMax,
+            imgW: imgW,
+            imgH: imgH
+        ) else {
+            return nil
+        }
+        guard (showGBs && !geometry.grainBoundarySegments.isEmpty) || !geometry.outlineSegments.isEmpty else {
+            return baseImg
+        }
+        let cs = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil, width: imgW, height: imgH, bitsPerComponent: 8, bytesPerRow: imgW * 4,
+            space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return baseImg
+        }
+        ctx.draw(baseImg, in: CGRect(x: 0, y: 0, width: imgW, height: imgH))
+        let sx = CGFloat(imgW) / CGFloat(spanX)
+        let sy = CGFloat(imgH) / CGFloat(spanY)
+
+        if showGBs && !geometry.grainBoundarySegments.isEmpty {
+            let gbColor = colormap == .coolwarm
+                ? CGColor(red: 0.12, green: 0.15, blue: 0.22, alpha: 0.65)
+                : CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.55)
+            ctx.setStrokeColor(gbColor)
+            ctx.setLineWidth(max(0.75, CGFloat(maxSide) / 280.0))
+            ctx.beginPath()
+            let segs = geometry.grainBoundarySegments
+            var idx = 0
+            while idx + 1 < segs.count {
+                let p0 = segs[idx]
+                let p1 = segs[idx + 1]
+                ctx.move(to: CGPoint(x: CGFloat(p0.x - xMin) * sx, y: CGFloat(p0.y - yMin) * sy))
+                ctx.addLine(to: CGPoint(x: CGFloat(p1.x - xMin) * sx, y: CGFloat(p1.y - yMin) * sy))
+                idx += 2
+            }
+            ctx.strokePath()
+        }
+        if !geometry.outlineSegments.isEmpty {
+            ctx.setStrokeColor(CGColor(red: 0.18, green: 0.20, blue: 0.25, alpha: 0.45))
+            ctx.setLineWidth(1.0)
+            ctx.beginPath()
+            let segs = geometry.outlineSegments
+            var idx = 0
+            while idx + 1 < segs.count {
+                let p0 = segs[idx]
+                let p1 = segs[idx + 1]
+                ctx.move(to: CGPoint(x: CGFloat(p0.x - xMin) * sx, y: CGFloat(p0.y - yMin) * sy))
+                ctx.addLine(to: CGPoint(x: CGFloat(p1.x - xMin) * sx, y: CGFloat(p1.y - yMin) * sy))
+                idx += 2
+            }
+            ctx.strokePath()
+        }
+        return ctx.makeImage() ?? baseImg
+    }
+
+    /// Lightweight DTO for exporting a Spectral Stability Studio publication figure (PDF or 3× PNG).
+    internal struct SpectralExportFigureData: Sendable {
+        let title: String
+        let subtitle: String
+        let axisLabel: String
+        let mus: [Double]
+        let ballSeries: [[Double]] // [modeIdx][stepIdx]
+        let coneSeries: [Double]
+        let maxAlphas: [Double]
+        let activeMu: Double
+        let modeCards: [(label: String, valueText: String, image: CGImage?, profileX: [Double]?, profileY: [Double]?, isNonNegative: Bool)]
+        let sliceTitle: String
+        let sliceH: [Double]
+        let sliceDeltaE: [Double]
+        let sliceHOpt: Double
+    }
+
+    nonisolated internal static func exportSpectralStabilityFigureData(
+        _ data: SpectralExportFigureData,
+        asPDF: Bool
+    ) -> Data? {
+        let pageSize = CGSize(width: 1120, height: 760)
+        let draw: (CGContext) -> Void = { cg in
+            let w = pageSize.width
+            let h = pageSize.height
+            cg.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+            cg.fill(CGRect(x: 0, y: 0, width: w, height: h))
+
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: cg, flipped: true)
+            defer { NSGraphicsContext.restoreGraphicsState() }
+
+            let ink = NSColor(calibratedWhite: 0.12, alpha: 1)
+            let muted = NSColor(calibratedWhite: 0.42, alpha: 1)
+            let titleAttrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 16, weight: .semibold), .foregroundColor: ink]
+            let subAttrs: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedSystemFont(ofSize: 10.5, weight: .regular), .foregroundColor: muted]
+            let labelAttrs: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedSystemFont(ofSize: 9.5, weight: .medium), .foregroundColor: ink]
+            let tinyAttrs: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedSystemFont(ofSize: 8.5, weight: .regular), .foregroundColor: muted]
+
+            (data.title as NSString).draw(at: CGPoint(x: 32, y: 18), withAttributes: titleAttrs)
+            (data.subtitle as NSString).draw(at: CGPoint(x: 32, y: 40), withAttributes: subAttrs)
+
+            // Top: Spectrum vs Load μ
+            let specRect = CGRect(x: 72, y: 74, width: w - 130, height: 290)
+            cg.setFillColor(CGColor(red: 0.985, green: 0.988, blue: 0.992, alpha: 1))
+            cg.fill(specRect)
+            cg.setStrokeColor(CGColor(red: 0.78, green: 0.80, blue: 0.84, alpha: 1))
+            cg.setLineWidth(1.0)
+            cg.stroke(specRect)
+
+            let posix = Locale(identifier: "en_US_POSIX")
+            let finiteMus = data.mus.filter(\.isFinite)
+            var allVals: [Double] = []
+            for s in data.ballSeries { for v in s where v.isFinite { allVals.append(v) } }
+            for v in data.coneSeries where v.isFinite { allVals.append(v) }
+            if !finiteMus.isEmpty && !allVals.isEmpty {
+                let muMin = finiteMus.min()!
+                let muMax = max(muMin + 1e-6, finiteMus.max()!)
+                var yMin = min(0.0, allVals.min()!)
+                var yMax = max(0.0, allVals.max()!)
+                let yPad = max(1e-6, 0.12 * (yMax - yMin))
+                yMin -= yPad
+                yMax += yPad
+                let ySpan = max(1e-9, yMax - yMin)
+
+                func px(_ mu: Double) -> CGFloat { specRect.minX + CGFloat((mu - muMin) / (muMax - muMin)) * specRect.width }
+                func py(_ v: Double) -> CGFloat { specRect.maxY - CGFloat((v - yMin) / ySpan) * specRect.height }
+
+                // Zero reference line
+                let y0 = py(0.0)
+                cg.saveGState()
+                cg.setStrokeColor(CGColor(red: 0.35, green: 0.38, blue: 0.44, alpha: 0.75))
+                cg.setLineDash(phase: 0, lengths: [5, 4])
+                cg.move(to: CGPoint(x: specRect.minX, y: y0))
+                cg.addLine(to: CGPoint(x: specRect.maxX, y: y0))
+                cg.strokePath()
+                cg.restoreGState()
+
+                // Active mu cursor
+                if data.activeMu.isFinite && data.activeMu >= muMin && data.activeMu <= muMax {
+                    let xa = px(data.activeMu)
+                    cg.saveGState()
+                    cg.setStrokeColor(CGColor(red: 0.15, green: 0.42, blue: 0.85, alpha: 0.7))
+                    cg.setLineDash(phase: 0, lengths: [4, 3])
+                    cg.move(to: CGPoint(x: xa, y: specRect.minY))
+                    cg.addLine(to: CGPoint(x: xa, y: specRect.maxY))
+                    cg.strokePath()
+                    cg.restoreGState()
+                }
+
+                // max alpha right-axis cyan curve
+                if data.maxAlphas.count == data.mus.count && data.mus.count >= 2 {
+                    cg.saveGState()
+                    cg.setStrokeColor(CGColor(red: 0.05, green: 0.62, blue: 0.78, alpha: 0.72))
+                    cg.setLineWidth(1.4)
+                    var startedA = false
+                    for i in 0..<data.mus.count {
+                        let mu = data.mus[i], a = data.maxAlphas[i]
+                        guard mu.isFinite && a.isFinite else { startedA = false; continue }
+                        let pt = CGPoint(x: px(mu), y: specRect.maxY - CGFloat(min(1.0, max(0.0, a))) * specRect.height)
+                        if !startedA { cg.move(to: pt); startedA = true } else { cg.addLine(to: pt) }
+                    }
+                    cg.strokePath()
+                    cg.restoreGState()
+                    let cyanAttrs: [NSAttributedString.Key: Any] = [
+                        .font: NSFont.monospacedSystemFont(ofSize: 8.5, weight: .regular),
+                        .foregroundColor: NSColor(calibratedRed: 0.05, green: 0.56, blue: 0.72, alpha: 1.0)
+                    ]
+                    ("1.0" as NSString).draw(at: CGPoint(x: specRect.maxX + 6, y: specRect.minY - 4), withAttributes: cyanAttrs)
+                    ("0.0" as NSString).draw(at: CGPoint(x: specRect.maxX + 6, y: specRect.maxY - 8), withAttributes: cyanAttrs)
+                    ("max α" as NSString).draw(at: CGPoint(x: specRect.maxX + 6, y: specRect.midY - 5), withAttributes: cyanAttrs)
+                }
+
+                // Ball curves (green >= 0, red < 0)
+                for (mIdx, series) in data.ballSeries.enumerated() {
+                    let alphaLine: CGFloat = (mIdx == 0) ? 0.9 : 0.42
+                    let lw: CGFloat = (mIdx == 0) ? 1.8 : 1.0
+                    cg.setLineWidth(lw)
+                    cg.setStrokeColor(CGColor(red: 0.22, green: 0.46, blue: 0.72, alpha: alphaLine))
+                    var started = false
+                    for i in 0..<min(data.mus.count, series.count) {
+                        let mu = data.mus[i], v = series[i]
+                        guard mu.isFinite && v.isFinite else { started = false; continue }
+                        let pt = CGPoint(x: px(mu), y: py(v))
+                        if !started { cg.move(to: pt); started = true } else { cg.addLine(to: pt) }
+                    }
+                    cg.strokePath()
+                    for i in 0..<min(data.mus.count, series.count) {
+                        let mu = data.mus[i], v = series[i]
+                        guard mu.isFinite && v.isFinite else { continue }
+                        let col = v < 0.0
+                            ? CGColor(red: 0.82, green: 0.18, blue: 0.16, alpha: alphaLine)
+                            : CGColor(red: 0.14, green: 0.58, blue: 0.30, alpha: alphaLine)
+                        cg.setFillColor(col)
+                        let r: CGFloat = (mIdx == 0) ? 2.8 : 1.9
+                        cg.fillEllipse(in: CGRect(x: px(mu) - r, y: py(v) - r, width: 2 * r, height: 2 * r))
+                    }
+                }
+
+                // Cone curve (amber >= 0, bright red < 0 diamonds)
+                cg.setLineWidth(2.0)
+                cg.setStrokeColor(CGColor(red: 0.88, green: 0.48, blue: 0.08, alpha: 0.92))
+                var started = false
+                for i in 0..<min(data.mus.count, data.coneSeries.count) {
+                    let mu = data.mus[i], v = data.coneSeries[i]
+                    guard mu.isFinite && v.isFinite else { started = false; continue }
+                    let pt = CGPoint(x: px(mu), y: py(v))
+                    if !started { cg.move(to: pt); started = true } else { cg.addLine(to: pt) }
+                }
+                cg.strokePath()
+                for i in 0..<min(data.mus.count, data.coneSeries.count) {
+                    let mu = data.mus[i], v = data.coneSeries[i]
+                    guard mu.isFinite && v.isFinite else { continue }
+                    let c = CGPoint(x: px(mu), y: py(v))
+                    let d: CGFloat = 3.6
+                    cg.setFillColor(v < 0.0
+                        ? CGColor(red: 0.88, green: 0.10, blue: 0.12, alpha: 1)
+                        : CGColor(red: 0.92, green: 0.52, blue: 0.06, alpha: 1))
+                    cg.move(to: CGPoint(x: c.x, y: c.y - d))
+                    cg.addLine(to: CGPoint(x: c.x + d, y: c.y))
+                    cg.addLine(to: CGPoint(x: c.x, y: c.y + d))
+                    cg.addLine(to: CGPoint(x: c.x - d, y: c.y))
+                    cg.closePath()
+                    cg.fillPath()
+                }
+
+                // Axis ticks
+                (String(format: "%.3g", locale: posix, yMax) as NSString).draw(at: CGPoint(x: 16, y: specRect.minY - 5), withAttributes: tinyAttrs)
+                ("0" as NSString).draw(at: CGPoint(x: 42, y: y0 - 5), withAttributes: tinyAttrs)
+                (String(format: "%.3g", locale: posix, yMin) as NSString).draw(at: CGPoint(x: 16, y: specRect.maxY - 8), withAttributes: tinyAttrs)
+                (String(format: "μ = %.4g", locale: posix, muMin) as NSString).draw(at: CGPoint(x: specRect.minX, y: specRect.maxY + 6), withAttributes: tinyAttrs)
+                (String(format: "μ = %.4g", locale: posix, muMax) as NSString).draw(at: CGPoint(x: specRect.maxX - 72, y: specRect.maxY + 6), withAttributes: tinyAttrs)
+                (data.axisLabel as NSString).draw(at: CGPoint(x: specRect.minX + 6, y: specRect.minY + 4), withAttributes: labelAttrs)
+            } else if data.mus.isEmpty && data.activeMu.isFinite {
+                let singleMsg = String(format: "Single-step inspection at μ = %.4g (run Scan Spectrum vs. μ for full curve)", locale: posix, data.activeMu)
+                (singleMsg as NSString).draw(at: CGPoint(x: specRect.minX + 12, y: specRect.midY - 8), withAttributes: subAttrs)
+            }
+
+            // Bottom-left: Mode Cards (up to 6 cards in 3x2 grid)
+            let gridRect = CGRect(x: 32, y: 400, width: 720, height: 328)
+            let cards = Array(data.modeCards.prefix(6))
+            let cols = 3
+            let rows = max(1, (cards.count + cols - 1) / cols)
+            let gap: CGFloat = 12
+            let cellW = (gridRect.width - gap * CGFloat(cols - 1)) / CGFloat(cols)
+            let cellH = (gridRect.height - gap * CGFloat(rows - 1)) / CGFloat(rows)
+            for (idx, card) in cards.enumerated() {
+                let r = idx / cols
+                let c = idx % cols
+                let cr = CGRect(x: gridRect.minX + CGFloat(c) * (cellW + gap), y: gridRect.minY + CGFloat(r) * (cellH + gap), width: cellW, height: cellH)
+                cg.setFillColor(CGColor(red: 0.97, green: 0.975, blue: 0.985, alpha: 1))
+                cg.fill(cr)
+                cg.setStrokeColor(CGColor(red: 0.80, green: 0.82, blue: 0.86, alpha: 1))
+                cg.stroke(cr)
+                (card.label as NSString).draw(at: CGPoint(x: cr.minX + 6, y: cr.minY + 4), withAttributes: labelAttrs)
+                (card.valueText as NSString).draw(at: CGPoint(x: cr.minX + 6, y: cr.minY + 17), withAttributes: tinyAttrs)
+                let plotR = cr.insetBy(dx: 8, dy: 8)
+                let bodyR = CGRect(x: plotR.minX, y: cr.minY + 32, width: plotR.width, height: max(20, cr.maxY - cr.minY - 38))
+                if let img = card.image {
+                    let iw = CGFloat(img.width), ih = CGFloat(img.height)
+                    let scale = min(bodyR.width / max(1, iw), bodyR.height / max(1, ih))
+                    let dw = iw * scale, dh = ih * scale
+                    let dr = CGRect(x: bodyR.midX - dw * 0.5, y: bodyR.midY - dh * 0.5, width: dw, height: dh)
+                    cg.saveGState()
+                    cg.translateBy(x: 0, y: dr.minY + dr.maxY)
+                    cg.scaleBy(x: 1, y: -1)
+                    cg.draw(img, in: dr)
+                    cg.restoreGState()
+                } else if let xs = card.profileX, let ys = card.profileY, xs.count >= 2, xs.count == ys.count {
+                    let x0 = xs.min() ?? 0, x1 = max(x0 + 1e-9, xs.max() ?? 1)
+                    let maxA = max(1e-6, ys.map { abs($0) }.max() ?? 1)
+                    let y0Line = card.isNonNegative ? (bodyR.maxY - 6) : bodyR.midY
+                    cg.setStrokeColor(CGColor(red: 0.65, green: 0.68, blue: 0.72, alpha: 0.8))
+                    cg.move(to: CGPoint(x: bodyR.minX, y: y0Line))
+                    cg.addLine(to: CGPoint(x: bodyR.maxX, y: y0Line))
+                    cg.strokePath()
+                    cg.setStrokeColor(card.isNonNegative
+                        ? CGColor(red: 0.90, green: 0.45, blue: 0.08, alpha: 1)
+                        : CGColor(red: 0.14, green: 0.52, blue: 0.45, alpha: 1))
+                    cg.setLineWidth(1.6)
+                    for i in 0..<xs.count {
+                        let px = bodyR.minX + CGFloat((xs[i] - x0) / (x1 - x0)) * bodyR.width
+                        let py = card.isNonNegative
+                            ? (y0Line - CGFloat(ys[i] / maxA) * (bodyR.height - 14))
+                            : (y0Line - CGFloat(ys[i] / maxA) * (bodyR.height * 0.42))
+                        if i == 0 { cg.move(to: CGPoint(x: px, y: py)) } else { cg.addLine(to: CGPoint(x: px, y: py)) }
+                    }
+                    cg.strokePath()
+                }
+            }
+
+            // Bottom-right: Energy Slice ΔE(h)
+            let sliceBox = CGRect(x: 774, y: 400, width: w - 806, height: 328)
+            cg.setFillColor(CGColor(red: 0.985, green: 0.988, blue: 0.992, alpha: 1))
+            cg.fill(sliceBox)
+            cg.setStrokeColor(CGColor(red: 0.78, green: 0.80, blue: 0.84, alpha: 1))
+            cg.stroke(sliceBox)
+            (data.sliceTitle as NSString).draw(at: CGPoint(x: sliceBox.minX + 10, y: sliceBox.minY + 8), withAttributes: labelAttrs)
+            let sPlot = CGRect(x: sliceBox.minX + 34, y: sliceBox.minY + 34, width: sliceBox.width - 48, height: sliceBox.height - 64)
+            let validPairs = zip(data.sliceH, data.sliceDeltaE).filter { $0.0.isFinite && $0.1.isFinite }
+            if validPairs.count >= 2 {
+                let hMin = validPairs.map(\.0).min()!
+                let hMax = max(hMin + 1e-9, validPairs.map(\.0).max()!)
+                let eVals = validPairs.map(\.1)
+                var eMin = min(0.0, eVals.min()!)
+                var eMax = max(0.0, eVals.max()!)
+                let ePad = max(1e-8, 0.12 * (eMax - eMin))
+                eMin -= ePad; eMax += ePad
+                func spx(_ hv: Double) -> CGFloat { sPlot.minX + CGFloat((hv - hMin) / (hMax - hMin)) * sPlot.width }
+                func spy(_ ev: Double) -> CGFloat { sPlot.maxY - CGFloat((ev - eMin) / max(1e-12, eMax - eMin)) * sPlot.height }
+                cg.setStrokeColor(CGColor(red: 0.65, green: 0.68, blue: 0.72, alpha: 0.75))
+                cg.move(to: CGPoint(x: sPlot.minX, y: spy(0)))
+                cg.addLine(to: CGPoint(x: sPlot.maxX, y: spy(0)))
+                cg.strokePath()
+                cg.setStrokeColor(CGColor(red: 0.15, green: 0.42, blue: 0.85, alpha: 1))
+                cg.setLineWidth(1.8)
+                for (i, p) in validPairs.enumerated() {
+                    let pt = CGPoint(x: spx(p.0), y: spy(p.1))
+                    if i == 0 { cg.move(to: pt) } else { cg.addLine(to: pt) }
+                }
+                cg.strokePath()
+                if data.sliceHOpt.isFinite {
+                    let xo = spx(data.sliceHOpt)
+                    cg.saveGState()
+                    cg.clip(to: sPlot)
+                    cg.setStrokeColor(CGColor(red: 0.88, green: 0.42, blue: 0.06, alpha: 0.9))
+                    cg.setLineDash(phase: 0, lengths: [4, 3])
+                    cg.move(to: CGPoint(x: xo, y: sPlot.minY))
+                    cg.addLine(to: CGPoint(x: xo, y: sPlot.maxY))
+                    cg.strokePath()
+                    cg.restoreGState()
+                    (String(format: "h_opt = %+.3g", locale: posix, data.sliceHOpt) as NSString).draw(at: CGPoint(x: sPlot.minX, y: sPlot.maxY + 8), withAttributes: tinyAttrs)
+                }
+            }
+        }
+        return asPDF ? makePDFData(pageSize: pageSize, drawFlipped: draw) : makePNGData(pageSize: pageSize, scale: 3.0, drawFlipped: draw)
     }
 }

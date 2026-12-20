@@ -6847,4 +6847,53 @@ public enum PhaseFieldLBFGSSolver {
         )
         return (tree, stats)
     }
+
+    /// Non-mutating fixed-load 3-DOF AL + L-BFGS probe relaxation for Spectral Stability Studio.
+    public static func probeFixedMuAL(
+        model: PhaseFieldFracture2DModel,
+        mu: Double,
+        zInit: [Double],
+        alphaLower: [Double],
+        substrateHistory: SubstratePlasticHistory? = nil,
+        options: PhaseFieldLBFGSOptions = PhaseFieldLBFGSOptions()
+    ) -> (z: [Double], energy: Double, force: Double, converged: Bool) {
+        let precond = BlockSPDPreconditioner(
+            model: model, zRef: zInit, muRef: mu, undamaged: false,
+            kind: options.preconditioner, gmgMinNodes: options.gmgMinNodes
+        )
+        let res = solveLoadStepAL(
+            model: model, zInit: zInit, mu: mu, alphaLower: alphaLower,
+            precond: precond, options: options, substrateHistory: substrateHistory
+        )
+        let force = model.evalState(wFree: res.z, mu: mu, needJac: false, substrateHistory: substrateHistory).force
+        return (res.z, res.baseEval.energy, force, res.converged && res.baseEval.valid)
+    }
+
+    /// Non-mutating fixed-load 5-DOF bilayer AL + L-BFGS probe relaxation for Spectral Stability Studio.
+    public static func probeBilayerFixedMuAL(
+        model: BilayerFracture2DModel,
+        mu: Double,
+        zInit: [Double],
+        alphaLower: [Double],
+        subPlasticHistory: J2PlasticHistory2D? = nil,
+        intSlipHistory: SubstratePlasticHistory? = nil,
+        options: PhaseFieldLBFGSOptions = PhaseFieldLBFGSOptions()
+    ) -> (z: [Double], energy: Double, force: Double, converged: Bool) {
+        let subHist = subPlasticHistory ?? model.makeZeroSubstratePlasticHistory()
+        let precond = Block3SPDPreconditioner(
+            model: model, zRef: zInit, muRef: mu, undamaged: false,
+            kind: options.preconditioner, gmgMinNodes: options.gmgMinNodes,
+            subPlasticHistory: subHist, intSlipHistory: intSlipHistory
+        )
+        let res = solveBilayerLoadStepAL(
+            model: model, zInit: zInit, mu: mu, alphaLower: alphaLower,
+            precond: precond, options: options,
+            subPlasticHistory: subHist, intSlipHistory: intSlipHistory
+        )
+        let force = model.evalState(
+            wFree: res.z, mu: mu, needJac: false,
+            subPlasticHistory: subHist, intSlipHistory: intSlipHistory
+        ).force
+        return (res.z, res.baseEval.energy, force, res.converged && res.baseEval.valid)
+    }
 }

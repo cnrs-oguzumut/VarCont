@@ -1501,7 +1501,7 @@ public final class StudioViewModel {
     }
 
     private var solveTask: Task<Void, Never>? = nil
-    private var solveGeneration: UInt64 = 0
+    public private(set) var solveGeneration: UInt64 = 0
     private var presetSuppressionCount: Int = 0
     public var isSuppressingPresetEdits: Bool { presetSuppressionCount > 0 }
 
@@ -2231,6 +2231,7 @@ public final class StudioViewModel {
         currentProjectURL = nil
         hasUnsavedProjectChanges = true
         loadedSweepRunID = runID
+        solveGeneration &+= 1
         statusText = "\(statusLabel) — ⌘S to Save As .vc"
         refreshPotentialPreview()
     }
