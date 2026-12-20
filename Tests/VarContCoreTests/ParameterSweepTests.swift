@@ -531,26 +531,27 @@ struct ParameterSweepTests {
         #expect(vertBand?.parameterizedByProgress == true)
     }
 
-    @Test("Locale-tolerant parsing, European comma-decimal lists, axis edge cases, and JSON/CSV edge cases")
-    func testLocaleAndSerializationEdgeCases() throws {
-        // Single-value POSIX + European decimal comma + scientific notation
-        #expect(SweepAxisGenerator.parsePOSIXOrLocaleDouble("0.05") == 0.05)
-        #expect(SweepAxisGenerator.parsePOSIXOrLocaleDouble("0,05") == 0.05)
-        #expect(SweepAxisGenerator.parsePOSIXOrLocaleDouble("-1,5e-3") == -1.5e-3)
-        #expect(SweepAxisGenerator.parsePOSIXOrLocaleDouble("1e-6") == 1e-6)
-        #expect(SweepAxisGenerator.parsePOSIXOrLocaleDouble("abc") == nil)
-        #expect(SweepAxisGenerator.parsePOSIXOrLocaleDouble("") == nil)
+    @Test("Strict POSIX dot-decimal parsing, explicit lists, axis edge cases, and JSON/CSV edge cases")
+    func testPOSIXParsingAndSerializationEdgeCases() throws {
+        // Single-value strict POSIX dot decimals and scientific notation; comma decimals rejected
+        #expect(SweepAxisGenerator.parsePOSIXDouble("0.05") == 0.05)
+        #expect(SweepAxisGenerator.parsePOSIXDouble("-1.5e-3") == -1.5e-3)
+        #expect(SweepAxisGenerator.parsePOSIXDouble("1e-6") == 1e-6)
+        #expect(SweepAxisGenerator.parsePOSIXDouble("0,05") == nil)
+        #expect(SweepAxisGenerator.parsePOSIXDouble("-1,5e-3") == nil)
+        #expect(SweepAxisGenerator.parsePOSIXDouble("abc") == nil)
+        #expect(SweepAxisGenerator.parsePOSIXDouble("") == nil)
 
-        // European decimal-comma list separated by semicolons
-        let euRes = SweepAxisGenerator.generate(spacing: .explicitList, start: 0, end: 1, count: 1, explicitText: "0,05; 0,1; 1,5e-1")
-        guard case .success(let euVals) = euRes else {
-            Issue.record("Expected EU comma-decimal list parse success")
+        // Comma-separated POSIX explicit list
+        let listRes = SweepAxisGenerator.generate(spacing: .explicitList, start: 0, end: 1, count: 1, explicitText: "0.05, 0.1, 1.5e-1")
+        guard case .success(let listVals) = listRes else {
+            Issue.record("Expected POSIX explicit list parse success")
             return
         }
-        #expect(euVals.count == 3)
-        #expect(abs(euVals[0] - 0.05) < 1e-12)
-        #expect(abs(euVals[1] - 0.1) < 1e-12)
-        #expect(abs(euVals[2] - 0.15) < 1e-12)
+        #expect(listVals.count == 3)
+        #expect(abs(listVals[0] - 0.05) < 1e-12)
+        #expect(abs(listVals[1] - 0.1) < 1e-12)
+        #expect(abs(listVals[2] - 0.15) < 1e-12)
 
         // Count == 1 & descending linear/log
         if case .success(let single) = SweepAxisGenerator.generate(spacing: .linear, start: 0.42, end: 1.0, count: 1, explicitText: "") {

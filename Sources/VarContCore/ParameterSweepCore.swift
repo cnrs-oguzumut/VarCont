@@ -27,19 +27,11 @@ public enum SweepAxisError: Error, Equatable, Sendable, LocalizedError {
 }
 
 public enum SweepAxisGenerator {
-    /// Parses a finite number in POSIX dot-decimal format (including scientific notation like `1e-6`),
-    /// and also accepts unambiguous European single-comma decimals like `0,05` or `-1,5e-3`.
-    public static func parsePOSIXOrLocaleDouble(_ raw: String) -> Double? {
-        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !s.isEmpty else { return nil }
-        if !s.contains(".") {
-            var commaCount = 0
-            for ch in s where ch == "," { commaCount += 1 }
-            if commaCount == 1 {
-                s = s.replacingOccurrences(of: ",", with: ".")
-            }
-        }
-        guard let v = Double(s), v.isFinite else { return nil }
+    /// Parses a finite number in strict POSIX dot-decimal format (including scientific notation like `1e-6`).
+    /// Comma decimal separators are rejected.
+    public static func parsePOSIXDouble(_ raw: String) -> Double? {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty, let v = Double(s), v.isFinite else { return nil }
         return v
     }
 
@@ -106,20 +98,8 @@ public enum SweepAxisGenerator {
                 raw = vals
             }
         case .explicitList:
-            // Support European decimal-comma lists separated by ';' or whitespace/newlines (e.g. "0,05; 0,1; 0,2")
-            // without breaking standard comma-separated POSIX lists ("0.05, 0.1, 0.2").
-            let hasAltSeparator = explicitText.contains(";") || explicitText.contains("\n") ||
-                explicitText.contains("\r") || explicitText.contains("\t")
-            let hasDot = explicitText.contains(".")
-            let useDecimalCommaMode = !hasDot && (hasAltSeparator || explicitText.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: " ").filter({ !$0.isEmpty }).allSatisfy({ tok in
-                tok.filter({ $0 == "," }).count == 1 && Double(tok.replacingOccurrences(of: ",", with: ".")) != nil
-            }) && explicitText.contains(" "))
-
-            let separators = useDecimalCommaMode
-                ? CharacterSet(charactersIn: "; \t\r\n")
-                : CharacterSet(charactersIn: ",; \t\r\n")
             let tokens = explicitText
-                .components(separatedBy: separators)
+                .components(separatedBy: CharacterSet(charactersIn: ",; \t\r\n"))
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }
             guard !tokens.isEmpty else {
@@ -128,11 +108,7 @@ public enum SweepAxisGenerator {
             var parsed: [Double] = []
             parsed.reserveCapacity(tokens.count)
             for tok in tokens {
-                let value = useDecimalCommaMode ? parsePOSIXOrLocaleDouble(tok) : {
-                    guard let v = Double(tok), v.isFinite else { return nil as Double? }
-                    return v
-                }()
-                guard let v = value else {
+                guard let v = parsePOSIXDouble(tok) else {
                     return .failure(.invalidToken(tok))
                 }
                 parsed.append(v)

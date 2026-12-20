@@ -1010,8 +1010,8 @@ public struct ParameterSweepWindowView: View {
     }
 }
 
-/// Local-buffer POSIX/locale-tolerant numeric text field for Start, End, and Start Seed inputs.
-/// Preserves scientific notation (`1e-6`), avoids grouping spaces, and accepts European single-comma decimals (`0,05`).
+/// Local-buffer numeric text field for Start, End, and Start Seed inputs.
+/// Uses strict POSIX dot / scientific notation (`0.001`, `1e-6`, `-1.5`) without grouping spaces or comma decimals.
 private struct SweepNumericField: View {
     let placeholder: String
     let committedText: String
@@ -1038,7 +1038,7 @@ private struct SweepNumericField: View {
     }
 
     private func commit() {
-        guard let d = SweepAxisGenerator.parsePOSIXOrLocaleDouble(text) else {
+        guard let d = SweepAxisGenerator.parsePOSIXDouble(text) else {
             text = committedText
             return
         }
@@ -1056,7 +1056,7 @@ private struct SweepExplicitListField: View {
     @FocusState private var isFocused: Bool
 
     var body: some View {
-        TextField("e.g. 0.05, 0.1, 0.2, 0.5  (or 0,05; 0,1)", text: $text)
+        TextField("e.g. 0.05, 0.1, 0.2, 0.5", text: $text)
             .textFieldStyle(.roundedBorder)
             .font(.system(size: 11.5, design: .monospaced))
             .disabled(disabled)
@@ -1078,7 +1078,8 @@ private struct SweepExplicitListField: View {
     }
 }
 
-/// Local-buffer numeric text field so typing "-", "0.", "1e-4", "0,05", or clearing never snaps back mid-keystroke.
+/// Local-buffer numeric text field so typing "-", "0.", "1e-4", or clearing never snaps back mid-keystroke.
+/// Accepts strict POSIX dot / scientific notation only.
 private struct CustomNumericCellField: View {
     let placeholder: String
     let committedText: String
@@ -1104,7 +1105,7 @@ private struct CustomNumericCellField: View {
     }
 
     private func commit() {
-        guard let d = SweepAxisGenerator.parsePOSIXOrLocaleDouble(text) else {
+        guard let d = SweepAxisGenerator.parsePOSIXDouble(text) else {
             text = committedText
             return
         }

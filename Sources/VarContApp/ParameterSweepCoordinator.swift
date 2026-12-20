@@ -673,9 +673,9 @@ public final class ParameterSweepCoordinator {
                     let raw = row[m.colIdx]
                     switch m.desc.valueKind {
                     case .integer:
-                        if let d = SweepAxisGenerator.parsePOSIXOrLocaleDouble(raw) { vals[m.id] = .int(SweepParamValue.safeInt(d)) }
+                        if let d = SweepAxisGenerator.parsePOSIXDouble(raw) { vals[m.id] = .int(SweepParamValue.safeInt(d)) }
                     case .float:
-                        if let d = SweepAxisGenerator.parsePOSIXOrLocaleDouble(raw) { vals[m.id] = .double(d) }
+                        if let d = SweepAxisGenerator.parsePOSIXDouble(raw) { vals[m.id] = .double(d) }
                     case .categorical:
                         vals[m.id] = .string(raw)
                     }
