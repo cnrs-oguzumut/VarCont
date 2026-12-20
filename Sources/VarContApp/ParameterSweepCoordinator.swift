@@ -63,6 +63,10 @@ public final class ParameterSweepCoordinator {
     public var plotLogX: Bool = false
     public var plotColormap: SweepPlotColormap = .viridis
     public var gridOverlayColorByAxis2: Bool = false
+    public var plotFitKind: SweepFitModelKind = .none
+    public var heatmapContourMode: SweepHeatmapContourMode = .off
+    public var heatmapThresholdValue: Double = 0.5
+    public var spillEpochValue: Int { spillEpoch }
 
     // Callbacks registered by App scene for Sparkle / file opening
     public var onRunStateChanged: ((Bool) -> Void)? = nil
@@ -905,7 +909,7 @@ public final class ParameterSweepCoordinator {
                 hasBuckling: runHasBuckling,
                 hasSubstrate: runHasSubstrate
             )
-            let summary = SweepSummaryExtractor.extract(from: scalarTree)
+            let summary = SweepSummaryExtractor.extract(from: scalarTree, finalTopology: out.finalTopology)
             let bytes = SweepPreflightValidator.estimateTreeBytes(out.tree)
 
             runs[index].config = out.normalizedConfig

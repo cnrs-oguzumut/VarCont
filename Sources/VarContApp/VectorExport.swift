@@ -502,7 +502,9 @@ public enum VectorExporter {
         showCrackOverlay: Bool = true,
         showQuiver: Bool,
         deformScale: Float,
-        rasterScale: CGFloat = 3.0
+        rasterScale: CGFloat = 3.0,
+        forcedRange: (Float, Float)? = nil,
+        forcedValues: MeshValues? = nil
     ) {
         let localSize = targetRect?.size ?? pageSize
         cg.saveGState()
@@ -543,12 +545,15 @@ public enum VectorExporter {
         }()
         let supportsCrackOverlay = renderSnap.isPhaseField && (mode == .grainOrientation || mode == .grainModulus)
         let includeCrackOverlay = showCrackOverlay && supportsCrackOverlay
-        let (values, vmin, vmax) = Field2DMeshBuilder.buildValues(
+        let (builtValues, autoMin, autoMax) = Field2DMeshBuilder.buildValues(
             for: renderSnap,
             mode: mode,
             version: 1,
             includeCrackOverlay: includeCrackOverlay
         )
+        let values = forcedValues ?? builtValues
+        let vmin = forcedRange?.0 ?? autoMin
+        let vmax = forcedRange?.1 ?? autoMax
         let disps = renderSnap.isPhaseField ? Field2DMeshBuilder.buildDisplacements(for: renderSnap, version: 1, filmOutlineSource: filmOutlineSource) : nil
         let quiver = showQuiver ? Field2DMeshBuilder.buildStrainQuiver(for: renderSnap, version: 1, deformScale: deformScale) : nil
 
@@ -2983,6 +2988,170 @@ public enum VectorExporter {
                 await MainActor.run {
                     vmBox.value?.isExporting = false
                     vmBox.value?.statusText = "Inner frames export failed: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    /// Exports a synchronized side-by-side (A | B) or 3-panel (A | B | Δ = A − B) H.264 `.mp4` comparison movie.
+    public static func exportSideBySideComparisonMP4(
+        labelA: String,
+        labelB: String,
+        modelA: any VariationalModel,
+        modelB: any VariationalModel,
+        pointsA: [BranchPoint],
+        pointsB: [BranchPoint],
+        syncByMu: Bool,
+        includeDiff: Bool,
+        mode: Field2DDisplayMode,
+        colormap: MeshColormap,
+        showWireframe: Bool,
+        deformScale: Float,
+        lockColorRange: Bool,
+        paramLabel: String,
+        onStatus: @MainActor @escaping (String) -> Void
+    ) {
+        guard !pointsA.isEmpty, !pointsB.isEmpty else {
+            onStatus("Both comparison slots need at least one branch point.")
+            return
+        }
+        guard modelA.spatialDimension == 2, modelB.spatialDimension == 2 else {
+            onStatus("Side-by-side .mp4 export currently supports 2D spatial fields.")
+            return
+        }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.mpeg4Movie]
+        panel.canCreateDirectories = true
+        panel.nameFieldStringValue = "varcont_compare.mp4"
+        panel.title = "Export Synchronized Comparison Movie (.mp4)"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        // Build matched (ptA, ptB, muLabel) frame sequence on MainActor before spawning detached encode
+        let pairs: [(a: BranchPoint, b: BranchPoint, label: String)] = {
+            if syncByMu {
+                let lo = max(pointsA.map(\.mu).min() ?? 0.0, pointsB.map(\.mu).min() ?? 0.0)
+                let hi = min(pointsA.map(\.mu).max() ?? 1.0, pointsB.map(\.mu).max() ?? 1.0)
+                let nFrames = max(2, min(120, max(pointsA.count, pointsB.count)))
+                func nearest(_ pts: [BranchPoint], to target: Double) -> BranchPoint {
+                    pts.min(by: { abs($0.mu - target) < abs($1.mu - target) }) ?? pts[0]
+                }
+                if hi > lo + 1e-12 {
+                    return (0..<nFrames).map { i in
+                        let mu = lo + (hi - lo) * Double(i) / Double(nFrames - 1)
+                        return (nearest(pointsA, to: mu), nearest(pointsB, to: mu), String(format: "%@ = %.4g", paramLabel, mu))
+                    }
+                }
+            }
+            let nFrames = min(120, max(pointsA.count, pointsB.count))
+            return (0..<nFrames).map { i in
+                let iA = min(pointsA.count - 1, Int(Double(i) / Double(max(1, nFrames - 1)) * Double(pointsA.count - 1)))
+                let iB = min(pointsB.count - 1, Int(Double(i) / Double(max(1, nFrames - 1)) * Double(pointsB.count - 1)))
+                let pa = pointsA[iA], pb = pointsB[iB]
+                return (pa, pb, String(format: "step %d/%d", i + 1, nFrames))
+            }
+        }()
+
+        onStatus("Encoding \(url.lastPathComponent) (\(pairs.count) frames)…")
+        Task.detached(priority: .userInitiated) {
+            let scopedFile = url.startAccessingSecurityScopedResource()
+            defer { if scopedFile { url.stopAccessingSecurityScopedResource() } }
+
+            func snap2D(model: any VariationalModel, pt: BranchPoint) -> FieldSnapshot2D? {
+                if let pf = model as? any PhaseField2DInspectable {
+                    return pf.fieldSnapshot2D(
+                        zFree: pt.w,
+                        mu: pt.mu,
+                        nodalSubstrateSlip: pt.substrateSlip,
+                        nodalSubstratePlasticStrain: pt.substratePlasticStrain,
+                        nodalSubstrateVonMises: pt.substrateVonMises
+                    )
+                }
+                if case .field2D(let s) = model.spatialSnapshot(wFree: pt.w, mu: pt.mu) {
+                    return s
+                }
+                return nil
+            }
+
+            do {
+                let firstA = snap2D(model: modelA, pt: pairs[0].a)
+                let firstB = snap2D(model: modelB, pt: pairs[0].b)
+                let preGeomA = firstA.map { Field2DMeshBuilder.buildGeometry(for: Field2DMeshBuilder.displaySnapshot(for: $0, mode: mode)) }
+                let preGeomB = firstB.map { Field2DMeshBuilder.buildGeometry(for: Field2DMeshBuilder.displaySnapshot(for: $0, mode: mode)) }
+                let logicalSize = includeDiff ? CGSize(width: 1480, height: 490) : CGSize(width: 1080, height: 520)
+                let fps: Int32 = Int32(max(6, min(16, max(1, pairs.count / 5))))
+                let filename = url.lastPathComponent
+
+                try MP4VideoEncoder.encode(
+                    to: url,
+                    logicalSize: logicalSize,
+                    scale: 2.0,
+                    fps: fps,
+                    frameCount: pairs.count,
+                    frameRepeatCounts: nil,
+                    holdFinalTicks: Int(fps),
+                    onProgress: { done, total in
+                        if done == 1 || done == total || done % 10 == 0 {
+                            Task { @MainActor in onStatus("Encoding \(filename) (\(done)/\(total))…") }
+                        }
+                    },
+                    drawFrameFlipped: { fIdx, cg, effSize in
+                        let pair = pairs[fIdx]
+                        cg.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+                        cg.fill(CGRect(origin: .zero, size: effSize))
+                        guard let sA = snap2D(model: modelA, pt: pair.a),
+                              let sB = snap2D(model: modelB, pt: pair.b) else { return }
+
+                        let rA = Field2DMeshBuilder.buildValues(for: Field2DMeshBuilder.displaySnapshot(for: sA, mode: mode), mode: mode, version: 1)
+                        let rB = Field2DMeshBuilder.buildValues(for: Field2DMeshBuilder.displaySnapshot(for: sB, mode: mode), mode: mode, version: 1)
+                        let sharedRange: (Float, Float)? = lockColorRange
+                            ? (min(rA.vmin, rB.vmin), max(rA.vmax, rB.vmax))
+                            : nil
+                        let nPanels: CGFloat = includeDiff ? 3.0 : 2.0
+                        let pw = effSize.width / nPanels
+
+                        renderField2DFigure(
+                            cg: cg, pageSize: effSize,
+                            targetRect: CGRect(x: 0, y: 0, width: pw, height: effSize.height),
+                            snapshot: sA, precomputedGeometry: preGeomA,
+                            title: "A: \(labelA) · \(pair.label)",
+                            mode: mode, colormap: colormap,
+                            showWireframe: showWireframe, showQuiver: false,
+                            deformScale: deformScale, rasterScale: 2.0,
+                            forcedRange: sharedRange
+                        )
+                        renderField2DFigure(
+                            cg: cg, pageSize: effSize,
+                            targetRect: CGRect(x: pw, y: 0, width: pw, height: effSize.height),
+                            snapshot: sB, precomputedGeometry: preGeomB,
+                            title: "B: \(labelB) · \(pair.label)",
+                            mode: mode, colormap: colormap,
+                            showWireframe: showWireframe, showQuiver: false,
+                            deformScale: deformScale, rasterScale: 2.0,
+                            forcedRange: sharedRange
+                        )
+                        if includeDiff, let diff = SweepCompareDiffHelper.computeDiff(snapA: sA, snapB: sB, mode: mode) {
+                            let maxD = max(1e-5, diff.maxAbs)
+                            renderField2DFigure(
+                                cg: cg, pageSize: effSize,
+                                targetRect: CGRect(x: pw * 2, y: 0, width: pw, height: effSize.height),
+                                snapshot: sA, precomputedGeometry: preGeomA,
+                                title: diff.isResampled ? "Δ = A − B (resampled)" : "Δ = A − B",
+                                mode: mode, colormap: .coolwarm,
+                                showWireframe: false, showQuiver: false,
+                                deformScale: deformScale, rasterScale: 2.0,
+                                forcedRange: (-maxD, maxD),
+                                forcedValues: diff.values
+                            )
+                        }
+                    }
+                )
+                await MainActor.run {
+                    onStatus("Exported \(filename) (\(pairs.count) frames)")
+                    NSWorkspace.shared.activateFileViewerSelecting([url])
+                }
+            } catch {
+                await MainActor.run {
+                    onStatus("Comparison movie failed: \(error.localizedDescription)")
                 }
             }
         }

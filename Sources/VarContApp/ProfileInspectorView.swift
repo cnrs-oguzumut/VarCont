@@ -510,7 +510,9 @@ public struct ProfileInspectorView: View {
                         fftLogScale: $vm.field2DFFTLogScale,
                         stabilityMap: vm.pfStabilityMap,
                         autoSelectConicToken: vm.conicAutoSwitchToken,
-                        suppressAutoDisplaySync: vm.isSuppressingPresetEdits
+                        suppressAutoDisplaySync: vm.isSuppressingPresetEdits,
+                        paramLabel: vm.activeParamLabel,
+                        computeTopologyEvolution: vm.activeModel is any PhaseField2DInspectable ? makeTopologyEvolutionRunner() : nil
                     )
                 }
             } else {
@@ -520,6 +522,37 @@ public struct ProfileInspectorView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(Color(nsColor: .textBackgroundColor))
             }
+        }
+    }
+
+    private func makeTopologyEvolutionRunner() -> @MainActor (Double) async -> [CrackTopologyEvolutionPoint2D] {
+        return { alphaTh in
+            guard let pfInspect = vm.activeModel as? any PhaseField2DInspectable,
+                  let targetBranchID = vm.inspection.active?.branchID ?? vm.tree.branches.first?.id,
+                  let branch = vm.tree.branches.first(where: { $0.id == targetBranchID }) ?? vm.tree.branches.first else {
+                return []
+            }
+            let filmMesh = pfInspect.mesh
+            let ell = vm.pfEll
+            let pts = branch.points
+            return await Task.detached(priority: .userInitiated) {
+                let strideN = max(1, pts.count / 24)
+                var out: [CrackTopologyEvolutionPoint2D] = []
+                var indices: [Int] = Array(stride(from: 0, to: pts.count, by: strideN))
+                if let last = pts.indices.last, indices.last != last { indices.append(last) }
+                let opts = CrackTopologyOptions(alphaThreshold: alphaTh, maxRasterSide: 192)
+                for i in indices {
+                    let bp = pts[i]
+                    var alphaNodes = [Double](repeating: 0.0, count: filmMesh.nNodes)
+                    for nd in 0..<filmMesh.nNodes {
+                        let dof = filmMesh.alphaNodeToCoupled[nd]
+                        if dof >= 0 && dof < bp.w.count { alphaNodes[nd] = bp.w[dof] }
+                    }
+                    let res = CrackTopologyAnalyzer2D.analyze(mesh: filmMesh, alphaAtNodes: alphaNodes, ell: ell, options: opts)
+                    out.append(CrackTopologyEvolutionPoint2D(mu: bp.mu, summary: res.summary))
+                }
+                return out
+            }.value
         }
     }
 }

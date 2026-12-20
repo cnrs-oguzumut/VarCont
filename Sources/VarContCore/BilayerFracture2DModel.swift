@@ -2991,7 +2991,10 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
                 maxAbsU1: base.maxAbsU1,
                 maxAbsU2: base.maxAbsU2,
                 meshKindLabel: base.meshKindLabel + " · 5-DOF Bilayer",
-                meshGeometryTag: base.meshGeometryTag + (subOverlay != nil ? "_pat\(subMesh.elements.count)" : "")
+                meshGeometryTag: base.meshGeometryTag + (subOverlay != nil ? "_pat\(subMesh.elements.count)" : ""),
+                periodicX: base.periodicX,
+                periodicY: base.periodicY,
+                pfEll: base.pfEll
             )
         }
 
@@ -3055,7 +3058,10 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
             maxAbsU1: base.maxAbsU1,
             maxAbsU2: base.maxAbsU2,
             meshKindLabel: base.meshKindLabel + " · 5-DOF Bilayer",
-            meshGeometryTag: base.meshGeometryTag + (subOverlay != nil ? "_pat\(subMesh.elements.count)" : "")
+            meshGeometryTag: base.meshGeometryTag + (subOverlay != nil ? "_pat\(subMesh.elements.count)" : ""),
+            periodicX: base.periodicX,
+            periodicY: base.periodicY,
+            pfEll: base.pfEll
         )
     }
 }

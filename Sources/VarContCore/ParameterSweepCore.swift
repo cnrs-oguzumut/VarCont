@@ -169,6 +169,16 @@ public enum SweepSummaryMetric: String, CaseIterable, Identifiable, Codable, Sen
     case secondaryBifCount = "Secondary BPs"
     case elapsedSeconds = "Elapsed Time (s)"
 
+    // 2D Crack-Network Topology & Fragmentation Metrics (final state)
+    case finalFragmentCount = "Fragment Count"
+    case meanFragmentArea = "Mean Fragment Area"
+    case largestFragmentFraction = "Largest Fragment Fraction"
+    case meanCrackSpacing = "Mean Crack Spacing λ"
+    case crackTipCount = "Free Crack Tips"
+    case tJunctionCount = "T-Junctions"
+    case yJunctionCount = "Y-Junctions"
+    case crackOrientationOrder = "Crack Order S₂"
+
     public var id: String { rawValue }
 
     public var csvColumnName: String {
@@ -199,6 +209,14 @@ public enum SweepSummaryMetric: String, CaseIterable, Identifiable, Codable, Sen
         case .maxwellCount: return "maxwell_count"
         case .secondaryBifCount: return "secondary_bp_count"
         case .elapsedSeconds: return "elapsed_seconds"
+        case .finalFragmentCount: return "fragment_count"
+        case .meanFragmentArea: return "mean_fragment_area"
+        case .largestFragmentFraction: return "largest_fragment_fraction"
+        case .meanCrackSpacing: return "mean_crack_spacing"
+        case .crackTipCount: return "crack_tip_count"
+        case .tJunctionCount: return "t_junction_count"
+        case .yJunctionCount: return "y_junction_count"
+        case .crackOrientationOrder: return "crack_order_s2"
         }
     }
 
@@ -232,6 +250,14 @@ public enum SweepSummaryMetric: String, CaseIterable, Identifiable, Codable, Sen
         case .maxwellCount: return "Maxwells"
         case .secondaryBifCount: return "2° BPs"
         case .elapsedSeconds: return "Time (s)"
+        case .finalFragmentCount: return "N_frag"
+        case .meanFragmentArea: return "⟨A_frag⟩"
+        case .largestFragmentFraction: return "f_max"
+        case .meanCrackSpacing: return "λ_crack"
+        case .crackTipCount: return "N_tips"
+        case .tJunctionCount: return "N_T"
+        case .yJunctionCount: return "N_Y"
+        case .crackOrientationOrder: return "S₂"
         }
     }
 
@@ -253,7 +279,10 @@ public enum SweepSummaryMetric: String, CaseIterable, Identifiable, Codable, Sen
             return isPF && hasSubstrate
         case .peakAbsWz, .maxBendingEnergy:
             return isPF2D && hasBuckling
-        case .finalIntactStress11, .finalIntactVonMises, .finalIntactAreaFraction:
+        case .finalIntactStress11, .finalIntactVonMises, .finalIntactAreaFraction,
+             .finalFragmentCount, .meanFragmentArea, .largestFragmentFraction,
+             .meanCrackSpacing, .crackTipCount, .tJunctionCount, .yJunctionCount,
+             .crackOrientationOrder:
             return isPF2D
         }
     }
@@ -286,6 +315,14 @@ public enum SweepSummaryMetric: String, CaseIterable, Identifiable, Codable, Sen
         case .maxwellCount: return Double(summary.maxwellCount)
         case .secondaryBifCount: return Double(summary.secondaryBifCount)
         case .elapsedSeconds: return summary.elapsedSeconds
+        case .finalFragmentCount: return Double(summary.finalFragmentCount)
+        case .meanFragmentArea: return summary.meanFragmentArea
+        case .largestFragmentFraction: return summary.largestFragmentFraction
+        case .meanCrackSpacing: return summary.meanCrackSpacing
+        case .crackTipCount: return Double(summary.crackTipCount)
+        case .tJunctionCount: return Double(summary.tJunctionCount)
+        case .yJunctionCount: return Double(summary.yJunctionCount)
+        case .crackOrientationOrder: return summary.crackOrientationOrder
         }
     }
 }
@@ -318,6 +355,14 @@ public struct SweepRunSummary: Codable, Sendable, Equatable {
     public var secondaryBifCount: Int = 0
     public var pointCount: Int = 0
     public var elapsedSeconds: Double = 0.0
+    public var finalFragmentCount: Int = 0
+    public var meanFragmentArea: Double = .nan
+    public var largestFragmentFraction: Double = .nan
+    public var meanCrackSpacing: Double = .nan
+    public var crackTipCount: Int = 0
+    public var tJunctionCount: Int = 0
+    public var yJunctionCount: Int = 0
+    public var crackOrientationOrder: Double = .nan
 
     public init(
         peakForce: Double = .nan,
@@ -346,7 +391,15 @@ public struct SweepRunSummary: Codable, Sendable, Equatable {
         maxwellCount: Int = 0,
         secondaryBifCount: Int = 0,
         pointCount: Int = 0,
-        elapsedSeconds: Double = 0.0
+        elapsedSeconds: Double = 0.0,
+        finalFragmentCount: Int = 0,
+        meanFragmentArea: Double = .nan,
+        largestFragmentFraction: Double = .nan,
+        meanCrackSpacing: Double = .nan,
+        crackTipCount: Int = 0,
+        tJunctionCount: Int = 0,
+        yJunctionCount: Int = 0,
+        crackOrientationOrder: Double = .nan
     ) {
         self.peakForce = peakForce
         self.muAtPeakForce = muAtPeakForce
@@ -375,6 +428,14 @@ public struct SweepRunSummary: Codable, Sendable, Equatable {
         self.secondaryBifCount = secondaryBifCount
         self.pointCount = pointCount
         self.elapsedSeconds = elapsedSeconds
+        self.finalFragmentCount = finalFragmentCount
+        self.meanFragmentArea = meanFragmentArea
+        self.largestFragmentFraction = largestFragmentFraction
+        self.meanCrackSpacing = meanCrackSpacing
+        self.crackTipCount = crackTipCount
+        self.tJunctionCount = tJunctionCount
+        self.yJunctionCount = yJunctionCount
+        self.crackOrientationOrder = crackOrientationOrder
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -384,6 +445,8 @@ public struct SweepRunSummary: Codable, Sendable, Equatable {
         case peakAbsWz, maxBendingEnergy, finalIntactStress11, finalIntactVonMises
         case finalIntactAreaFraction, convergedStepPercent
         case branchCount, foldCount, maxwellCount, secondaryBifCount, pointCount, elapsedSeconds
+        case finalFragmentCount, meanFragmentArea, largestFragmentFraction, meanCrackSpacing
+        case crackTipCount, tJunctionCount, yJunctionCount, crackOrientationOrder
     }
 
     public init(from decoder: Decoder) throws {
@@ -415,6 +478,14 @@ public struct SweepRunSummary: Codable, Sendable, Equatable {
         secondaryBifCount = try c.decodeIfPresent(Int.self, forKey: .secondaryBifCount) ?? 0
         pointCount = try c.decodeIfPresent(Int.self, forKey: .pointCount) ?? 0
         elapsedSeconds = try c.decodeIfPresent(Double.self, forKey: .elapsedSeconds) ?? 0.0
+        finalFragmentCount = try c.decodeIfPresent(Int.self, forKey: .finalFragmentCount) ?? 0
+        meanFragmentArea = try c.decodeIfPresent(Double.self, forKey: .meanFragmentArea) ?? .nan
+        largestFragmentFraction = try c.decodeIfPresent(Double.self, forKey: .largestFragmentFraction) ?? .nan
+        meanCrackSpacing = try c.decodeIfPresent(Double.self, forKey: .meanCrackSpacing) ?? .nan
+        crackTipCount = try c.decodeIfPresent(Int.self, forKey: .crackTipCount) ?? 0
+        tJunctionCount = try c.decodeIfPresent(Int.self, forKey: .tJunctionCount) ?? 0
+        yJunctionCount = try c.decodeIfPresent(Int.self, forKey: .yJunctionCount) ?? 0
+        crackOrientationOrder = try c.decodeIfPresent(Double.self, forKey: .crackOrientationOrder) ?? .nan
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -449,6 +520,14 @@ public struct SweepRunSummary: Codable, Sendable, Equatable {
         try c.encode(secondaryBifCount, forKey: .secondaryBifCount)
         try c.encode(pointCount, forKey: .pointCount)
         try enc(elapsedSeconds, .elapsedSeconds)
+        try c.encode(finalFragmentCount, forKey: .finalFragmentCount)
+        try enc(meanFragmentArea, .meanFragmentArea)
+        try enc(largestFragmentFraction, .largestFragmentFraction)
+        try enc(meanCrackSpacing, .meanCrackSpacing)
+        try c.encode(crackTipCount, forKey: .crackTipCount)
+        try c.encode(tJunctionCount, forKey: .tJunctionCount)
+        try c.encode(yJunctionCount, forKey: .yJunctionCount)
+        try enc(crackOrientationOrder, .crackOrientationOrder)
     }
 }
 
@@ -789,7 +868,8 @@ public enum SweepSummaryExtractor {
         from scalar: SweepScalarTree,
         formulation: FormulationKind? = nil,
         hasBuckling: Bool? = nil,
-        hasSubstrate: Bool? = nil
+        hasSubstrate: Bool? = nil,
+        finalTopology: CrackTopologySummary2D? = nil
     ) -> SweepRunSummary {
         let effForm = formulation ?? scalar.formulation
         let effBuck = hasBuckling ?? scalar.hasBuckling
@@ -894,6 +974,17 @@ public enum SweepSummaryExtractor {
                 let propThreshold = firstFiniteGamma + max(minDelta, 0.05 * abs(firstFiniteGamma))
                 s.propagationOnsetMu = firstCrossingMu(points: primary, threshold: propThreshold) { $0.extra.crackLength }
             }
+        }
+
+        if let topo = finalTopology {
+            s.finalFragmentCount = topo.fragmentCount
+            s.meanFragmentArea = topo.meanFragmentArea
+            s.largestFragmentFraction = topo.largestFragmentFraction
+            s.meanCrackSpacing = topo.meanCrackSpacing
+            s.crackTipCount = topo.freeTipCount
+            s.tJunctionCount = topo.tJunctionCount
+            s.yJunctionCount = topo.yJunctionCount
+            s.crackOrientationOrder = topo.orientationOrderS2
         }
 
         return s

@@ -26,11 +26,13 @@ public struct ParameterSweepWindowView: View {
         case curves = "Overlaid Curves"
         case metric = "Metric / Heatmap"
         case table = "Results Table"
+        case compare = "Compare"
         var id: String { rawValue }
     }
 
     @State private var activeTab: ResultsTab = .curves
     @State private var tableSortOrder = [KeyPathComparator(\SweepTableRow.index)]
+    @State private var compareState = SweepCompareState()
 
     public init(coordinator: ParameterSweepCoordinator, vm: StudioViewModel) {
         self.coordinator = coordinator
@@ -734,7 +736,7 @@ public struct ParameterSweepWindowView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(width: 360)
+                .frame(width: 430)
 
                 Spacer()
 
@@ -757,6 +759,8 @@ public struct ParameterSweepWindowView: View {
                 SweepMetricPlotView(coordinator: coordinator, vm: vm, openMainWindow: { openWindow(id: "main") })
             case .table:
                 resultsTableView
+            case .compare:
+                SweepCompareView(coordinator: coordinator, state: compareState)
             }
         }
     }

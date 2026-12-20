@@ -2936,7 +2936,10 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
                 maxAbsU1: maxAbsU1,
                 maxAbsU2: maxAbsU2,
                 meshKindLabel: "C⁰ Q1 Unstructured",
-                meshGeometryTag: geomTag
+                meshGeometryTag: geomTag,
+                periodicX: false,
+                periodicY: false,
+                pfEll: ell
             )
         }
 
@@ -3119,7 +3122,10 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
             maxAbsU1: maxAbsU1,
             maxAbsU2: maxAbsU2,
             meshKindLabel: meshLabel,
-            meshGeometryTag: geomTag
+            meshGeometryTag: geomTag,
+            periodicX: mesh.isStructured && mesh.bcX == .periodic,
+            periodicY: mesh.isStructured && mesh.bcY == .periodic,
+            pfEll: ell
         )
     }
 

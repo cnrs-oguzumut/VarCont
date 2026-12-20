@@ -1235,6 +1235,31 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
         public let statusText: String
         public let elapsedSeconds: Double
         public let wasCancelled: Bool
+        public let finalTopology: CrackTopologySummary2D?
+
+        public init(
+            normalizedConfig: SimulationModelConfig,
+            tree: BifurcationTree,
+            activeContinuationOptions: ContinuationOptions,
+            activeFormulation: FormulationKind,
+            activeParamLabel: String,
+            activeNe: Int,
+            statusText: String,
+            elapsedSeconds: Double,
+            wasCancelled: Bool,
+            finalTopology: CrackTopologySummary2D? = nil
+        ) {
+            self.normalizedConfig = normalizedConfig
+            self.tree = tree
+            self.activeContinuationOptions = activeContinuationOptions
+            self.activeFormulation = activeFormulation
+            self.activeParamLabel = activeParamLabel
+            self.activeNe = activeNe
+            self.statusText = statusText
+            self.elapsedSeconds = elapsedSeconds
+            self.wasCancelled = wasCancelled
+            self.finalTopology = finalTopology
+        }
     }
 
     public enum HeadlessSolveError: Error, Sendable, LocalizedError {
@@ -1390,6 +1415,26 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
             statusText = "Cancelled"
         }
 
+        var finalTopo: CrackTopologySummary2D? = nil
+        if !cancelled,
+           let pfInspect = model as? any PhaseField2DInspectable,
+           let lastPt = resultTree.branches.first?.points.last ?? resultTree.trivialSamples.last {
+            let filmMesh = pfInspect.mesh
+            let nNodes = filmMesh.nNodes
+            var alphaNodes = [Double](repeating: 0.0, count: nNodes)
+            for nd in 0..<nNodes {
+                let dof = filmMesh.alphaNodeToCoupled[nd]
+                if dof >= 0 && dof < lastPt.w.count {
+                    alphaNodes[nd] = lastPt.w[dof]
+                }
+            }
+            finalTopo = CrackTopologyAnalyzer2D.analyze(
+                mesh: filmMesh,
+                alphaAtNodes: alphaNodes,
+                ell: norm.pfEll
+            ).summary
+        }
+
         return .success(HeadlessSolveOutput(
             normalizedConfig: norm,
             tree: resultTree,
@@ -1399,7 +1444,8 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
             activeNe: model.referenceElementCount,
             statusText: statusText,
             elapsedSeconds: wallElapsed,
-            wasCancelled: cancelled
+            wasCancelled: cancelled,
+            finalTopology: finalTopo
         ))
     }
 }
