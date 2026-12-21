@@ -403,6 +403,7 @@ public final class StudioViewModel {
     public var pfLBFGSPreconditioner: PhaseFieldPreconditionerKind = .adaptiveBlockSPD
     public var pfLBFGSLoadSteps: Int = 48
     public var pfLBFGSHistoryM: Int = 15
+    public var pfLBFGSMaxItersPerStep: Int = SimulationModelConfig.defaultLBFGSMaxItersPerStep
     public var pfLBFGSGradTol: Double = 1e-5
     public var pfLBFGSNoiseAmp: Double = 0.01
     public var pfLBFGSNoiseSeed: Int = 42
@@ -1047,6 +1048,8 @@ public final class StudioViewModel {
                 params["gpuAcceleration"] = "\(pfUseGPUAcceleration)"
                 params["adaptiveLoadStepping"] = "\(pfAdaptiveLoadStepping)"
                 params["loadSteps"] = "\(pfLBFGSLoadSteps)"
+                params["lbfgsHistoryM"] = "\(max(3, min(60, pfLBFGSHistoryM)))"
+                params["lbfgsMaxItersPerStep"] = "\(max(SimulationModelConfig.minLBFGSMaxItersPerStep, min(SimulationModelConfig.maxLBFGSMaxItersPerStep, pfLBFGSMaxItersPerStep)))"
                 params["gradTol"] = String(format: "%.3e", pfLBFGSGradTol)
                 params["noiseAmp"] = String(format: "%.4g", pfLBFGSNoiseAmp)
                 params["noiseSeed"] = "\(pfLBFGSNoiseSeed)"
@@ -1121,7 +1124,8 @@ public final class StudioViewModel {
                 params["lbfgsBackend"] = pfLBFGSBackend.rawValue
                 params["lbfgsPreconditioner"] = pfLBFGSPreconditioner.rawValue
                 params["lbfgsLoadSteps"] = "\(pfLBFGSLoadSteps)"
-                params["lbfgsHistoryM"] = "\(pfLBFGSHistoryM)"
+                params["lbfgsHistoryM"] = "\(max(3, min(60, pfLBFGSHistoryM)))"
+                params["lbfgsMaxItersPerStep"] = "\(max(SimulationModelConfig.minLBFGSMaxItersPerStep, min(SimulationModelConfig.maxLBFGSMaxItersPerStep, pfLBFGSMaxItersPerStep)))"
                 params["lbfgsGradTol"] = String(format: "%.3e", pfLBFGSGradTol)
                 params["lbfgsNoiseAmp"] = String(format: "%.3e", pfLBFGSNoiseAmp)
                 params["lbfgsNoiseSeed"] = "\(pfLBFGSNoiseSeed)"
@@ -1146,7 +1150,8 @@ public final class StudioViewModel {
             if oneDSolverMode == .quasiStaticLBFGS {
                 params["lbfgsBackend"] = pfLBFGSBackend.rawValue
                 params["lbfgsLoadSteps"] = "\(oneDLBFGSLoadSteps)"
-                params["lbfgsHistoryM"] = "\(pfLBFGSHistoryM)"
+                params["lbfgsHistoryM"] = "\(max(3, min(60, pfLBFGSHistoryM)))"
+                params["lbfgsMaxItersPerStep"] = "\(max(SimulationModelConfig.minLBFGSMaxItersPerStep, min(SimulationModelConfig.maxLBFGSMaxItersPerStep, pfLBFGSMaxItersPerStep)))"
                 params["lbfgsGradTol"] = String(format: "%.3e", oneDLBFGSGradTol)
                 params["lbfgsNoiseAmp"] = String(format: "%.3e", oneDLBFGSNoiseAmp)
                 params["lbfgsNoiseSeed"] = "\(pfLBFGSNoiseSeed)"
@@ -1670,6 +1675,10 @@ public final class StudioViewModel {
             pfLBFGSPreconditioner: pfLBFGSPreconditioner,
             pfLBFGSLoadSteps: pfLBFGSLoadSteps,
             pfLBFGSHistoryM: pfLBFGSHistoryM,
+            pfLBFGSMaxItersPerStep: max(
+                SimulationModelConfig.minLBFGSMaxItersPerStep,
+                min(SimulationModelConfig.maxLBFGSMaxItersPerStep, pfLBFGSMaxItersPerStep)
+            ),
             pfLBFGSGradTol: pfLBFGSGradTol,
             pfLBFGSNoiseAmp: pfLBFGSNoiseAmp,
             pfLBFGSNoiseSeed: pfLBFGSNoiseSeed,
@@ -1869,6 +1878,7 @@ public final class StudioViewModel {
         pfLBFGSPreconditioner = c.pfLBFGSPreconditioner
         pfLBFGSLoadSteps = c.pfLBFGSLoadSteps
         pfLBFGSHistoryM = c.pfLBFGSHistoryM
+        pfLBFGSMaxItersPerStep = c.clampedLBFGSMaxItersPerStep
         pfLBFGSGradTol = c.pfLBFGSGradTol
         pfLBFGSNoiseAmp = c.pfLBFGSNoiseAmp
         pfLBFGSNoiseSeed = c.pfLBFGSNoiseSeed
@@ -2431,6 +2441,7 @@ public final class StudioViewModel {
         pfSolverMode = .continuation
         pfLBFGSLoadSteps = 48
         pfLBFGSHistoryM = 15
+        pfLBFGSMaxItersPerStep = SimulationModelConfig.defaultLBFGSMaxItersPerStep
         pfLBFGSGradTol = 1e-5
         pfLBFGSNoiseAmp = 0.01
         pfLBFGSComputeStability = false

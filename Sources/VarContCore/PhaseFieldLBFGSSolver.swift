@@ -31,6 +31,7 @@ public enum PhaseFieldSolverMode: String, CaseIterable, Identifiable, Sendable, 
 public enum PhaseFieldPreconditionerKind: String, CaseIterable, Identifiable, Sendable, Codable {
     case fixedUndamagedMTM = "Fixed MTM"
     case adaptiveBlockSPD = "Adaptive SPD"
+    case coupledLDU = "Coupled LDU"
     case geometricMultigrid = "Geometric MG"
 
     public var id: String { rawValue }
@@ -794,6 +795,9 @@ public struct PhaseFieldLBFGSOptions: Sendable, Equatable {
     public var preconditioner: PhaseFieldPreconditionerKind
     public var historyM: Int
     public var maxLBFGSIters: Int
+    /// Optional total per-load-step iteration cap across all Augmented-Lagrangian outer passes.
+    /// When `nil`, the legacy cap `max(maxLBFGSIters * alMaxOuter, min(6000, maxLBFGSIters * 8))` is used.
+    public var maxStepIters: Int?
     public var gradTol: Double
     public var alMaxOuter: Int
     public var alConstraintTol: Double
@@ -839,6 +843,7 @@ public struct PhaseFieldLBFGSOptions: Sendable, Equatable {
         preconditioner: PhaseFieldPreconditionerKind = .adaptiveBlockSPD,
         historyM: Int = 15,
         maxLBFGSIters: Int = 500,
+        maxStepIters: Int? = nil,
         gradTol: Double = 1e-5,
         alMaxOuter: Int = 8,
         alConstraintTol: Double = 1e-5,
@@ -867,6 +872,7 @@ public struct PhaseFieldLBFGSOptions: Sendable, Equatable {
         self.preconditioner = preconditioner
         self.historyM = historyM
         self.maxLBFGSIters = maxLBFGSIters
+        self.maxStepIters = maxStepIters.map { max(60, min(200_000, $0)) }
         self.gradTol = gradTol
         self.alMaxOuter = alMaxOuter
         self.alConstraintTol = alConstraintTol
@@ -1117,12 +1123,32 @@ private func trialAlphaJumps(
 ///    scaling smoothly up to `1024 x 1024` Q1 meshes.
 public enum PhaseFieldLBFGSSolver {
 
+    private static func resolveStepIterationBudget(
+        options: PhaseFieldLBFGSOptions
+    ) -> (perPassMax: Int, maxTotalStepIters: Int, maxTotalPasses: Int) {
+        let maxOuter = max(1, options.alMaxOuter)
+        let perPassMax = max(60, options.maxLBFGSIters)
+        if let explicitCap = options.maxStepIters {
+            let maxTotalStepIters = max(60, min(200_000, explicitCap))
+            let passesForBudget = (maxTotalStepIters + perPassMax - 1) / perPassMax
+            let maxTotalPasses = max(maxOuter + 8, passesForBudget + 4)
+            return (perPassMax, maxTotalStepIters, maxTotalPasses)
+        } else {
+            let maxTotalStepIters = max(options.maxLBFGSIters * maxOuter, min(6000, options.maxLBFGSIters * 8))
+            let maxTotalPasses = maxOuter + 8
+            return (perPassMax, maxTotalStepIters, maxTotalPasses)
+        }
+    }
+
     // MARK: - Block-SPD Preconditioner Wrapper
 
     private final class BlockSPDPreconditioner {
         let mesh: QuadMesh2D
         let useGMGU: Bool
         let useGMGA: Bool
+        let usesCoupledLDU: Bool
+        let kuaPattern: SparseRectangularPattern?
+        var kUA: SparseRectangularCSC?
         var cholU: SparseCholeskyFactor?
         var cholA: SparseCholeskyFactor?
         var gmgU: StructuredBlockGMG?
@@ -1132,6 +1158,7 @@ public enum PhaseFieldLBFGSSolver {
         private(set) var lastBakedALDiag: [Double]? = nil
         private(set) var lastMechAlpha: [Double]
         private(set) var lastMechSubP: [Double] = []
+        private(set) var lastMechMu: Double = .nan
         var hasALDiagBaked: Bool { lastBakedALDiag != nil }
 
         init(
@@ -1148,6 +1175,8 @@ public enum PhaseFieldLBFGSSolver {
             let eligible = (kind == .geometricMultigrid) && StructuredBlockGMG.isEligible(mesh: mesh, minNodes: gmgMin)
             self.useGMGU = eligible && mesh.nFreeU > 0
             self.useGMGA = eligible
+            self.usesCoupledLDU = (kind == .coupledLDU) && mesh.nFreeU > 0 && !self.useGMGU && !self.useGMGA
+            self.kuaPattern = self.usesCoupledLDU ? model.buildCouplingKuaPattern() : nil
 
             if useGMGU || useGMGA {
                 let (builtU, builtA) = PhaseFieldLBFGSSolver.run2Parallel(parallel: mesh.nFree >= 8192) {
@@ -1169,6 +1198,15 @@ public enum PhaseFieldLBFGSSolver {
                 let (fU, fA) = PhaseFieldLBFGSSolver.factor2Blocks(kU, hA, parallel: mesh.nFree >= 8192)
                 self.cholU = fU
                 self.cholA = fA
+            }
+
+            if self.usesCoupledLDU, !undamaged, let pat = self.kuaPattern {
+                let built = model.assembleCouplingBlockKua(pattern: pat, zFree: zRef, mu: muRef)
+                self.kUA = built.values.allSatisfy(\.isFinite) ? built : nil
+                self.lastMechMu = muRef
+            } else {
+                self.kUA = nil
+                self.lastMechMu = .nan
             }
 
             self.lastBakedALDiag = alphaDiagExtra
@@ -1220,12 +1258,33 @@ public enum PhaseFieldLBFGSSolver {
                 self.cholU = fU
                 self.cholA = fA
             }
+            if self.usesCoupledLDU, let pat = self.kuaPattern {
+                let built = model.assembleCouplingBlockKua(pattern: pat, zFree: zRef, mu: muRef)
+                self.kUA = built.values.allSatisfy(\.isFinite) ? built : nil
+                self.lastMechMu = muRef
+            }
             self.lastBakedALDiag = alphaDiagExtra
             for nd in 0..<mesh.nNodes {
                 lastMechAlpha[nd] = min(1.0, max(0.0, zRef[mesh.alphaNodeToCoupled[nd]]))
             }
             self.lastMechSubP = substrateHistory?.p ?? []
             self.refreshCount += 1
+        }
+
+        func refreshCouplingOnly(
+            model: PhaseFieldFracture2DModel,
+            zRef: [Double],
+            muRef: Double
+        ) {
+            guard usesCoupledLDU, let pat = kuaPattern else { return }
+            let built = model.assembleCouplingBlockKua(pattern: pat, zFree: zRef, mu: muRef)
+            self.kUA = built.values.allSatisfy(\.isFinite) ? built : nil
+            self.lastMechMu = muRef
+        }
+
+        func needsCouplingRefresh(muRef: Double) -> Bool {
+            guard usesCoupledLDU else { return false }
+            return !lastMechMu.isFinite || abs(muRef - lastMechMu) > 0.02 * max(0.25, abs(lastMechMu))
         }
 
         func needsAlphaRefresh(_ alphaDiagExtra: [Double]?) -> Bool {
@@ -1238,9 +1297,10 @@ public enum PhaseFieldLBFGSSolver {
             alphaThreshold: Double = 0.08,
             plasticThreshold: Double = 1e-3
         ) -> Bool {
+            let effAlphaThresh = usesCoupledLDU ? min(alphaThreshold, 0.05) : alphaThreshold
             for nd in 0..<mesh.nNodes {
                 let a = min(1.0, max(0.0, zRef[mesh.alphaNodeToCoupled[nd]]))
-                if abs(a - lastMechAlpha[nd]) > alphaThreshold { return true }
+                if abs(a - lastMechAlpha[nd]) > effAlphaThresh { return true }
             }
             if let sh = substrateHistory {
                 if PhaseFieldLBFGSSolver.maxPlasticHistoryDelta(current: sh.p, previous: lastMechSubP) > plasticThreshold {
@@ -1293,9 +1353,28 @@ public enum PhaseFieldLBFGSSolver {
             return out
         }
 
-        /// Apply `x = P^(-1) * b` using either cached Cholesky factors or O(N) GMG V-cycles.
+        /// Apply `x = P^(-1) * b` using cached Cholesky factors (block-diagonal or exact Block-LDU) or O(N) GMG V-cycles.
         func applyInverse(_ b: [Double]) -> [Double] {
             if !usesGMG {
+                if usesCoupledLDU, let kua = kUA, let cU = cholU, let cA = cholA {
+                    let nU = mesh.nFreeU
+                    let nA = mesh.nNodes
+                    var bU = [Double](repeating: 0.0, count: nU)
+                    for iu in 0..<nU { bU[iu] = b[mesh.uSubToCoupled[iu]] }
+                    var rA = [Double](repeating: 0.0, count: nA)
+                    for nd in 0..<nA { rA[nd] = b[mesh.alphaNodeToCoupled[nd]] }
+
+                    let u0 = cU.solve(bU)
+                    let kAuU = kua.transposeMatVec(u0)
+                    for nd in 0..<nA { rA[nd] -= kAuU[nd] }
+                    let xA = cA.solve(rA)
+                    let corrU = cU.solve(kua.matVec(xA))
+
+                    var out = [Double](repeating: 0.0, count: mesh.nFree)
+                    for iu in 0..<nU { out[mesh.uSubToCoupled[iu]] = u0[iu] - corrU[iu] }
+                    for nd in 0..<nA { out[mesh.alphaNodeToCoupled[nd]] = xA[nd] }
+                    return out
+                }
                 return mapCholeskyBlocks(b) { $0.solve($1) }
             }
             let nU = mesh.nFreeU
@@ -1333,12 +1412,49 @@ public enum PhaseFieldLBFGSSolver {
 
         /// MTM Cholesky half-factor gradient map `g_z = M^(-1) g_x` where `P = M M^T`.
         func applyHalfInverse(_ g: [Double]) -> [Double] {
-            mapCholeskyBlocks(g) { $0.applyHalfInverse($1) }
+            if usesCoupledLDU, let kua = kUA, !usesGMG, let cU = cholU, let cA = cholA {
+                let nU = mesh.nFreeU
+                let nA = mesh.nNodes
+                var bU = [Double](repeating: 0.0, count: nU)
+                for iu in 0..<nU { bU[iu] = g[mesh.uSubToCoupled[iu]] }
+                var rA = [Double](repeating: 0.0, count: nA)
+                for nd in 0..<nA { rA[nd] = g[mesh.alphaNodeToCoupled[nd]] }
+
+                let yU = cU.applyHalfInverse(bU)
+                let uSol = cU.applyHalfInverseTranspose(yU)
+                let kAuU = kua.transposeMatVec(uSol)
+                for nd in 0..<nA { rA[nd] -= kAuU[nd] }
+                let yA = cA.applyHalfInverse(rA)
+
+                var out = [Double](repeating: 0.0, count: mesh.nFree)
+                for iu in 0..<nU { out[mesh.uSubToCoupled[iu]] = yU[iu] }
+                for nd in 0..<nA { out[mesh.alphaNodeToCoupled[nd]] = yA[nd] }
+                return out
+            }
+            return mapCholeskyBlocks(g) { $0.applyHalfInverse($1) }
         }
 
         /// MTM Cholesky half-factor displacement map `dx = M^(-T) z` (exact adjoint of `applyHalfInverse`).
         func applyHalfInverseTranspose(_ z: [Double]) -> [Double] {
-            mapCholeskyBlocks(z) { $0.applyHalfInverseTranspose($1) }
+            if usesCoupledLDU, let kua = kUA, !usesGMG, let cU = cholU, let cA = cholA {
+                let nU = mesh.nFreeU
+                let nA = mesh.nNodes
+                var tmpU = [Double](repeating: 0.0, count: nU)
+                for iu in 0..<nU { tmpU[iu] = z[mesh.uSubToCoupled[iu]] }
+                var bA = [Double](repeating: 0.0, count: nA)
+                for nd in 0..<nA { bA[nd] = z[mesh.alphaNodeToCoupled[nd]] }
+
+                let dxA = cA.applyHalfInverseTranspose(bA)
+                let wU = cU.applyHalfInverse(kua.matVec(dxA))
+                for iu in 0..<nU { tmpU[iu] -= wU[iu] }
+                let dxU = cU.applyHalfInverseTranspose(tmpU)
+
+                var out = [Double](repeating: 0.0, count: mesh.nFree)
+                for iu in 0..<nU { out[mesh.uSubToCoupled[iu]] = dxU[iu] }
+                for nd in 0..<nA { out[mesh.alphaNodeToCoupled[nd]] = dxA[nd] }
+                return out
+            }
+            return mapCholeskyBlocks(z) { $0.applyHalfInverseTranspose($1) }
         }
     }
 
@@ -1738,7 +1854,7 @@ public enum PhaseFieldLBFGSSolver {
         gpuMinElements: Int = MetalComputeSupport.defaultMinElements
     ) -> LBFGSResult {
         let n = model.mesh.nFree
-        let mCap = max(3, min(40, historyM))
+        let mCap = max(3, min(60, historyM))
         var z = zInit
         var ev = evalAugmentedLagrangian(
             model: model, z: z, mu: mu, alphaLower: alphaLower, lamLo: lamLo, lamHi: lamHi, gamma: gammaAL,
@@ -1874,6 +1990,7 @@ public enum PhaseFieldLBFGSSolver {
                 if allowAdaptiveRefresh && itersSinceRefresh >= 4 {
                     let alDiag = buildALDiagWeights(model: model, z: z, alphaLower: alphaLower, lamLo: lamLo, lamHi: lamHi, gamma: gammaAL)
                     precond.refresh(model: model, zRef: z, muRef: mu, alphaDiagExtra: alDiag, substrateHistory: substrateHistory)
+                    for nd in 0..<model.mesh.nNodes { lastRefreshAlpha[nd] = z[model.mesh.alphaNodeToCoupled[nd]] }
                     pg = precond.applyInverse(ev.grad)
                     gNormP = sqrt(max(0.0, dot(ev.grad, pg)))
                     itersSinceRefresh = 0
@@ -1897,11 +2014,14 @@ public enum PhaseFieldLBFGSSolver {
             iters += 1
             itersSinceRefresh += 1
 
-            // Adaptive block-SPD refresh during violent snap-through crack propagation
+            // Adaptive block-SPD / Block-LDU refresh during violent snap-through crack propagation
             var didRefresh = false
-            if allowAdaptiveRefresh && itersSinceRefresh >= 60 {
+            let minRefreshIters = precond.usesCoupledLDU ? 40 : 60
+            let shiftRefreshThresh = precond.usesCoupledLDU ? 0.05 : 0.15
+            let maxRefreshIters = precond.usesCoupledLDU ? 120 : 180
+            if allowAdaptiveRefresh && itersSinceRefresh >= minRefreshIters {
                 let maxShift = maxNodalAlphaShift(mesh: model.mesh, z: z, ref: lastRefreshAlpha)
-                if maxShift > 0.15 || itersSinceRefresh >= 180 {
+                if maxShift > shiftRefreshThresh || itersSinceRefresh >= maxRefreshIters {
                     let alDiag = buildALDiagWeights(model: model, z: z, alphaLower: alphaLower, lamLo: lamLo, lamHi: lamHi, gamma: gammaAL)
                     precond.refresh(model: model, zRef: z, muRef: mu, alphaDiagExtra: alDiag, substrateHistory: substrateHistory)
                     sList.removeAll(keepingCapacity: true)
@@ -2074,7 +2194,7 @@ public enum PhaseFieldLBFGSSolver {
         var lastRefreshAlpha = snapshotNodalAlpha(mesh: model.mesh, z: xCur)
         var itersRemaining = max(1, maxIters)
         var refreshesUsed = 0
-        let maxRefreshes = allowAdaptiveRefresh ? 6 : 1
+        let maxRefreshes = allowAdaptiveRefresh ? (precond.usesCoupledLDU ? 8 : 6) : 1
 
         let cCallback: vc_wolfe_fg_callback = { zPtr, nCount, outF, outG, shouldStop, rawCtx in
             guard let zPtr, let outF, let outG, let shouldStop, let rawCtx else { return }
@@ -2249,7 +2369,14 @@ public enum PhaseFieldLBFGSSolver {
         let wantStepCB = (trace?.isActive == true)
         var runIterBase = 0
         while itersRemaining > 0 && !Task.isCancelled {
-            let runBudget = allowAdaptiveRefresh ? min(itersRemaining, max(180, maxIters / 2)) : itersRemaining
+            let runBudget: Int
+            if allowAdaptiveRefresh {
+                runBudget = precond.usesCoupledLDU
+                    ? min(itersRemaining, max(120, min(200, maxIters / 3)))
+                    : min(itersRemaining, max(180, maxIters / 2))
+            } else {
+                runBudget = itersRemaining
+            }
             let ctx = WolfeCallbackContext(
                 model: model, mu: mu, alphaLower: alphaLower, lamLo: lamLo, lamHi: lamHi,
                 gammaAL: gammaAL, precond: precond, substrateHistory: substrateHistory, x0: xCur,
@@ -2269,7 +2396,7 @@ public enum PhaseFieldLBFGSSolver {
             _ = vc_wolfe_minlbfgs(
                 Int32(n),
                 &zTrans,
-                Int32(max(3, min(40, historyM))),
+                Int32(max(3, min(60, historyM))),
                 gradTol,
                 0.0,
                 0.0,
@@ -2322,10 +2449,13 @@ public enum PhaseFieldLBFGSSolver {
             if allowAdaptiveRefresh {
                 if refreshesUsed >= maxRefreshes { break }
                 if stalledEarly && !energyImproved && iterDelta == 0 { break }
-                if maxAlphaShift > 0.06 || stalledEarly {
+                let fullRefreshThresh = precond.usesCoupledLDU ? 0.04 : 0.06
+                if maxAlphaShift > fullRefreshThresh || stalledEarly {
                     let alDiag = buildALDiagWeights(model: model, z: xCur, alphaLower: alphaLower, lamLo: lamLo, lamHi: lamHi, gamma: gammaAL)
                     precond.refresh(model: model, zRef: xCur, muRef: mu, alphaDiagExtra: alDiag, substrateHistory: substrateHistory)
                     lastRefreshAlpha = snapshotNodalAlpha(mesh: model.mesh, z: xCur)
+                } else if precond.usesCoupledLDU && (maxAlphaShift > 0.005 || precond.needsCouplingRefresh(muRef: mu)) {
+                    precond.refreshCouplingOnly(model: model, zRef: xCur, muRef: mu)
                 }
                 refreshesUsed += 1
             } else {
@@ -2420,11 +2550,16 @@ public enum PhaseFieldLBFGSSolver {
             let alDiag0 = buildALDiagWeights(mesh: mesh, z: z, alphaLower: alphaLower, lamLo: lamLo, lamHi: lamHi, gamma: gamma)
             if precond.needsMechanicalRefresh(zRef: z, substrateHistory: substrateHistory) {
                 precond.refresh(
-                    model: model, zRef: z, muRef: max(1e-3, mu),
+                    model: model, zRef: z, muRef: mu,
                     alphaDiagExtra: alDiag0, substrateHistory: substrateHistory
                 )
             } else if precond.needsAlphaRefresh(alDiag0) {
-                precond.refreshAlphaOnly(model: model, zRef: z, muRef: max(1e-3, mu), alphaDiagExtra: alDiag0)
+                precond.refreshAlphaOnly(model: model, zRef: z, muRef: mu, alphaDiagExtra: alDiag0)
+                if precond.needsCouplingRefresh(muRef: mu) {
+                    precond.refreshCouplingOnly(model: model, zRef: z, muRef: mu)
+                }
+            } else if precond.needsCouplingRefresh(muRef: mu) {
+                precond.refreshCouplingOnly(model: model, zRef: z, muRef: mu)
             }
         }
 
@@ -2435,18 +2570,17 @@ public enum PhaseFieldLBFGSSolver {
         var prevPrecondNorm = Double.infinity
 
         let maxOuter = max(1, options.alMaxOuter)
-        let maxTotalPasses = maxOuter + 8
-        let maxTotalStepIters = max(options.maxLBFGSIters * maxOuter, min(6000, options.maxLBFGSIters * 8))
+        let (perPassMax, maxTotalStepIters, maxTotalPasses) = resolveStepIterationBudget(options: options)
         var lastOuterPass = 0
 
         for outer in 0..<maxTotalPasses {
             if Task.isCancelled || totalIters >= maxTotalStepIters { break }
             lastOuterPass = outer
 
-            let remainingStepIters = max(40, maxTotalStepIters - totalIters)
+            let remainingStepIters = max(1, maxTotalStepIters - totalIters)
             // Only relax outer == 0 tolerance if initial iterate violates bounds; otherwise converge in 1 pass
             let innerTol = (outer == 0 && initViol > options.alConstraintTol) ? max(options.gradTol, 1e-4) : options.gradTol
-            let innerBudget = min(remainingStepIters, max(60, options.maxLBFGSIters))
+            let innerBudget = min(remainingStepIters, perPassMax)
 
             var res: LBFGSResult
             let effectiveALBackend: PhaseFieldLBFGSBackend =
@@ -2509,10 +2643,10 @@ public enum PhaseFieldLBFGSSolver {
                         ? computeALScalarEnergy(mesh: mesh, z: res.z, baseEnergy: res.baseEval.energy, alphaLower: alphaLower, lamLo: lamLo, lamHi: lamHi, gamma: gamma)
                         : prevAlEnergy
                     let alDrop = prevAlEnergy - curPassAl
-                    if !res.baseEval.valid || !res.precondNorm.isFinite
+                    if totalIters < maxTotalStepIters && (!res.baseEval.valid || !res.precondNorm.isFinite
                         || (res.iters < max(4, innerBudget / 12)
                             && res.precondNorm > options.gradTol * 1.15
-                            && alDrop <= 1e-12 * max(1.0, abs(prevAlEnergy)))
+                            && alDrop <= 1e-12 * max(1.0, abs(prevAlEnergy))))
                     {
                         let rescueStart = res.baseEval.valid ? res.z : z
                         let natRes = minimizePreconditionedLBFGS(
@@ -2526,7 +2660,7 @@ public enum PhaseFieldLBFGSSolver {
                             precond: precond,
                             allowAdaptiveRefresh: allowRefresh,
                             historyM: options.historyM,
-                            maxIters: min(80, max(30, innerBudget / 3)),
+                            maxIters: max(1, min(maxTotalStepIters - totalIters, min(80, max(30, innerBudget / 3)))),
                             gradTol: innerTol,
                             substrateHistory: substrateHistory,
                             loadStep: loadStep,
@@ -2631,15 +2765,20 @@ public enum PhaseFieldLBFGSSolver {
                 let alDiag = buildALDiagWeights(model: model, z: z, alphaLower: alphaLower, lamLo: lamLo, lamHi: lamHi, gamma: gamma)
                 if precond.needsMechanicalRefresh(zRef: z, substrateHistory: substrateHistory) || (!multipliersOrGammaUpdated && res.iters < innerBudget / 2) {
                     precond.refresh(
-                        model: model, zRef: z, muRef: max(1e-3, mu),
+                        model: model, zRef: z, muRef: mu,
                         alphaDiagExtra: alDiag,
                         substrateHistory: substrateHistory
                     )
                 } else if precond.needsAlphaRefresh(alDiag) {
                     precond.refreshAlphaOnly(
-                        model: model, zRef: z, muRef: max(1e-3, mu),
+                        model: model, zRef: z, muRef: mu,
                         alphaDiagExtra: alDiag
                     )
+                    if precond.needsCouplingRefresh(muRef: mu) {
+                        precond.refreshCouplingOnly(model: model, zRef: z, muRef: mu)
+                    }
+                } else if precond.needsCouplingRefresh(muRef: mu) {
+                    precond.refreshCouplingOnly(model: model, zRef: z, muRef: mu)
                 }
             }
         }
@@ -3016,7 +3155,7 @@ public enum PhaseFieldLBFGSSolver {
                         }
                         for zSeed in seeds {
                             if options.preconditioner.allowsAdaptiveRefresh {
-                                precond.refresh(model: model, zRef: zSeed, muRef: max(1e-3, muCur), substrateHistory: subHistory)
+                                precond.refresh(model: model, zRef: zSeed, muRef: muCur, substrateHistory: subHistory)
                             }
                             let candRes = solveLoadStepAL(
                                 model: model,
@@ -3050,7 +3189,7 @@ public enum PhaseFieldLBFGSSolver {
                                 zNarrow[da] = min(1.0, max(alphaLower[nd], stepRes.z[da] + 0.9 * (1.0 - stepRes.z[da]) * ridge))
                             }
                             if options.preconditioner.allowsAdaptiveRefresh {
-                                precond.refresh(model: model, zRef: zNarrow, muRef: max(1e-3, muCur), substrateHistory: subHistory)
+                                precond.refresh(model: model, zRef: zNarrow, muRef: muCur, substrateHistory: subHistory)
                             }
                             let candRes = solveLoadStepAL(
                                 model: model,
@@ -3339,6 +3478,9 @@ public enum PhaseFieldLBFGSSolver {
         let nFree: Int
         let useGMGMech: Bool
         let useGMGA: Bool
+        let usesCoupledLDU: Bool
+        let kuaPattern: SparseRectangularPattern?
+        var kUA: SparseRectangularCSC?
         var cholMech: SparseCholeskyFactor?
         var cholA: SparseCholeskyFactor?
         var gmgMech: StructuredBlockGMG?
@@ -3349,6 +3491,7 @@ public enum PhaseFieldLBFGSSolver {
         private(set) var lastMechAlpha: [Double]
         private(set) var lastMechSubP: [Double] = []
         private(set) var lastMechIntP: [Double] = []
+        private(set) var lastMechMu: Double = .nan
         var hasALDiagBaked: Bool { lastBakedALDiag != nil }
 
         init(
@@ -3370,6 +3513,8 @@ public enum PhaseFieldLBFGSSolver {
             let gmgMin = gmgMinNodes ?? 8_192
             self.useGMGA = (kind == .geometricMultigrid) && StructuredBlockGMG.isEligible(mesh: filmMesh, minNodes: gmgMin)
             self.useGMGMech = (kind == .geometricMultigrid) && StructuredBlockGMG.isEligibleBilayerMech(model: model, minNodes: gmgMin) && (nMech > 0)
+            self.usesCoupledLDU = (kind == .coupledLDU) && filmMesh.nFreeU > 0 && !self.useGMGMech && !self.useGMGA
+            self.kuaPattern = self.usesCoupledLDU ? model.film.buildCouplingKuaPattern() : nil
 
             let built = Self.buildBlocks(
                 model: model, zRef: zRef, muRef: muRef, undamaged: undamaged,
@@ -3380,6 +3525,16 @@ public enum PhaseFieldLBFGSSolver {
             self.gmgA = built.gmgA
             self.cholMech = built.cholM
             self.cholA = built.cholA
+
+            if self.usesCoupledLDU, !undamaged, let pat = self.kuaPattern {
+                let zFilm: [Double] = zRef.count >= nFilm ? Array(zRef[0..<nFilm]) : [Double](repeating: 0.0, count: nFilm)
+                let kuaBuilt = model.film.assembleCouplingBlockKua(pattern: pat, zFree: zFilm, mu: muRef)
+                self.kUA = kuaBuilt.values.allSatisfy(\.isFinite) ? kuaBuilt : nil
+                self.lastMechMu = muRef
+            } else {
+                self.kUA = nil
+                self.lastMechMu = .nan
+            }
 
             self.lastBakedALDiag = alphaDiagExtra
             var aRef = [Double](repeating: 0.0, count: filmMesh.nNodes)
@@ -3459,6 +3614,12 @@ public enum PhaseFieldLBFGSSolver {
             self.gmgA = built.gmgA
             self.cholMech = built.cholM
             self.cholA = built.cholA
+            if self.usesCoupledLDU, let pat = self.kuaPattern {
+                let zFilm: [Double] = zRef.count >= nFilm ? Array(zRef[0..<nFilm]) : [Double](repeating: 0.0, count: nFilm)
+                let kuaBuilt = model.film.assembleCouplingBlockKua(pattern: pat, zFree: zFilm, mu: muRef)
+                self.kUA = kuaBuilt.values.allSatisfy(\.isFinite) ? kuaBuilt : nil
+                self.lastMechMu = muRef
+            }
             self.lastBakedALDiag = alphaDiagExtra
             for nd in 0..<filmMesh.nNodes {
                 lastMechAlpha[nd] = min(1.0, max(0.0, zRef[filmMesh.alphaNodeToCoupled[nd]]))
@@ -3466,6 +3627,23 @@ public enum PhaseFieldLBFGSSolver {
             self.lastMechSubP = subPlasticHistory?.p ?? []
             self.lastMechIntP = intSlipHistory?.p ?? []
             self.refreshCount += 1
+        }
+
+        func refreshCouplingOnly(
+            model: BilayerFracture2DModel,
+            zRef: [Double],
+            muRef: Double
+        ) {
+            guard usesCoupledLDU, let pat = kuaPattern else { return }
+            let zFilm: [Double] = zRef.count >= nFilm ? Array(zRef[0..<nFilm]) : [Double](repeating: 0.0, count: nFilm)
+            let kuaBuilt = model.film.assembleCouplingBlockKua(pattern: pat, zFree: zFilm, mu: muRef)
+            self.kUA = kuaBuilt.values.allSatisfy(\.isFinite) ? kuaBuilt : nil
+            self.lastMechMu = muRef
+        }
+
+        func needsCouplingRefresh(muRef: Double) -> Bool {
+            guard usesCoupledLDU else { return false }
+            return !lastMechMu.isFinite || abs(muRef - lastMechMu) > 0.02 * max(0.25, abs(lastMechMu))
         }
 
         func needsAlphaRefresh(_ alphaDiagExtra: [Double]?) -> Bool {
@@ -3479,9 +3657,10 @@ public enum PhaseFieldLBFGSSolver {
             alphaThreshold: Double = 0.08,
             plasticThreshold: Double = 1e-3
         ) -> Bool {
+            let effAlphaThresh = usesCoupledLDU ? min(alphaThreshold, 0.05) : alphaThreshold
             for nd in 0..<filmMesh.nNodes {
                 let a = min(1.0, max(0.0, zRef[filmMesh.alphaNodeToCoupled[nd]]))
-                if abs(a - lastMechAlpha[nd]) > alphaThreshold { return true }
+                if abs(a - lastMechAlpha[nd]) > effAlphaThresh { return true }
             }
             if let sp = subPlasticHistory, !sp.p.isEmpty {
                 if PhaseFieldLBFGSSolver.maxPlasticHistoryDelta(current: sp.p, previous: lastMechSubP) > plasticThreshold {
@@ -3540,6 +3719,31 @@ public enum PhaseFieldLBFGSSolver {
 
         func applyInverse(_ b: [Double]) -> [Double] {
             if !usesGMG {
+                if usesCoupledLDU, let kua = kUA, let cM = cholMech, let cA = cholA {
+                    let nUf = filmMesh.nFreeU
+                    let nUs = subMesh.nFreeU
+                    let nA = filmMesh.nNodes
+                    var bMech = [Double](repeating: 0.0, count: nMech)
+                    for iu in 0..<nUf { bMech[iu] = b[filmMesh.uSubToCoupled[iu]] }
+                    for iu in 0..<nUs { bMech[nUf + iu] = b[nFilm + iu] }
+                    var rA = [Double](repeating: 0.0, count: nA)
+                    for nd in 0..<nA { rA[nd] = b[filmMesh.alphaNodeToCoupled[nd]] }
+
+                    let u0 = cM.solve(bMech)
+                    let kAuU = kua.transposeMatVecPrefix(u0, prefixCount: nUf)
+                    for nd in 0..<nA { rA[nd] -= kAuU[nd] }
+                    let xA = cA.solve(rA)
+                    let vF = kua.matVec(xA)
+                    var vMech = [Double](repeating: 0.0, count: nMech)
+                    for iu in 0..<nUf { vMech[iu] = vF[iu] }
+                    let corrM = cM.solve(vMech)
+
+                    var out = [Double](repeating: 0.0, count: nFree)
+                    for iu in 0..<nUf { out[filmMesh.uSubToCoupled[iu]] = u0[iu] - corrM[iu] }
+                    for iu in 0..<nUs { out[nFilm + iu] = u0[nUf + iu] - corrM[nUf + iu] }
+                    for nd in 0..<nA { out[filmMesh.alphaNodeToCoupled[nd]] = xA[nd] }
+                    return out
+                }
                 return mapCholeskyBlocks(b) { $0.solve($1) }
             }
             let nUf = filmMesh.nFreeU
@@ -3579,11 +3783,57 @@ public enum PhaseFieldLBFGSSolver {
         }
 
         func applyHalfInverse(_ g: [Double]) -> [Double] {
-            mapCholeskyBlocks(g) { $0.applyHalfInverse($1) }
+            if usesCoupledLDU, let kua = kUA, !usesGMG, let cM = cholMech, let cA = cholA {
+                let nUf = filmMesh.nFreeU
+                let nUs = subMesh.nFreeU
+                let nA = filmMesh.nNodes
+                var bMech = [Double](repeating: 0.0, count: nMech)
+                for iu in 0..<nUf { bMech[iu] = g[filmMesh.uSubToCoupled[iu]] }
+                for iu in 0..<nUs { bMech[nUf + iu] = g[nFilm + iu] }
+                var rA = [Double](repeating: 0.0, count: nA)
+                for nd in 0..<nA { rA[nd] = g[filmMesh.alphaNodeToCoupled[nd]] }
+
+                let yMech = cM.applyHalfInverse(bMech)
+                let uMechSol = cM.applyHalfInverseTranspose(yMech)
+                let kAuU = kua.transposeMatVecPrefix(uMechSol, prefixCount: nUf)
+                for nd in 0..<nA { rA[nd] -= kAuU[nd] }
+                let yA = cA.applyHalfInverse(rA)
+
+                var out = [Double](repeating: 0.0, count: nFree)
+                for iu in 0..<nUf { out[filmMesh.uSubToCoupled[iu]] = yMech[iu] }
+                for iu in 0..<nUs { out[nFilm + iu] = yMech[nUf + iu] }
+                for nd in 0..<nA { out[filmMesh.alphaNodeToCoupled[nd]] = yA[nd] }
+                return out
+            }
+            return mapCholeskyBlocks(g) { $0.applyHalfInverse($1) }
         }
 
         func applyHalfInverseTranspose(_ z: [Double]) -> [Double] {
-            mapCholeskyBlocks(z) { $0.applyHalfInverseTranspose($1) }
+            if usesCoupledLDU, let kua = kUA, !usesGMG, let cM = cholMech, let cA = cholA {
+                let nUf = filmMesh.nFreeU
+                let nUs = subMesh.nFreeU
+                let nA = filmMesh.nNodes
+                var tmpMech = [Double](repeating: 0.0, count: nMech)
+                for iu in 0..<nUf { tmpMech[iu] = z[filmMesh.uSubToCoupled[iu]] }
+                for iu in 0..<nUs { tmpMech[nUf + iu] = z[nFilm + iu] }
+                var bA = [Double](repeating: 0.0, count: nA)
+                for nd in 0..<nA { bA[nd] = z[filmMesh.alphaNodeToCoupled[nd]] }
+
+                let dxA = cA.applyHalfInverseTranspose(bA)
+                let vF = kua.matVec(dxA)
+                var vMech = [Double](repeating: 0.0, count: nMech)
+                for iu in 0..<nUf { vMech[iu] = vF[iu] }
+                let wMech = cM.applyHalfInverse(vMech)
+                for iu in 0..<nMech { tmpMech[iu] -= wMech[iu] }
+                let dxMech = cM.applyHalfInverseTranspose(tmpMech)
+
+                var out = [Double](repeating: 0.0, count: nFree)
+                for iu in 0..<nUf { out[filmMesh.uSubToCoupled[iu]] = dxMech[iu] }
+                for iu in 0..<nUs { out[nFilm + iu] = dxMech[nUf + iu] }
+                for nd in 0..<nA { out[filmMesh.alphaNodeToCoupled[nd]] = dxA[nd] }
+                return out
+            }
+            return mapCholeskyBlocks(z) { $0.applyHalfInverseTranspose($1) }
         }
     }
 
@@ -3650,7 +3900,7 @@ public enum PhaseFieldLBFGSSolver {
     ) -> BilayerLBFGSResult {
         let fMesh = model.film.mesh
         let n = model.nFreeDOFs
-        let mCap = max(3, min(40, historyM))
+        let mCap = max(3, min(60, historyM))
         var z = zInit
         var ev = evalBilayerAugmentedLagrangian(
             model: model, z: z, mu: mu, alphaLower: alphaLower, lamLo: lamLo, lamHi: lamHi, gamma: gammaAL,
@@ -3773,6 +4023,7 @@ public enum PhaseFieldLBFGSSolver {
                         model: model, zRef: z, muRef: mu, alphaDiagExtra: alDiag,
                         subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory
                     )
+                    for nd in 0..<fMesh.nNodes { lastRefreshAlpha[nd] = z[fMesh.alphaNodeToCoupled[nd]] }
                     pg = precond.applyInverse(ev.grad)
                     gNormP = sqrt(max(0.0, dot(ev.grad, pg)))
                     itersSinceRefresh = 0
@@ -3796,9 +4047,12 @@ public enum PhaseFieldLBFGSSolver {
             itersSinceRefresh += 1
 
             var didRefresh = false
-            if allowAdaptiveRefresh && itersSinceRefresh >= 60 {
+            let minRefreshIters = precond.usesCoupledLDU ? 40 : 60
+            let shiftRefreshThresh = precond.usesCoupledLDU ? 0.05 : 0.15
+            let maxRefreshIters = precond.usesCoupledLDU ? 120 : 180
+            if allowAdaptiveRefresh && itersSinceRefresh >= minRefreshIters {
                 let maxShift = maxNodalAlphaShift(mesh: fMesh, z: z, ref: lastRefreshAlpha)
-                if maxShift > 0.15 || itersSinceRefresh >= 180 {
+                if maxShift > shiftRefreshThresh || itersSinceRefresh >= maxRefreshIters {
                     let alDiag = buildALDiagWeights(mesh: fMesh, z: z, alphaLower: alphaLower, lamLo: lamLo, lamHi: lamHi, gamma: gammaAL)
                     precond.refresh(
                         model: model, zRef: z, muRef: mu, alphaDiagExtra: alDiag,
@@ -3967,7 +4221,7 @@ public enum PhaseFieldLBFGSSolver {
         var lastRefreshAlpha = snapshotNodalAlpha(mesh: fMesh, z: xCur)
         var itersRemaining = max(1, maxIters)
         var refreshesUsed = 0
-        let maxRefreshes = allowAdaptiveRefresh ? 6 : 1
+        let maxRefreshes = allowAdaptiveRefresh ? (precond.usesCoupledLDU ? 8 : 6) : 1
 
         let cCallback: vc_wolfe_fg_callback = { zPtr, nCount, outF, outG, shouldStop, rawCtx in
             guard let zPtr, let outF, let outG, let shouldStop, let rawCtx else { return }
@@ -4143,7 +4397,14 @@ public enum PhaseFieldLBFGSSolver {
         let wantStepCB = (trace?.isActive == true)
         var runIterBase = 0
         while itersRemaining > 0 && !Task.isCancelled {
-            let runBudget = allowAdaptiveRefresh ? min(itersRemaining, max(180, maxIters / 2)) : itersRemaining
+            let runBudget: Int
+            if allowAdaptiveRefresh {
+                runBudget = precond.usesCoupledLDU
+                    ? min(itersRemaining, max(120, min(200, maxIters / 3)))
+                    : min(itersRemaining, max(180, maxIters / 2))
+            } else {
+                runBudget = itersRemaining
+            }
             let ctx = BilayerWolfeCallbackContext(
                 model: model, mu: mu, alphaLower: alphaLower, lamLo: lamLo, lamHi: lamHi,
                 gammaAL: gammaAL, precond: precond,
@@ -4162,7 +4423,7 @@ public enum PhaseFieldLBFGSSolver {
             _ = vc_wolfe_minlbfgs(
                 Int32(n),
                 &zTrans,
-                Int32(max(3, min(40, historyM))),
+                Int32(max(3, min(60, historyM))),
                 gradTol,
                 0.0,
                 0.0,
@@ -4214,13 +4475,16 @@ public enum PhaseFieldLBFGSSolver {
             if allowAdaptiveRefresh {
                 if refreshesUsed >= maxRefreshes { break }
                 if stalledEarly && !energyImproved && iterDelta == 0 { break }
-                if maxAlphaShift > 0.06 || stalledEarly {
+                let fullRefreshThresh = precond.usesCoupledLDU ? 0.04 : 0.06
+                if maxAlphaShift > fullRefreshThresh || stalledEarly {
                     let alDiag = buildALDiagWeights(mesh: fMesh, z: xCur, alphaLower: alphaLower, lamLo: lamLo, lamHi: lamHi, gamma: gammaAL)
                     precond.refresh(
                         model: model, zRef: xCur, muRef: mu, alphaDiagExtra: alDiag,
                         subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory
                     )
                     lastRefreshAlpha = snapshotNodalAlpha(mesh: fMesh, z: xCur)
+                } else if precond.usesCoupledLDU && (maxAlphaShift > 0.005 || precond.needsCouplingRefresh(muRef: mu)) {
+                    precond.refreshCouplingOnly(model: model, zRef: xCur, muRef: mu)
                 }
                 refreshesUsed += 1
             } else {
@@ -4290,6 +4554,11 @@ public enum PhaseFieldLBFGSSolver {
                 )
             } else if precond.needsAlphaRefresh(alDiag0) {
                 precond.refreshAlphaOnly(model: model, zRef: z, muRef: mu, alphaDiagExtra: alDiag0)
+                if precond.needsCouplingRefresh(muRef: mu) {
+                    precond.refreshCouplingOnly(model: model, zRef: z, muRef: mu)
+                }
+            } else if precond.needsCouplingRefresh(muRef: mu) {
+                precond.refreshCouplingOnly(model: model, zRef: z, muRef: mu)
             }
         }
 
@@ -4300,17 +4569,16 @@ public enum PhaseFieldLBFGSSolver {
         var prevPrecondNorm = Double.infinity
 
         let maxOuter = max(1, options.alMaxOuter)
-        let maxTotalPasses = maxOuter + 8
-        let maxTotalStepIters = max(options.maxLBFGSIters * maxOuter, min(6000, options.maxLBFGSIters * 8))
+        let (perPassMax, maxTotalStepIters, maxTotalPasses) = resolveStepIterationBudget(options: options)
         var lastOuterPass = 0
 
         for outer in 0..<maxTotalPasses {
             if Task.isCancelled || totalIters >= maxTotalStepIters { break }
             lastOuterPass = outer
 
-            let remainingStepIters = max(40, maxTotalStepIters - totalIters)
+            let remainingStepIters = max(1, maxTotalStepIters - totalIters)
             let innerTol = (outer == 0 && initViol > options.alConstraintTol) ? max(options.gradTol, 1e-4) : options.gradTol
-            let innerBudget = min(remainingStepIters, max(60, options.maxLBFGSIters))
+            let innerBudget = min(remainingStepIters, perPassMax)
 
             var res: BilayerLBFGSResult
             let effectiveALBackend: PhaseFieldLBFGSBackend =
@@ -4349,16 +4617,16 @@ public enum PhaseFieldLBFGSSolver {
                         ? computeALScalarEnergy(mesh: fMesh, z: res.z, baseEnergy: res.baseEval.energy, alphaLower: alphaLower, lamLo: lamLo, lamHi: lamHi, gamma: gamma)
                         : prevAlEnergy
                     let alDrop = prevAlEnergy - curPassAl
-                    if !res.baseEval.valid || !res.precondNorm.isFinite
+                    if totalIters < maxTotalStepIters && (!res.baseEval.valid || !res.precondNorm.isFinite
                         || (res.iters < max(4, innerBudget / 12)
                             && res.precondNorm > options.gradTol * 1.15
-                            && alDrop <= 1e-12 * max(1.0, abs(prevAlEnergy)))
+                            && alDrop <= 1e-12 * max(1.0, abs(prevAlEnergy))))
                     {
                         let rescueStart = res.baseEval.valid ? res.z : z
                         let natRes = minimizeBilayerPreconditionedLBFGS(
                             model: model, zInit: rescueStart, mu: mu, alphaLower: alphaLower, lamLo: lamLo, lamHi: lamHi,
                             gammaAL: gamma, precond: precond, allowAdaptiveRefresh: allowRefresh,
-                            historyM: options.historyM, maxIters: min(80, max(30, innerBudget / 3)), gradTol: innerTol,
+                            historyM: options.historyM, maxIters: max(1, min(maxTotalStepIters - totalIters, min(80, max(30, innerBudget / 3)))), gradTol: innerTol,
                             subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory,
                             loadStep: loadStep, outerPass: outer, innerIterOffset: res.iters, trace: trace,
                             useGPU: options.useGPUAcceleration, gpuMinElements: options.gpuMinElements
@@ -4452,6 +4720,11 @@ public enum PhaseFieldLBFGSSolver {
                     precond.refreshAlphaOnly(
                         model: model, zRef: z, muRef: mu, alphaDiagExtra: alDiag
                     )
+                    if precond.needsCouplingRefresh(muRef: mu) {
+                        precond.refreshCouplingOnly(model: model, zRef: z, muRef: mu)
+                    }
+                } else if precond.needsCouplingRefresh(muRef: mu) {
+                    precond.refreshCouplingOnly(model: model, zRef: z, muRef: mu)
                 }
             }
         }
@@ -5790,7 +6063,7 @@ public enum PhaseFieldLBFGSSolver {
         let fMesh = model.film.mesh
         let pMesh = model.plateMesh
         let n = model.nFreeDOFs
-        let mCap = max(3, min(40, historyM))
+        let mCap = max(3, min(60, historyM))
         var z = zInit
         var ev = evalBucklingAugmentedLagrangian(
             model: model, z: z, mu: mu, alphaLower: alphaLower, lamLo: lamLo, lamHi: lamHi, gamma: gammaAL,
@@ -6160,7 +6433,7 @@ public enum PhaseFieldLBFGSSolver {
             var itersOut: Int32 = 0, nfevOut: Int32 = 0, termOut: Int32 = 0
             let opaque = Unmanaged.passUnretained(ctx).toOpaque()
             _ = vc_wolfe_minlbfgs(
-                Int32(n), &zTrans, Int32(max(3, min(40, historyM))), gradTol, 0.0, 0.0, Int32(runBudget),
+                Int32(n), &zTrans, Int32(max(3, min(60, historyM))), gradTol, 0.0, 0.0, Int32(runBudget),
                 cCallback, wantStepCB ? cStepCallback : nil, opaque, &itersOut, &nfevOut, &termOut
             )
             runIterBase = ctx.runIter
@@ -6287,20 +6560,19 @@ public enum PhaseFieldLBFGSSolver {
             ? .nativeSwift : options.backend
 
         let maxOuter = max(1, options.alMaxOuter)
-        let maxTotalPasses = maxOuter + 8
-        let maxTotalStepIters = max(options.maxLBFGSIters * maxOuter, min(6000, options.maxLBFGSIters * 8))
+        let (perPassMax, maxTotalStepIters, maxTotalPasses) = resolveStepIterationBudget(options: options)
         var lastOuterPass = 0
 
         for outerPass in 0..<maxTotalPasses {
             if Task.isCancelled || totalIters >= maxTotalStepIters { break }
             lastOuterPass = outerPass
 
-            let remainingStepIters = max(40, maxTotalStepIters - totalIters)
+            let remainingStepIters = max(1, maxTotalStepIters - totalIters)
             var tolInner = (outerPass == 0 && initViol > options.alConstraintTol) ? max(options.gradTol, 1e-4) : options.gradTol
             if didSeedBuckling && outerPass == 0 {
                 tolInner = min(tolInner, 1e-10)
             }
-            let innerBudget = min(remainingStepIters, max(60, options.maxLBFGSIters))
+            let innerBudget = min(remainingStepIters, perPassMax)
             var res: BucklingLBFGSResult
             if effectiveBackend == .wolfeMTM {
                 res = minimizeBucklingWolfeMTM(
@@ -6322,12 +6594,12 @@ public enum PhaseFieldLBFGSSolver {
                 let wolfeShortStall = res.iters < max(4, innerBudget / 12)
                     && res.precondNorm > options.gradTol * 1.15
                     && alDrop <= 1e-12 * max(1.0, abs(prevAlEnergy))
-                if !res.baseEval.valid || !res.precondNorm.isFinite || (didSeedBuckling && outerPass == 0 && res.iters < 2) || wolfeShortStall {
+                if totalIters < maxTotalStepIters && (!res.baseEval.valid || !res.precondNorm.isFinite || (didSeedBuckling && outerPass == 0 && res.iters < 2) || wolfeShortStall) {
                     let natRes = minimizeBucklingNativeLBFGS(
                         model: model, zInit: res.baseEval.valid ? res.z : z, mu: mu,
                         alphaLower: alphaLower, lamLo: lamLo, lamHi: lamHi, gammaAL: gamma, precond: precond,
                         allowAdaptiveRefresh: allowRefresh, historyM: options.historyM,
-                        maxIters: min(80, max(30, innerBudget / 3)), gradTol: tolInner,
+                        maxIters: max(1, min(maxTotalStepIters - totalIters, min(80, max(30, innerBudget / 3)))), gradTol: tolInner,
                         forceDownhillIters: (didSeedBuckling && outerPass == 0) ? 5 : 0,
                         subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory,
                         loadStep: loadStep, outerPass: outerPass, innerIterOffset: res.iters, trace: trace,
@@ -6895,5 +7167,79 @@ public enum PhaseFieldLBFGSSolver {
             subPlasticHistory: subHist, intSlipHistory: intSlipHistory
         ).force
         return (res.z, res.baseEval.energy, force, res.converged && res.baseEval.valid)
+    }
+
+    // MARK: - Internal Test Helpers for Block-LDU Operator Identities
+
+    internal static func verifyCoupledLDU3DOF(
+        model: PhaseFieldFracture2DModel,
+        zRef: [Double],
+        mu: Double,
+        g: [Double],
+        z: [Double],
+        b: [Double]
+    ) -> (
+        hasKUA: Bool,
+        mInvG: [Double],
+        mInvTZ: [Double],
+        mInvT_mInvB: [Double],
+        pInvB: [Double],
+        applyTransformedH: ([Double]) -> [Double],
+        applyFullKua: [Double]
+    ) {
+        let precond = BlockSPDPreconditioner(
+            model: model, zRef: zRef, muRef: mu, undamaged: false, kind: .coupledLDU
+        )
+        let mInvG = precond.applyHalfInverse(g)
+        let mInvTZ = precond.applyHalfInverseTranspose(z)
+        let mInvT_mInvB = precond.applyHalfInverseTranspose(precond.applyHalfInverse(b))
+        let pInvB = precond.applyInverse(b)
+        let st = model.evalState(wFree: zRef, mu: mu, needJac: true)
+        guard case .sparse(let kFull) = st.stiffness else {
+            return (precond.kUA != nil, mInvG, mInvTZ, mInvT_mInvB, pInvB, { $0 }, [])
+        }
+        let applyTransformed: ([Double]) -> [Double] = { v in
+            let w = precond.applyHalfInverseTranspose(v)
+            let hv = kFull.matVec(w)
+            return precond.applyHalfInverse(hv)
+        }
+        return (precond.kUA != nil, mInvG, mInvTZ, mInvT_mInvB, pInvB, applyTransformed, precond.kUA?.values ?? [])
+    }
+
+    internal static func verifyCoupledLDU5DOF(
+        model: BilayerFracture2DModel,
+        zRef: [Double],
+        mu: Double,
+        g: [Double],
+        z: [Double],
+        b: [Double]
+    ) -> (
+        hasKUA: Bool,
+        mInvG: [Double],
+        mInvTZ: [Double],
+        mInvT_mInvB: [Double],
+        pInvB: [Double],
+        applyTransformedH: ([Double]) -> [Double]
+    ) {
+        let subHist = model.makeZeroSubstratePlasticHistory()
+        let intHist = model.makeZeroInterfaceSlipHistory()
+        let precond = Block3SPDPreconditioner(
+            model: model, zRef: zRef, muRef: mu, undamaged: false, kind: .coupledLDU,
+            subPlasticHistory: subHist, intSlipHistory: intHist
+        )
+        let mInvG = precond.applyHalfInverse(g)
+        let mInvTZ = precond.applyHalfInverseTranspose(z)
+        let mInvT_mInvB = precond.applyHalfInverseTranspose(precond.applyHalfInverse(b))
+        let pInvB = precond.applyInverse(b)
+        let st = model.evalState(wFree: zRef, mu: mu, needJac: true, subPlasticHistory: subHist, intSlipHistory: intHist)
+        guard case .sparse(let kFull) = st.stiffness else {
+            return (precond.kUA != nil, mInvG, mInvTZ, mInvT_mInvB, pInvB, { $0 })
+        }
+        let applyTransformed: ([Double]) -> [Double] = { v in
+            let w = precond.applyHalfInverseTranspose(v)
+            let hv = kFull.matVec(w)
+            return precond.applyHalfInverse(hv)
+        }
+        return (precond.kUA != nil, mInvG, mInvTZ, mInvT_mInvB, pInvB, applyTransformed)
     }
 }

@@ -340,6 +340,16 @@ public struct SidebarInspector: View {
         .onChange(of: vm.pfAdaptiveLoadStepping) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfLBFGSLoadSteps) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfLBFGSHistoryM) { _, _ in vm.noteUserConfigEdit() }
+        .onChange(of: vm.pfLBFGSMaxItersPerStep) { _, newVal in
+            let clamped = max(
+                SimulationModelConfig.minLBFGSMaxItersPerStep,
+                min(SimulationModelConfig.maxLBFGSMaxItersPerStep, newVal)
+            )
+            if clamped != newVal {
+                vm.pfLBFGSMaxItersPerStep = clamped
+            }
+            vm.noteUserConfigEdit()
+        }
         .onChange(of: vm.pfLBFGSNoiseAmp) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfLBFGSNoiseSeed) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfLBFGSGradTol) { _, _ in vm.noteUserConfigEdit() }
@@ -2315,12 +2325,20 @@ public struct SidebarInspector: View {
                         Picker("Preconditioner", selection: $vm.pfLBFGSPreconditioner) {
                             Text("Fixed MTM").tag(PhaseFieldPreconditionerKind.fixedUndamagedMTM)
                             Text("Adaptive SPD").tag(PhaseFieldPreconditionerKind.adaptiveBlockSPD)
+                            Text("Coupled LDU").tag(PhaseFieldPreconditionerKind.coupledLDU)
                             Text("Geometric MG").tag(PhaseFieldPreconditionerKind.geometricMultigrid)
                         }
                         .labelsHidden()
-                        .pickerStyle(.segmented)
+                        .pickerStyle(.menu)
                         .controlSize(.small)
-                        if vm.pfLBFGSPreconditioner == .geometricMultigrid {
+                        if vm.pfLBFGSPreconditioner == .coupledLDU {
+                            Text(vm.pfUseOutOfPlane
+                                ? "6/8-DOF FvK buckling — auto-fallback to Adaptive SPD"
+                                : "Exact block-LDU (K_uα coupled) — decouples u & α in 3/5-DOF Wolfe & Native L-BFGS while staying SPD")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        } else if vm.pfLBFGSPreconditioner == .geometricMultigrid {
                             let isMultiBlock = (vm.useElasticFoundation && vm.pfUseBilayerSubstrate) || vm.pfUseOutOfPlane
                             let gmgThresh = isMultiBlock ? 8_192 : 16_384
                             let estNodes = (vm.pfNx + (vm.pfBCX == .periodic ? 0 : 1)) * (vm.pfNy + (vm.pfBCY == .periodic ? 0 : 1))
@@ -2390,7 +2408,7 @@ public struct SidebarInspector: View {
                         Spacer()
                         Text("\(vm.pfLBFGSHistoryM)")
                             .font(.system(.callout, design: .monospaced))
-                        Stepper("", value: $vm.pfLBFGSHistoryM, in: 5...30, step: 5)
+                        Stepper("", value: $vm.pfLBFGSHistoryM, in: 5...60, step: 5)
                             .labelsHidden()
                     }
 
@@ -2409,6 +2427,7 @@ public struct SidebarInspector: View {
                     }
 
                     LabeledNumberRow(label: "Precond grad tol", value: $vm.pfLBFGSGradTol)
+                    lbfgsMaxItersRow
                 } else if solverClass.is1DPFLBFGS {
                     Text("Banded Block-SPD Preconditioned L-BFGS · Augmented Lagrangian bounds · Forward/Reverse/Cyclic sweeps")
                         .font(.caption2)
@@ -2434,15 +2453,19 @@ public struct SidebarInspector: View {
                         Text("Hessian Preconditioner")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        Picker("Preconditioner", selection: $vm.pfLBFGSPreconditioner) {
+                        let precond1DBinding = Binding<PhaseFieldPreconditionerKind>(
+                            get: { vm.pfLBFGSPreconditioner == .fixedUndamagedMTM ? .fixedUndamagedMTM : .adaptiveBlockSPD },
+                            set: { vm.pfLBFGSPreconditioner = $0 }
+                        )
+                        Picker("Preconditioner", selection: precond1DBinding) {
                             Text("Fixed MTM").tag(PhaseFieldPreconditionerKind.fixedUndamagedMTM)
                             Text("Adaptive SPD").tag(PhaseFieldPreconditionerKind.adaptiveBlockSPD)
                         }
                         .labelsHidden()
                         .pickerStyle(.segmented)
                         .controlSize(.small)
-                        if vm.pfLBFGSPreconditioner == .geometricMultigrid {
-                            Text("Geometric MG applies to 2D meshes — 1D uses exact O(N) banded Adaptive SPD")
+                        if vm.pfLBFGSPreconditioner == .geometricMultigrid || vm.pfLBFGSPreconditioner == .coupledLDU {
+                            Text("\(vm.pfLBFGSPreconditioner.rawValue) applies to 2D meshes — 1D uses exact O(N) banded Adaptive SPD")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -2464,7 +2487,7 @@ public struct SidebarInspector: View {
                         Spacer()
                         Text("\(vm.pfLBFGSHistoryM)")
                             .font(.system(.callout, design: .monospaced))
-                        Stepper("", value: $vm.pfLBFGSHistoryM, in: 5...30, step: 5)
+                        Stepper("", value: $vm.pfLBFGSHistoryM, in: 5...60, step: 5)
                             .labelsHidden()
                     }
 
@@ -2482,6 +2505,7 @@ public struct SidebarInspector: View {
                     }
 
                     LabeledNumberRow(label: "Precond grad tol", value: $vm.pfLBFGSGradTol)
+                    lbfgsMaxItersRow
                 } else if solverClass.is1DElasticLBFGS {
                     Text("Banded Hessian-Scaled C¹ Hermite L-BFGS · Quasi-static loading/unloading hysteresis sweeps")
                         .font(.caption2)
@@ -2516,7 +2540,7 @@ public struct SidebarInspector: View {
                         Spacer()
                         Text("\(vm.pfLBFGSHistoryM)")
                             .font(.system(.callout, design: .monospaced))
-                        Stepper("", value: $vm.pfLBFGSHistoryM, in: 5...30, step: 5)
+                        Stepper("", value: $vm.pfLBFGSHistoryM, in: 5...60, step: 5)
                             .labelsHidden()
                     }
 
@@ -2534,6 +2558,7 @@ public struct SidebarInspector: View {
                     }
 
                     LabeledNumberRow(label: "Precond grad tol", value: $vm.oneDLBFGSGradTol)
+                    lbfgsMaxItersRow
                 } else if solverClass.isIrrevPDAS {
                     let meshDesc: String = {
                         if vm.isPhaseField1DMode { return "1D P1" }
@@ -2776,6 +2801,28 @@ public struct SidebarInspector: View {
                 }
             }
         }
+    }
+
+    private var lbfgsMaxItersRow: some View {
+        HStack(spacing: 6) {
+            Text("Max iters / step")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer()
+            TextField("iters", value: $vm.pfLBFGSMaxItersPerStep, formatter: POSIXFormatters.integer)
+                .font(.system(.caption, design: .monospaced))
+                .multilineTextAlignment(.trailing)
+                .frame(width: 78)
+                .textFieldStyle(.roundedBorder)
+            Stepper(
+                "",
+                value: $vm.pfLBFGSMaxItersPerStep,
+                in: SimulationModelConfig.minLBFGSMaxItersPerStep...SimulationModelConfig.maxLBFGSMaxItersPerStep,
+                step: 2000
+            )
+            .labelsHidden()
+        }
+        .help("Total L-BFGS iteration budget per load step (range 200–200000, default 10000). Increase when large-mesh snap-through steps hit UNCONV before reaching Precond grad tol. Cancel anytime with ⌘.")
     }
 
     @ViewBuilder

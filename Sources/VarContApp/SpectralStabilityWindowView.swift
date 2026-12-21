@@ -356,13 +356,13 @@ public struct SpectralStabilityWindowView: View {
                     Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 3) {
                         GridRow {
                             Text("n₋ (Ball)").font(.caption2).foregroundStyle(.secondary)
-                            Text(res.nNeg < 0 ? "—" : "\(res.nNeg)")
+                            Text(res.nNeg < 0 ? "—" : String(res.nNeg))
                                 .font(.system(size: 11, weight: .semibold, design: .monospaced))
                                 .foregroundStyle(res.nNeg < 0 ? Color.secondary : (res.nNeg > 0 ? Color.red : Color.green))
                         }
                         GridRow {
                             Text("Free α nodes").font(.caption2).foregroundStyle(.secondary)
-                            Text("\(res.freeAlphaNodes)")
+                            Text(String(res.freeAlphaNodes))
                                 .font(.system(size: 11, design: .monospaced))
                         }
                         GridRow {
@@ -554,9 +554,348 @@ public struct SpectralStabilityWindowView: View {
 
 // MARK: - Top Pane: Interactive Spectrum vs. Load μ
 
+private enum SpectrumYScaleMode: String, CaseIterable, Identifiable {
+    case linear = "Linear"
+    case nearZero = "Near 0"
+    case symLog = "SymLog"
+    var id: String { rawValue }
+}
+
+private func fmtAxisTick(_ v: Double, step: Double? = nil) -> String {
+    let zeroEps = (step != nil && step! > 0 && step!.isFinite) ? (1e-9 * step!) : 1e-12
+    guard v.isFinite else { return v > 0 ? "+∞" : (v < 0 ? "-∞" : "—") }
+    if abs(v) < zeroEps { return "0" }
+    let av = abs(v)
+    let posix = Locale(identifier: "en_US_POSIX")
+    if av >= 1e4 || av < 1e-3 {
+        if let step, step > 0, step.isFinite {
+            let sig = max(0, min(3, Int(ceil(log10(av / step)))))
+            return String(format: "%.\(sig)e", locale: posix, v)
+        }
+        return String(format: "%.1e", locale: posix, v)
+    }
+    if let step, step > 0, step.isFinite {
+        let dec = max(0, min(4, Int(ceil(-log10(step) - 1e-9))))
+        return String(format: "%.\(dec)f", locale: posix, v)
+    }
+    if abs(v - v.rounded()) < 1e-9 { return String(format: "%.0f", locale: posix, v) }
+    if av >= 100.0 { return String(format: "%.0f", locale: posix, v) }
+    if av >= 10.0 { return String(format: "%.1f", locale: posix, v) }
+    if av >= 1.0 { return String(format: "%.2f", locale: posix, v) }
+    return String(format: "%.3f", locale: posix, v)
+}
+
+private func regimeShortLabel(_ regime: SpectralStabilityRegime) -> String {
+    switch regime {
+    case .purelyElastic: return "Purely Elastic"
+    case .incrementallyAndStateStable: return "Stable"
+    case .bifurcationPossibleStateStable: return "Bifurc. (S-Stable)"
+    case .stateUnstable: return "Unstable (Snap)"
+    }
+}
+
+private struct SpectrumTransform {
+    let plotRect: CGRect
+    let muLo: Double
+    let muHi: Double
+    let yLo: Double
+    let yHi: Double
+    let mode: SpectrumYScaleMode
+    let linThresh: Double
+    let fyLo: Double
+    let fyHi: Double
+    let xTicks: [Double]
+    let xStep: Double?
+    let yTicks: [Double]
+    let yStep: Double?
+
+    init(
+        plotRect: CGRect,
+        entries: [SpectralScanEntry],
+        fallbackStep: SpectralStepInspection?,
+        muMinRaw: Double,
+        muMaxRaw: Double,
+        axis: SpectralNormAxis,
+        mode: SpectrumYScaleMode,
+        xZoom: ClosedRange<Double>?,
+        yZoom: ClosedRange<Double>?
+    ) {
+        self.plotRect = plotRect
+
+        // X domain (guarded for single-point branches)
+        let baseMuLo: Double
+        let baseMuHi: Double
+        if let xz = xZoom, xz.upperBound > xz.lowerBound + 1e-12 {
+            baseMuLo = xz.lowerBound
+            baseMuHi = xz.upperBound
+        } else if muMaxRaw - muMinRaw < 1e-9 {
+            baseMuLo = muMinRaw - 0.05
+            baseMuHi = muMaxRaw + 0.05
+        } else {
+            baseMuLo = muMinRaw
+            baseMuHi = muMaxRaw
+        }
+        self.muLo = baseMuLo
+        self.muHi = max(baseMuLo + 1e-9, baseMuHi)
+
+        let rawXTicks = DiagramRenderer.niceTicks(
+            min: self.muLo,
+            max: self.muHi,
+            targetCount: max(4, Int(plotRect.width / 82))
+        )
+        self.xTicks = rawXTicks.isEmpty ? [self.muLo, self.muHi] : rawXTicks
+        self.xStep = self.xTicks.count >= 2 ? abs(self.xTicks[1] - self.xTicks[0]) : nil
+
+        // Gather eigenvalue samples
+        var allVals: [Double] = []
+        var primaryVals: [Double] = []
+        for e in entries {
+            let bArr = e.ballEigs(for: axis)
+            for (i, v) in bArr.enumerated() where v.isFinite {
+                allVals.append(v)
+                if i == 0 { primaryVals.append(v) }
+            }
+            let c = e.coneEig(for: axis)
+            if c.isFinite {
+                allVals.append(c)
+                primaryVals.append(c)
+            }
+        }
+        if allVals.isEmpty, let res = fallbackStep {
+            let bArr = res.ballEigenvalues(for: axis)
+            for (i, v) in bArr.enumerated() where v.isFinite {
+                allVals.append(v)
+                if i == 0 { primaryVals.append(v) }
+            }
+            if let c = res.coneEigenvalue(for: axis), c.isFinite {
+                allVals.append(c)
+                primaryVals.append(c)
+            }
+        }
+
+        // Choose linThresh for SymLog (power of 10 from 25th percentile of |primaryVals|)
+        let posPrimaryAbs = primaryVals.map(abs).filter { $0 > 1e-12 }.sorted()
+        let refAbs: Double = posPrimaryAbs.isEmpty
+            ? 0.01
+            : posPrimaryAbs[min(posPrimaryAbs.count - 1, posPrimaryAbs.count / 4)]
+        let threshPow = floor(log10(max(1e-5, min(1.0, refAbs))))
+        let lt = max(1e-5, min(1.0, pow(10.0, threshPow)))
+        let effMode: SpectrumYScaleMode = (mode == .symLog && !allVals.contains(where: { abs($0) > 1e-12 })) ? .linear : mode
+        self.mode = effMode
+        self.linThresh = lt
+
+        let rawLo: Double
+        let rawHi: Double
+        if let yz = yZoom, yz.upperBound > yz.lowerBound + 1e-12 {
+            rawLo = yz.lowerBound
+            rawHi = yz.upperBound
+        } else if allVals.isEmpty {
+            rawLo = -1.0
+            rawHi = 1.0
+        } else {
+            switch effMode {
+            case .linear:
+                var lo = min(0.0, allVals.min()!)
+                var hi = max(0.0, allVals.max()!)
+                let span = max(1e-6, hi - lo)
+                lo -= 0.10 * span
+                hi += 0.10 * span
+                rawLo = lo
+                rawHi = hi
+            case .nearZero:
+                let focus = primaryVals.isEmpty ? allVals : primaryVals
+                let negMin = min(0.0, focus.min() ?? -0.1)
+                let posSorted = focus.filter { $0 > 0.0 }.sorted()
+                let posMed: Double = posSorted.isEmpty
+                    ? max(1e-6, abs(negMin))
+                    : posSorted[min(posSorted.count - 1, Int(Double(posSorted.count - 1) * 0.6))]
+                let posRef = max(1e-6, max(posMed, abs(negMin)))
+                rawLo = (negMin == 0.0) ? (-0.15 * posRef) : (negMin * 1.25)
+                rawHi = max(posRef * 1.6, abs(negMin) * 2.0)
+            case .symLog:
+                let loData = min(0.0, allVals.min()!)
+                let hiData = max(0.0, allVals.max()!)
+                let fLoData = asinh(loData / lt)
+                let fHiData = asinh(hiData / lt)
+                let fSpan = max(0.5, fHiData - fLoData)
+                rawLo = lt * sinh(max(-650.0, min(650.0, fLoData - 0.10 * fSpan)))
+                rawHi = lt * sinh(max(-650.0, min(650.0, fHiData + 0.10 * fSpan)))
+            }
+        }
+        self.yLo = rawLo
+        self.yHi = max(rawLo + 1e-9, rawHi)
+
+        if effMode == .symLog {
+            let fLo = asinh(self.yLo / lt)
+            let fHi = asinh(self.yHi / lt)
+            self.fyLo = fLo
+            self.fyHi = max(fLo + 1e-9, fHi)
+
+            var sTicks: [Double] = []
+            if self.yLo <= 0.0 && self.yHi >= 0.0 { sTicks.append(0.0) }
+            let maxMag = max(abs(self.yLo), abs(self.yHi))
+            let kMax = min(10, max(0, Int(ceil(log10(max(1.0, maxMag / lt))))))
+            for k in 0...kMax {
+                let mag = lt * pow(10.0, Double(k))
+                if mag >= self.yLo && mag <= self.yHi { sTicks.append(mag) }
+                if -mag >= self.yLo && -mag <= self.yHi { sTicks.append(-mag) }
+            }
+            if sTicks.count < 5 {
+                for k in 0...kMax {
+                    let mag3 = 3.0 * lt * pow(10.0, Double(k))
+                    if mag3 >= self.yLo && mag3 <= self.yHi { sTicks.append(mag3) }
+                    if -mag3 >= self.yLo && -mag3 <= self.yHi { sTicks.append(-mag3) }
+                }
+            }
+            let dedupSorted = sTicks.sorted()
+            if dedupSorted.count < 3 {
+                let linTicks = DiagramRenderer.niceTicks(
+                    min: self.yLo,
+                    max: self.yHi,
+                    targetCount: max(4, Int(plotRect.height / 42))
+                )
+                self.yTicks = linTicks.isEmpty ? [self.yLo, self.yHi] : linTicks
+                self.yStep = self.yTicks.count >= 2 ? abs(self.yTicks[1] - self.yTicks[0]) : nil
+            } else {
+                self.yTicks = dedupSorted
+                self.yStep = nil
+            }
+        } else {
+            self.fyLo = self.yLo
+            self.fyHi = self.yHi
+            let ticks = DiagramRenderer.niceTicks(
+                min: self.yLo,
+                max: self.yHi,
+                targetCount: max(4, Int(plotRect.height / 42))
+            )
+            self.yTicks = ticks.isEmpty ? [self.yLo, 0.0, self.yHi].sorted() : ticks
+            self.yStep = self.yTicks.count >= 2 ? abs(self.yTicks[1] - self.yTicks[0]) : nil
+        }
+    }
+
+    func px(_ mu: Double) -> CGFloat {
+        plotRect.minX + CGFloat((mu - muLo) / max(1e-12, muHi - muLo)) * plotRect.width
+    }
+
+    func mu(fromX x: CGFloat) -> Double {
+        muLo + Double((x - plotRect.minX) / max(1.0, plotRect.width)) * (muHi - muLo)
+    }
+
+    func py(_ v: Double) -> CGFloat {
+        let fv = (mode == .symLog) ? asinh(v / linThresh) : v
+        let frac = (fv - fyLo) / max(1e-12, fyHi - fyLo)
+        return plotRect.maxY - CGFloat(frac) * plotRect.height
+    }
+
+    func value(fromY y: CGFloat) -> Double {
+        let frac = Double((plotRect.maxY - y) / max(1.0, plotRect.height))
+        let fv = fyLo + frac * (fyHi - fyLo)
+        return (mode == .symLog) ? (linThresh * sinh(fv)) : fv
+    }
+}
+
 @Observable @MainActor
 private final class SpectrumHoverState {
     var hoveredIndex: Int? = nil
+    var zoomDragRect: CGRect? = nil
+    @ObservationIgnored var zoomDragStart: CGPoint? = nil
+    @ObservationIgnored var lastClickTime: Date = .distantPast
+    @ObservationIgnored var lastClickLoc: CGPoint = .zero
+}
+
+private struct SpectrumHoverOverlay: View {
+    let hover: SpectrumHoverState
+    let entries: [SpectralScanEntry]
+    let transform: SpectrumTransform
+    let axis: SpectralNormAxis
+    let paramLabel: String
+    let padR: CGFloat
+
+    var body: some View {
+        let plotRect = transform.plotRect
+        ZStack(alignment: .topLeading) {
+            Canvas { ctx, _ in
+                if let hIdx = hover.hoveredIndex, hIdx < entries.count {
+                    let e = entries[hIdx]
+                    let hx = transform.px(e.mu)
+                    if hx >= plotRect.minX && hx <= plotRect.maxX {
+                        var vp = Path()
+                        vp.move(to: CGPoint(x: hx, y: plotRect.minY))
+                        vp.addLine(to: CGPoint(x: hx, y: plotRect.maxY))
+                        ctx.stroke(vp, with: .color(Color.white.opacity(0.45)), style: StrokeStyle(lineWidth: 1.0, dash: [3, 3]))
+
+                        ctx.drawLayer { layer in
+                            layer.clip(to: Path(plotRect))
+                            if let b1 = e.ballEigs(for: axis).first, b1.isFinite {
+                                let cy = transform.py(b1)
+                                let r: CGFloat = 5.5
+                                let ring = CGRect(x: hx - r, y: cy - r, width: 2 * r, height: 2 * r)
+                                layer.stroke(Path(ellipseIn: ring), with: .color(b1 < 0 ? Color.red : Color.green), lineWidth: 1.8)
+                            }
+                            let c1 = e.coneEig(for: axis)
+                            if c1.isFinite {
+                                let cy = transform.py(c1)
+                                let d: CGFloat = 6.5
+                                var dm = Path()
+                                dm.move(to: CGPoint(x: hx, y: cy - d))
+                                dm.addLine(to: CGPoint(x: hx + d, y: cy))
+                                dm.addLine(to: CGPoint(x: hx, y: cy + d))
+                                dm.addLine(to: CGPoint(x: hx - d, y: cy))
+                                dm.closeSubpath()
+                                layer.stroke(dm, with: .color(c1 < 0 ? Color.red : Color.orange), lineWidth: 1.8)
+                            }
+                        }
+                    }
+                }
+
+                if let zr = hover.zoomDragRect, zr.width >= 2, zr.height >= 2 {
+                    let clipped = zr.intersection(plotRect)
+                    if !clipped.isNull {
+                        ctx.fill(Path(clipped), with: .color(Color.accentColor.opacity(0.18)))
+                        ctx.stroke(Path(clipped), with: .color(Color.accentColor.opacity(0.9)), lineWidth: 1.2)
+                    }
+                }
+            }
+            .allowsHitTesting(false)
+
+            if let hIdx = hover.hoveredIndex, hIdx < entries.count {
+                let e = entries[hIdx]
+                let hx = transform.px(e.mu)
+                if hx >= plotRect.minX && hx <= plotRect.maxX {
+                    let placeLeft = (hx > plotRect.midX)
+                    let b1 = e.ballEigs(for: axis).first
+                    let c1 = e.coneEig(for: axis)
+                    let col = regimeColor(e.regime)
+
+                    HStack {
+                        if !placeLeft { Spacer(minLength: 0) }
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 5) {
+                                Circle().fill(col).frame(width: 6.5, height: 6.5)
+                                Text("Step \(e.pointIndex + 1) · \(paramLabel) = \(fmtPosix(e.mu, "%.4g")) · \(regimeShortLabel(e.regime))")
+                                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            }
+                            Text("λ₁ = \(b1.map { fmtPosix($0, "%+.3e") } ?? "—") · n₋ = \(e.nNeg < 0 ? "—" : String(e.nNeg))")
+                                .font(.system(size: 9.5, design: .monospaced))
+                                .foregroundStyle((b1 ?? 0) < 0 ? Color.red : Color.secondary)
+                            Text("λ₊ = \(fmtPosix(c1, "%+.3e")) · max α = \(fmtPosix(e.maxAlpha, "%.3f"))")
+                                .font(.system(size: 9.5, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 6))
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(col.opacity(0.35), lineWidth: 0.75))
+                        if placeLeft { Spacer(minLength: 0) }
+                    }
+                    .padding(.top, plotRect.minY + 6)
+                    .padding(.leading, plotRect.minX + 8)
+                    .padding(.trailing, padR + 8)
+                    .allowsHitTesting(false)
+                }
+            }
+        }
+    }
 }
 
 private struct SpectralSpectrumPlotView: View {
@@ -565,47 +904,98 @@ private struct SpectralSpectrumPlotView: View {
     let branch: Branch
     let activeIndex: Int
     @State private var hover = SpectrumHoverState()
+    @State private var yScaleMode: SpectrumYScaleMode = .linear
+    @State private var xZoom: ClosedRange<Double>? = nil
+    @State private var yZoom: ClosedRange<Double>? = nil
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                Text("Spectrum vs. Load μ")
+            HStack(spacing: 8) {
+                Text("Spectrum vs. Load \(vm.activeParamLabel)")
                     .font(.caption.weight(.semibold))
+                    .lineLimit(1)
                 Text("(\(coordinator.normAxis.rawValue))")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
 
-                Spacer()
-
-                HStack(spacing: 10) {
-                    legendDot(color: .green, label: "λ⁽ᵐ⁾ > 0")
-                    legendDot(color: .red, label: "λ⁽ᵐ⁾ < 0")
-                    legendDiamond(color: .orange, label: "λ₊ (Cone)")
-                    if coordinator.showMaxAlphaOverlay {
-                        legendLine(color: .cyan, label: "max α")
+                Picker("Y Scale", selection: $yScaleMode) {
+                    ForEach(SpectrumYScaleMode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
                     }
                 }
-                .font(.system(size: 10))
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .controlSize(.mini)
+                .frame(width: 168)
+                .help("Linear shows full range; Near 0 zooms around λ₁/λ₊ sign changes; SymLog uses signed asinh scaling.")
+
+                if xZoom != nil || yZoom != nil {
+                    Button("Reset Zoom") {
+                        xZoom = nil
+                        yZoom = nil
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .fixedSize()
+                }
+
+                Spacer(minLength: 4)
+
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 9) {
+                        legendLine(color: .green, label: "λ₁")
+                        legendDot(color: .white.opacity(0.65), label: "λ₂…")
+                        legendDiamond(color: .orange, label: "λ₊")
+                        if coordinator.showMaxAlphaOverlay {
+                            legendDashedLine(color: .cyan, label: "max α")
+                        }
+                    }
+                    .font(.system(size: 10))
+                    .fixedSize()
+                    EmptyView()
+                }
+                .layoutPriority(-1)
 
                 Toggle("Shading", isOn: $coordinator.showRegimeShading)
                     .toggleStyle(.checkbox)
                     .font(.caption2)
+                    .fixedSize()
                 Toggle("max α", isOn: $coordinator.showMaxAlphaOverlay)
                     .toggleStyle(.checkbox)
                     .font(.caption2)
+                    .fixedSize()
             }
+            .frame(minWidth: 0, idealWidth: 0, maxWidth: .infinity)
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
             .background(Color(nsColor: .controlBackgroundColor))
+
+            if coordinator.showRegimeShading {
+                HStack(spacing: 12) {
+                    regimeSwatch(color: .blue, label: "Purely Elastic")
+                    regimeSwatch(color: .green, label: "Stable")
+                    regimeSwatch(color: .orange, label: "Bifurcation (S-Stable)")
+                    regimeSwatch(color: .red, label: "Unstable (Snap)")
+                    Spacer(minLength: 6)
+                    Text("Click: jump step · ⇧Drag: zoom · 2×Click: reset")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 12)
+                .frame(height: 18)
+                .background(Color(nsColor: .controlBackgroundColor).opacity(0.55))
+            }
 
             Divider()
 
             GeometryReader { geo in
                 let size = geo.size
-                let padL: CGFloat = 68
-                let padR: CGFloat = coordinator.showMaxAlphaOverlay ? 52 : 20
-                let padT: CGFloat = 14
-                let padB: CGFloat = 28
+                let padL: CGFloat = 82
+                let padR: CGFloat = coordinator.showMaxAlphaOverlay ? 62 : 18
+                let padT: CGFloat = 12
+                let padB: CGFloat = 38
                 let plotRect = CGRect(
                     x: padL, y: padT,
                     width: max(40, size.width - padL - padR),
@@ -613,171 +1003,305 @@ private struct SpectralSpectrumPlotView: View {
                 )
                 let entries = coordinator.branchScanEntries
                 let musAll = branch.points.map(\.mu)
-                let muMin = musAll.min() ?? 0.0
-                let muMax = max(muMin + 1e-6, musAll.max() ?? 1.0)
+                let muMinRaw = musAll.min() ?? 0.0
+                let muMaxRaw = musAll.max() ?? 1.0
                 let axis = coordinator.normAxis
+                let tf = SpectrumTransform(
+                    plotRect: plotRect,
+                    entries: entries,
+                    fallbackStep: coordinator.activeStepResult,
+                    muMinRaw: muMinRaw,
+                    muMaxRaw: muMaxRaw,
+                    axis: axis,
+                    mode: yScaleMode,
+                    xZoom: xZoom,
+                    yZoom: yZoom
+                )
 
-                // Compute Y range from scan entries (or fallback to active single step)
-                let yBounds: (Double, Double) = {
-                    var vals: [Double] = []
-                    for e in entries {
-                        for v in e.ballEigs(for: axis) where v.isFinite { vals.append(v) }
-                        let c = e.coneEig(for: axis)
-                        if c.isFinite { vals.append(c) }
-                    }
-                    if vals.isEmpty, let res = coordinator.activeStepResult {
-                        for v in res.ballEigenvalues(for: axis) where v.isFinite { vals.append(v) }
-                        if let c = res.coneEigenvalue(for: axis), c.isFinite { vals.append(c) }
-                    }
-                    if vals.isEmpty { return (-1.0, 1.0) }
-                    var lo = min(0.0, vals.min()!)
-                    var hi = max(0.0, vals.max()!)
-                    let span = max(1e-6, hi - lo)
-                    lo -= 0.12 * span
-                    hi += 0.12 * span
-                    return (lo, hi)
-                }()
+                ZStack(alignment: .topLeading) {
+                    Canvas { ctx, cSize in
+                        // 1. Plot background
+                        ctx.fill(Path(plotRect), with: .color(Color(red: 0.085, green: 0.10, blue: 0.13)))
 
-                ZStack(alignment: .topTrailing) {
-                    Canvas { ctx, _ in
-                        // Background
-                        ctx.fill(Path(plotRect), with: .color(Color(red: 0.09, green: 0.105, blue: 0.135)))
-
-                        func px(_ mu: Double) -> CGFloat {
-                            plotRect.minX + CGFloat((mu - muMin) / (muMax - muMin)) * plotRect.width
-                        }
-                        func py(_ v: Double) -> CGFloat {
-                            let (lo, hi) = yBounds
-                            return plotRect.maxY - CGFloat((v - lo) / max(1e-12, hi - lo)) * plotRect.height
-                        }
-
-                        // Regime background bands (sorted by mu for non-monotonic branches)
+                        // 2. Regime shading bands (clipped)
                         if coordinator.showRegimeShading && entries.count >= 2 {
                             let sortedEntries = entries.sorted { $0.mu < $1.mu }
-                            for i in 0..<sortedEntries.count {
-                                let x0 = (i == 0) ? plotRect.minX : 0.5 * (px(sortedEntries[i - 1].mu) + px(sortedEntries[i].mu))
-                                let x1 = (i == sortedEntries.count - 1) ? plotRect.maxX : 0.5 * (px(sortedEntries[i].mu) + px(sortedEntries[i + 1].mu))
-                                let band = CGRect(x: min(x0, x1), y: plotRect.minY, width: abs(x1 - x0), height: plotRect.height)
-                                ctx.fill(Path(band), with: .color(regimeColor(sortedEntries[i].regime).opacity(0.09)))
+                            ctx.drawLayer { layer in
+                                layer.clip(to: Path(plotRect))
+                                for i in 0..<sortedEntries.count {
+                                    let x0 = (i == 0) ? plotRect.minX : 0.5 * (tf.px(sortedEntries[i - 1].mu) + tf.px(sortedEntries[i].mu))
+                                    let x1 = (i == sortedEntries.count - 1) ? plotRect.maxX : 0.5 * (tf.px(sortedEntries[i].mu) + tf.px(sortedEntries[i + 1].mu))
+                                    let band = CGRect(x: min(x0, x1), y: plotRect.minY, width: abs(x1 - x0), height: plotRect.height)
+                                    layer.fill(Path(band), with: .color(regimeColor(sortedEntries[i].regime).opacity(0.10)))
+                                }
                             }
                         }
 
-                        // Grid border
-                        ctx.stroke(Path(plotRect), with: .color(Color.white.opacity(0.18)), lineWidth: 1)
+                        // 3. Unstable half-plane faint red wash below λ = 0
+                        let y0 = tf.py(0.0)
+                        if y0 < plotRect.maxY {
+                            let washTop = max(plotRect.minY, y0)
+                            let washRect = CGRect(x: plotRect.minX, y: washTop, width: plotRect.width, height: plotRect.maxY - washTop)
+                            ctx.fill(Path(washRect), with: .color(Color.red.opacity(0.045)))
+                        }
 
-                        // Zero dashed reference line
-                        let y0 = py(0.0)
+                        // 4. Gridlines
+                        var gridPath = Path()
+                        for xt in tf.xTicks {
+                            let x = tf.px(xt)
+                            if x >= plotRect.minX && x <= plotRect.maxX {
+                                gridPath.move(to: CGPoint(x: x, y: plotRect.minY))
+                                gridPath.addLine(to: CGPoint(x: x, y: plotRect.maxY))
+                            }
+                        }
+                        for yt in tf.yTicks {
+                            let y = tf.py(yt)
+                            if y >= plotRect.minY && y <= plotRect.maxY {
+                                gridPath.move(to: CGPoint(x: plotRect.minX, y: y))
+                                gridPath.addLine(to: CGPoint(x: plotRect.maxX, y: y))
+                            }
+                        }
+                        ctx.stroke(gridPath, with: .color(Color.white.opacity(0.085)), lineWidth: 0.75)
+
+                        // 5. Crisp λ = 0 dashed reference line
                         if y0 >= plotRect.minY && y0 <= plotRect.maxY {
                             var zp = Path()
                             zp.move(to: CGPoint(x: plotRect.minX, y: y0))
                             zp.addLine(to: CGPoint(x: plotRect.maxX, y: y0))
-                            ctx.stroke(zp, with: .color(Color.white.opacity(0.45)), style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
+                            ctx.stroke(zp, with: .color(Color.white.opacity(0.55)), style: StrokeStyle(lineWidth: 1.1, dash: [5, 4]))
                         }
 
-                        // Active load vertical cursor
-                        if activeIndex >= 0 && activeIndex < branch.points.count {
-                            let xa = px(branch.points[activeIndex].mu)
-                            var ap = Path()
-                            ap.move(to: CGPoint(x: xa, y: plotRect.minY))
-                            ap.addLine(to: CGPoint(x: xa, y: plotRect.maxY))
-                            ctx.stroke(ap, with: .color(Color.accentColor.opacity(0.85)), style: StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
+                        // 6. Clipped curves & markers
+                        ctx.drawLayer { layer in
+                            layer.clip(to: Path(plotRect))
+
+                            // Active load vertical cursor
+                            if activeIndex >= 0 && activeIndex < branch.points.count {
+                                let xa = tf.px(branch.points[activeIndex].mu)
+                                var ap = Path()
+                                ap.move(to: CGPoint(x: xa, y: plotRect.minY))
+                                ap.addLine(to: CGPoint(x: xa, y: plotRect.maxY))
+                                layer.stroke(ap, with: .color(Color.accentColor.opacity(0.85)), style: StrokeStyle(lineWidth: 1.4, dash: [4, 3]))
+                            }
+
+                            // max α right-axis curve (dashed cyan)
+                            if coordinator.showMaxAlphaOverlay && entries.count >= 2 {
+                                var mp = Path()
+                                var started = false
+                                for e in entries where e.mu.isFinite && e.maxAlpha.isFinite {
+                                    let pt = CGPoint(x: tf.px(e.mu), y: plotRect.maxY - CGFloat(min(1.0, max(0.0, e.maxAlpha))) * plotRect.height)
+                                    if !started { mp.move(to: pt); started = true } else { mp.addLine(to: pt) }
+                                }
+                                layer.stroke(mp, with: .color(Color.cyan.opacity(0.78)), style: StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
+                            }
+
+                            // Higher Ball modes (mIdx >= 1) — muted hierarchy
+                            let maxK = entries.map { $0.ballEigs(for: axis).count }.max() ?? 0
+                            for mIdx in stride(from: maxK - 1, through: 1, by: -1) {
+                                var lp = Path()
+                                var started = false
+                                let lineAlpha = max(0.16, 0.34 - 0.04 * Double(mIdx))
+                                for e in entries {
+                                    let arr = e.ballEigs(for: axis)
+                                    guard mIdx < arr.count, arr[mIdx].isFinite else { started = false; continue }
+                                    let pt = CGPoint(x: tf.px(e.mu), y: tf.py(arr[mIdx]))
+                                    if !started { lp.move(to: pt); started = true } else { lp.addLine(to: pt) }
+                                }
+                                layer.stroke(lp, with: .color(Color.white.opacity(lineAlpha)), lineWidth: 1.0)
+                                for e in entries {
+                                    let arr = e.ballEigs(for: axis)
+                                    guard mIdx < arr.count, arr[mIdx].isFinite else { continue }
+                                    let v = arr[mIdx]
+                                    let c = CGPoint(x: tf.px(e.mu), y: tf.py(v))
+                                    let r: CGFloat = 2.0
+                                    layer.fill(
+                                        Path(ellipseIn: CGRect(x: c.x - r, y: c.y - r, width: 2 * r, height: 2 * r)),
+                                        with: .color((v < 0 ? Color.red : Color.green).opacity(0.65))
+                                    )
+                                }
+                            }
+
+                            // Primary Ball mode λ₁ (mIdx == 0) — segment-colored & outlined dots
+                            if maxK >= 1 {
+                                var prevPt: CGPoint? = nil
+                                var prevVal: Double? = nil
+                                for e in entries {
+                                    let arr = e.ballEigs(for: axis)
+                                    guard !arr.isEmpty, arr[0].isFinite else { prevPt = nil; prevVal = nil; continue }
+                                    let v = arr[0]
+                                    let pt = CGPoint(x: tf.px(e.mu), y: tf.py(v))
+                                    if let p0 = prevPt, let v0 = prevVal {
+                                        var seg = Path()
+                                        seg.move(to: p0)
+                                        seg.addLine(to: pt)
+                                        let segColor: Color = (v0 < 0.0 || v < 0.0) ? .red : .green
+                                        layer.stroke(seg, with: .color(segColor.opacity(0.92)), lineWidth: 2.2)
+                                    }
+                                    prevPt = pt
+                                    prevVal = v
+                                }
+                                let outlineCol = Color(red: 0.085, green: 0.10, blue: 0.13)
+                                for e in entries {
+                                    let arr = e.ballEigs(for: axis)
+                                    guard !arr.isEmpty, arr[0].isFinite else { continue }
+                                    let v = arr[0]
+                                    let c = CGPoint(x: tf.px(e.mu), y: tf.py(v))
+                                    let r: CGFloat = 3.4
+                                    let dot = Path(ellipseIn: CGRect(x: c.x - r, y: c.y - r, width: 2 * r, height: 2 * r))
+                                    layer.fill(dot, with: .color(v < 0 ? Color.red : Color.green))
+                                    layer.stroke(dot, with: .color(outlineCol), lineWidth: 0.8)
+                                }
+                            }
+
+                            // Cone mode λ₊ curve & diamonds
+                            if !entries.isEmpty {
+                                var cp = Path()
+                                var started = false
+                                for e in entries {
+                                    let v = e.coneEig(for: axis)
+                                    guard v.isFinite else { started = false; continue }
+                                    let pt = CGPoint(x: tf.px(e.mu), y: tf.py(v))
+                                    if !started { cp.move(to: pt); started = true } else { cp.addLine(to: pt) }
+                                }
+                                layer.stroke(cp, with: .color(Color.orange.opacity(0.95)), lineWidth: 2.2)
+                                let outlineCol = Color(red: 0.085, green: 0.10, blue: 0.13)
+                                for e in entries {
+                                    let v = e.coneEig(for: axis)
+                                    guard v.isFinite else { continue }
+                                    let c = CGPoint(x: tf.px(e.mu), y: tf.py(v))
+                                    let d: CGFloat = 4.2
+                                    var dm = Path()
+                                    dm.move(to: CGPoint(x: c.x, y: c.y - d))
+                                    dm.addLine(to: CGPoint(x: c.x + d, y: c.y))
+                                    dm.addLine(to: CGPoint(x: c.x, y: c.y + d))
+                                    dm.addLine(to: CGPoint(x: c.x - d, y: c.y))
+                                    dm.closeSubpath()
+                                    layer.fill(dm, with: .color(v < 0 ? Color.red : Color.orange))
+                                    layer.stroke(dm, with: .color(outlineCol), lineWidth: 0.8)
+                                }
+                            }
+
+                            // Active step highlight rings
+                            if let activeEntry = entries.first(where: { $0.pointIndex == activeIndex }) {
+                                let ax = tf.px(activeEntry.mu)
+                                if let b1 = activeEntry.ballEigs(for: axis).first, b1.isFinite {
+                                    let cy = tf.py(b1)
+                                    let r: CGFloat = 6.0
+                                    layer.stroke(Path(ellipseIn: CGRect(x: ax - r, y: cy - r, width: 2 * r, height: 2 * r)), with: .color(Color.white.opacity(0.95)), lineWidth: 1.5)
+                                }
+                                let c1 = activeEntry.coneEig(for: axis)
+                                if c1.isFinite {
+                                    let cy = tf.py(c1)
+                                    let d: CGFloat = 7.0
+                                    var dm = Path()
+                                    dm.move(to: CGPoint(x: ax, y: cy - d))
+                                    dm.addLine(to: CGPoint(x: ax + d, y: cy))
+                                    dm.addLine(to: CGPoint(x: ax, y: cy + d))
+                                    dm.addLine(to: CGPoint(x: ax - d, y: cy))
+                                    dm.closeSubpath()
+                                    layer.stroke(dm, with: .color(Color.white.opacity(0.95)), lineWidth: 1.5)
+                                }
+                            }
+
+                            // Fallback single-step markers before full scan
+                            if entries.isEmpty, let res = coordinator.activeStepResult {
+                                let x = tf.px(res.mu)
+                                for (mIdx, v) in res.ballEigenvalues(for: axis).enumerated() where v.isFinite {
+                                    let c = CGPoint(x: x, y: tf.py(v))
+                                    let r: CGFloat = mIdx == 0 ? 4.5 : 3.2
+                                    layer.fill(Path(ellipseIn: CGRect(x: c.x - r, y: c.y - r, width: 2 * r, height: 2 * r)), with: .color(v < 0 ? .red : .green))
+                                }
+                                if let cv = res.coneEigenvalue(for: axis), cv.isFinite {
+                                    let c = CGPoint(x: x, y: tf.py(cv))
+                                    let d: CGFloat = 5.5
+                                    var dm = Path()
+                                    dm.move(to: CGPoint(x: c.x, y: c.y - d))
+                                    dm.addLine(to: CGPoint(x: c.x + d, y: c.y))
+                                    dm.addLine(to: CGPoint(x: c.x, y: c.y + d))
+                                    dm.addLine(to: CGPoint(x: c.x - d, y: c.y))
+                                    dm.closeSubpath()
+                                    layer.fill(dm, with: .color(cv < 0 ? .red : .orange))
+                                }
+                            }
                         }
 
-                        // max alpha right axis curve
-                        if coordinator.showMaxAlphaOverlay && entries.count >= 2 {
-                            var mp = Path()
-                            var started = false
-                            for e in entries where e.mu.isFinite && e.maxAlpha.isFinite {
-                                let pt = CGPoint(x: px(e.mu), y: plotRect.maxY - CGFloat(min(1.0, max(0.0, e.maxAlpha))) * plotRect.height)
-                                if !started { mp.move(to: pt); started = true } else { mp.addLine(to: pt) }
-                            }
-                            ctx.stroke(mp, with: .color(Color.cyan.opacity(0.65)), lineWidth: 1.4)
-                        }
-
-                        // Ball mode curves & sign-coded points
-                        let maxK = entries.map { $0.ballEigs(for: axis).count }.max() ?? 0
-                        for mIdx in 0..<maxK {
-                            var lp = Path()
-                            var started = false
-                            let lineAlpha = mIdx == 0 ? 0.72 : 0.30
-                            for e in entries {
-                                let arr = e.ballEigs(for: axis)
-                                guard mIdx < arr.count, arr[mIdx].isFinite else { started = false; continue }
-                                let pt = CGPoint(x: px(e.mu), y: py(arr[mIdx]))
-                                if !started { lp.move(to: pt); started = true } else { lp.addLine(to: pt) }
-                            }
-                            ctx.stroke(lp, with: .color(Color.white.opacity(lineAlpha)), lineWidth: mIdx == 0 ? 1.5 : 0.9)
-                            for e in entries {
-                                let arr = e.ballEigs(for: axis)
-                                guard mIdx < arr.count, arr[mIdx].isFinite else { continue }
-                                let v = arr[mIdx]
-                                let c = CGPoint(x: px(e.mu), y: py(v))
-                                let r: CGFloat = (mIdx == 0) ? 3.2 : 2.1
-                                let col = v < 0 ? Color.red : Color.green
-                                ctx.fill(Path(ellipseIn: CGRect(x: c.x - r, y: c.y - r, width: 2 * r, height: 2 * r)), with: .color(col.opacity(mIdx == 0 ? 0.95 : 0.65)))
-                            }
-                        }
-
-                        // Cone mode curve & diamonds
-                        if !entries.isEmpty {
-                            var cp = Path()
-                            var started = false
-                            for e in entries {
-                                let v = e.coneEig(for: axis)
-                                guard v.isFinite else { started = false; continue }
-                                let pt = CGPoint(x: px(e.mu), y: py(v))
-                                if !started { cp.move(to: pt); started = true } else { cp.addLine(to: pt) }
-                            }
-                            ctx.stroke(cp, with: .color(Color.orange.opacity(0.9)), lineWidth: 2.0)
-                            for e in entries {
-                                let v = e.coneEig(for: axis)
-                                guard v.isFinite else { continue }
-                                let c = CGPoint(x: px(e.mu), y: py(v))
-                                let d: CGFloat = 4.2
-                                var dm = Path()
-                                dm.move(to: CGPoint(x: c.x, y: c.y - d))
-                                dm.addLine(to: CGPoint(x: c.x + d, y: c.y))
-                                dm.addLine(to: CGPoint(x: c.x, y: c.y + d))
-                                dm.addLine(to: CGPoint(x: c.x - d, y: c.y))
-                                dm.closeSubpath()
-                                ctx.fill(dm, with: .color(v < 0 ? Color.red : Color.orange))
-                            }
-                        }
-
-                        // Fallback single-step markers before full scan
-                        if entries.isEmpty, let res = coordinator.activeStepResult {
-                            let x = px(res.mu)
-                            for (mIdx, v) in res.ballEigenvalues(for: axis).enumerated() where v.isFinite {
-                                let c = CGPoint(x: x, y: py(v))
-                                let r: CGFloat = mIdx == 0 ? 4.5 : 3.2
-                                ctx.fill(Path(ellipseIn: CGRect(x: c.x - r, y: c.y - r, width: 2 * r, height: 2 * r)), with: .color(v < 0 ? .red : .green))
-                            }
-                            if let cv = res.coneEigenvalue(for: axis), cv.isFinite {
-                                let c = CGPoint(x: x, y: py(cv))
-                                let d: CGFloat = 5.5
-                                var dm = Path()
-                                dm.move(to: CGPoint(x: c.x, y: c.y - d))
-                                dm.addLine(to: CGPoint(x: c.x + d, y: c.y))
-                                dm.addLine(to: CGPoint(x: c.x, y: c.y + d))
-                                dm.addLine(to: CGPoint(x: c.x - d, y: c.y))
-                                dm.closeSubpath()
-                                ctx.fill(dm, with: .color(cv < 0 ? .red : .orange))
-                            }
-                        }
-
-                        // Axis labels
-                        let (lo, hi) = yBounds
+                        // 7. Outer frame & outward tick marks
+                        ctx.stroke(Path(plotRect), with: .color(Color.white.opacity(0.28)), lineWidth: 1.0)
+                        var tickPath = Path()
                         let tickFont = Font.system(size: 9.5, design: .monospaced)
-                        ctx.draw(Text(fmtPosix(hi, "%.2e")).font(tickFont).foregroundStyle(.secondary), at: CGPoint(x: padL - 6, y: plotRect.minY + 6), anchor: .trailing)
-                        if y0 >= plotRect.minY + 12 && y0 <= plotRect.maxY - 12 {
-                            ctx.draw(Text("0").font(tickFont).foregroundStyle(.secondary), at: CGPoint(x: padL - 6, y: y0), anchor: .trailing)
+                        let zeroFont = Font.system(size: 9.5, weight: .semibold, design: .monospaced)
+                        let titleFont = Font.system(size: 10, weight: .medium)
+
+                        var lastXLabel: CGFloat = -.infinity
+                        for xt in tf.xTicks {
+                            let x = tf.px(xt)
+                            guard x >= plotRect.minX - 0.5 && x <= plotRect.maxX + 0.5 else { continue }
+                            tickPath.move(to: CGPoint(x: x, y: plotRect.maxY))
+                            tickPath.addLine(to: CGPoint(x: x, y: plotRect.maxY + 4))
+                            if x - lastXLabel >= 44 {
+                                ctx.draw(
+                                    Text(fmtAxisTick(xt, step: tf.xStep)).font(tickFont).foregroundStyle(.secondary),
+                                    at: CGPoint(x: x, y: plotRect.maxY + 11),
+                                    anchor: .center
+                                )
+                                lastXLabel = x
+                            }
                         }
-                        ctx.draw(Text(fmtPosix(lo, "%.2e")).font(tickFont).foregroundStyle(.secondary), at: CGPoint(x: padL - 6, y: plotRect.maxY - 6), anchor: .trailing)
-                        ctx.draw(Text("μ = \(fmtPosix(muMin, "%.3g"))").font(tickFont).foregroundStyle(.secondary), at: CGPoint(x: plotRect.minX, y: plotRect.maxY + 12), anchor: .leading)
-                        ctx.draw(Text("μ = \(fmtPosix(muMax, "%.3g"))").font(tickFont).foregroundStyle(.secondary), at: CGPoint(x: plotRect.maxX, y: plotRect.maxY + 12), anchor: .trailing)
+
+                        var lastYLabel: CGFloat = .infinity
+                        for yt in tf.yTicks {
+                            let y = tf.py(yt)
+                            guard y >= plotRect.minY - 0.5 && y <= plotRect.maxY + 0.5 else { continue }
+                            tickPath.move(to: CGPoint(x: plotRect.minX - 4, y: y))
+                            tickPath.addLine(to: CGPoint(x: plotRect.minX, y: y))
+                            if lastYLabel - y >= 14 {
+                                let isZero = abs(yt) < 1e-12
+                                ctx.draw(
+                                    Text(fmtAxisTick(yt, step: tf.yStep))
+                                        .font(isZero ? zeroFont : tickFont)
+                                        .foregroundStyle(isZero ? Color.primary : Color.secondary),
+                                    at: CGPoint(x: plotRect.minX - 7, y: y),
+                                    anchor: .trailing
+                                )
+                                lastYLabel = y
+                            }
+                        }
+
                         if coordinator.showMaxAlphaOverlay {
-                            ctx.draw(Text("1.0").font(tickFont).foregroundStyle(.cyan.opacity(0.8)), at: CGPoint(x: plotRect.maxX + 6, y: plotRect.minY + 6), anchor: .leading)
-                            ctx.draw(Text("0.0").font(tickFont).foregroundStyle(.cyan.opacity(0.8)), at: CGPoint(x: plotRect.maxX + 6, y: plotRect.maxY - 6), anchor: .leading)
+                            let alphaTicks: [Double] = plotRect.height >= 110 ? [0.0, 0.2, 0.4, 0.6, 0.8, 1.0] : [0.0, 0.5, 1.0]
+                            for at in alphaTicks {
+                                let y = plotRect.maxY - CGFloat(at) * plotRect.height
+                                tickPath.move(to: CGPoint(x: plotRect.maxX, y: y))
+                                tickPath.addLine(to: CGPoint(x: plotRect.maxX + 4, y: y))
+                                ctx.draw(
+                                    Text(fmtPosix(at, "%.1f")).font(tickFont).foregroundStyle(.cyan.opacity(0.85)),
+                                    at: CGPoint(x: plotRect.maxX + 7, y: y),
+                                    anchor: .leading
+                                )
+                            }
+                        }
+                        ctx.stroke(tickPath, with: .color(Color.white.opacity(0.35)), lineWidth: 1.0)
+
+                        // 8. Axis titles
+                        ctx.draw(
+                            Text("Load \(vm.activeParamLabel)").font(titleFont).foregroundStyle(.secondary),
+                            at: CGPoint(x: plotRect.midX, y: plotRect.maxY + 26),
+                            anchor: .center
+                        )
+
+                        let yTitle = (axis == .schurL2) ? "λ (Schur L²)" : "λ (Coupled H¹)"
+                        ctx.drawLayer { layer in
+                            layer.translateBy(x: 13, y: plotRect.midY)
+                            layer.rotate(by: .degrees(-90))
+                            layer.draw(Text(yTitle).font(titleFont).foregroundStyle(.secondary), at: .zero, anchor: .center)
+                        }
+
+                        if coordinator.showMaxAlphaOverlay {
+                            ctx.drawLayer { layer in
+                                layer.translateBy(x: cSize.width - 12, y: plotRect.midY)
+                                layer.rotate(by: .degrees(90))
+                                layer.draw(Text("max α").font(titleFont).foregroundStyle(.cyan.opacity(0.85)), at: .zero, anchor: .center)
+                            }
                         }
                     }
                     .contentShape(Rectangle())
@@ -785,80 +1309,83 @@ private struct SpectralSpectrumPlotView: View {
                         switch phase {
                         case .active(let pt):
                             guard plotRect.contains(pt), !entries.isEmpty else { hover.hoveredIndex = nil; return }
-                            let (lo, hi) = yBounds
-                            var bestIdx: Int? = nil
-                            var bestDist = CGFloat.infinity
-                            for (idx, e) in entries.enumerated() where e.mu.isFinite {
-                                let ex = plotRect.minX + CGFloat((e.mu - muMin) / (muMax - muMin)) * plotRect.width
-                                var minD = abs(ex - pt.x)
-                                let ys: [Double] = e.ballEigs(for: axis) + [e.coneEig(for: axis)]
-                                for yv in ys where yv.isFinite {
-                                    let ey = plotRect.maxY - CGFloat((yv - lo) / max(1e-12, hi - lo)) * plotRect.height
-                                    let d = hypot(ex - pt.x, ey - pt.y)
-                                    if d < minD { minD = d }
-                                }
-                                if minD < bestDist {
-                                    bestDist = minD
-                                    bestIdx = idx
-                                }
-                            }
-                            hover.hoveredIndex = bestIdx
+                            hover.hoveredIndex = nearestEntryIndex(at: pt, entries: entries, tf: tf)
                         case .ended:
                             hover.hoveredIndex = nil
                         }
                     }
                     .gesture(DragGesture(minimumDistance: 0)
                         .onChanged { val in
-                            guard plotRect.contains(val.location), !entries.isEmpty else { return }
-                            let (lo, hi) = yBounds
-                            var bestIdx: Int? = nil
-                            var bestDist = CGFloat.infinity
-                            for (idx, e) in entries.enumerated() where e.mu.isFinite {
-                                let ex = plotRect.minX + CGFloat((e.mu - muMin) / (muMax - muMin)) * plotRect.width
-                                var minD = abs(ex - val.location.x)
-                                let ys: [Double] = e.ballEigs(for: axis) + [e.coneEig(for: axis)]
-                                for yv in ys where yv.isFinite {
-                                    let ey = plotRect.maxY - CGFloat((yv - lo) / max(1e-12, hi - lo)) * plotRect.height
-                                    let d = hypot(ex - val.location.x, ey - val.location.y)
-                                    if d < minD { minD = d }
-                                }
-                                if minD < bestDist {
-                                    bestDist = minD
-                                    bestIdx = idx
-                                }
+                            let isShift = NSEvent.modifierFlags.contains(.shift)
+                            if isShift || hover.zoomDragStart != nil {
+                                let start = hover.zoomDragStart ?? val.startLocation
+                                hover.zoomDragStart = start
+                                let r = CGRect(
+                                    x: min(start.x, val.location.x),
+                                    y: min(start.y, val.location.y),
+                                    width: abs(val.location.x - start.x),
+                                    height: abs(val.location.y - start.y)
+                                )
+                                hover.zoomDragRect = r
+                            } else {
+                                hover.zoomDragRect = nil
+                                guard plotRect.contains(val.location), !entries.isEmpty else { return }
+                                hover.hoveredIndex = nearestEntryIndex(at: val.location, entries: entries, tf: tf)
                             }
-                            hover.hoveredIndex = bestIdx
                         }
                         .onEnded { val in
-                            guard plotRect.contains(val.location), !branch.points.isEmpty else { return }
-                            if !entries.isEmpty {
-                                let (lo, hi) = yBounds
-                                var bestEntryIdx: Int? = nil
-                                var bestDist = CGFloat.infinity
-                                for (idx, e) in entries.enumerated() where e.mu.isFinite {
-                                    let ex = plotRect.minX + CGFloat((e.mu - muMin) / (muMax - muMin)) * plotRect.width
-                                    var minD = abs(ex - val.location.x)
-                                    let ys: [Double] = e.ballEigs(for: axis) + [e.coneEig(for: axis)]
-                                    for yv in ys where yv.isFinite {
-                                        let ey = plotRect.maxY - CGFloat((yv - lo) / max(1e-12, hi - lo)) * plotRect.height
-                                        let d = hypot(ex - val.location.x, ey - val.location.y)
-                                        if d < minD { minD = d }
-                                    }
-                                    if minD < bestDist {
-                                        bestDist = minD
-                                        bestEntryIdx = idx
+                            let wasZoomDrag = (hover.zoomDragStart != nil)
+                            let zr = hover.zoomDragRect
+                            hover.zoomDragRect = nil
+                            hover.zoomDragStart = nil
+                            if wasZoomDrag {
+                                if let zr, zr.width >= 6, zr.height >= 6 {
+                                    let clipped = zr.intersection(plotRect)
+                                    if !clipped.isNull, clipped.width >= 6, clipped.height >= 6 {
+                                        let m0 = tf.mu(fromX: clipped.minX)
+                                        let m1 = tf.mu(fromX: clipped.maxX)
+                                        let v0 = tf.value(fromY: clipped.maxY)
+                                        let v1 = tf.value(fromY: clipped.minY)
+                                        if m1 > m0 + 1e-9 && v1 > v0 + 1e-9 {
+                                            xZoom = m0...m1
+                                            yZoom = v0...v1
+                                        }
                                     }
                                 }
-                                if let eIdx = bestEntryIdx {
-                                    coordinator.jumpToStep(index: entries[eIdx].pointIndex, branch: branch, vm: vm)
-                                    return
-                                }
+                                return
                             }
-                            let muClick = muMin + Double((val.location.x - plotRect.minX) / plotRect.width) * (muMax - muMin)
-                            if let bestIdx = branch.points.enumerated().min(by: { abs($0.element.mu - muClick) < abs($1.element.mu - muClick) })?.offset {
+                            guard plotRect.contains(val.location), !branch.points.isEmpty else { return }
+                            let now = Date()
+                            let dt = now.timeIntervalSince(hover.lastClickTime)
+                            let dist = hypot(val.location.x - hover.lastClickLoc.x, val.location.y - hover.lastClickLoc.y)
+                            hover.lastClickTime = now
+                            hover.lastClickLoc = val.location
+                            if dt < 0.32 && dist < 8.0 {
+                                xZoom = nil
+                                yZoom = nil
+                                hover.lastClickTime = .distantPast
+                                return
+                            }
+                            if !entries.isEmpty, let eIdx = nearestEntryIndex(at: val.location, entries: entries, tf: tf) {
+                                coordinator.jumpToStep(index: entries[eIdx].pointIndex, branch: branch, vm: vm)
+                                return
+                            }
+                            let muClick = tf.mu(fromX: val.location.x)
+                            if let bestIdx = branch.points.enumerated()
+                                .filter({ $0.element.mu >= tf.muLo && $0.element.mu <= tf.muHi })
+                                .min(by: { abs($0.element.mu - muClick) < abs($1.element.mu - muClick) })?.offset {
                                 coordinator.jumpToStep(index: bestIdx, branch: branch, vm: vm)
                             }
                         }
+                    )
+
+                    SpectrumHoverOverlay(
+                        hover: hover,
+                        entries: entries,
+                        transform: tf,
+                        axis: axis,
+                        paramLabel: vm.activeParamLabel,
+                        padR: padR
                     )
 
                     if entries.isEmpty && !coordinator.isScanningBranch {
@@ -873,27 +1400,52 @@ private struct SpectralSpectrumPlotView: View {
                         .padding(14)
                         .position(x: plotRect.midX, y: plotRect.midY)
                     }
-
-                    if let hIdx = hover.hoveredIndex, hIdx < entries.count {
-                        let e = entries[hIdx]
-                        let b1 = e.ballEigs(for: axis).first
-                        let c1 = e.coneEig(for: axis)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Step \(e.pointIndex + 1) · μ = \(fmtPosix(e.mu, "%.4g")) · n₋ = \(e.nNeg < 0 ? "—" : "\(e.nNeg)")")
-                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                            Text("λ₁ = \(b1.map { fmtPosix($0, "%+.2e") } ?? "—")  ·  λ₊ = \(fmtPosix(c1, "%+.2e"))")
-                                .font(.system(size: 9.5, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 5)
-                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 6))
-                        .padding(.top, plotRect.minY + 6)
-                        .padding(.trailing, padR + 8)
-                        .allowsHitTesting(false)
-                    }
                 }
             }
+        }
+        .onChange(of: branch.id) { _, _ in
+            xZoom = nil
+            yZoom = nil
+            hover.hoveredIndex = nil
+            hover.zoomDragRect = nil
+        }
+        .onChange(of: coordinator.normAxis) { _, _ in
+            xZoom = nil
+            yZoom = nil
+        }
+        .onChange(of: yScaleMode) { _, _ in
+            xZoom = nil
+            yZoom = nil
+        }
+    }
+
+    private func nearestEntryIndex(
+        at pt: CGPoint,
+        entries: [SpectralScanEntry],
+        tf: SpectrumTransform
+    ) -> Int? {
+        var bestIdx: Int? = nil
+        var bestDist = CGFloat.infinity
+        for (idx, e) in entries.enumerated() where e.mu.isFinite && e.mu >= tf.muLo && e.mu <= tf.muHi {
+            let d = abs(tf.px(e.mu) - pt.x)
+            if d < bestDist {
+                bestDist = d
+                bestIdx = idx
+            }
+        }
+        return bestIdx
+    }
+
+    private func regimeSwatch(color: Color, label: String) -> some View {
+        HStack(spacing: 4) {
+            RoundedRectangle(cornerRadius: 2)
+                .fill(color.opacity(0.45))
+                .overlay(RoundedRectangle(cornerRadius: 2).stroke(color.opacity(0.8), lineWidth: 0.5))
+                .frame(width: 9, height: 9)
+            Text(label)
+                .font(.system(size: 9.5))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
         }
     }
 
@@ -913,7 +1465,17 @@ private struct SpectralSpectrumPlotView: View {
 
     private func legendLine(color: Color, label: String) -> some View {
         HStack(spacing: 3) {
-            Rectangle().fill(color).frame(width: 10, height: 2)
+            Rectangle().fill(color).frame(width: 11, height: 2.2)
+            Text(label).foregroundStyle(.secondary)
+        }
+    }
+
+    private func legendDashedLine(color: Color, label: String) -> some View {
+        HStack(spacing: 3) {
+            HStack(spacing: 2) {
+                Rectangle().fill(color).frame(width: 4, height: 1.8)
+                Rectangle().fill(color).frame(width: 4, height: 1.8)
+            }
             Text(label).foregroundStyle(.secondary)
         }
     }

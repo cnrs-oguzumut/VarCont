@@ -55,7 +55,7 @@ public struct OneDLBFGSOptions: Sendable {
         self.muEnd = muEnd
         self.sweepDirection = sweepDirection
         self.nSteps = max(2, min(5000, nSteps))
-        self.historyM = max(3, min(40, historyM))
+        self.historyM = max(3, min(60, historyM))
         self.maxItersPerStep = max(50, maxItersPerStep)
         self.gradTol = max(1e-11, gradTol)
         self.alConstraintTol = max(1e-7, alConstraintTol)

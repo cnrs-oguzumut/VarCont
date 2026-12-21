@@ -2473,3 +2473,165 @@ extension AccelerateLA {
         return (dwFull, dmu)
     }
 }
+
+// MARK: - Sparse Rectangular CSC (for off-diagonal coupling block K_uα)
+
+/// Immutable column-compressed sparsity pattern for a rectangular matrix `A` (`nRows × nCols`),
+/// with strictly deduplicated, ascending-sorted row indices per column and a flat element-to-value
+/// scatter table (`elemOffsets`, `elemScatter`) for fast O(nnz) matrix assembly.
+public struct SparseRectangularPattern: Sendable {
+    public let nRows: Int
+    public let nCols: Int
+    public let colPtr: [Int]
+    public let rowIdx: [Int]
+    public let elemOffsets: [Int]
+    public let elemScatter: [Int]
+
+    public var nnz: Int { rowIdx.count }
+
+    public init(
+        nRows: Int,
+        nCols: Int,
+        elementEntries: [[(row: Int, col: Int)]]
+    ) {
+        self.nRows = max(0, nRows)
+        self.nCols = max(0, nCols)
+        guard self.nRows > 0 && self.nCols > 0 else {
+            self.colPtr = [Int](repeating: 0, count: self.nCols + 1)
+            self.rowIdx = []
+            var offs = [Int](repeating: 0, count: elementEntries.count + 1)
+            var cur = 0
+            for (ei, entries) in elementEntries.enumerated() {
+                cur += entries.count
+                offs[ei + 1] = cur
+            }
+            self.elemOffsets = offs
+            self.elemScatter = [Int](repeating: -1, count: cur)
+            return
+        }
+
+        // 1. Bucket candidate rows per column
+        var buckets = [[Int]](repeating: [], count: self.nCols)
+        var totalEntries = 0
+        for entries in elementEntries {
+            totalEntries += entries.count
+            for e in entries {
+                if e.row >= 0 && e.row < self.nRows && e.col >= 0 && e.col < self.nCols {
+                    buckets[e.col].append(e.row)
+                }
+            }
+        }
+
+        // 2. Sort and deduplicate each column's row indices ascending
+        var cp = [Int](repeating: 0, count: self.nCols + 1)
+        var ri: [Int] = []
+        ri.reserveCapacity(totalEntries)
+        for c in 0..<self.nCols {
+            var colRows = buckets[c]
+            if colRows.count > 1 {
+                colRows.sort()
+                var write = 1
+                for read in 1..<colRows.count {
+                    if colRows[read] != colRows[write - 1] {
+                        colRows[write] = colRows[read]
+                        write += 1
+                    }
+                }
+                if write < colRows.count {
+                    colRows.removeSubrange(write..<colRows.count)
+                }
+            }
+            ri.append(contentsOf: colRows)
+            cp[c + 1] = ri.count
+        }
+        self.colPtr = cp
+        self.rowIdx = ri
+
+        // 3. Populate flat scatter table via binary search into each column's sorted slice
+        var offs = [Int](repeating: 0, count: elementEntries.count + 1)
+        var scatter = [Int](repeating: -1, count: totalEntries)
+        var cursor = 0
+        for (ei, entries) in elementEntries.enumerated() {
+            for e in entries {
+                if e.row >= 0 && e.row < self.nRows && e.col >= 0 && e.col < self.nCols {
+                    var lo = cp[e.col]
+                    var hi = cp[e.col + 1] - 1
+                    var found = -1
+                    while lo <= hi {
+                        let mid = (lo + hi) >> 1
+                        let rv = ri[mid]
+                        if rv == e.row {
+                            found = mid
+                            break
+                        } else if rv < e.row {
+                            lo = mid + 1
+                        } else {
+                            hi = mid - 1
+                        }
+                    }
+                    scatter[cursor] = found
+                }
+                cursor += 1
+            }
+            offs[ei + 1] = cursor
+        }
+        self.elemOffsets = offs
+        self.elemScatter = scatter
+    }
+}
+
+/// Rectangular matrix in Compressed Sparse Column (CSC) format supporting fast `A * x` and `A^T * u`.
+public struct SparseRectangularCSC: Sendable {
+    public let pattern: SparseRectangularPattern
+    public var values: [Double]
+
+    public init(pattern: SparseRectangularPattern, values: [Double]) {
+        precondition(values.count == pattern.nnz)
+        self.pattern = pattern
+        self.values = values
+    }
+
+    /// Compute `y = A * x` (`x.count == nCols`, returns length `nRows`).
+    public func matVec(_ x: [Double]) -> [Double] {
+        precondition(x.count == pattern.nCols)
+        var y = [Double](repeating: 0.0, count: pattern.nRows)
+        guard pattern.nRows > 0 && pattern.nCols > 0 && pattern.nnz > 0 else { return y }
+        let cp = pattern.colPtr
+        let ri = pattern.rowIdx
+        for c in 0..<pattern.nCols {
+            let xc = x[c]
+            if xc == 0.0 { continue }
+            let start = cp[c]
+            let end = cp[c + 1]
+            for idx in start..<end {
+                y[ri[idx]] += values[idx] * xc
+            }
+        }
+        return y
+    }
+
+    /// Compute `y = A^T * u` (`u.count == nRows`, returns length `nCols`).
+    public func transposeMatVec(_ u: [Double]) -> [Double] {
+        precondition(u.count == pattern.nRows)
+        return transposeMatVecPrefix(u, prefixCount: pattern.nRows)
+    }
+
+    /// Compute `y = A^T * u[0..<prefixCount]` without copying `u` (for 5-DOF Bilayer `uMech = [uFilm; uSub]`).
+    public func transposeMatVecPrefix(_ u: [Double], prefixCount: Int) -> [Double] {
+        precondition(prefixCount == pattern.nRows && u.count >= prefixCount)
+        var y = [Double](repeating: 0.0, count: pattern.nCols)
+        guard pattern.nRows > 0 && pattern.nCols > 0 && pattern.nnz > 0 else { return y }
+        let cp = pattern.colPtr
+        let ri = pattern.rowIdx
+        for c in 0..<pattern.nCols {
+            let start = cp[c]
+            let end = cp[c + 1]
+            var acc = 0.0
+            for idx in start..<end {
+                acc += values[idx] * u[ri[idx]]
+            }
+            y[c] = acc
+        }
+        return y
+    }
+}

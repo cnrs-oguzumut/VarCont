@@ -5740,6 +5740,253 @@ struct PhaseFieldFracture2DTests {
             #expect(maxAbsDa > 0.99)
         }
     }
+
+    @Test("PhaseFieldLBFGSOptions maxStepIters clamping and explicit per-step iteration cap")
+    func testLBFGSMaxStepItersCapAndExtension() throws {
+        // Default nil preserves legacy cap semantics; explicit values clamp cleanly to [60, 200_000]
+        let defaultOpts = PhaseFieldLBFGSOptions()
+        #expect(defaultOpts.maxStepIters == nil)
+        let lowOpts = PhaseFieldLBFGSOptions(maxStepIters: 5)
+        #expect(lowOpts.maxStepIters == 60)
+        let highOpts = PhaseFieldLBFGSOptions(maxStepIters: 999_999)
+        #expect(highOpts.maxStepIters == 200_000)
+
+        // Small notched AT1 problem with tight gradTol so solver uses its full step budget
+        let mat = ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: .planeStress, split: .isotropic)
+        let mesh = QuadMesh2D(nx: 16, ny: 16, lx: 1.0, ly: 1.0, bcX: .dirichlet, bcY: .dirichlet, pinRigidModes: false)
+        let model = PhaseFieldFracture2DModel(
+            material: mat, pfKind: .at1, gc: 0.5, ell: 0.08, kRes: 1e-6, lam2: 0.5,
+            irreversible: true, loadingKind: .equibiaxial, notchKind: .centerNotch,
+            mesh: mesh
+        )
+
+        // 1. Tight explicit cap strictly bounds total iterations on every solved load step
+        //    (runQuasiStatic enforces nBaseSteps >= 4, so 5 solved states: 0...4, totalLoadSteps == 4)
+        let cappedOpts = PhaseFieldLBFGSOptions(
+            muMin: 1.2, muMax: 1.2, nLoadSteps: 4,
+            backend: .nativeSwift, preconditioner: .adaptiveBlockSPD,
+            historyM: 10, maxLBFGSIters: 60, maxStepIters: 60, gradTol: 1e-13,
+            alMaxOuter: 1, alConstraintTol: 1e-13,
+            noiseAmplitude: 0.01, noiseSeed: 42,
+            computeStability: false
+        )
+        let (cappedTree, cappedStats) = PhaseFieldLBFGSSolver.runQuasiStatic(model: model, options: cappedOpts)
+        let cappedSolvedStates = try #require(cappedTree.branches.first?.points.count)
+        #expect(cappedSolvedStates == 5)
+        #expect(cappedStats.totalLBFGSIters > 0)
+        #expect(cappedStats.totalLBFGSIters <= 60 * cappedSolvedStates)
+
+        // 2. Raising maxStepIters allows multi-pass continuation within the same step
+        let extendedOpts = PhaseFieldLBFGSOptions(
+            muMin: 1.2, muMax: 1.2, nLoadSteps: 4,
+            backend: .nativeSwift, preconditioner: .adaptiveBlockSPD,
+            historyM: 10, maxLBFGSIters: 60, maxStepIters: 180, gradTol: 1e-13,
+            alMaxOuter: 4, alConstraintTol: 1e-13,
+            noiseAmplitude: 0.01, noiseSeed: 42,
+            computeStability: false
+        )
+        let (extendedTree, extendedStats) = PhaseFieldLBFGSSolver.runQuasiStatic(model: model, options: extendedOpts)
+        let extendedSolvedStates = try #require(extendedTree.branches.first?.points.count)
+        #expect(extendedSolvedStates == cappedSolvedStates)
+        #expect(extendedStats.totalLBFGSIters > 60 * extendedSolvedStates)
+        #expect(extendedStats.totalLBFGSIters <= 180 * extendedSolvedStates)
+    }
+
+    @Test("Block-LDU Coupled Preconditioner: exact K_uα parity, adjointness, decoupling & AT1 convergence")
+    func testCoupledLDUPreconditionerAlgebraAndConvergence() throws {
+        // Helper for deterministic pseudo-random vectors
+        func pseudoRandVec(count: Int, seed: UInt64) -> [Double] {
+            var s = seed
+            return (0..<count).map { _ in
+                s = s &* 6364136223846793005 &+ 1442695040888963407
+                return Double(Int64(bitPattern: s >> 12)) / Double(1 << 51) - 1.0
+            }
+        }
+        func vecDot(_ a: [Double], _ b: [Double]) -> Double {
+            var acc = 0.0
+            for i in 0..<a.count { acc += a[i] * b[i] }
+            return acc
+        }
+        func vecNorm(_ a: [Double]) -> Double { sqrt(max(0.0, vecDot(a, a))) }
+
+        // 1. Exact K_uα parity (< 1e-12) against evalState monolithic Hessian on:
+        //    (a) Q1 periodic T^2 (tension & compression mu < 0 & mu == 0)
+        //    (b) P1 Tri Dirichlet (3-GP Dunavant)
+        let matIso = ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: .planeStress, split: .isotropic)
+        let meshPer = QuadMesh2D(nx: 5, ny: 5, lx: 1.2, ly: 1.0, bcX: .periodic, bcY: .periodic, pinRigidModes: false)
+        let modelPer = PhaseFieldFracture2DModel(
+            material: matIso, pfKind: .at1, gc: 0.4, ell: 0.14, kRes: 1e-5, lam2: 0.6,
+            irreversible: true, loadingKind: .equibiaxial, mesh: meshPer
+        )
+        let zPerRaw = pseudoRandVec(count: modelPer.mesh.nFree, seed: 101)
+        var zPer = zPerRaw
+        for iu in 0..<modelPer.mesh.nFreeU { zPer[modelPer.mesh.uSubToCoupled[iu]] *= 0.02 }
+        for nd in 0..<modelPer.mesh.nNodes {
+            zPer[modelPer.mesh.alphaNodeToCoupled[nd]] = 0.15 + 0.55 * (0.5 + 0.5 * zPerRaw[modelPer.mesh.alphaNodeToCoupled[nd]])
+        }
+        let patPer = modelPer.buildCouplingKuaPattern()
+
+        func checkKuaParity(model: PhaseFieldFracture2DModel, pat: SparseRectangularPattern, zState: [Double], mu: Double) throws {
+            let kua = model.assembleCouplingBlockKua(pattern: pat, zFree: zState, mu: mu)
+            let st = model.evalState(wFree: zState, mu: mu, needJac: true)
+            guard case .sparse(let kFull) = st.stiffness else {
+                Issue.record("Expected sparse stiffness")
+                return
+            }
+            let xA = pseudoRandVec(count: model.mesh.nNodes, seed: 303)
+            var fullX = [Double](repeating: 0.0, count: model.mesh.nFree)
+            for nd in 0..<model.mesh.nNodes { fullX[model.mesh.alphaNodeToCoupled[nd]] = xA[nd] }
+            let hFullX = kFull.matVec(fullX)
+            let kuaX = kua.matVec(xA)
+            var maxErr = 0.0
+            var maxRef = 0.0
+            for iu in 0..<model.mesh.nFreeU {
+                let ref = hFullX[model.mesh.uSubToCoupled[iu]]
+                maxErr = max(maxErr, abs(kuaX[iu] - ref))
+                maxRef = max(maxRef, abs(ref))
+            }
+            #expect(maxErr <= 1e-12 * max(1.0, maxRef))
+        }
+
+        // Tension (mu > 0)
+        try checkKuaParity(model: modelPer, pat: patPer, zState: zPer, mu: 0.85)
+        // Compression (mu < 0, Amor split so compression produces partial tension/shear!)
+        let matAmor = ElasticMaterial2D(youngE: 1.0, poissonNu: 0.25, planeKind: .planeStress, split: .amor)
+        let modelPerComp = PhaseFieldFracture2DModel(
+            material: matAmor, pfKind: .at1, gc: 0.4, ell: 0.14, kRes: 1e-5, lam2: 0.6,
+            irreversible: true, loadingKind: .pureShear, mesh: meshPer
+        )
+        try checkKuaParity(model: modelPerComp, pat: patPer, zState: zPer, mu: -0.7)
+        // Exact mu == 0 with zero displacement -> K_uα == 0 identically
+        var zZeroU = [Double](repeating: 0.0, count: modelPer.mesh.nFree)
+        for nd in 0..<modelPer.mesh.nNodes { zZeroU[modelPer.mesh.alphaNodeToCoupled[nd]] = 0.3 }
+        let kuaZero = modelPer.assembleCouplingBlockKua(pattern: patPer, zFree: zZeroU, mu: 0.0)
+        #expect(kuaZero.values.allSatisfy { abs($0) < 1e-15 })
+
+        // P1 Tri Dirichlet (3-GP Dunavant quadrature)
+        let triBuilt = TriangularMesher2D.buildPlainRect(
+            nx: 5, ny: 4, lx: 1.0, ly: 0.8, bcX: .dirichlet, bcY: .dirichlet,
+            refinementRatio: 1.5, pinRigidModes: false
+        )
+        let modelTri = PhaseFieldFracture2DModel(
+            material: matIso, pfKind: .at2, gc: 0.5, ell: 0.12, kRes: 1e-5, lam2: 0.8,
+            irreversible: false, loadingKind: .uniaxialStrain, mesh: triBuilt.mesh
+        )
+        let zTriRaw = pseudoRandVec(count: modelTri.mesh.nFree, seed: 202)
+        var zTri = zTriRaw
+        for iu in 0..<modelTri.mesh.nFreeU { zTri[modelTri.mesh.uSubToCoupled[iu]] *= 0.02 }
+        for nd in 0..<modelTri.mesh.nNodes {
+            zTri[modelTri.mesh.alphaNodeToCoupled[nd]] = 0.1 + 0.6 * (0.5 + 0.5 * zTriRaw[modelTri.mesh.alphaNodeToCoupled[nd]])
+        }
+        let patTri = modelTri.buildCouplingKuaPattern()
+        try checkKuaParity(model: modelTri, pat: patTri, zState: zTri, mu: 0.75)
+
+        // 2. Exact Block-LDU operator identities: adjointness, inverse consistency & decoupling (< 1e-11)
+        //    (a) 3-DOF Q1 periodic T^2
+        let g3 = pseudoRandVec(count: modelPer.mesh.nFree, seed: 401)
+        let z3 = pseudoRandVec(count: modelPer.mesh.nFree, seed: 402)
+        let b3 = pseudoRandVec(count: modelPer.mesh.nFree, seed: 403)
+        let v3 = PhaseFieldLBFGSSolver.verifyCoupledLDU3DOF(
+            model: modelPer, zRef: zPer, mu: 0.85, g: g3, z: z3, b: b3
+        )
+        #expect(v3.hasKUA == true)
+        let adjErr3 = abs(vecDot(v3.mInvG, z3) - vecDot(g3, v3.mInvTZ))
+        let adjScale3 = max(1.0, abs(vecDot(v3.mInvG, z3)))
+        #expect(adjErr3 <= 1e-12 * adjScale3)
+
+        var invDiff3 = 0.0
+        for i in 0..<b3.count { invDiff3 = max(invDiff3, abs(v3.mInvT_mInvB[i] - v3.pInvB[i])) }
+        #expect(invDiff3 <= 1e-12 * max(1.0, vecNorm(v3.pInvB)))
+
+        // Pure-u probe: (M_LDU^-1 H M_LDU^-T) [v_u; 0] == [v_u; 0] identically!
+        var pureU3 = [Double](repeating: 0.0, count: modelPer.mesh.nFree)
+        for iu in 0..<modelPer.mesh.nFreeU { pureU3[modelPer.mesh.uSubToCoupled[iu]] = b3[modelPer.mesh.uSubToCoupled[iu]] }
+        let resU3 = v3.applyTransformedH(pureU3)
+        var uuErr3 = 0.0, uaErr3 = 0.0
+        for iu in 0..<modelPer.mesh.nFreeU {
+            let d = modelPer.mesh.uSubToCoupled[iu]
+            uuErr3 = max(uuErr3, abs(resU3[d] - pureU3[d]))
+        }
+        for nd in 0..<modelPer.mesh.nNodes {
+            uaErr3 = max(uaErr3, abs(resU3[modelPer.mesh.alphaNodeToCoupled[nd]]))
+        }
+        #expect(uuErr3 <= 1e-11 * max(1.0, vecNorm(pureU3)))
+        #expect(uaErr3 <= 1e-11 * max(1.0, vecNorm(pureU3)))
+
+        // Pure-alpha probe: u-components of (M_LDU^-1 H M_LDU^-T) [0; v_a] == 0 identically!
+        var pureA3 = [Double](repeating: 0.0, count: modelPer.mesh.nFree)
+        for nd in 0..<modelPer.mesh.nNodes { pureA3[modelPer.mesh.alphaNodeToCoupled[nd]] = b3[modelPer.mesh.alphaNodeToCoupled[nd]] }
+        let resA3 = v3.applyTransformedH(pureA3)
+        var auErr3 = 0.0
+        for iu in 0..<modelPer.mesh.nFreeU { auErr3 = max(auErr3, abs(resA3[modelPer.mesh.uSubToCoupled[iu]])) }
+        #expect(auErr3 <= 1e-11 * max(1.0, vecNorm(pureA3)))
+
+        //    (b) 5-DOF Bilayer (elastic substrate)
+        let bilayer = BilayerFracture2DModel(
+            material: matIso, pfKind: .at2, gc: 0.5, ell: 0.14, kRes: 1e-5, lam2: 0.5,
+            interfacePlasticity: .linearElastic,
+            substrate: J2SubstrateMaterial2D(law: .linearElastic, youngE: 0.8, poissonNu: 0.3, thicknessRatio: 2.0),
+            irreversible: false, loadingKind: .equibiaxial,
+            nx: 4, ny: 4, lx: 1.0, ly: 1.0, bcX: .dirichlet, bcY: .dirichlet
+        )
+        let zBiRaw = pseudoRandVec(count: bilayer.nFreeDOFs, seed: 501)
+        var zBi = zBiRaw
+        for iu in 0..<bilayer.film.mesh.nFreeU { zBi[bilayer.film.mesh.uSubToCoupled[iu]] *= 0.02 }
+        for iu in 0..<bilayer.subMesh.nFreeU { zBi[bilayer.nFilmDOFs + iu] *= 0.02 }
+        for nd in 0..<bilayer.film.mesh.nNodes {
+            zBi[bilayer.film.mesh.alphaNodeToCoupled[nd]] = 0.1 + 0.5 * (0.5 + 0.5 * zBiRaw[bilayer.film.mesh.alphaNodeToCoupled[nd]])
+        }
+        let g5 = pseudoRandVec(count: bilayer.nFreeDOFs, seed: 502)
+        let z5 = pseudoRandVec(count: bilayer.nFreeDOFs, seed: 503)
+        let b5 = pseudoRandVec(count: bilayer.nFreeDOFs, seed: 504)
+        let v5 = PhaseFieldLBFGSSolver.verifyCoupledLDU5DOF(
+            model: bilayer, zRef: zBi, mu: 0.8, g: g5, z: z5, b: b5
+        )
+        #expect(v5.hasKUA == true)
+        let adjErr5 = abs(vecDot(v5.mInvG, z5) - vecDot(g5, v5.mInvTZ))
+        #expect(adjErr5 <= 1e-12 * max(1.0, abs(vecDot(v5.mInvG, z5))))
+
+        var invDiff5 = 0.0
+        for i in 0..<b5.count { invDiff5 = max(invDiff5, abs(v5.mInvT_mInvB[i] - v5.pInvB[i])) }
+        #expect(invDiff5 <= 1e-12 * max(1.0, vecNorm(v5.pInvB)))
+
+        var pureM5 = [Double](repeating: 0.0, count: bilayer.nFreeDOFs)
+        for iu in 0..<bilayer.film.mesh.nFreeU { let d = bilayer.film.mesh.uSubToCoupled[iu]; pureM5[d] = b5[d] }
+        for iu in 0..<bilayer.subMesh.nFreeU { let d = bilayer.nFilmDOFs + iu; pureM5[d] = b5[d] }
+        let resM5 = v5.applyTransformedH(pureM5)
+        var mmErr5 = 0.0, maErr5 = 0.0
+        for iu in 0..<bilayer.film.mesh.nFreeU { let d = bilayer.film.mesh.uSubToCoupled[iu]; mmErr5 = max(mmErr5, abs(resM5[d] - pureM5[d])) }
+        for iu in 0..<bilayer.subMesh.nFreeU { let d = bilayer.nFilmDOFs + iu; mmErr5 = max(mmErr5, abs(resM5[d] - pureM5[d])) }
+        for nd in 0..<bilayer.film.mesh.nNodes { maErr5 = max(maErr5, abs(resM5[bilayer.film.mesh.alphaNodeToCoupled[nd]])) }
+        #expect(mmErr5 <= 1e-11 * max(1.0, vecNorm(pureM5)))
+        #expect(maErr5 <= 1e-11 * max(1.0, vecNorm(pureM5)))
+
+        // 3. End-to-end convergence & benchmark (Wolfe MTM + Native, historyM = 50)
+        let benchMesh = QuadMesh2D(nx: 18, ny: 18, lx: 1.5, ly: 1.5, bcX: .periodic, bcY: .periodic, pinRigidModes: false)
+        let benchModel = PhaseFieldFracture2DModel(
+            material: matIso, pfKind: .at1, gc: 0.5, ell: 0.08, kRes: 1e-6, lam2: 0.35,
+            irreversible: true, loadingKind: .equibiaxial, mesh: benchMesh
+        )
+        for backend in [PhaseFieldLBFGSBackend.nativeSwift, .wolfeMTM] {
+            let optSPD = PhaseFieldLBFGSOptions(
+                muMin: 0.85, muMax: 1.15, nLoadSteps: 10,
+                backend: backend, preconditioner: .adaptiveBlockSPD,
+                historyM: 50, maxLBFGSIters: 600, maxStepIters: 6000, gradTol: 1e-5,
+                alMaxOuter: 8, alConstraintTol: 1e-5,
+                noiseAmplitude: 0.01, noiseSeed: 42, computeStability: false
+            )
+            var optLDU = optSPD
+            optLDU.preconditioner = .coupledLDU
+            let (treeSPD, statsSPD) = PhaseFieldLBFGSSolver.runQuasiStatic(model: benchModel, options: optSPD)
+            let (treeLDU, statsLDU) = PhaseFieldLBFGSSolver.runQuasiStatic(model: benchModel, options: optLDU)
+            let lastSPD = try #require(treeSPD.branches.first?.points.last)
+            let lastLDU = try #require(treeLDU.branches.first?.points.last)
+            print("[CoupledLDU \(backend.rawValue) m=50] SPD: iters=\(statsSPD.totalLBFGSIters) unconv=\(statsSPD.unconvergedSteps) E=\(lastSPD.energy) aMax=\(lastSPD.extra.maxDamage) | LDU: iters=\(statsLDU.totalLBFGSIters) unconv=\(statsLDU.unconvergedSteps) E=\(lastLDU.energy) aMax=\(lastLDU.extra.maxDamage)")
+            #expect(statsLDU.unconvergedSteps == 0)
+            #expect(lastLDU.extra.maxDamage > 0.5)
+            #expect(abs(lastLDU.energy - lastSPD.energy) < 0.05)
+        }
+    }
 }
 
 private final class SendableRecordsBox: @unchecked Sendable {

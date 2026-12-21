@@ -2751,6 +2751,135 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
         }
     }
 
+    /// Build the immutable rectangular CSC sparsity pattern for the displacement–damage coupling block
+    /// `K_uα` (`mesh.nFreeU × mesh.nNodes`), supporting both Q1 (`n3 >= 0`) and P1 Tri (`n3 < 0`),
+    /// periodic `T²`/X/Y, and carved/cutout meshes without inflating `QuadMesh2D`.
+    public func buildCouplingKuaPattern() -> SparseRectangularPattern {
+        let nU = mesh.nFreeU
+        let nA = mesh.nNodes
+        let npe = mesh.nodesPerElement
+        var elemEntries: [[(row: Int, col: Int)]] = []
+        elemEntries.reserveCapacity(mesh.elements.count)
+        for elem in mesh.elements {
+            let n0 = elem.nodes.0, n1 = elem.nodes.1, n2 = elem.nodes.2, n3 = elem.nodes.3
+            let mU = elem.activeUDOFs.count
+            var entries: [(row: Int, col: Int)] = []
+            entries.reserveCapacity(mU * npe)
+            for a in 0..<mU {
+                let row = elem.activeUDOFs[a]
+                entries.append((row: row, col: n0))
+                entries.append((row: row, col: n1))
+                entries.append((row: row, col: n2))
+                if npe > 3 && n3 >= 0 {
+                    entries.append((row: row, col: n3))
+                }
+            }
+            elemEntries.append(entries)
+        }
+        return SparseRectangularPattern(nRows: nU, nCols: nA, elementEntries: elemEntries)
+    }
+
+    /// Assemble the exact displacement–damage coupling block `K_uα(z, mu)` (`nFreeU × nNodes`)
+    /// matching `evalState(..., needJac: true)` with nodal `alpha` clamped to `[0, 1]` identically to
+    /// `assembleBlockSPDPreconditioner`. Always uses signed `mu` so compression (`mu < 0`) keeps exact signs.
+    public func assembleCouplingBlockKua(
+        pattern: SparseRectangularPattern,
+        zFree: [Double],
+        mu: Double
+    ) -> SparseRectangularCSC {
+        let nU = mesh.nFreeU
+        let nA = mesh.nNodes
+        var vals = [Double](repeating: 0.0, count: pattern.nnz)
+        guard pattern.nRows == nU && pattern.nCols == nA && nU > 0 && nA > 0 && pattern.nnz > 0 else {
+            return SparseRectangularCSC(pattern: pattern, values: vals)
+        }
+
+        var uSub = [Double](repeating: 0.0, count: nU)
+        var aNodes = [Double](repeating: 0.0, count: nA)
+        if zFree.count >= mesh.nFree {
+            for iu in 0..<nU { uSub[iu] = zFree[mesh.uSubToCoupled[iu]] }
+            for nd in 0..<nA {
+                aNodes[nd] = min(1.0, max(0.0, zFree[mesh.alphaNodeToCoupled[nd]]))
+            }
+        }
+
+        let npe = mesh.nodesPerElement
+        let elemOffs = pattern.elemOffsets
+        let elemScatter = pattern.elemScatter
+        let law = damageLaw
+
+        for ei in 0..<mesh.elements.count {
+            let elem = mesh.elements[ei]
+            let n0 = elem.nodes.0, n1 = elem.nodes.1, n2 = elem.nodes.2, n3 = elem.nodes.3
+            let lU1 = (
+                mesh.u1SubDOF[n0] >= 0 ? uSub[mesh.u1SubDOF[n0]] : 0.0,
+                mesh.u1SubDOF[n1] >= 0 ? uSub[mesh.u1SubDOF[n1]] : 0.0,
+                mesh.u1SubDOF[n2] >= 0 ? uSub[mesh.u1SubDOF[n2]] : 0.0,
+                (n3 >= 0 && mesh.u1SubDOF[n3] >= 0) ? uSub[mesh.u1SubDOF[n3]] : 0.0
+            )
+            let lU2 = (
+                mesh.u2SubDOF[n0] >= 0 ? uSub[mesh.u2SubDOF[n0]] : 0.0,
+                mesh.u2SubDOF[n1] >= 0 ? uSub[mesh.u2SubDOF[n1]] : 0.0,
+                mesh.u2SubDOF[n2] >= 0 ? uSub[mesh.u2SubDOF[n2]] : 0.0,
+                (n3 >= 0 && mesh.u2SubDOF[n3] >= 0) ? uSub[mesh.u2SubDOF[n3]] : 0.0
+            )
+            let lA = (aNodes[n0], aNodes[n1], aNodes[n2], n3 >= 0 ? aNodes[n3] : 0.0)
+            let mU = elem.activeUDOFs.count
+            let elemOff = elemOffs[ei]
+            let mat = elementMaterial(ei)
+
+            for gIdx in 0..<elem.gaussPoints.count {
+                let gp = elem.gaussPoints[gIdx]
+                let wt = gp.weight
+                let w1x = gp.dNdx.0 * lU1.0 + gp.dNdx.1 * lU1.1 + gp.dNdx.2 * lU1.2 + gp.dNdx.3 * lU1.3
+                let w1y = gp.dNdy.0 * lU1.0 + gp.dNdy.1 * lU1.1 + gp.dNdy.2 * lU1.2 + gp.dNdy.3 * lU1.3
+                let w2x = gp.dNdx.0 * lU2.0 + gp.dNdx.1 * lU2.1 + gp.dNdx.2 * lU2.2 + gp.dNdx.3 * lU2.3
+                let w2y = gp.dNdy.0 * lU2.0 + gp.dNdy.1 * lU2.1 + gp.dNdy.2 * lU2.2 + gp.dNdy.3 * lU2.3
+                let aVal = gp.n.0 * lA.0 + gp.n.1 * lA.1 + gp.n.2 * lA.2 + gp.n.3 * lA.3
+
+                let baseE = baseStrainAtGP(elemIndex: ei, gpIndex: gIdx)
+                let ev = mat.evaluate(
+                    e11: mu * baseE.0 + w1x,
+                    e22: mu * baseE.1 + w2y,
+                    g12: mu * baseE.2 + w1y + w2x
+                )
+                let dgDeg = law.evalG(aVal).d1
+                if dgDeg == 0.0 { continue }
+                let scale = wt * dgDeg
+                let s0 = ev.sigPlus.0
+                let s1 = ev.sigPlus.1
+                let s2 = ev.sigPlus.2
+
+                for a in 0..<mU {
+                    let slot = elem.activeUSlots[a]
+                    let corner = slot % 4
+                    let dnx: Double, dny: Double
+                    switch corner {
+                    case 0: dnx = gp.dNdx.0; dny = gp.dNdy.0
+                    case 1: dnx = gp.dNdx.1; dny = gp.dNdy.1
+                    case 2: dnx = gp.dNdx.2; dny = gp.dNdy.2
+                    default: dnx = gp.dNdx.3; dny = gp.dNdy.3
+                    }
+                    let sPa: Double
+                    if slot < 4 {
+                        sPa = s0 * dnx + s2 * dny
+                    } else {
+                        sPa = s1 * dny + s2 * dnx
+                    }
+                    let cA = scale * sPa
+                    let rowBase = elemOff + a * npe
+                    vals[elemScatter[rowBase]] += cA * gp.n.0
+                    vals[elemScatter[rowBase + 1]] += cA * gp.n.1
+                    vals[elemScatter[rowBase + 2]] += cA * gp.n.2
+                    if npe > 3 && n3 >= 0 {
+                        vals[elemScatter[rowBase + 3]] += cA * gp.n.3
+                    }
+                }
+            }
+        }
+        return SparseRectangularCSC(pattern: pattern, values: vals)
+    }
+
     /// Build a lightweight `StateExtra` from a `GradientEval` without needing Jacobian assembly.
     public func stateExtra(from eval: GradientEval, zFree: [Double], mu: Double) -> StateExtra {
         let eHom = homogeneousEnergy(mu: mu)

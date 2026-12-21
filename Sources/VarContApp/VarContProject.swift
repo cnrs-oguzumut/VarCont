@@ -94,9 +94,21 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
     public var pfSolverMode: PhaseFieldSolverMode
     public var pfLBFGSBackend: PhaseFieldLBFGSBackend
     public var pfLBFGSPreconditioner: PhaseFieldPreconditionerKind
+    public static let defaultLBFGSMaxItersPerStep: Int = 10_000
+    public static let minLBFGSMaxItersPerStep: Int = 200
+    public static let maxLBFGSMaxItersPerStep: Int = 200_000
+
     public var pfLBFGSLoadSteps: Int
     public var pfLBFGSHistoryM: Int
+    public var pfLBFGSMaxItersPerStep: Int? = nil
     public var pfLBFGSGradTol: Double
+
+    public var clampedLBFGSMaxItersPerStep: Int {
+        max(
+            Self.minLBFGSMaxItersPerStep,
+            min(Self.maxLBFGSMaxItersPerStep, pfLBFGSMaxItersPerStep ?? Self.defaultLBFGSMaxItersPerStep)
+        )
+    }
     public var pfLBFGSNoiseAmp: Double
     public var pfLBFGSNoiseSeed: Int
     public var pfLBFGSComputeStability: Bool
@@ -1177,7 +1189,8 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
             pfLBFGSBackend == other.pfLBFGSBackend &&
             pfLBFGSPreconditioner == other.pfLBFGSPreconditioner &&
             pfLBFGSLoadSteps == other.pfLBFGSLoadSteps &&
-            pfLBFGSHistoryM == other.pfLBFGSHistoryM &&
+            max(3, min(60, pfLBFGSHistoryM)) == max(3, min(60, other.pfLBFGSHistoryM)) &&
+            clampedLBFGSMaxItersPerStep == other.clampedLBFGSMaxItersPerStep &&
             sameD(pfLBFGSGradTol, other.pfLBFGSGradTol) &&
             sameD(pfLBFGSNoiseAmp, other.pfLBFGSNoiseAmp) &&
             pfLBFGSNoiseSeed == other.pfLBFGSNoiseSeed &&
@@ -1364,8 +1377,9 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
             nLoadSteps: max(4, min(5000, pfLBFGSLoadSteps)),
             backend: pfLBFGSBackend,
             preconditioner: pfLBFGSPreconditioner,
-            historyM: max(3, min(40, pfLBFGSHistoryM)),
+            historyM: max(3, min(60, pfLBFGSHistoryM)),
             maxLBFGSIters: 600,
+            maxStepIters: clampedLBFGSMaxItersPerStep,
             gradTol: max(1e-9, min(1e-2, gradTol)),
             alMaxOuter: 8,
             alConstraintTol: 1e-5,
@@ -1399,8 +1413,8 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
             muEnd: expOpts.continuation.muMax,
             sweepDirection: (formulation == .phaseField1D) ? pf1DSweepDirection : oneDSweepDirection,
             nSteps: max(4, min(5000, elastic ? oneDLBFGSLoadSteps : pfLBFGSLoadSteps)),
-            historyM: max(3, min(40, pfLBFGSHistoryM)),
-            maxItersPerStep: 1500,
+            historyM: max(3, min(60, pfLBFGSHistoryM)),
+            maxItersPerStep: clampedLBFGSMaxItersPerStep,
             gradTol: max(1e-10, min(1e-2, safeGrad)),
             alConstraintTol: 1e-5,
             noiseAmplitude: max(0.0, min(0.25, safeNoise)),
