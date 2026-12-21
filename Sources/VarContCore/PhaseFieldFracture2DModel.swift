@@ -1918,12 +1918,27 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
         substrateHistory: SubstratePlasticHistory? = nil,
         preconditionerFloor: Bool = false
     ) -> (residual: [Double], stiffness: SparseSymmetricCSC, energy: Double) {
+        let res = evalDisplacementSubproblemTrackingClamp(
+            uSub: uSub, alphaNodes: alphaNodes, mu: mu,
+            substrateHistory: substrateHistory, preconditionerFloor: preconditionerFloor
+        )
+        return (res.residual, res.stiffness, res.energy)
+    }
+
+    internal func evalDisplacementSubproblemTrackingClamp(
+        uSub: [Double],
+        alphaNodes: [Double],
+        mu: Double,
+        substrateHistory: SubstratePlasticHistory? = nil,
+        preconditionerFloor: Bool = false
+    ) -> (residual: [Double], stiffness: SparseSymmetricCSC, energy: Double, hadClampedG: Bool) {
         let nU = mesh.nFreeU
         var rU = [Double](repeating: 0.0, count: nU)
         var kVals = [Double](repeating: 0.0, count: mesh.patternU.nnz)
         let nlSub = hasNonlinearSubstrate
         let gpPerElem = mesh.gpPerElement
         let hasSubHist = (usesPlasticSubstrateHistory && substrateHistory?.count == mesh.totalGaussPoints)
+        var hadClampedG = false
         if kFound > 0.0 && !nlSub {
             let kSub = mesh.MuSub.values
             for i in 0..<kVals.count { kVals[i] = kFound * kSub[i] }
@@ -1979,9 +1994,11 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
 
                 let baseE = baseStrainAtGP(elemIndex: ei, gpIndex: gIdx)
                 let ev = elementMaterial(ei).evaluate(e11: mu * baseE.0 + w1x, e22: mu * baseE.1 + w2y, g12: mu * baseE.2 + w1y + w2x)
+                let gRaw = damageLaw.evalG(aVal).v
+                if gRaw < 0.0 { hadClampedG = true }
                 let gDeg = preconditionerFloor
-                    ? max(kRes, damageLaw.evalG(aVal).v + kRes)
-                    : (damageLaw.evalG(aVal).v + kRes)
+                    ? max(kRes, gRaw + kRes)
+                    : (gRaw + kRes)
                 let sig11 = gDeg * ev.sigPlus.0 + ev.sigMinus.0
                 let sig22 = gDeg * ev.sigPlus.1 + ev.sigMinus.1
                 let sig12 = gDeg * ev.sigPlus.2 + ev.sigMinus.2
@@ -2058,7 +2075,7 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
                 }
             }
         }
-        return (rU, SparseSymmetricCSC(pattern: mesh.patternU, values: kVals), energyEl)
+        return (rU, SparseSymmetricCSC(pattern: mesh.patternU, values: kVals), energyEl, hadClampedG)
     }
 
     /// Assemble the strictly convex quadratic damage subproblem `0.5 * a^T H_a a - f_a^T a` at fixed `uSub`.
@@ -2234,6 +2251,161 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
         }
         _ = ellOverCw
         return (energy, grad, SparseSymmetricCSC(pattern: mesh.patternAlpha, values: hVals))
+    }
+
+    /// Single-pass exact & SPD-floored damage Hessian blocks for non-quadratic/custom damage laws.
+    internal func evalDamageHessianExactAndSPD(
+        alphaNodes: [Double],
+        uSub: [Double],
+        mu: Double,
+        minReactionFloorScale: Double = 1e-2
+    ) -> (exact: SparseSymmetricCSC, spd: SparseSymmetricCSC) {
+        var hExact = [Double](repeating: 0.0, count: mesh.patternAlpha.nnz)
+        if let lW = lAlphaGcWeighted {
+            let gradScale = (2.0 * ell) / damageLaw.cw
+            let lVals = lW.values
+            for i in 0..<hExact.count { hExact[i] = gradScale * lVals[i] }
+        } else {
+            let fracGradCoeff = (2.0 * gc * ell) / damageLaw.cw
+            let lVals = mesh.LAlpha.values
+            for i in 0..<hExact.count { hExact[i] = fracGradCoeff * lVals[i] }
+        }
+        var hSPD = hExact
+
+        let invCwEll = 1.0 / (damageLaw.cw * ell)
+        for ei in 0..<mesh.elements.count {
+            let elem = mesh.elements[ei]
+            let gcE = gcElem[ei]
+            let locScale = gcE * invCwEll
+            let matE = elementMaterial(ei)
+            let n0 = elem.nodes.0, n1 = elem.nodes.1, n2 = elem.nodes.2, n3 = elem.nodes.3
+            let lU1 = (
+                mesh.u1SubDOF[n0] >= 0 ? uSub[mesh.u1SubDOF[n0]] : 0.0,
+                mesh.u1SubDOF[n1] >= 0 ? uSub[mesh.u1SubDOF[n1]] : 0.0,
+                mesh.u1SubDOF[n2] >= 0 ? uSub[mesh.u1SubDOF[n2]] : 0.0,
+                (n3 >= 0 && mesh.u1SubDOF[n3] >= 0) ? uSub[mesh.u1SubDOF[n3]] : 0.0
+            )
+            let lU2 = (
+                mesh.u2SubDOF[n0] >= 0 ? uSub[mesh.u2SubDOF[n0]] : 0.0,
+                mesh.u2SubDOF[n1] >= 0 ? uSub[mesh.u2SubDOF[n1]] : 0.0,
+                mesh.u2SubDOF[n2] >= 0 ? uSub[mesh.u2SubDOF[n2]] : 0.0,
+                (n3 >= 0 && mesh.u2SubDOF[n3] >= 0) ? uSub[mesh.u2SubDOF[n3]] : 0.0
+            )
+            let lA = (alphaNodes[n0], alphaNodes[n1], alphaNodes[n2], n3 >= 0 ? alphaNodes[n3] : 0.0)
+            let floorCoeff = minReactionFloorScale * locScale
+
+            for (gIdx, gp) in elem.gaussPoints.enumerated() {
+                let wt = gp.weight
+                let w1x = gp.dNdx.0 * lU1.0 + gp.dNdx.1 * lU1.1 + gp.dNdx.2 * lU1.2 + gp.dNdx.3 * lU1.3
+                let w1y = gp.dNdy.0 * lU1.0 + gp.dNdy.1 * lU1.1 + gp.dNdy.2 * lU1.2 + gp.dNdy.3 * lU1.3
+                let w2x = gp.dNdx.0 * lU2.0 + gp.dNdx.1 * lU2.1 + gp.dNdx.2 * lU2.2 + gp.dNdx.3 * lU2.3
+                let w2y = gp.dNdy.0 * lU2.0 + gp.dNdy.1 * lU2.1 + gp.dNdy.2 * lU2.2 + gp.dNdy.3 * lU2.3
+                let aVal = gp.n.0 * lA.0 + gp.n.1 * lA.1 + gp.n.2 * lA.2 + gp.n.3 * lA.3
+
+                let baseE = baseStrainAtGP(elemIndex: ei, gpIndex: gIdx)
+                let psiP = matE.evaluate(e11: mu * baseE.0 + w1x, e22: mu * baseE.1 + w2y, g12: mu * baseE.2 + w1y + w2x).psiPlus
+                let gJ = damageLaw.evalG(aVal)
+                let wJ = damageLaw.evalW(aVal)
+                let hRaw = gJ.d2 * psiP + locScale * wJ.d2
+                let hFloored = max(floorCoeff, hRaw)
+
+                let nA = elem.activeAlphaCorners.count
+                var sIdx = 0
+                for a in 0..<nA {
+                    let nAVal = q4Val(gp.n, elem.activeAlphaCorners[a])
+                    for b in a..<nA {
+                        let basis = wt * nAVal * q4Val(gp.n, elem.activeAlphaCorners[b])
+                        let kPos = elem.scatterAlpha[sIdx]
+                        hExact[kPos] += hRaw * basis
+                        hSPD[kPos] += hFloored * basis
+                        sIdx += 1
+                    }
+                }
+            }
+        }
+        return (
+            exact: SparseSymmetricCSC(pattern: mesh.patternAlpha, values: hExact),
+            spd: SparseSymmetricCSC(pattern: mesh.patternAlpha, values: hSPD)
+        )
+    }
+
+    /// Block-sparse exact monolithic Hessian + SPD preconditioner blocks for 3-DOF TRON.
+    public struct MonolithicHessianAndSPDBlocks3DOF: Sendable {
+        public let kU: SparseSymmetricCSC
+        public let kUSPD: SparseSymmetricCSC
+        public let kUA: SparseRectangularCSC
+        public let hAlpha: SparseSymmetricCSC
+        public let hAlphaSPD: SparseSymmetricCSC
+    }
+
+    /// Assemble exact monolithic Hessian blocks `(kU, kUA, hAlpha)` alongside SPD preconditioner blocks
+    /// `(kUSPD, hAlphaSPD)`. Exact `kU` is never shifted or floored; `kUSPD` is reused only when strictly
+    /// SPD (no nonlinear substrate, no GP-level negative `g(α)`, and no unpinned rigid modes).
+    public func assembleMonolithicHessianAndSPDBlocks(
+        zFree: [Double],
+        mu: Double,
+        substrateHistory: SubstratePlasticHistory? = nil,
+        kuaPattern: SparseRectangularPattern
+    ) -> MonolithicHessianAndSPDBlocks3DOF {
+        let nU = mesh.nFreeU
+        let nA = mesh.nNodes
+        var uSub = [Double](repeating: 0.0, count: nU)
+        var aNodes = [Double](repeating: 0.0, count: nA)
+        if zFree.count >= mesh.nFree {
+            for iu in 0..<nU { uSub[iu] = zFree[mesh.uSubToCoupled[iu]] }
+            for nd in 0..<nA { aNodes[nd] = zFree[mesh.alphaNodeToCoupled[nd]] }
+        }
+
+        let exactU = evalDisplacementSubproblemTrackingClamp(
+            uSub: uSub, alphaNodes: aNodes, mu: mu,
+            substrateHistory: substrateHistory, preconditionerFloor: false
+        )
+        let kU = exactU.stiffness
+        let needsRigidShift = !mesh.hasDirichletU && !mesh.pinRigidModes && kFound == 0.0
+
+        var kUSPD: SparseSymmetricCSC
+        if !hasNonlinearSubstrate && !exactU.hadClampedG {
+            kUSPD = kU
+        } else {
+            var aClamped = aNodes
+            for nd in 0..<nA { aClamped[nd] = min(1.0, max(0.0, aClamped[nd])) }
+            kUSPD = evalDisplacementSubproblem(
+                uSub: uSub, alphaNodes: aClamped, mu: mu,
+                substrateHistory: substrateHistory, preconditionerFloor: true
+            ).stiffness
+        }
+        if needsRigidShift && nU > 0 {
+            let reg = max(1e-12, 1e-9 * kUSPD.maxAbsDiagonal())
+            for d in 0..<nU {
+                kUSPD.values[mesh.patternU.diagOffsets[d]] += reg
+            }
+        }
+
+        let kUA = assembleCouplingBlockKua(pattern: kuaPattern, zFree: zFree, mu: mu)
+
+        let hAlpha: SparseSymmetricCSC
+        var hAlphaSPD: SparseSymmetricCSC
+        if damageLaw.isStandardQuadraticAT1OrAT2 {
+            hAlpha = assembleDamageQuadraticSubproblem(uSub: uSub, mu: mu).H
+            hAlphaSPD = hAlpha
+            if pfKind == .at1 {
+                for nd in 0..<nA {
+                    hAlphaSPD.values[mesh.patternAlpha.diagOffsets[nd]] += 1e-2 * at1LinearAlphaForce[nd]
+                }
+            }
+        } else {
+            let pair = evalDamageHessianExactAndSPD(alphaNodes: aNodes, uSub: uSub, mu: mu)
+            hAlpha = pair.exact
+            hAlphaSPD = pair.spd
+        }
+
+        return MonolithicHessianAndSPDBlocks3DOF(
+            kU: kU,
+            kUSPD: kUSPD,
+            kUA: kUA,
+            hAlpha: hAlpha,
+            hAlphaSPD: hAlphaSPD
+        )
     }
 
     // MARK: - Fast Multi-Core Parallel Energy+Gradient & Block-SPD Preconditioner (for L-BFGS)

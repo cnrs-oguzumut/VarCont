@@ -907,8 +907,11 @@ public final class SpectralStabilityCoordinator {
         let modeCoupled = vecs.coupled
         let modeSel = selectedMode
         let hUse = probeHValue
-        let useLBFGS2D = (vm.pfSolverMode == .quasiStaticLBFGS)
-        let useLBFGS1D = (vm.pf1DSolverMode == .quasiStaticLBFGS)
+        let solverMode2D = vm.pfSolverMode
+        let useLBFGS1D = (vm.effectivePF1DSolverMode == .quasiStaticLBFGS)
+        let probeOpts2D = vm.captureModelConfig().buildLBFGSOptions(
+            expOpts: vm.buildExplorerOptions(), forceCPU: false, recordInner: false, livePreview: false
+        )
         let showGBs = showGBsInGallery
         let baseThumb2D: CGImage? = {
             if case .dim2(_, _, _, _, let bt) = res.payload { return bt }
@@ -935,9 +938,15 @@ public final class SpectralStabilityCoordinator {
                 let subHist = m.usesPlasticSubstrateHistory ? Self.replaySubHist2D(model: m, points: pointsCopy, count: pIdx) : nil
                 let stBefore = m.evalState(wFree: zStar, mu: mu, needJac: false, substrateHistory: subHist)
                 let relaxed: (z: [Double], energy: Double, force: Double, converged: Bool)
-                if useLBFGS2D {
+                if solverMode2D == .newtonTR {
+                    relaxed = PhaseFieldNewtonTRSolver.probeFixedMuTRON(
+                        model: m, mu: mu, zInit: zPert, alphaLower: lb,
+                        substrateHistory: subHist, options: probeOpts2D
+                    )
+                } else if solverMode2D == .quasiStaticLBFGS {
                     relaxed = PhaseFieldLBFGSSolver.probeFixedMuAL(
-                        model: m, mu: mu, zInit: zPert, alphaLower: lb, substrateHistory: subHist
+                        model: m, mu: mu, zInit: zPert, alphaLower: lb,
+                        substrateHistory: subHist, options: probeOpts2D
                     )
                 } else {
                     let rAM = PhaseFieldSolvers.solveFixedMuAM(
@@ -991,10 +1000,15 @@ public final class SpectralStabilityCoordinator {
                 let hist = Self.replayBilayerHist(model: m, points: pointsCopy, count: pIdx)
                 let stBefore = m.evalState(wFree: zStar, mu: mu, needJac: false, subPlasticHistory: hist.sub, intSlipHistory: hist.int)
                 let relaxed: (z: [Double], energy: Double, force: Double, converged: Bool)
-                if useLBFGS2D {
+                if solverMode2D == .newtonTR {
+                    relaxed = PhaseFieldNewtonTRSolver.probeBilayerFixedMuTRON(
+                        model: m, mu: mu, zInit: zPert, alphaLower: lb,
+                        subPlasticHistory: hist.sub, intSlipHistory: hist.int, options: probeOpts2D
+                    )
+                } else if solverMode2D == .quasiStaticLBFGS {
                     relaxed = PhaseFieldLBFGSSolver.probeBilayerFixedMuAL(
                         model: m, mu: mu, zInit: zPert, alphaLower: lb,
-                        subPlasticHistory: hist.sub, intSlipHistory: hist.int
+                        subPlasticHistory: hist.sub, intSlipHistory: hist.int, options: probeOpts2D
                     )
                 } else {
                     relaxed = PhaseFieldSolvers.probeBilayerFixedMuAM(

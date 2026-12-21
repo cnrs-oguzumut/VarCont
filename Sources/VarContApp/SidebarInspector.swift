@@ -10,12 +10,15 @@ private func posixFormat(_ format: String, _ args: CVarArg...) -> String {
 private struct SidebarSolverClassification {
     let bilayerActive2D: Bool
     let is2DPFLBFGS: Bool
+    let is2DPFNewtonTR: Bool
+    let is2DPFMinimizer: Bool
     let is1DPFLBFGS: Bool
     let is1DElasticLBFGS: Bool
     let is2DPDAS: Bool
     let is1DPDAS: Bool
     let isReversibleBilayerPDAS: Bool
     let isLBFGS: Bool
+    let isMinimizer: Bool
     let isIrrevPDAS: Bool
     let isContinuation: Bool
     let outputHasActiveDiagnostics: Bool
@@ -23,7 +26,8 @@ private struct SidebarSolverClassification {
     @MainActor
     init(vm: StudioViewModel) {
         let bilayer2D = vm.useElasticFoundation && vm.pfUseBilayerSubstrate
-        let p2LBFGS = vm.isPhaseField2DMode && vm.pfSolverMode == .quasiStaticLBFGS
+        let p2NewtonTR = vm.isPhaseField2DMode && !vm.pfUseOutOfPlane && vm.pfSolverMode == .newtonTR
+        let p2LBFGS = vm.isPhaseField2DMode && (vm.pfSolverMode == .quasiStaticLBFGS || vm.pfUseOutOfPlane)
         let p1LBFGS = vm.isPhaseField1DMode && vm.effectivePF1DSolverMode == .quasiStaticLBFGS
         let e1LBFGS = vm.is1DElasticMode && vm.oneDSolverMode == .quasiStaticLBFGS
         let p2PDAS = vm.isPhaseField2DMode && !vm.pfUseOutOfPlane && vm.pfSolverMode == .continuation
@@ -32,20 +36,24 @@ private struct SidebarSolverClassification {
             && (vm.pf1DIrreversible || vm.pf1DRequiresIrreversibility)
         let revBilayerPDAS = p2PDAS && bilayer2D && !(vm.pfIrreversible || vm.pf2DRequiresIrreversibility)
         let lbfgs = p2LBFGS || p1LBFGS || e1LBFGS
+        let minimizer = lbfgs || p2NewtonTR
         let pdas = p2PDAS || p1PDAS
 
         self.bilayerActive2D = bilayer2D
         self.is2DPFLBFGS = p2LBFGS
+        self.is2DPFNewtonTR = p2NewtonTR
+        self.is2DPFMinimizer = p2LBFGS || p2NewtonTR
         self.is1DPFLBFGS = p1LBFGS
         self.is1DElasticLBFGS = e1LBFGS
         self.is2DPDAS = p2PDAS
         self.is1DPDAS = p1PDAS
         self.isReversibleBilayerPDAS = revBilayerPDAS
         self.isLBFGS = lbfgs
+        self.isMinimizer = minimizer
         self.isIrrevPDAS = pdas
-        self.isContinuation = !lbfgs && !pdas
+        self.isContinuation = !minimizer && !pdas
 
-        if p2LBFGS {
+        if p2LBFGS || p2NewtonTR {
             self.outputHasActiveDiagnostics = vm.pfLiveInnerPreview
                 || vm.pfRecordInnerSteps
                 || (!vm.pfUseOutOfPlane && (vm.pfLBFGSComputeStability || vm.pfLBFGSAlgorithm3Escape))
@@ -347,6 +355,26 @@ public struct SidebarInspector: View {
             )
             if clamped != newVal {
                 vm.pfLBFGSMaxItersPerStep = clamped
+            }
+            vm.noteUserConfigEdit()
+        }
+        .onChange(of: vm.pfTRONMaxNewtonIters) { _, newVal in
+            let clamped = max(
+                SimulationModelConfig.minTRONMaxNewtonIters,
+                min(SimulationModelConfig.maxTRONMaxNewtonIters, newVal)
+            )
+            if clamped != newVal {
+                vm.pfTRONMaxNewtonIters = clamped
+            }
+            vm.noteUserConfigEdit()
+        }
+        .onChange(of: vm.pfTRONMaxCGIters) { _, newVal in
+            let clamped = max(
+                SimulationModelConfig.minTRONMaxCGIters,
+                min(SimulationModelConfig.maxTRONMaxCGIters, newVal)
+            )
+            if clamped != newVal {
+                vm.pfTRONMaxCGIters = clamped
             }
             vm.noteUserConfigEdit()
         }
@@ -2241,10 +2269,14 @@ public struct SidebarInspector: View {
     // MARK: - 4. Solver Tab Content
 
     private func solverTabContent(solverClass: SidebarSolverClassification) -> some View {
-        let cardTitle = solverClass.isLBFGS
-            ? "Quasi-Static L-BFGS Solver"
-            : (solverClass.isIrrevPDAS ? (solverClass.isReversibleBilayerPDAS ? "Quasi-Static PDAS Solver" : "Irreversible PDAS Solver") : "Continuation Engine")
-        let cardIcon = solverClass.isLBFGS ? "bolt.fill" : (solverClass.isIrrevPDAS ? "dial.medium.fill" : "point.3.connected.trianglepath.dotted")
+        let cardTitle = solverClass.is2DPFNewtonTR
+            ? "Quasi-Static Newton-TR Solver"
+            : (solverClass.isLBFGS
+                ? "Quasi-Static L-BFGS Solver"
+                : (solverClass.isIrrevPDAS ? (solverClass.isReversibleBilayerPDAS ? "Quasi-Static PDAS Solver" : "Irreversible PDAS Solver") : "Continuation Engine"))
+        let cardIcon = solverClass.is2DPFNewtonTR
+            ? "scope"
+            : (solverClass.isLBFGS ? "bolt.fill" : (solverClass.isIrrevPDAS ? "dial.medium.fill" : "point.3.connected.trianglepath.dotted"))
 
         return SidebarCard(title: cardTitle, icon: cardIcon) {
             VStack(alignment: .leading, spacing: 8) {
@@ -2252,15 +2284,17 @@ public struct SidebarInspector: View {
                     let mustUseLBFGS = vm.pfUseOutOfPlane
                     let leftSegmentLabel = (!vm.pfUseOutOfPlane && (vm.pfIrreversible || vm.pf2DRequiresIrreversibility || solverClass.bilayerActive2D))
                         ? "PDAS"
-                        : "Continuation"
+                        : "Cont."
                     Picker("Solver Mode", selection: $vm.pfSolverMode) {
                         Text(leftSegmentLabel).tag(PhaseFieldSolverMode.continuation)
                         Text("L-BFGS").tag(PhaseFieldSolverMode.quasiStaticLBFGS)
+                        Text("Newton-TR").tag(PhaseFieldSolverMode.newtonTR)
                     }
                     .labelsHidden()
                     .pickerStyle(.segmented)
                     .controlSize(.small)
                     .disabled(mustUseLBFGS)
+                    .help("Cont./PDAS: Continuation or Alternating Minimization + PDAS · L-BFGS: Preconditioned Augmented-Lagrangian L-BFGS · Newton-TR: Exact Projected Trust-Region Newton–CG (TRON, zero AL penalty)")
                     if vm.pfUseOutOfPlane {
                         let dofLabel = solverClass.bilayerActive2D ? "8-DOF Bilayer FvK+MITC4" : "6-DOF FvK+MITC4"
                         Text("\(dofLabel) uses Block-SPD Quasi-Static L-BFGS.")
@@ -2294,16 +2328,18 @@ public struct SidebarInspector: View {
                     .controlSize(.small)
                 }
 
-                if solverClass.is2DPFLBFGS {
+                if solverClass.is2DPFMinimizer {
                     let isP1Solver = !vm.pfUseOutOfPlane && (vm.pfGeometry.enabled ? vm.pfGeometry.elementTopology == .p1Tri : vm.pfElementTopology == .p1Tri)
-                    Text(isP1Solver
-                         ? "MTM Cholesky Hessian-scaled L-BFGS · Augmented Lagrangian bounds · Multi-core P1 Tri"
-                         : "MTM Cholesky Hessian-scaled L-BFGS · Augmented Lagrangian bounds · Multi-core Q1 (up to 1024×1024)")
+                    Text(solverClass.is2DPFNewtonTR
+                         ? "Exact Projected Trust-Region Newton–CG (TRON) · Zero AL penalty · Active-set Cholesky/LDU/GMG"
+                         : (isP1Solver
+                             ? "MTM Cholesky Hessian-scaled L-BFGS · Augmented Lagrangian bounds · Multi-core P1 Tri"
+                             : "MTM Cholesky Hessian-scaled L-BFGS · Augmented Lagrangian bounds · Multi-core Q1 (up to 1024×1024)"))
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
 
-                    if PhaseFieldLBFGSBackend.isWolfeBackendAvailable {
+                    if solverClass.is2DPFLBFGS && PhaseFieldLBFGSBackend.isWolfeBackendAvailable {
                         VStack(alignment: .leading, spacing: 4) {
                             Text("L-BFGS Engine")
                                 .font(.caption)
@@ -2334,7 +2370,9 @@ public struct SidebarInspector: View {
                         if vm.pfLBFGSPreconditioner == .coupledLDU {
                             Text(vm.pfUseOutOfPlane
                                 ? "6/8-DOF FvK buckling — auto-fallback to Adaptive SPD"
-                                : "Exact block-LDU (K_uα coupled) — decouples u & α in 3/5-DOF Wolfe & Native L-BFGS while staying SPD")
+                                : (solverClass.is2DPFNewtonTR
+                                    ? "Exact block-LDU (K_uα coupled) on free face F_C — strictly SPD even on indefinite Schur complements"
+                                    : "Exact block-LDU (K_uα coupled) — decouples u & α in 3/5-DOF Wolfe & Native L-BFGS while staying SPD"))
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -2342,7 +2380,7 @@ public struct SidebarInspector: View {
                             let isMultiBlock = (vm.useElasticFoundation && vm.pfUseBilayerSubstrate) || vm.pfUseOutOfPlane
                             let gmgThresh = isMultiBlock ? 8_192 : 16_384
                             let estNodes = (vm.pfNx + (vm.pfBCX == .periodic ? 0 : 1)) * (vm.pfNy + (vm.pfBCY == .periodic ? 0 : 1))
-                            let wolfeNote = vm.pfLBFGSBackend == .wolfeMTM ? " · uses Native L-BFGS when active" : ""
+                            let wolfeNote = (!solverClass.is2DPFNewtonTR && vm.pfLBFGSBackend == .wolfeMTM) ? " · uses Native L-BFGS when active" : ""
                             let gmgNote: String = {
                                 let isP1GMG = !vm.pfUseOutOfPlane && (vm.pfGeometry.enabled ? vm.pfGeometry.elementTopology == .p1Tri : vm.pfElementTopology == .p1Tri)
                                 if vm.pfGeometry.enabled {
@@ -2351,6 +2389,8 @@ public struct SidebarInspector: View {
                                     return "P1 triangular mesh (unstructured) — auto-fallback to Adaptive SPD"
                                 } else if estNodes < gmgThresh {
                                     return "Mesh ~\(estNodes) < \(gmgThresh) nodes — auto-fallback to Adaptive SPD (exact O(N) GMG above threshold)\(wolfeNote)"
+                                } else if solverClass.is2DPFNewtonTR {
+                                    return "O(N) 9-pt Galerkin GMG on u + exact active-set Cholesky on α (≥ \(gmgThresh) nodes)"
                                 } else {
                                     return "O(N) 9-pt Galerkin V-cycle active (≥ \(gmgThresh) nodes)\(wolfeNote)"
                                 }
@@ -2402,14 +2442,16 @@ public struct SidebarInspector: View {
 
                     pfAdaptiveAndDeltaMuReadout
 
-                    HStack {
-                        Text("L-BFGS history m")
-                            .font(.callout)
-                        Spacer()
-                        Text("\(vm.pfLBFGSHistoryM)")
-                            .font(.system(.callout, design: .monospaced))
-                        Stepper("", value: $vm.pfLBFGSHistoryM, in: 5...60, step: 5)
-                            .labelsHidden()
+                    if solverClass.is2DPFLBFGS {
+                        HStack {
+                            Text("L-BFGS history m")
+                                .font(.callout)
+                            Spacer()
+                            Text("\(vm.pfLBFGSHistoryM)")
+                                .font(.system(.callout, design: .monospaced))
+                            Stepper("", value: $vm.pfLBFGSHistoryM, in: 5...60, step: 5)
+                                .labelsHidden()
+                        }
                     }
 
                     LabeledNumberRow(label: "Init noise ε (T²)", value: $vm.pfLBFGSNoiseAmp)
@@ -2427,7 +2469,12 @@ public struct SidebarInspector: View {
                     }
 
                     LabeledNumberRow(label: "Precond grad tol", value: $vm.pfLBFGSGradTol)
-                    lbfgsMaxItersRow
+                    if solverClass.is2DPFNewtonTR {
+                        tronMaxNewtonItersRow
+                        tronMaxCGItersRow
+                    } else {
+                        lbfgsMaxItersRow
+                    }
                 } else if solverClass.is1DPFLBFGS {
                     Text("Banded Block-SPD Preconditioned L-BFGS · Augmented Lagrangian bounds · Forward/Reverse/Cyclic sweeps")
                         .font(.caption2)
@@ -2654,7 +2701,7 @@ public struct SidebarInspector: View {
     private func outputTabContent(solverClass: SidebarSolverClassification) -> some View {
         SidebarCard(title: "Stability & Bifurcation Diagnostics", icon: "bolt.shield") {
             VStack(alignment: .leading, spacing: 8) {
-                if solverClass.is2DPFLBFGS {
+                if solverClass.is2DPFMinimizer {
                     let isBilayer2D = (vm.useElasticFoundation && vm.pfUseBilayerSubstrate)
                     let estDOFs2D = vm.pfNx * vm.pfNy * ((isBilayer2D ? 5 : 3) + (vm.pfUseOutOfPlane ? 3 : 0))
                     Toggle("Monitor stability n₋ & κ (Cholesky-shift)", isOn: vm.pfUseOutOfPlane ? .constant(false) : $vm.pfLBFGSComputeStability)
@@ -2707,21 +2754,25 @@ public struct SidebarInspector: View {
             }
         }
 
-        if solverClass.isLBFGS || solverClass.isIrrevPDAS {
+        if solverClass.isMinimizer || solverClass.isIrrevPDAS {
             SidebarCard(title: "Live Preview & Recording", icon: "film") {
                 VStack(alignment: .leading, spacing: 8) {
                     Toggle("Live inner-step preview", isOn: $vm.pfLiveInnerPreview)
                         .font(.caption)
                         .help(solverClass.isIrrevPDAS
                             ? "Stream evolving phase-field states live during \(vm.isPhaseField1DMode ? "1D PDAS" : "inner Alternating Minimization") iterations"
-                            : "Stream evolving phase-field states and load curves live during inner L-BFGS minimization iterations")
+                            : (solverClass.is2DPFNewtonTR
+                                ? "Stream evolving phase-field states and load curves live during outer Newton-TR iterations"
+                                : "Stream evolving phase-field states and load curves live during inner L-BFGS minimization iterations"))
 
                     if !solverClass.is1DPDAS {
                         Toggle("Record inner minimization steps", isOn: $vm.pfRecordInnerSteps)
                             .font(.caption)
                             .help(solverClass.isIrrevPDAS
                                 ? "Store inner AM/PDAS convergence logs and snapshot frames for playback & CSV/PNG export"
-                                : "Store inner L-BFGS convergence history and snapshot frames for playback & CSV/PNG export")
+                                : (solverClass.is2DPFNewtonTR
+                                    ? "Store outer Newton-TR convergence history and snapshot frames for playback & CSV/PNG export"
+                                    : "Store inner L-BFGS convergence history and snapshot frames for playback & CSV/PNG export"))
 
                         if vm.pfRecordInnerSteps {
                             HStack {
@@ -2737,7 +2788,7 @@ public struct SidebarInspector: View {
                         }
                     }
 
-                    if solverClass.is2DPFLBFGS && vm.pfUseGPUAcceleration && (vm.pfLiveInnerPreview || vm.pfRecordInnerSteps) {
+                    if solverClass.is2DPFMinimizer && vm.pfUseGPUAcceleration && (vm.pfLiveInnerPreview || vm.pfRecordInnerSteps) {
                         Text("Inner preview/recording runs on multi-core CPU.")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
@@ -2801,6 +2852,54 @@ public struct SidebarInspector: View {
                 }
             }
         }
+    }
+
+    private var tronMaxNewtonItersRow: some View {
+        HStack(spacing: 6) {
+            Text("Max Newton iters / step")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+            Spacer()
+            TextField("iters", value: $vm.pfTRONMaxNewtonIters, formatter: POSIXFormatters.integer)
+                .font(.system(.caption, design: .monospaced))
+                .multilineTextAlignment(.trailing)
+                .frame(width: 64)
+                .textFieldStyle(.roundedBorder)
+            Stepper(
+                "",
+                value: $vm.pfTRONMaxNewtonIters,
+                in: SimulationModelConfig.minTRONMaxNewtonIters...SimulationModelConfig.maxTRONMaxNewtonIters,
+                step: 20
+            )
+            .labelsHidden()
+        }
+        .help("Maximum accepted outer Newton iterations per load step in TRON mode (range 10–2000, default 120). Cancel anytime with ⌘.")
+    }
+
+    private var tronMaxCGItersRow: some View {
+        HStack(spacing: 6) {
+            Text("Max CG iters / Newton")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+            Spacer()
+            TextField("cg", value: $vm.pfTRONMaxCGIters, formatter: POSIXFormatters.integer)
+                .font(.system(.caption, design: .monospaced))
+                .multilineTextAlignment(.trailing)
+                .frame(width: 64)
+                .textFieldStyle(.roundedBorder)
+            Stepper(
+                "",
+                value: $vm.pfTRONMaxCGIters,
+                in: SimulationModelConfig.minTRONMaxCGIters...SimulationModelConfig.maxTRONMaxCGIters,
+                step: 10
+            )
+            .labelsHidden()
+        }
+        .help("Maximum preconditioned Steihaug–Toint CG iterations per Newton step in TRON mode (range 10–500, default 80).")
     }
 
     private var lbfgsMaxItersRow: some View {
@@ -2896,7 +2995,7 @@ private struct SidebarQuickRunControls: View {
             let isP1 = !vm.pfUseOutOfPlane && (vm.pfGeometry.enabled ? vm.pfGeometry.elementTopology == .p1Tri : vm.pfElementTopology == .p1Tri)
             let meshKind = vm.pfUseOutOfPlane ? "MITC4" : (isP1 ? "P1 Tri" : "Q1")
             let gpuTag: String = {
-                guard vm.pfSolverMode == .quasiStaticLBFGS, vm.pfUseGPUAcceleration, MetalComputeSupport.isAvailable else {
+                guard (vm.pfSolverMode == .quasiStaticLBFGS || vm.pfSolverMode == .newtonTR), vm.pfUseGPUAcceleration, MetalComputeSupport.isAvailable else {
                     return ""
                 }
                 return " · GPU"
@@ -2976,7 +3075,7 @@ private struct SidebarQuickRunControls: View {
                     .textFieldStyle(.roundedBorder)
             }
 
-            if solverClass.is2DPFLBFGS || solverClass.is1DPFLBFGS || solverClass.isIrrevPDAS {
+            if solverClass.is2DPFMinimizer || solverClass.is1DPFLBFGS || solverClass.isIrrevPDAS {
                 HStack(spacing: 5) {
                     Text("Load steps")
                         .font(.caption)
@@ -3070,7 +3169,9 @@ private struct RunFooterBar: View {
                     HStack {
                         Image(systemName: vm.isSolving ? "stop.fill" : "play.fill")
                         let runLabel: String = {
-                            if solverClass.isLBFGS {
+                            if solverClass.is2DPFNewtonTR {
+                                return "Run Quasi-Static Newton-TR"
+                            } else if solverClass.isLBFGS {
                                 return "Run Quasi-Static L-BFGS"
                             } else if solverClass.is2DPDAS {
                                 return solverClass.isReversibleBilayerPDAS ? "Run Quasi-Static PDAS" : "Run Irreversible PDAS"

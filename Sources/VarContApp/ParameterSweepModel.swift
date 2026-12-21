@@ -322,7 +322,7 @@ public enum SweepParameterCatalog {
             let polyOn = (cfg.pfPolycrystal?.enabled == true)
             let customGeomOn = (cfg.pfGeometry?.enabled == true)
             let bilayerOn = (cfg.useElasticFoundation && cfg.pfUseBilayerSubstrate)
-            let hasLoadSteps = (cfg.pfSolverMode == .quasiStaticLBFGS || cfg.pf2DRequiresIrreversibility || cfg.pfIrreversible || bilayerOn || oopOn)
+            let hasLoadSteps = (cfg.pfSolverMode == .quasiStaticLBFGS || cfg.pfSolverMode == .newtonTR || cfg.pf2DRequiresIrreversibility || cfg.pfIrreversible || bilayerOn || oopOn)
 
             list.append(SweepParameterDescriptor(id: .pfGc, displayName: "Toughness G_c", symbol: "G_c"))
             list.append(SweepParameterDescriptor(id: .pfEll, displayName: "Length scale ℓ", symbol: "ℓ"))
@@ -420,10 +420,12 @@ public enum SweepParameterCatalog {
                 list.append(SweepParameterDescriptor(id: .pfMeshJitter, displayName: "Mesh jitter", symbol: "jitter"))
                 list.append(SweepParameterDescriptor(id: .pfMeshJitterSeed, displayName: "Mesh jitter seed", symbol: "seed_jit", valueKind: .integer))
             }
-            if cfg.pfSolverMode == .quasiStaticLBFGS || oopOn {
-                list.append(SweepParameterDescriptor(id: .pfLBFGSNoiseAmp, displayName: "L-BFGS noise amp", symbol: "ε_noise"))
+            if cfg.pfSolverMode == .quasiStaticLBFGS || cfg.pfSolverMode == .newtonTR || oopOn {
+                let noiseLabel = (cfg.pfSolverMode == .newtonTR && !oopOn) ? "Init noise amp" : "L-BFGS noise amp"
+                let seedLabel = (cfg.pfSolverMode == .newtonTR && !oopOn) ? "Init noise seed" : "L-BFGS noise seed"
+                list.append(SweepParameterDescriptor(id: .pfLBFGSNoiseAmp, displayName: noiseLabel, symbol: "ε_noise"))
                 if cfg.pfLBFGSNoiseAmp > 0 {
-                    list.append(SweepParameterDescriptor(id: .pfLBFGSNoiseSeed, displayName: "L-BFGS noise seed", symbol: "seed_noise", valueKind: .integer))
+                    list.append(SweepParameterDescriptor(id: .pfLBFGSNoiseSeed, displayName: seedLabel, symbol: "seed_noise", valueKind: .integer))
                 }
             }
 
@@ -550,7 +552,7 @@ public enum SweepParameterCatalog {
                         id: .pf1DSolverMode,
                         displayName: "Solver mode",
                         symbol: "solver",
-                        valueKind: .categorical(PhaseFieldSolverMode.allCases.map(\.rawValue))
+                        valueKind: .categorical([PhaseFieldSolverMode.continuation, .quasiStaticLBFGS].map(\.rawValue))
                     ))
                 }
             }
@@ -586,7 +588,7 @@ public enum SweepParameterCatalog {
                     id: .oneDSolverMode,
                     displayName: "Solver mode",
                     symbol: "solver",
-                    valueKind: .categorical(PhaseFieldSolverMode.allCases.map(\.rawValue))
+                    valueKind: .categorical([PhaseFieldSolverMode.continuation, .quasiStaticLBFGS].map(\.rawValue))
                 ))
             }
 
@@ -622,7 +624,7 @@ public enum SweepParameterCatalog {
                     id: .oneDSolverMode,
                     displayName: "Solver mode",
                     symbol: "solver",
-                    valueKind: .categorical(PhaseFieldSolverMode.allCases.map(\.rawValue))
+                    valueKind: .categorical([PhaseFieldSolverMode.continuation, .quasiStaticLBFGS].map(\.rawValue))
                 ))
             }
 
@@ -664,9 +666,10 @@ public enum SweepParameterCatalog {
     public static func seedTargets(for cfg: SimulationModelConfig) -> [(id: SweepParameterID, label: String, isEnabled: Bool)] {
         switch cfg.formulation {
         case .phaseField2D:
-            let noiseOn = (cfg.pfSolverMode == .quasiStaticLBFGS || cfg.pfOutOfPlane?.enabled == true) && cfg.pfLBFGSNoiseAmp > 0
+            let noiseOn = (cfg.pfSolverMode == .quasiStaticLBFGS || cfg.pfSolverMode == .newtonTR || cfg.pfOutOfPlane?.enabled == true) && cfg.pfLBFGSNoiseAmp > 0
+            let seedLabel = (cfg.pfSolverMode == .newtonTR && cfg.pfOutOfPlane?.enabled != true) ? "Init Noise Seed" : "L-BFGS Init Noise Seed"
             var out: [(SweepParameterID, String, Bool)] = [
-                (.pfLBFGSNoiseSeed, "L-BFGS Init Noise Seed", noiseOn),
+                (.pfLBFGSNoiseSeed, seedLabel, noiseOn),
                 (.pfGcDisorderSeed, "G_c Disorder Seed", cfg.pfUseGcDisorder),
                 (.pfPolycrystalSeed, "Voronoi Polycrystal Seed", cfg.pfPolycrystal?.enabled == true),
                 (.pfMeshJitterSeed, "Random Mesh Jitter Seed", cfg.pfUseMeshJitter)
@@ -694,7 +697,9 @@ public enum SweepParameterCatalog {
         case .pfLBFGSNoiseSeed:
             switch cfg.formulation {
             case .phaseField2D:
-                cfg.pfSolverMode = .quasiStaticLBFGS
+                if cfg.pfSolverMode == .continuation {
+                    cfg.pfSolverMode = .quasiStaticLBFGS
+                }
                 if cfg.pfLBFGSNoiseAmp <= 0 { cfg.pfLBFGSNoiseAmp = 0.01 }
             case .phaseField1D:
                 cfg.pf1DSolverMode = .quasiStaticLBFGS
@@ -862,7 +867,9 @@ public enum SweepParameterCatalog {
         case .pfSplit:
             if case .string(let s) = value, let sp = ElasticEnergySplit(rawValue: s) { cfg.pfSplit = sp }
         case .pfSolverMode:
-            if case .string(let s) = value, let sm = PhaseFieldSolverMode(rawValue: s) { cfg.pfSolverMode = sm }
+            if case .string(let s) = value, let sm = PhaseFieldSolverMode(rawValue: s) {
+                cfg.pfSolverMode = (cfg.pfOutOfPlane?.enabled == true && sm == .newtonTR) ? .quasiStaticLBFGS : sm
+            }
         case .pfBordenS:
             var law = cfg.pfDamageLaw ?? .standardQuadratic
             law.bordenS = d
@@ -950,7 +957,9 @@ public enum SweepParameterCatalog {
         case .pf1DSplit:
             if case .string(let s) = value, let sp = PhaseField1DSplitKind(rawValue: s) { cfg.pf1DSplit = sp }
         case .pf1DSolverMode:
-            if case .string(let s) = value, let sm = PhaseFieldSolverMode(rawValue: s) { cfg.pf1DSolverMode = sm }
+            if case .string(let s) = value, let sm = PhaseFieldSolverMode(rawValue: s) {
+                cfg.pf1DSolverMode = (sm == .newtonTR) ? .quasiStaticLBFGS : sm
+            }
         case .pf1DDamageLawKind:
             if case .string(let s) = value, let k = PhaseFieldDamageLawKind(rawValue: s) {
                 var law = cfg.pf1DDamageLaw ?? .standardQuadratic
@@ -993,7 +1002,9 @@ public enum SweepParameterCatalog {
         case .twoWellA: cfg.twoWellA = d
         case .ne: cfg.ne = intVal()
         case .oneDSolverMode:
-            if case .string(let s) = value, let sm = PhaseFieldSolverMode(rawValue: s) { cfg.oneDSolverMode = sm }
+            if case .string(let s) = value, let sm = PhaseFieldSolverMode(rawValue: s) {
+                cfg.oneDSolverMode = (sm == .newtonTR) ? .quasiStaticLBFGS : sm
+            }
         case .oneDLBFGSLoadSteps: cfg.oneDLBFGSLoadSteps = intVal()
         case .oneDLBFGSNoiseAmp: cfg.oneDLBFGSNoiseAmp = d
         case .couplingC2D: cfg.couplingC2D = d

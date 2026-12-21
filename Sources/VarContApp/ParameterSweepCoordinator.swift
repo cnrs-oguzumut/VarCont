@@ -210,7 +210,14 @@ public final class ParameterSweepCoordinator {
             let law = (cfg.pfDamageLaw ?? .standardQuadratic).kind.shortName
             let oop = (cfg.pfOutOfPlane?.enabled == true) ? "FvK " : ""
             let bi = (cfg.useElasticFoundation && cfg.pfUseBilayerSubstrate) ? "Bilayer " : ""
-            let solver = cfg.pfSolverMode == .quasiStaticLBFGS ? "L-BFGS" : "PDAS"
+            let solver: String = {
+                if cfg.pfOutOfPlane?.enabled == true { return "L-BFGS" }
+                switch cfg.pfSolverMode {
+                case .newtonTR: return "Newton-TR"
+                case .quasiStaticLBFGS: return "L-BFGS"
+                case .continuation: return "PDAS"
+                }
+            }()
             return "2D PF \(oop)\(bi)· \(cfg.pfKind.rawValue)/\(law) · \(cfg.pfNx)×\(cfg.pfNy) · \(solver)"
         case .phaseField1D:
             let law = (cfg.pf1DDamageLaw ?? .standardQuadratic).kind.shortName

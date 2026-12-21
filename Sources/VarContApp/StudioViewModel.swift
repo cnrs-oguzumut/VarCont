@@ -404,6 +404,8 @@ public final class StudioViewModel {
     public var pfLBFGSLoadSteps: Int = 48
     public var pfLBFGSHistoryM: Int = 15
     public var pfLBFGSMaxItersPerStep: Int = SimulationModelConfig.defaultLBFGSMaxItersPerStep
+    public var pfTRONMaxNewtonIters: Int = SimulationModelConfig.defaultTRONMaxNewtonIters
+    public var pfTRONMaxCGIters: Int = SimulationModelConfig.defaultTRONMaxCGIters
     public var pfLBFGSGradTol: Double = 1e-5
     public var pfLBFGSNoiseAmp: Double = 0.01
     public var pfLBFGSNoiseSeed: Int = 42
@@ -487,7 +489,10 @@ public final class StudioViewModel {
     }
 
     public var effectivePF1DSolverMode: PhaseFieldSolverMode {
-        pf1DRequiresLBFGS ? .quasiStaticLBFGS : pf1DSolverMode
+        if pf1DRequiresLBFGS || pf1DSolverMode == .newtonTR {
+            return .quasiStaticLBFGS
+        }
+        return pf1DSolverMode
     }
 
     // Eulerian parameters
@@ -1042,7 +1047,18 @@ public final class StudioViewModel {
                 params["youngE"] = String(format: "%.6g", pfYoungE)
                 params["poissonNu"] = String(format: "%.6g", pfPoissonNu)
             }
-            if pfSolverMode == .quasiStaticLBFGS {
+            if pfSolverMode == .newtonTR && !pfUseOutOfPlane {
+                let posix = Locale(identifier: "en_US_POSIX")
+                params["preconditioner"] = pfLBFGSPreconditioner.rawValue
+                params["gpuAcceleration"] = "\(pfUseGPUAcceleration)"
+                params["adaptiveLoadStepping"] = "\(pfAdaptiveLoadStepping)"
+                params["loadSteps"] = "\(pfLBFGSLoadSteps)"
+                params["tronMaxNewtonIters"] = "\(max(SimulationModelConfig.minTRONMaxNewtonIters, min(SimulationModelConfig.maxTRONMaxNewtonIters, pfTRONMaxNewtonIters)))"
+                params["tronMaxCGIters"] = "\(max(SimulationModelConfig.minTRONMaxCGIters, min(SimulationModelConfig.maxTRONMaxCGIters, pfTRONMaxCGIters)))"
+                params["gradTol"] = String(format: "%.3e", locale: posix, pfLBFGSGradTol)
+                params["noiseAmp"] = String(format: "%.4g", locale: posix, pfLBFGSNoiseAmp)
+                params["noiseSeed"] = "\(pfLBFGSNoiseSeed)"
+            } else if pfSolverMode == .quasiStaticLBFGS || pfUseOutOfPlane {
                 params["lbfgsBackend"] = pfLBFGSBackend.rawValue
                 params["preconditioner"] = pfLBFGSPreconditioner.rawValue
                 params["gpuAcceleration"] = "\(pfUseGPUAcceleration)"
@@ -1679,6 +1695,14 @@ public final class StudioViewModel {
                 SimulationModelConfig.minLBFGSMaxItersPerStep,
                 min(SimulationModelConfig.maxLBFGSMaxItersPerStep, pfLBFGSMaxItersPerStep)
             ),
+            pfTRONMaxNewtonIters: max(
+                SimulationModelConfig.minTRONMaxNewtonIters,
+                min(SimulationModelConfig.maxTRONMaxNewtonIters, pfTRONMaxNewtonIters)
+            ),
+            pfTRONMaxCGIters: max(
+                SimulationModelConfig.minTRONMaxCGIters,
+                min(SimulationModelConfig.maxTRONMaxCGIters, pfTRONMaxCGIters)
+            ),
             pfLBFGSGradTol: pfLBFGSGradTol,
             pfLBFGSNoiseAmp: pfLBFGSNoiseAmp,
             pfLBFGSNoiseSeed: pfLBFGSNoiseSeed,
@@ -1873,12 +1897,14 @@ public final class StudioViewModel {
         pfGeometry.elementTopology = effTopo
         pfGeometry.triRefinementRatio = effRatio
         savedStudioToggleState = nil
-        pfSolverMode = c.pfSolverMode
+        pfSolverMode = (pfUseOutOfPlane && c.pfSolverMode == .newtonTR) ? .quasiStaticLBFGS : c.pfSolverMode
         pfLBFGSBackend = c.pfLBFGSBackend
         pfLBFGSPreconditioner = c.pfLBFGSPreconditioner
         pfLBFGSLoadSteps = c.pfLBFGSLoadSteps
         pfLBFGSHistoryM = c.pfLBFGSHistoryM
         pfLBFGSMaxItersPerStep = c.clampedLBFGSMaxItersPerStep
+        pfTRONMaxNewtonIters = c.clampedTRONMaxNewtonIters
+        pfTRONMaxCGIters = c.clampedTRONMaxCGIters
         pfLBFGSGradTol = c.pfLBFGSGradTol
         pfLBFGSNoiseAmp = c.pfLBFGSNoiseAmp
         pfLBFGSNoiseSeed = c.pfLBFGSNoiseSeed
@@ -1890,12 +1916,12 @@ public final class StudioViewModel {
         pfPDASConicStability = c.pfPDASConicStability ?? true
         pfUseGPUAcceleration = c.pfUseGPUAcceleration ?? false
         pfAdaptiveLoadStepping = c.pfAdaptiveLoadStepping ?? false
-        oneDSolverMode = c.oneDSolverMode
+        oneDSolverMode = (c.oneDSolverMode == .newtonTR) ? .quasiStaticLBFGS : c.oneDSolverMode
         oneDSweepDirection = c.oneDSweepDirection
         oneDLBFGSLoadSteps = c.oneDLBFGSLoadSteps
         oneDLBFGSGradTol = c.oneDLBFGSGradTol
         oneDLBFGSNoiseAmp = c.oneDLBFGSNoiseAmp
-        pf1DSolverMode = c.pf1DSolverMode
+        pf1DSolverMode = (c.pf1DSolverMode == .newtonTR) ? .quasiStaticLBFGS : c.pf1DSolverMode
         pf1DKind = c.pf1DKind
         pf1DDamageLaw = c.pf1DDamageLaw ?? .standardQuadratic
         pf1DSplit = c.pf1DSplit
@@ -2442,6 +2468,8 @@ public final class StudioViewModel {
         pfLBFGSLoadSteps = 48
         pfLBFGSHistoryM = 15
         pfLBFGSMaxItersPerStep = SimulationModelConfig.defaultLBFGSMaxItersPerStep
+        pfTRONMaxNewtonIters = SimulationModelConfig.defaultTRONMaxNewtonIters
+        pfTRONMaxCGIters = SimulationModelConfig.defaultTRONMaxCGIters
         pfLBFGSGradTol = 1e-5
         pfLBFGSNoiseAmp = 0.01
         pfLBFGSComputeStability = false
@@ -3959,6 +3987,10 @@ public final class StudioViewModel {
     public func buildExplorerOptions() -> ExplorerOptions {
         let clampedLoadSteps = max(4, min(5000, pfLBFGSLoadSteps))
         if clampedLoadSteps != pfLBFGSLoadSteps { pfLBFGSLoadSteps = clampedLoadSteps }
+        let clampedTRONN = max(SimulationModelConfig.minTRONMaxNewtonIters, min(SimulationModelConfig.maxTRONMaxNewtonIters, pfTRONMaxNewtonIters))
+        if clampedTRONN != pfTRONMaxNewtonIters { pfTRONMaxNewtonIters = clampedTRONN }
+        let clampedTRONCG = max(SimulationModelConfig.minTRONMaxCGIters, min(SimulationModelConfig.maxTRONMaxCGIters, pfTRONMaxCGIters))
+        if clampedTRONCG != pfTRONMaxCGIters { pfTRONMaxCGIters = clampedTRONCG }
         return captureModelConfig().buildExplorerOptions()
     }
 
@@ -3989,10 +4021,15 @@ public final class StudioViewModel {
         expOpts.innerFrameStride = strideVal
         expOpts.emitLiveInnerStates = pfLiveInnerPreview
 
+        let isTRON2D = (runConfig.formulation == .phaseField2D && runConfig.pfOutOfPlane?.enabled != true && runConfig.pfSolverMode == .newtonTR)
         let isLBFGS2D = (runConfig.formulation == .phaseField2D && runConfig.pfSolverMode == .quasiStaticLBFGS)
+        let isQuasiStatic2D = isLBFGS2D || isTRON2D
         let isLBFGS1DElastic = (is1DElasticMode && oneDSolverMode == .quasiStaticLBFGS)
         let isLBFGS1DPF = (formulation == .phaseField1D && effectivePF1DSolverMode == .quasiStaticLBFGS)
-        let isLBFGSMode = isLBFGS2D || isLBFGS1DElastic || isLBFGS1DPF
+        let isLBFGSMode = isQuasiStatic2D || isLBFGS1DElastic || isLBFGS1DPF
+        let startStatusText = isTRON2D
+            ? "Starting Quasi-Static Newton-TR (TRON)..."
+            : (isLBFGSMode ? "Starting Quasi-Static L-BFGS..." : "Starting VarCont continuation...")
         let livePreviewEnabled = pfLiveInnerPreview
         let lbfgsOpts = runConfig.buildLBFGSOptions(
             expOpts: expOpts,
@@ -4217,8 +4254,10 @@ public final class StudioViewModel {
                             return buck.bilayer != nil ? "Live 8-DOF FvK+MITC4" : "Live 6-DOF FvK+MITC4"
                         }
                         if pfModel is BilayerFracture2DModel {
+                            if isTRON2D { return "Live 5-DOF Bilayer Newton-TR" }
                             return isLBFGSMode ? "Live 5-DOF Bilayer L-BFGS" : "Live 5-DOF Bilayer PDAS"
                         }
+                        if isTRON2D { return "Live Quasi-Static Newton-TR" }
                         return isLBFGSMode ? "Live Quasi-Static L-BFGS" : "Live Irreversible Evolution"
                     }()
                     let shouldRun = await MainActor.run { [weak self] () -> Bool in
@@ -4233,7 +4272,7 @@ public final class StudioViewModel {
                         self.liveInnerSnapshot = initSnap
                         self.tree = BifurcationTree(branches: [Branch(label: liveLabel, depth: 1, modeN: 1, sign: 1, muStart: liveMuStart)])
                         self.progressFraction = 0.02
-                        self.statusText = isLBFGSMode ? "Starting Quasi-Static L-BFGS..." : "Starting VarCont continuation..."
+                        self.statusText = startStatusText
                         return true
                     }
                     guard shouldRun, !Task.isCancelled else { return }
@@ -4255,7 +4294,7 @@ public final class StudioViewModel {
                         self.liveInnerSnapshot = initSnap
                         self.tree = BifurcationTree(branches: [Branch(label: liveLabel, depth: 1, modeN: 1, sign: 1, muStart: mu0)])
                         self.progressFraction = 0.02
-                        self.statusText = isLBFGSMode ? "Starting Quasi-Static L-BFGS..." : "Starting VarCont continuation..."
+                        self.statusText = startStatusText
                         return true
                     }
                     guard shouldRun, !Task.isCancelled else { return }
@@ -4263,7 +4302,7 @@ public final class StudioViewModel {
                     let shouldRun = await MainActor.run { [weak self] () -> Bool in
                         guard let self, self.solveGeneration == gen, self.isSolving else { return false }
                         self.progressFraction = 0.02
-                        self.statusText = isLBFGSMode ? "Starting Quasi-Static L-BFGS..." : "Starting VarCont continuation..."
+                        self.statusText = startStatusText
                         return true
                     }
                     guard shouldRun, !Task.isCancelled else { return }
@@ -4272,7 +4311,7 @@ public final class StudioViewModel {
                 let shouldRun = await MainActor.run { [weak self] () -> Bool in
                     guard let self, self.solveGeneration == gen, self.isSolving else { return false }
                     self.progressFraction = 0.02
-                    self.statusText = isLBFGSMode ? "Starting Quasi-Static L-BFGS..." : "Starting VarCont continuation..."
+                    self.statusText = startStatusText
                     return true
                 }
                 guard shouldRun, !Task.isCancelled else { return }
@@ -4301,23 +4340,32 @@ public final class StudioViewModel {
                     gpuSuffix, Self.formatLBFGSConvergenceSuffix(st)
                 )
             } else if let bilayerModel = model as? BilayerFracture2DModel {
-                if isLBFGSMode {
+                if isQuasiStatic2D {
                     let (t, st) = PhaseFieldLBFGSSolver.runBilayerQuasiStatic(
                         model: bilayerModel, options: lbfgsOpts, onProgress: progressCallback, onInnerEvent: innerCallback
                     )
                     resultTree = t
                     recordedRecs = st.innerRecords
                     recordedFrames = st.innerFrames
-                    let usedBackend: PhaseFieldLBFGSBackend =
-                        (lbfgsOpts.backend == .wolfeMTM && (!PhaseFieldLBFGSBackend.isWolfeBackendAvailable || st.usedGeometricMultigrid))
-                        ? .nativeSwift
-                        : lbfgsOpts.backend
                     let gpuSuffix = st.usedGPUAcceleration ? " · Metal GPU" : ""
-                    lbfgsSummary = String(
-                        format: "5-DOF %@ · %d steps · %d iters · %d P-refreshes · %.2fs%@%@",
-                        usedBackend.rawValue, st.totalLoadSteps, st.totalLBFGSIters, st.preconditionerRefreshes, st.elapsedSeconds,
-                        gpuSuffix, Self.formatLBFGSConvergenceSuffix(st)
-                    )
+                    if st.usedNewtonTR {
+                        lbfgsSummary = String(
+                            format: "5-DOF Newton-TR (%@) · %d steps · %d Newton (%d CG) · %d fact · %.2fs%@%@",
+                            locale: Locale(identifier: "en_US_POSIX"),
+                            lbfgsOpts.preconditioner.rawValue, st.totalLoadSteps, st.totalLBFGSIters, st.totalCGIters,
+                            st.preconditionerRefreshes, st.elapsedSeconds, gpuSuffix, Self.formatLBFGSConvergenceSuffix(st)
+                        )
+                    } else {
+                        let usedBackend: PhaseFieldLBFGSBackend =
+                            (lbfgsOpts.backend == .wolfeMTM && (!PhaseFieldLBFGSBackend.isWolfeBackendAvailable || st.usedGeometricMultigrid))
+                            ? .nativeSwift
+                            : lbfgsOpts.backend
+                        lbfgsSummary = String(
+                            format: "5-DOF %@ · %d steps · %d iters · %d P-refreshes · %.2fs%@%@",
+                            usedBackend.rawValue, st.totalLoadSteps, st.totalLBFGSIters, st.preconditionerRefreshes, st.elapsedSeconds,
+                            gpuSuffix, Self.formatLBFGSConvergenceSuffix(st)
+                        )
+                    }
                 } else {
                     let tr = PhaseFieldSolvers.runBilayerPDASWithTrace(
                         model: bilayerModel, options: expOpts, onProgress: progressCallback, onInnerEvent: innerCallback
@@ -4327,23 +4375,32 @@ public final class StudioViewModel {
                     recordedFrames = tr.innerFrames
                 }
             } else if let pfModel = model as? PhaseFieldFracture2DModel {
-                if isLBFGSMode {
+                if isQuasiStatic2D {
                     let (t, st) = PhaseFieldLBFGSSolver.runQuasiStatic(
                         model: pfModel, options: lbfgsOpts, onProgress: progressCallback, onInnerEvent: innerCallback
                     )
                     resultTree = t
                     recordedRecs = st.innerRecords
                     recordedFrames = st.innerFrames
-                    let usedBackend: PhaseFieldLBFGSBackend =
-                        (lbfgsOpts.backend == .wolfeMTM && (!PhaseFieldLBFGSBackend.isWolfeBackendAvailable || st.usedGeometricMultigrid))
-                        ? .nativeSwift
-                        : lbfgsOpts.backend
                     let gpuSuffix = st.usedGPUAcceleration ? " · Metal GPU" : ""
-                    lbfgsSummary = String(
-                        format: "%@ · %d steps · %d iters · %d P-refreshes · %.2fs%@%@",
-                        usedBackend.rawValue, st.totalLoadSteps, st.totalLBFGSIters, st.preconditionerRefreshes, st.elapsedSeconds,
-                        gpuSuffix, Self.formatLBFGSConvergenceSuffix(st)
-                    )
+                    if st.usedNewtonTR {
+                        lbfgsSummary = String(
+                            format: "Newton-TR (%@) · %d steps · %d Newton (%d CG) · %d fact · %.2fs%@%@",
+                            locale: Locale(identifier: "en_US_POSIX"),
+                            lbfgsOpts.preconditioner.rawValue, st.totalLoadSteps, st.totalLBFGSIters, st.totalCGIters,
+                            st.preconditionerRefreshes, st.elapsedSeconds, gpuSuffix, Self.formatLBFGSConvergenceSuffix(st)
+                        )
+                    } else {
+                        let usedBackend: PhaseFieldLBFGSBackend =
+                            (lbfgsOpts.backend == .wolfeMTM && (!PhaseFieldLBFGSBackend.isWolfeBackendAvailable || st.usedGeometricMultigrid))
+                            ? .nativeSwift
+                            : lbfgsOpts.backend
+                        lbfgsSummary = String(
+                            format: "%@ · %d steps · %d iters · %d P-refreshes · %.2fs%@%@",
+                            usedBackend.rawValue, st.totalLoadSteps, st.totalLBFGSIters, st.preconditionerRefreshes, st.elapsedSeconds,
+                            gpuSuffix, Self.formatLBFGSConvergenceSuffix(st)
+                        )
+                    }
                 } else if pfModel.irreversible {
                     let tr = PhaseFieldSolvers.runIrreversibleEvolutionWithTrace(
                         model: pfModel, options: expOpts, onProgress: progressCallback, onInnerEvent: innerCallback

@@ -97,16 +97,38 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
     public static let defaultLBFGSMaxItersPerStep: Int = 10_000
     public static let minLBFGSMaxItersPerStep: Int = 200
     public static let maxLBFGSMaxItersPerStep: Int = 200_000
+    public static let defaultTRONMaxNewtonIters: Int = 120
+    public static let minTRONMaxNewtonIters: Int = 10
+    public static let maxTRONMaxNewtonIters: Int = 2_000
+    public static let defaultTRONMaxCGIters: Int = 80
+    public static let minTRONMaxCGIters: Int = 10
+    public static let maxTRONMaxCGIters: Int = 500
 
     public var pfLBFGSLoadSteps: Int
     public var pfLBFGSHistoryM: Int
     public var pfLBFGSMaxItersPerStep: Int? = nil
+    public var pfTRONMaxNewtonIters: Int? = nil
+    public var pfTRONMaxCGIters: Int? = nil
     public var pfLBFGSGradTol: Double
 
     public var clampedLBFGSMaxItersPerStep: Int {
         max(
             Self.minLBFGSMaxItersPerStep,
             min(Self.maxLBFGSMaxItersPerStep, pfLBFGSMaxItersPerStep ?? Self.defaultLBFGSMaxItersPerStep)
+        )
+    }
+
+    public var clampedTRONMaxNewtonIters: Int {
+        max(
+            Self.minTRONMaxNewtonIters,
+            min(Self.maxTRONMaxNewtonIters, pfTRONMaxNewtonIters ?? Self.defaultTRONMaxNewtonIters)
+        )
+    }
+
+    public var clampedTRONMaxCGIters: Int {
+        max(
+            Self.minTRONMaxCGIters,
+            min(Self.maxTRONMaxCGIters, pfTRONMaxCGIters ?? Self.defaultTRONMaxCGIters)
         )
     }
     public var pfLBFGSNoiseAmp: Double
@@ -258,7 +280,7 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
     public func buildModel() -> (model: (any VariationalModel)?, normalized: SimulationModelConfig, formulaError: String?) {
         var cfg = self
         if cfg.formulation == .phaseField1D {
-            if cfg.pf1DRequiresLBFGS && cfg.pf1DSolverMode != .quasiStaticLBFGS {
+            if (cfg.pf1DRequiresLBFGS && cfg.pf1DSolverMode != .quasiStaticLBFGS) || cfg.pf1DSolverMode == .newtonTR {
                 cfg.pf1DSolverMode = .quasiStaticLBFGS
             }
             let clampedNe = max(10, min(1000, cfg.pf1DNe))
@@ -851,6 +873,9 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
         case .failure(let err):
             return (nil, cfg, err.localizedDescription)
         case .success(let pot):
+            if cfg.oneDSolverMode == .newtonTR {
+                cfg.oneDSolverMode = .quasiStaticLBFGS
+            }
             let clampedNe = max(20, min(400, cfg.ne))
             if clampedNe != cfg.ne { cfg.ne = clampedNe }
             let safeBeta = max(0.0, min(12.0, cfg.meshBeta.isFinite ? cfg.meshBeta : 0.0))
@@ -892,7 +917,7 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
         var cfg = self
         switch cfg.formulation {
         case .phaseField1D:
-            if cfg.pf1DRequiresLBFGS && cfg.pf1DSolverMode != .quasiStaticLBFGS {
+            if (cfg.pf1DRequiresLBFGS && cfg.pf1DSolverMode != .quasiStaticLBFGS) || cfg.pf1DSolverMode == .newtonTR {
                 cfg.pf1DSolverMode = .quasiStaticLBFGS
             }
             cfg.pf1DNe = max(10, min(1000, cfg.pf1DNe))
@@ -987,6 +1012,9 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
             return (cfg, nil)
 
         case .lagrangian, .eulerian:
+            if cfg.oneDSolverMode == .newtonTR {
+                cfg.oneDSolverMode = .quasiStaticLBFGS
+            }
             if case .failure(let err) = cfg.resolvePotential() {
                 return (cfg, err.localizedDescription)
             }
@@ -1191,6 +1219,8 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
             pfLBFGSLoadSteps == other.pfLBFGSLoadSteps &&
             max(3, min(60, pfLBFGSHistoryM)) == max(3, min(60, other.pfLBFGSHistoryM)) &&
             clampedLBFGSMaxItersPerStep == other.clampedLBFGSMaxItersPerStep &&
+            clampedTRONMaxNewtonIters == other.clampedTRONMaxNewtonIters &&
+            clampedTRONMaxCGIters == other.clampedTRONMaxCGIters &&
             sameD(pfLBFGSGradTol, other.pfLBFGSGradTol) &&
             sameD(pfLBFGSNoiseAmp, other.pfLBFGSNoiseAmp) &&
             pfLBFGSNoiseSeed == other.pfLBFGSNoiseSeed &&
@@ -1266,7 +1296,10 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
     }
 
     public var effectivePF1DSolverMode: PhaseFieldSolverMode {
-        pf1DRequiresLBFGS ? .quasiStaticLBFGS : pf1DSolverMode
+        if pf1DRequiresLBFGS || pf1DSolverMode == .newtonTR {
+            return .quasiStaticLBFGS
+        }
+        return pf1DSolverMode
     }
 
     public var pf2DRequiresIrreversibility: Bool {
@@ -1371,6 +1404,7 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
         let strideVal = max(1, min(50, pfInnerFrameStride))
         let gradTol = pfLBFGSGradTol.isFinite ? pfLBFGSGradTol : 1e-5
         let noiseAmp = pfLBFGSNoiseAmp.isFinite ? pfLBFGSNoiseAmp : 0.01
+        let useTRON = (formulation == .phaseField2D && pfOutOfPlane?.enabled != true && pfSolverMode == .newtonTR)
         return PhaseFieldLBFGSOptions(
             muMin: expOpts.continuation.muMin,
             muMax: expOpts.continuation.muMax,
@@ -1391,7 +1425,10 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
             innerFrameStride: strideVal,
             emitLiveInnerStates: livePreview ?? pfLiveInnerPreview,
             useGPUAcceleration: forceCPU ? false : (pfUseGPUAcceleration ?? false),
-            adaptiveLoadStepping: pfAdaptiveLoadStepping ?? false
+            adaptiveLoadStepping: pfAdaptiveLoadStepping ?? false,
+            useNewtonTR: useTRON,
+            tronMaxNewtonIters: clampedTRONMaxNewtonIters,
+            tronMaxCGIters: clampedTRONMaxCGIters
         )
     }
 
@@ -1479,7 +1516,7 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
         guard st.maxStepGradNorm.isFinite else { return gmgTag + cutbackTag }
         let nPts = st.totalLoadSteps + 1
         let convTag = st.unconvergedSteps == 0 ? "all conv ✓" : "⚠ \(st.unconvergedSteps)/\(nPts) unconv"
-        return String(format: "%@%@ · max ‖g‖_P=%.2e (%@)", gmgTag, cutbackTag, st.maxStepGradNorm, convTag)
+        return String(format: "%@%@ · max ‖g‖_P=%.2e (%@)", locale: Locale(identifier: "en_US_POSIX"), gmgTag, cutbackTag, st.maxStepGradNorm, convTag)
     }
 
     /// Runs any configured 1D/2D model headlessly off-MainActor with full parity to `StudioViewModel.runContinuation()`.
@@ -1498,10 +1535,11 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
         expOpts.recordInnerHistory = false
         expOpts.emitLiveInnerStates = false
 
-        let isLBFGS2D = (norm.formulation == .phaseField2D && norm.pfSolverMode == .quasiStaticLBFGS)
+        let posix = Locale(identifier: "en_US_POSIX")
+        let isTRON2D = (norm.formulation == .phaseField2D && norm.pfOutOfPlane?.enabled != true && norm.pfSolverMode == .newtonTR)
+        let isQuasiStatic2D = (norm.formulation == .phaseField2D && (norm.pfSolverMode == .quasiStaticLBFGS || isTRON2D))
         let isLBFGS1DElastic = (norm.is1DElasticMode && norm.oneDSolverMode == .quasiStaticLBFGS)
         let isLBFGS1DPF = (norm.formulation == .phaseField1D && norm.effectivePF1DSolverMode == .quasiStaticLBFGS)
-        let isLBFGSMode = isLBFGS2D || isLBFGS1DElastic || isLBFGS1DPF
 
         let lbfgsOpts = norm.buildLBFGSOptions(expOpts: expOpts, forceCPU: forceCPU, recordInner: false, livePreview: false)
         let oneDLBFGSOpts = norm.buildOneDLBFGSOptions(expOpts: expOpts, recordInner: false, livePreview: false)
@@ -1525,20 +1563,29 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
                 gpuSuffix, Self.formatLBFGSConvergenceSuffix(st)
             )
         } else if let bilayerModel = model as? BilayerFracture2DModel {
-            if isLBFGSMode {
+            if isQuasiStatic2D {
                 let (t, st) = PhaseFieldLBFGSSolver.runBilayerQuasiStatic(
                     model: bilayerModel, options: lbfgsOpts, onProgress: onProgress, onInnerEvent: nil
                 )
                 resultTree = t
-                let usedBackend: PhaseFieldLBFGSBackend =
-                    (lbfgsOpts.backend == .wolfeMTM && (!PhaseFieldLBFGSBackend.isWolfeBackendAvailable || st.usedGeometricMultigrid))
-                    ? .nativeSwift : lbfgsOpts.backend
                 let gpuSuffix = st.usedGPUAcceleration ? " · Metal GPU" : ""
-                statusText = String(
-                    format: "5-DOF %@ · %d steps · %d iters · %d P-refreshes · %.2fs%@%@",
-                    usedBackend.rawValue, st.totalLoadSteps, st.totalLBFGSIters, st.preconditionerRefreshes, st.elapsedSeconds,
-                    gpuSuffix, Self.formatLBFGSConvergenceSuffix(st)
-                )
+                if st.usedNewtonTR {
+                    statusText = String(
+                        format: "5-DOF Newton-TR (%@) · %d steps · %d Newton (%d CG) · %d fact · %.2fs%@%@",
+                        locale: posix,
+                        lbfgsOpts.preconditioner.rawValue, st.totalLoadSteps, st.totalLBFGSIters, st.totalCGIters,
+                        st.preconditionerRefreshes, st.elapsedSeconds, gpuSuffix, Self.formatLBFGSConvergenceSuffix(st)
+                    )
+                } else {
+                    let usedBackend: PhaseFieldLBFGSBackend =
+                        (lbfgsOpts.backend == .wolfeMTM && (!PhaseFieldLBFGSBackend.isWolfeBackendAvailable || st.usedGeometricMultigrid))
+                        ? .nativeSwift : lbfgsOpts.backend
+                    statusText = String(
+                        format: "5-DOF %@ · %d steps · %d iters · %d P-refreshes · %.2fs%@%@",
+                        usedBackend.rawValue, st.totalLoadSteps, st.totalLBFGSIters, st.preconditionerRefreshes, st.elapsedSeconds,
+                        gpuSuffix, Self.formatLBFGSConvergenceSuffix(st)
+                    )
+                }
             } else {
                 let tr = PhaseFieldSolvers.runBilayerPDASWithTrace(
                     model: bilayerModel, options: expOpts, onProgress: onProgress, onInnerEvent: nil
@@ -1547,20 +1594,29 @@ public struct SimulationModelConfig: Codable, Sendable, Equatable {
                 statusText = String(format: "5-DOF PDAS · %d branches · %.2fs", resultTree.branches.count, resultTree.elapsedSeconds)
             }
         } else if let pfModel = model as? PhaseFieldFracture2DModel {
-            if isLBFGSMode {
+            if isQuasiStatic2D {
                 let (t, st) = PhaseFieldLBFGSSolver.runQuasiStatic(
                     model: pfModel, options: lbfgsOpts, onProgress: onProgress, onInnerEvent: nil
                 )
                 resultTree = t
-                let usedBackend: PhaseFieldLBFGSBackend =
-                    (lbfgsOpts.backend == .wolfeMTM && (!PhaseFieldLBFGSBackend.isWolfeBackendAvailable || st.usedGeometricMultigrid))
-                    ? .nativeSwift : lbfgsOpts.backend
                 let gpuSuffix = st.usedGPUAcceleration ? " · Metal GPU" : ""
-                statusText = String(
-                    format: "%@ · %d steps · %d iters · %d P-refreshes · %.2fs%@%@",
-                    usedBackend.rawValue, st.totalLoadSteps, st.totalLBFGSIters, st.preconditionerRefreshes, st.elapsedSeconds,
-                    gpuSuffix, Self.formatLBFGSConvergenceSuffix(st)
-                )
+                if st.usedNewtonTR {
+                    statusText = String(
+                        format: "Newton-TR (%@) · %d steps · %d Newton (%d CG) · %d fact · %.2fs%@%@",
+                        locale: posix,
+                        lbfgsOpts.preconditioner.rawValue, st.totalLoadSteps, st.totalLBFGSIters, st.totalCGIters,
+                        st.preconditionerRefreshes, st.elapsedSeconds, gpuSuffix, Self.formatLBFGSConvergenceSuffix(st)
+                    )
+                } else {
+                    let usedBackend: PhaseFieldLBFGSBackend =
+                        (lbfgsOpts.backend == .wolfeMTM && (!PhaseFieldLBFGSBackend.isWolfeBackendAvailable || st.usedGeometricMultigrid))
+                        ? .nativeSwift : lbfgsOpts.backend
+                    statusText = String(
+                        format: "%@ · %d steps · %d iters · %d P-refreshes · %.2fs%@%@",
+                        usedBackend.rawValue, st.totalLoadSteps, st.totalLBFGSIters, st.preconditionerRefreshes, st.elapsedSeconds,
+                        gpuSuffix, Self.formatLBFGSConvergenceSuffix(st)
+                    )
+                }
             } else if pfModel.irreversible {
                 let tr = PhaseFieldSolvers.runIrreversibleEvolutionWithTrace(
                     model: pfModel, options: expOpts, onProgress: onProgress, onInnerEvent: nil

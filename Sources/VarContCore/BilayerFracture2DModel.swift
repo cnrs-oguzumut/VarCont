@@ -1340,22 +1340,123 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
         undamaged: Bool,
         alphaDiagExtra: [Double]? = nil,
         subPlasticHistory: J2PlasticHistory2D? = nil,
-        intSlipHistory: SubstratePlasticHistory? = nil
+        intSlipHistory: SubstratePlasticHistory? = nil,
+        preconditionerFloor: Bool = true
     ) -> (kMechU: SparseSymmetricCSC, hAlpha: SparseSymmetricCSC) {
+        let hAlpha = assembleDamagePreconditionerOnly(
+            zFree: zFree, mu: mu, undamaged: undamaged, alphaDiagExtra: alphaDiagExtra
+        )
+        let mech = assembleMechBlock(
+            zFree: zFree, mu: mu, undamaged: undamaged,
+            preconditionerFloor: preconditionerFloor,
+            subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory
+        )
+        return (mech.kMech, hAlpha)
+    }
+
+    /// Block-sparse exact monolithic Hessian + SPD preconditioner blocks for 5-DOF Bilayer TRON.
+    public struct MonolithicHessianAndSPDBlocks5DOF: Sendable {
+        public let kMech: SparseSymmetricCSC
+        public let kMechSPD: SparseSymmetricCSC
+        public let kUA: SparseRectangularCSC
+        public let hAlpha: SparseSymmetricCSC
+        public let hAlphaSPD: SparseSymmetricCSC
+    }
+
+    /// Assemble exact monolithic Hessian blocks `(kMech, kUA, hAlpha)` alongside SPD preconditioner blocks
+    /// `(kMechSPD, hAlphaSPD)`. All 4 flooring/shift sites are gated on `preconditionerFloor`.
+    public func assembleMonolithicHessianAndSPDBlocks(
+        zFree: [Double],
+        mu: Double,
+        subPlasticHistory: J2PlasticHistory2D? = nil,
+        intSlipHistory: SubstratePlasticHistory? = nil,
+        kuaPattern: SparseRectangularPattern
+    ) -> MonolithicHessianAndSPDBlocks5DOF {
+        let fMesh = film.mesh
+        let nUf = fMesh.nFreeU
+        let nA = fMesh.nNodes
+        let exactMech = assembleMechBlock(
+            zFree: zFree, mu: mu, undamaged: false,
+            preconditionerFloor: false,
+            subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory
+        )
+        let kMech = exactMech.kMech
+        let needsRigidShift = !fMesh.hasDirichletU && !subMesh.hasDirichletU && !fMesh.pinRigidModes && !subMesh.pinRigidModes
+        let hasNonlinMech = usesPlasticSubstrateHistory || substrate.isPlastic
+
+        var kMechSPD: SparseSymmetricCSC
+        if !hasNonlinMech && !exactMech.hadClampedG && !needsRigidShift {
+            kMechSPD = kMech
+        } else if !hasNonlinMech && !exactMech.hadClampedG {
+            kMechSPD = kMech
+            let nU = kMechSPD.n
+            if nU > 0 {
+                let reg = max(1e-12, 1e-9 * kMechSPD.maxAbsDiagonal())
+                for d in 0..<nU {
+                    kMechSPD.values[kMechSPD.pattern.diagOffsets[d]] += reg
+                }
+            }
+        } else {
+            kMechSPD = assembleMechBlock(
+                zFree: zFree, mu: mu, undamaged: false,
+                preconditionerFloor: true,
+                subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory
+            ).kMech
+        }
+
+        let zFilm: [Double] = zFree.count >= nFilmDOFs ? Array(zFree[0..<nFilmDOFs]) : [Double](repeating: 0.0, count: nFilmDOFs)
+        let kUA = film.assembleCouplingBlockKua(pattern: kuaPattern, zFree: zFilm, mu: mu)
+
+        var uSubF = [Double](repeating: 0.0, count: nUf)
+        var aNodes = [Double](repeating: 0.0, count: nA)
+        if zFree.count >= nFilmDOFs {
+            for iu in 0..<nUf { uSubF[iu] = zFree[fMesh.uSubToCoupled[iu]] }
+            for nd in 0..<nA { aNodes[nd] = zFree[fMesh.alphaNodeToCoupled[nd]] }
+        }
+        let hAlpha: SparseSymmetricCSC
+        var hAlphaSPD: SparseSymmetricCSC
+        if film.damageLaw.isStandardQuadraticAT1OrAT2 {
+            hAlpha = film.assembleDamageQuadraticSubproblem(uSub: uSubF, mu: mu).H
+            hAlphaSPD = hAlpha
+            if film.pfKind == .at1 {
+                for nd in 0..<nA {
+                    hAlphaSPD.values[fMesh.patternAlpha.diagOffsets[nd]] += 1e-2 * film.at1LinearAlphaForce[nd]
+                }
+            }
+        } else {
+            let pair = film.evalDamageHessianExactAndSPD(alphaNodes: aNodes, uSub: uSubF, mu: mu)
+            hAlpha = pair.exact
+            hAlphaSPD = pair.spd
+        }
+
+        return MonolithicHessianAndSPDBlocks5DOF(
+            kMech: kMech,
+            kMechSPD: kMechSPD,
+            kUA: kUA,
+            hAlpha: hAlpha,
+            hAlphaSPD: hAlphaSPD
+        )
+    }
+
+    internal func assembleMechBlock(
+        zFree: [Double],
+        mu: Double,
+        undamaged: Bool,
+        preconditionerFloor: Bool,
+        subPlasticHistory: J2PlasticHistory2D? = nil,
+        intSlipHistory: SubstratePlasticHistory? = nil
+    ) -> (kMech: SparseSymmetricCSC, hadClampedG: Bool) {
         let fMesh = film.mesh
         let nUf = fMesh.nFreeU
         let nUs = subMesh.nFreeU
         let nU = nUf + nUs
         let table = getOrBuildMechAssemblyTable()
-
-        let hAlpha = assembleDamagePreconditionerOnly(
-            zFree: zFree, mu: mu, undamaged: undamaged, alphaDiagExtra: alphaDiagExtra
-        )
         guard nU > 0 else {
-            return (SparseSymmetricCSC(pattern: table.pattern), hAlpha)
+            return (SparseSymmetricCSC(pattern: table.pattern), false)
         }
 
         var kVals = [Double](repeating: 0.0, count: table.pattern.nnz)
+        var hadClampedG = false
         let nElems = fMesh.elements.count
         let nSubElems = subMesh.elements.count
         let nFilmGP = film.mesh.totalGaussPoints
@@ -1414,12 +1515,26 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
                 (sn3 >= 0 && subMesh.u2SubDOF[sn3] >= 0) ? zFree[nFilmDOFs + subMesh.u2SubDOF[sn3]] : 0.0
             ) : (0.0, 0.0, 0.0, 0.0)
 
-            let aN = hasZ ? (
-                min(1.0, max(0.0, zFree[fMesh.alphaNodeToCoupled[n0]])),
-                min(1.0, max(0.0, zFree[fMesh.alphaNodeToCoupled[n1]])),
-                min(1.0, max(0.0, zFree[fMesh.alphaNodeToCoupled[n2]])),
-                n3 >= 0 ? min(1.0, max(0.0, zFree[fMesh.alphaNodeToCoupled[n3]])) : 0.0
-            ) : (0.0, 0.0, 0.0, 0.0)
+            let aN: (Double, Double, Double, Double)
+            if hasZ {
+                if preconditionerFloor {
+                    aN = (
+                        min(1.0, max(0.0, zFree[fMesh.alphaNodeToCoupled[n0]])),
+                        min(1.0, max(0.0, zFree[fMesh.alphaNodeToCoupled[n1]])),
+                        min(1.0, max(0.0, zFree[fMesh.alphaNodeToCoupled[n2]])),
+                        n3 >= 0 ? min(1.0, max(0.0, zFree[fMesh.alphaNodeToCoupled[n3]])) : 0.0
+                    )
+                } else {
+                    aN = (
+                        zFree[fMesh.alphaNodeToCoupled[n0]],
+                        zFree[fMesh.alphaNodeToCoupled[n1]],
+                        zFree[fMesh.alphaNodeToCoupled[n2]],
+                        n3 >= 0 ? zFree[fMesh.alphaNodeToCoupled[n3]] : 0.0
+                    )
+                }
+            } else {
+                aN = (0.0, 0.0, 0.0, 0.0)
+            }
 
             let mF = fElem.activeUDOFs.count
             let mS = sElem.activeUDOFs.count
@@ -1447,7 +1562,9 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
                     let wf2y = gp.dNdy.0 * wf2.0 + gp.dNdy.1 * wf2.1 + gp.dNdy.2 * wf2.2 + gp.dNdy.3 * wf2.3
                     let aVal = gp.n.0 * aN.0 + gp.n.1 * aN.1 + gp.n.2 * aN.2 + gp.n.3 * aN.3
                     let evF = matE.evaluate(e11: mu * baseF.0 + wf1x, e22: mu * baseF.1 + wf2y, g12: mu * baseF.2 + wf1y + wf2x)
-                    let gDeg = max(film.kRes, film.damageLaw.evalG(aVal).v + film.kRes)
+                    let gRaw = film.damageLaw.evalG(aVal).v
+                    if gRaw < 0.0 { hadClampedG = true }
+                    let gDeg = preconditionerFloor ? max(film.kRes, gRaw + film.kRes) : (gRaw + film.kRes)
                     cEffF = evF.cPlus.combined(scaleA: gDeg, with: evF.cMinus, scaleB: 1.0)
                 }
 
@@ -1466,7 +1583,7 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
                         wp2: iHist?.wp2[flatGP] ?? 0.0,
                         pOld: iHist?.p[flatGP] ?? 0.0,
                         kFound: kInt, tauY: interfaceYieldStress, hardH: interfaceHardeningH,
-                        preconditionerFloor: true
+                        preconditionerFloor: preconditionerFloor
                     )
                     d11 = iRes.d11; d12 = iRes.d12; d22 = iRes.d22
                 }
@@ -1562,7 +1679,7 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
                         ep22Old: pHist?.ep22[flatGP] ?? 0.0,
                         gp12Old: pHist?.gp12[flatGP] ?? 0.0,
                         pOld: pHist?.p[flatGP] ?? 0.0,
-                        preconditionerFloor: true
+                        preconditionerFloor: preconditionerFloor
                     ).cAlg
                 }
                 Self.fillDispBasis(activeUSlots: sElem.activeUSlots, gp: sGP, shN: &sShN, b11: &sB11, b22: &sB22, bg12: &sBg12)
@@ -1578,8 +1695,8 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
             }
         }
 
-        // Rigid-mode diagonal regularization only when neither film nor substrate has Dirichlet or pinned rigid modes
-        if !fMesh.hasDirichletU && !subMesh.hasDirichletU && !fMesh.pinRigidModes && !subMesh.pinRigidModes {
+        // Rigid-mode diagonal regularization only for SPD preconditioner (never exact Hessian!)
+        if preconditionerFloor && !fMesh.hasDirichletU && !subMesh.hasDirichletU && !fMesh.pinRigidModes && !subMesh.pinRigidModes {
             var maxDiag = 0.0
             for d in 0..<nU {
                 let av = abs(kVals[table.pattern.diagOffsets[d]])
@@ -1591,7 +1708,7 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
             }
         }
 
-        return (SparseSymmetricCSC(pattern: table.pattern, values: kVals), hAlpha)
+        return (SparseSymmetricCSC(pattern: table.pattern, values: kVals), hadClampedG)
     }
 
     /// Fill Q1 shape values and Voigt B-matrix entries for a displacement element at one Gauss point.

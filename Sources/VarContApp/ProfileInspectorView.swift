@@ -60,7 +60,7 @@ public struct ProfileInspectorView: View {
                             Text(String(format: "step %d · %@ = %.4f · iter %d · E = %.5f · %@ = %.3f",
                                         liveRec.loadStep, vm.activeParamLabel, liveRec.mu, liveRec.innerIter,
                                         liveRec.energy, innerMetricName, liveRec.maxAlpha))
-                            let is2DPFLBFGS = (is2DPF && vm.pfSolverMode == .quasiStaticLBFGS)
+                            let is2DPFLBFGS = (is2DPF && (vm.pfSolverMode == .quasiStaticLBFGS || vm.pfSolverMode == .newtonTR))
                             let is1DPFLBFGS = (is1DPF && vm.effectivePF1DSolverMode == .quasiStaticLBFGS)
                             let is1DElasticLBFGS = (vm.is1DElasticMode && vm.oneDSolverMode == .quasiStaticLBFGS)
                             if !liveRec.gradNorm.isFinite {

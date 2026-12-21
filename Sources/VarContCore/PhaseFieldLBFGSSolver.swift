@@ -19,6 +19,7 @@ public enum PhaseFieldLBFGSBackend: String, CaseIterable, Identifiable, Sendable
 public enum PhaseFieldSolverMode: String, CaseIterable, Identifiable, Sendable, Codable {
     case continuation = "Continuation"
     case quasiStaticLBFGS = "Quasi-Static L-BFGS"
+    case newtonTR = "Newton-TR (TRON)"
 
     public var id: String { rawValue }
 }
@@ -834,6 +835,13 @@ public struct PhaseFieldLBFGSOptions: Sendable, Equatable {
     public var adaptiveMaxDeltaAlpha: Double
     /// Optional minimum node threshold override before activating Geometric MG (default `nil` -> 16384 for 3-DOF, 8192 for 5/6/8-DOF).
     public var gmgMinNodes: Int?
+    /// Dispatch 3-DOF / 5-DOF inner load-step solves to Projected Trust-Region Newton–CG (TRON) instead of AL + L-BFGS.
+    /// When `true`, `maxLBFGSIters` and `maxStepIters` are superseded by `tronMaxNewtonIters` and `tronMaxCGIters`.
+    public var useNewtonTR: Bool
+    /// Maximum accepted outer Newton iterations per load step in TRON mode (clamped `10...2000`).
+    public var tronMaxNewtonIters: Int
+    /// Maximum inner preconditioned Steihaug–Toint CG iterations per Newton step in TRON mode (clamped `10...500`).
+    public var tronMaxCGIters: Int
 
     public init(
         muMin: Double = 0.0,
@@ -863,7 +871,10 @@ public struct PhaseFieldLBFGSOptions: Sendable, Equatable {
         adaptiveMinStepFactor: Double = 1.0 / 32.0,
         adaptiveMaxStepFactor: Double = 4.0,
         adaptiveMaxDeltaAlpha: Double = 0.35,
-        gmgMinNodes: Int? = nil
+        gmgMinNodes: Int? = nil,
+        useNewtonTR: Bool = false,
+        tronMaxNewtonIters: Int = 120,
+        tronMaxCGIters: Int = 80
     ) {
         self.muMin = muMin
         self.muMax = muMax
@@ -893,10 +904,13 @@ public struct PhaseFieldLBFGSOptions: Sendable, Equatable {
         self.adaptiveMaxStepFactor = max(1.0, min(32.0, adaptiveMaxStepFactor.isFinite ? adaptiveMaxStepFactor : 4.0))
         self.adaptiveMaxDeltaAlpha = max(0.05, min(1.0, adaptiveMaxDeltaAlpha.isFinite ? adaptiveMaxDeltaAlpha : 0.35))
         self.gmgMinNodes = gmgMinNodes.map { max(1, $0) }
+        self.useNewtonTR = useNewtonTR
+        self.tronMaxNewtonIters = max(10, min(2000, tronMaxNewtonIters))
+        self.tronMaxCGIters = max(10, min(500, tronMaxCGIters))
     }
 }
 
-/// Summary statistics returned alongside a Quasi-Static L-BFGS run (for diagnostics & tests).
+/// Summary statistics returned alongside a Quasi-Static L-BFGS / Newton-TR (TRON) run.
 public struct PhaseFieldLBFGSStats: Sendable {
     public let totalLoadSteps: Int
     public let totalLBFGSIters: Int
@@ -911,6 +925,8 @@ public struct PhaseFieldLBFGSStats: Sendable {
     public let usedGPUAcceleration: Bool
     public let rejectedLoadSteps: Int
     public let usedGeometricMultigrid: Bool
+    public let totalCGIters: Int
+    public let usedNewtonTR: Bool
 
     public init(
         totalLoadSteps: Int,
@@ -925,7 +941,9 @@ public struct PhaseFieldLBFGSStats: Sendable {
         maxStepGradNorm: Double = .nan,
         usedGPUAcceleration: Bool = false,
         rejectedLoadSteps: Int = 0,
-        usedGeometricMultigrid: Bool = false
+        usedGeometricMultigrid: Bool = false,
+        totalCGIters: Int = 0,
+        usedNewtonTR: Bool = false
     ) {
         self.totalLoadSteps = totalLoadSteps
         self.totalLBFGSIters = totalLBFGSIters
@@ -940,6 +958,8 @@ public struct PhaseFieldLBFGSStats: Sendable {
         self.usedGPUAcceleration = usedGPUAcceleration
         self.rejectedLoadSteps = rejectedLoadSteps
         self.usedGeometricMultigrid = usedGeometricMultigrid
+        self.totalCGIters = totalCGIters
+        self.usedNewtonTR = usedNewtonTR
     }
 }
 
@@ -1458,7 +1478,7 @@ public enum PhaseFieldLBFGSSolver {
         }
     }
 
-    private static func run2Parallel<A: Sendable, B: Sendable>(
+    internal static func run2Parallel<A: Sendable, B: Sendable>(
         parallel: Bool,
         _ task0: @Sendable () -> A,
         _ task1: @Sendable () -> B
@@ -2900,17 +2920,27 @@ public enum PhaseFieldLBFGSSolver {
             }
         }
 
-        // 2. Factor reference undamaged SPD Hessian once (MTM preconditioner!)
+        // 2. Factor reference undamaged SPD Hessian once (MTM preconditioner for L-BFGS, or TRON run context)
+        let useTRON = options.useNewtonTR
         onProgress?(ExplorationProgress(
             fraction: 0.04,
-            statusText: "Factoring SPD Hessian preconditioner (\(options.preconditioner.rawValue), \(mesh.nFree) DOFs)...",
+            statusText: useTRON
+                ? "Preparing Newton-TR (TRON) solver (\(options.preconditioner.rawValue), \(mesh.nFree) DOFs)..."
+                : "Factoring SPD Hessian preconditioner (\(options.preconditioner.rawValue), \(mesh.nFree) DOFs)...",
             branchesFound: 0, secondaryBPsFound: 0
         ))
         let zZero = [Double](repeating: 0.0, count: mesh.nFree)
-        let precond = BlockSPDPreconditioner(
-            model: model, zRef: zZero, muRef: max(0.5, 0.5 * (muLo + muHi)), undamaged: true,
-            kind: options.preconditioner, gmgMinNodes: options.gmgMinNodes
-        )
+        let precond: BlockSPDPreconditioner? = useTRON
+            ? nil
+            : BlockSPDPreconditioner(
+                model: model, zRef: zZero, muRef: max(0.5, 0.5 * (muLo + muHi)), undamaged: true,
+                kind: options.preconditioner, gmgMinNodes: options.gmgMinNodes
+            )
+        let tronCtx: PhaseFieldNewtonTRSolver.TRONRunContext3DOF? = useTRON
+            ? PhaseFieldNewtonTRSolver.TRONRunContext3DOF(
+                model: model, muRef: max(0.5, 0.5 * (muLo + muHi)), options: options
+            )
+            : nil
 
         let notchLower = model.initialNotchAlphaLowerBound()
         var alphaLower = notchLower
@@ -2921,7 +2951,7 @@ public enum PhaseFieldLBFGSSolver {
         }
 
         let effectiveBackend: PhaseFieldLBFGSBackend =
-            (options.backend == .wolfeMTM && (!PhaseFieldLBFGSBackend.isWolfeBackendAvailable || precond.usesGMG))
+            (options.backend == .wolfeMTM && (!PhaseFieldLBFGSBackend.isWolfeBackendAvailable || (precond?.usesGMG == true)))
             ? .nativeSwift
             : options.backend
 
@@ -2934,7 +2964,9 @@ public enum PhaseFieldLBFGSSolver {
         let lawTag = model.damageLaw.isStandardQuadraticAT1OrAT2
             ? (model.pfKind == .at1 ? "AT1" : "AT2")
             : model.damageLaw.shortBadge
-        let modeTag = "\(lawTag) \(irrevTag) \(effectiveBackend.rawValue) (\(options.preconditioner.rawValue))"
+        let modeTag = useTRON
+            ? "\(lawTag) \(irrevTag) Newton-TR (\(options.preconditioner.rawValue))"
+            : "\(lawTag) \(irrevTag) \(effectiveBackend.rawValue) (\(options.preconditioner.rawValue))"
         var branch = Branch(label: modeTag, depth: 1, modeN: 1, sign: 1, muStart: muLo)
 
         let nSteps = nBaseSteps
@@ -2985,9 +3017,10 @@ public enum PhaseFieldLBFGSSolver {
             let frac = stepper.enabled
                 ? (0.06 + 0.90 * min(1.0, abs(muCur - stepper.muStart) / max(1e-12, stepper.span)))
                 : (0.06 + 0.90 * (Double(stepIdx) / Double(max(1, nSteps))))
+            let stepPrefix = useTRON ? "TRON step" : "L-BFGS step"
             let progressLabel = stepper.enabled
-                ? String(format: "L-BFGS step %d (Δ%@=%.3g, rej=%d) · %@ = %.3f (iters=%d)%@...", stepIdx, model.parameterLabel, stepper.dMu, stepper.rejectedCount, model.parameterLabel, muCur, totalIters, lastStepGradText)
-                : String(format: "L-BFGS step %d/%d · %@ = %.3f (iters=%d)%@...", stepIdx, nSteps, model.parameterLabel, muCur, totalIters, lastStepGradText)
+                ? String(format: "%@ %d (Δ%@=%.3g, rej=%d) · %@ = %.3f (iters=%d)%@...", stepPrefix, stepIdx, model.parameterLabel, stepper.dMu, stepper.rejectedCount, model.parameterLabel, muCur, totalIters, lastStepGradText)
+                : String(format: "%@ %d/%d · %@ = %.3f (iters=%d)%@...", stepPrefix, stepIdx, nSteps, model.parameterLabel, muCur, totalIters, lastStepGradText)
             onProgress?(ExplorationProgress(
                 fraction: frac,
                 statusText: progressLabel,
@@ -3047,17 +3080,26 @@ public enum PhaseFieldLBFGSSolver {
                 }
             }
 
-            var stepRes = solveLoadStepAL(
-                model: model,
-                zInit: zGuess,
-                mu: muCur,
-                alphaLower: alphaLower,
-                precond: precond,
-                options: options,
-                substrateHistory: subHistory,
-                loadStep: stepIdx,
-                trace: trace
-            )
+            func solveStep(zStart: [Double], muVal: Double, stepID: Int, useTrace: InnerTraceCollector?) -> (
+                z: [Double], baseEval: PhaseFieldFracture2DModel.GradientEval,
+                iters: Int, fEvals: Int, maxViolation: Double,
+                finalGradNorm: Double, kktGradNorm: Double, converged: Bool
+            ) {
+                if let ctx = tronCtx {
+                    return PhaseFieldNewtonTRSolver.solveLoadStep3DOF(
+                        model: model, zInit: zStart, mu: muVal, alphaLower: alphaLower,
+                        context: ctx, options: options, substrateHistory: subHistory,
+                        loadStep: stepID, trace: useTrace
+                    )
+                }
+                return solveLoadStepAL(
+                    model: model, zInit: zStart, mu: muVal, alphaLower: alphaLower,
+                    precond: precond!, options: options, substrateHistory: subHistory,
+                    loadStep: stepID, trace: useTrace
+                )
+            }
+
+            var stepRes = solveStep(zStart: zGuess, muVal: muCur, stepID: stepIdx, useTrace: trace)
             totalIters += stepRes.iters
             totalFEvals += stepRes.fEvals
             if Task.isCancelled {
@@ -3069,27 +3111,11 @@ public enum PhaseFieldLBFGSSolver {
             let trialDeltaMu = abs(muCur - muPrev)
             if !stepRes.baseEval.valid && stepIdx > 0 && !stepper.canCutBack(trialDeltaMu: trialDeltaMu) {
                 let muMid = 0.5 * (muPrev + muCur)
-                let midRes = solveLoadStepAL(
-                    model: model,
-                    zInit: zCur,
-                    mu: muMid,
-                    alphaLower: alphaLower,
-                    precond: precond,
-                    options: options,
-                    substrateHistory: subHistory
-                )
+                let midRes = solveStep(zStart: zCur, muVal: muMid, stepID: 0, useTrace: nil)
                 totalIters += midRes.iters
                 totalFEvals += midRes.fEvals
                 if midRes.baseEval.valid {
-                    let retryRes = solveLoadStepAL(
-                        model: model,
-                        zInit: midRes.z,
-                        mu: muCur,
-                        alphaLower: alphaLower,
-                        precond: precond,
-                        options: options,
-                        substrateHistory: subHistory
-                    )
+                    let retryRes = solveStep(zStart: midRes.z, muVal: muCur, stepID: 0, useTrace: nil)
                     totalIters += retryRes.iters
                     totalFEvals += retryRes.fEvals
                     stepRes = retryRes
@@ -3154,20 +3180,10 @@ public enum PhaseFieldLBFGSSolver {
                             }
                         }
                         for zSeed in seeds {
-                            if options.preconditioner.allowsAdaptiveRefresh {
-                                precond.refresh(model: model, zRef: zSeed, muRef: muCur, substrateHistory: subHistory)
+                            if !useTRON && options.preconditioner.allowsAdaptiveRefresh {
+                                precond?.refresh(model: model, zRef: zSeed, muRef: muCur, substrateHistory: subHistory)
                             }
-                            let candRes = solveLoadStepAL(
-                                model: model,
-                                zInit: zSeed,
-                                mu: muCur,
-                                alphaLower: alphaLower,
-                                precond: precond,
-                                options: options,
-                                substrateHistory: subHistory,
-                                loadStep: stepIdx,
-                                trace: trace
-                            )
+                            let candRes = solveStep(zStart: zSeed, muVal: muCur, stepID: stepIdx, useTrace: trace)
                             totalIters += candRes.iters
                             totalFEvals += candRes.fEvals
                             if candRes.baseEval.valid && candRes.baseEval.energy < stepRes.baseEval.energy - 1e-9 {
@@ -3188,20 +3204,10 @@ public enum PhaseFieldLBFGSSolver {
                                 let ridge = posPart * posPart * posPart
                                 zNarrow[da] = min(1.0, max(alphaLower[nd], stepRes.z[da] + 0.9 * (1.0 - stepRes.z[da]) * ridge))
                             }
-                            if options.preconditioner.allowsAdaptiveRefresh {
-                                precond.refresh(model: model, zRef: zNarrow, muRef: muCur, substrateHistory: subHistory)
+                            if !useTRON && options.preconditioner.allowsAdaptiveRefresh {
+                                precond?.refresh(model: model, zRef: zNarrow, muRef: muCur, substrateHistory: subHistory)
                             }
-                            let candRes = solveLoadStepAL(
-                                model: model,
-                                zInit: zNarrow,
-                                mu: muCur,
-                                alphaLower: alphaLower,
-                                precond: precond,
-                                options: options,
-                                substrateHistory: subHistory,
-                                loadStep: stepIdx,
-                                trace: trace
-                            )
+                            let candRes = solveStep(zStart: zNarrow, muVal: muCur, stepID: stepIdx, useTrace: trace)
                             totalIters += candRes.iters
                             totalFEvals += candRes.fEvals
                             if candRes.baseEval.valid && candRes.baseEval.energy < stepRes.baseEval.energy - 1e-9 {
@@ -3454,7 +3460,7 @@ public enum PhaseFieldLBFGSSolver {
             totalLoadSteps: max(0, branch.points.count - 1),
             totalLBFGSIters: totalIters,
             totalFunctionEvals: totalFEvals,
-            preconditionerRefreshes: precond.refreshCount,
+            preconditionerRefreshes: tronCtx?.factorizationCount ?? precond?.refreshCount ?? 0,
             maxConstraintViolation: worstViol,
             elapsedSeconds: elapsed,
             innerRecords: trace?.records ?? [],
@@ -3463,7 +3469,9 @@ public enum PhaseFieldLBFGSSolver {
             maxStepGradNorm: branch.points.isEmpty ? .nan : maxStepGradNorm,
             usedGPUAcceleration: gpuWasActive,
             rejectedLoadSteps: stepper.rejectedCount,
-            usedGeometricMultigrid: precond.usesGMG
+            usedGeometricMultigrid: tronCtx?.usedGMG ?? precond?.usesGMG ?? false,
+            totalCGIters: tronCtx?.totalCGIters ?? 0,
+            usedNewtonTR: useTRON
         )
         return (tree, stats)
     }
@@ -4803,16 +4811,26 @@ public enum PhaseFieldLBFGSSolver {
         let muHi = max(muLo + 1e-3, max(options.muMin, options.muMax))
         let nBaseSteps = max(4, min(5000, options.nLoadSteps))
 
+        let useTRON = options.useNewtonTR
         onProgress?(ExplorationProgress(
             fraction: 0.04,
-            statusText: "Factoring coupled 2-block SPD Hessian preconditioner (\(options.preconditioner.rawValue), \(model.nFreeDOFs) DOFs)...",
+            statusText: useTRON
+                ? "Preparing Bilayer 5-DOF Newton-TR (TRON) solver (\(options.preconditioner.rawValue), \(model.nFreeDOFs) DOFs)..."
+                : "Factoring coupled 2-block SPD Hessian preconditioner (\(options.preconditioner.rawValue), \(model.nFreeDOFs) DOFs)...",
             branchesFound: 0, secondaryBPsFound: 0
         ))
         let zZero = [Double](repeating: 0.0, count: model.nFreeDOFs)
-        let precond = Block3SPDPreconditioner(
-            model: model, zRef: zZero, muRef: max(0.5, 0.5 * (muLo + muHi)), undamaged: true,
-            kind: options.preconditioner, gmgMinNodes: options.gmgMinNodes
-        )
+        let precond: Block3SPDPreconditioner? = useTRON
+            ? nil
+            : Block3SPDPreconditioner(
+                model: model, zRef: zZero, muRef: max(0.5, 0.5 * (muLo + muHi)), undamaged: true,
+                kind: options.preconditioner, gmgMinNodes: options.gmgMinNodes
+            )
+        let tronCtx: PhaseFieldNewtonTRSolver.TRONRunContext5DOF? = useTRON
+            ? PhaseFieldNewtonTRSolver.TRONRunContext5DOF(
+                model: model, muRef: max(0.5, 0.5 * (muLo + muHi)), options: options
+            )
+            : nil
 
         var alphaLower = film.initialNotchAlphaLowerBound()
         var zCur = model.homogeneousState(mu: muLo)
@@ -4822,7 +4840,7 @@ public enum PhaseFieldLBFGSSolver {
         }
 
         let effectiveBackend: PhaseFieldLBFGSBackend =
-            (options.backend == .wolfeMTM && (!PhaseFieldLBFGSBackend.isWolfeBackendAvailable || precond.usesGMG))
+            (options.backend == .wolfeMTM && (!PhaseFieldLBFGSBackend.isWolfeBackendAvailable || (precond?.usesGMG == true)))
             ? .nativeSwift
             : options.backend
 
@@ -4835,7 +4853,9 @@ public enum PhaseFieldLBFGSSolver {
         let lawTag5 = film.damageLaw.isStandardQuadraticAT1OrAT2
             ? (film.pfKind == .at1 ? "AT1" : "AT2")
             : film.damageLaw.shortBadge
-        let modeTag = "Bilayer5DOF \(lawTag5) \(irrevTag) \(effectiveBackend.rawValue) (\(options.preconditioner.rawValue))"
+        let modeTag = useTRON
+            ? "Bilayer5DOF \(lawTag5) \(irrevTag) Newton-TR (\(options.preconditioner.rawValue))"
+            : "Bilayer5DOF \(lawTag5) \(irrevTag) \(effectiveBackend.rawValue) (\(options.preconditioner.rawValue))"
         var branch = Branch(label: modeTag, depth: 1, modeN: 1, sign: 1, muStart: muLo)
 
         let nSteps = nBaseSteps
@@ -4891,9 +4911,10 @@ public enum PhaseFieldLBFGSSolver {
             let frac = stepper.enabled
                 ? (0.06 + 0.90 * min(1.0, abs(muCur - stepper.muStart) / max(1e-12, stepper.span)))
                 : (0.06 + 0.90 * (Double(stepIdx) / Double(max(1, nSteps))))
+            let stepPrefix = useTRON ? "Bilayer 5-DOF TRON step" : "Bilayer 5-DOF L-BFGS step"
             let progressLabel = stepper.enabled
-                ? String(format: "Bilayer 5-DOF L-BFGS step %d (Δ%@=%.3g, rej=%d) · %@ = %.3f (iters=%d)%@...", stepIdx, model.parameterLabel, stepper.dMu, stepper.rejectedCount, model.parameterLabel, muCur, totalIters, lastStepGradText)
-                : String(format: "Bilayer 5-DOF L-BFGS step %d/%d · %@ = %.3f (iters=%d)%@...", stepIdx, nSteps, model.parameterLabel, muCur, totalIters, lastStepGradText)
+                ? String(format: "%@ %d (Δ%@=%.3g, rej=%d) · %@ = %.3f (iters=%d)%@...", stepPrefix, stepIdx, model.parameterLabel, stepper.dMu, stepper.rejectedCount, model.parameterLabel, muCur, totalIters, lastStepGradText)
+                : String(format: "%@ %d/%d · %@ = %.3f (iters=%d)%@...", stepPrefix, stepIdx, nSteps, model.parameterLabel, muCur, totalIters, lastStepGradText)
             onProgress?(ExplorationProgress(
                 fraction: frac,
                 statusText: progressLabel,
@@ -4957,18 +4978,28 @@ public enum PhaseFieldLBFGSSolver {
                 }
             }
 
-            var stepRes = solveBilayerLoadStepAL(
-                model: model,
-                zInit: zGuess,
-                mu: muCur,
-                alphaLower: alphaLower,
-                precond: precond,
-                options: options,
-                subPlasticHistory: subPlasticHistory,
-                intSlipHistory: intSlipHistory,
-                loadStep: stepIdx,
-                trace: trace
-            )
+            func solveStep(zStart: [Double], muVal: Double, stepID: Int, useTrace: InnerTraceCollector?) -> (
+                z: [Double], baseEval: BilayerFracture2DModel.BilayerGradientEval,
+                iters: Int, fEvals: Int, maxViolation: Double,
+                finalGradNorm: Double, kktGradNorm: Double, converged: Bool
+            ) {
+                if let ctx = tronCtx {
+                    return PhaseFieldNewtonTRSolver.solveLoadStep5DOF(
+                        model: model, zInit: zStart, mu: muVal, alphaLower: alphaLower,
+                        context: ctx, options: options,
+                        subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory,
+                        loadStep: stepID, trace: useTrace
+                    )
+                }
+                return solveBilayerLoadStepAL(
+                    model: model, zInit: zStart, mu: muVal, alphaLower: alphaLower,
+                    precond: precond!, options: options,
+                    subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory,
+                    loadStep: stepID, trace: useTrace
+                )
+            }
+
+            var stepRes = solveStep(zStart: zGuess, muVal: muCur, stepID: stepIdx, useTrace: trace)
             totalIters += stepRes.iters
             totalFEvals += stepRes.fEvals
             if Task.isCancelled {
@@ -4979,17 +5010,11 @@ public enum PhaseFieldLBFGSSolver {
             let trialDeltaMu = abs(muCur - muPrev)
             if !stepRes.baseEval.valid && stepIdx > 0 && !stepper.canCutBack(trialDeltaMu: trialDeltaMu) {
                 let muMid = 0.5 * (muPrev + muCur)
-                let midRes = solveBilayerLoadStepAL(
-                    model: model, zInit: zCur, mu: muMid, alphaLower: alphaLower, precond: precond,
-                    options: options, subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory
-                )
+                let midRes = solveStep(zStart: zCur, muVal: muMid, stepID: 0, useTrace: nil)
                 totalIters += midRes.iters
                 totalFEvals += midRes.fEvals
                 if midRes.baseEval.valid {
-                    let retryRes = solveBilayerLoadStepAL(
-                        model: model, zInit: midRes.z, mu: muCur, alphaLower: alphaLower, precond: precond,
-                        options: options, subPlasticHistory: subPlasticHistory, intSlipHistory: intSlipHistory
-                    )
+                    let retryRes = solveStep(zStart: midRes.z, muVal: muCur, stepID: 0, useTrace: nil)
                     totalIters += retryRes.iters
                     totalFEvals += retryRes.fEvals
                     stepRes = retryRes
@@ -5054,18 +5079,7 @@ public enum PhaseFieldLBFGSSolver {
                             }
                         }
                         for zSeed in seeds {
-                            let candRes = solveBilayerLoadStepAL(
-                                model: model,
-                                zInit: zSeed,
-                                mu: muCur,
-                                alphaLower: alphaLower,
-                                precond: precond,
-                                options: options,
-                                subPlasticHistory: subPlasticHistory,
-                                intSlipHistory: intSlipHistory,
-                                loadStep: stepIdx,
-                                trace: trace
-                            )
+                            let candRes = solveStep(zStart: zSeed, muVal: muCur, stepID: stepIdx, useTrace: trace)
                             totalIters += candRes.iters
                             totalFEvals += candRes.fEvals
                             if candRes.baseEval.valid && candRes.baseEval.energy < stepRes.baseEval.energy - 1e-9 {
@@ -5086,18 +5100,7 @@ public enum PhaseFieldLBFGSSolver {
                                 let ridge = posPart * posPart * posPart
                                 zNarrow[da] = min(1.0, max(alphaLower[nd], stepRes.z[da] + 0.9 * (1.0 - stepRes.z[da]) * ridge))
                             }
-                            let candRes = solveBilayerLoadStepAL(
-                                model: model,
-                                zInit: zNarrow,
-                                mu: muCur,
-                                alphaLower: alphaLower,
-                                precond: precond,
-                                options: options,
-                                subPlasticHistory: subPlasticHistory,
-                                intSlipHistory: intSlipHistory,
-                                loadStep: stepIdx,
-                                trace: trace
-                            )
+                            let candRes = solveStep(zStart: zNarrow, muVal: muCur, stepID: stepIdx, useTrace: trace)
                             totalIters += candRes.iters
                             totalFEvals += candRes.fEvals
                             if candRes.baseEval.valid && candRes.baseEval.energy < stepRes.baseEval.energy - 1e-9 {
@@ -5367,7 +5370,7 @@ public enum PhaseFieldLBFGSSolver {
             totalLoadSteps: max(0, branch.points.count - 1),
             totalLBFGSIters: totalIters,
             totalFunctionEvals: totalFEvals,
-            preconditionerRefreshes: precond.refreshCount,
+            preconditionerRefreshes: tronCtx?.factorizationCount ?? precond?.refreshCount ?? 0,
             maxConstraintViolation: worstViol,
             elapsedSeconds: elapsed,
             innerRecords: trace?.records ?? [],
@@ -5376,7 +5379,9 @@ public enum PhaseFieldLBFGSSolver {
             maxStepGradNorm: branch.points.isEmpty ? .nan : maxStepGradNorm,
             usedGPUAcceleration: gpuWasActive,
             rejectedLoadSteps: stepper.rejectedCount,
-            usedGeometricMultigrid: precond.usesGMG
+            usedGeometricMultigrid: tronCtx?.usedGMG ?? precond?.usesGMG ?? false,
+            totalCGIters: tronCtx?.totalCGIters ?? 0,
+            usedNewtonTR: useTRON
         )
         return (tree, stats)
     }
