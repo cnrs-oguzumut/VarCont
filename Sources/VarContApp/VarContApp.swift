@@ -314,6 +314,34 @@ struct VarContApp: App {
                 }
                 .keyboardShortcut("i", modifiers: [.command, .option])
 
+                Button("Sidebar: Physics") {
+                    NSApp?.keyWindow?.makeFirstResponder(nil)
+                    vm.showLeftInspector = true
+                    vm.sidebarTab = .physics
+                }
+                .keyboardShortcut("1", modifiers: [.command, .option])
+
+                Button("Sidebar: Mesh") {
+                    NSApp?.keyWindow?.makeFirstResponder(nil)
+                    vm.showLeftInspector = true
+                    vm.sidebarTab = .mesh
+                }
+                .keyboardShortcut("2", modifiers: [.command, .option])
+
+                Button("Sidebar: Solver") {
+                    NSApp?.keyWindow?.makeFirstResponder(nil)
+                    vm.showLeftInspector = true
+                    vm.sidebarTab = .solver
+                }
+                .keyboardShortcut("3", modifiers: [.command, .option])
+
+                Button("Sidebar: Output") {
+                    NSApp?.keyWindow?.makeFirstResponder(nil)
+                    vm.showLeftInspector = true
+                    vm.sidebarTab = .output
+                }
+                .keyboardShortcut("4", modifiers: [.command, .option])
+
                 Divider()
 
                 Button("Export Diagram Vector PDF…") { VectorExporter.exportPDF(vm: vm) }
@@ -446,7 +474,7 @@ struct VarContRootView: View {
     var body: some View {
         HSplitView {
             if vm.showLeftInspector {
-                SidebarInspector(vm: vm)
+                SidebarInspector(vm: vm, sweepCoordinator: sweepCoordinator)
                     .frame(minWidth: 270, idealWidth: 300, maxWidth: 360)
             }
 

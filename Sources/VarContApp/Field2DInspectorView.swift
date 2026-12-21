@@ -3,6 +3,11 @@ import Observation
 import simd
 import VarContCore
 
+private let posixLocale = Locale(identifier: "en_US_POSIX")
+private func posixFormat(_ format: String, _ args: CVarArg...) -> String {
+    String(format: format, locale: posixLocale, arguments: args)
+}
+
 /// Isolated 120 Hz HUD state for Metal hover/zoom/box-zoom overlays so pointer movement
 /// never invalidates `Field2DInspectorView.body` or rebuilds GPU mesh arrays.
 @Observable
@@ -329,133 +334,129 @@ public struct Field2DInspectorView: View {
         appearance.deformScale = effDeform
 
         return VStack(spacing: 0) {
-            // Controls bar
-            HStack(spacing: 8) {
-                Picker("Field", selection: Binding(
-                    get: { effectiveMode },
-                    set: { newMode in
-                        displayMode = newMode
-                        colormap = (newMode == .conicMode && ((snapshot.conicMode?.min() ?? 0.0) < -1e-4))
-                            ? .coolwarm
-                            : newMode.defaultColormap(for: snapshot)
+            // Controls bar (overlay-isolated so unscrolled width never pushes HSplitView/VSplitView bounds)
+            Color.clear
+                .frame(minWidth: 0, idealWidth: 0, maxWidth: .infinity, minHeight: 30, maxHeight: 30)
+                .overlay(alignment: .leading) {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            Picker("Field", selection: Binding(
+                                get: { effectiveMode },
+                                set: { newMode in
+                                    displayMode = newMode
+                                    colormap = (newMode == .conicMode && ((snapshot.conicMode?.min() ?? 0.0) < -1e-4))
+                                        ? .coolwarm
+                                        : newMode.defaultColormap(for: snapshot)
+                                }
+                            )) {
+                                ForEach(availableModes) { m in
+                                    Text(m.menuLabel(for: snapshot)).tag(m)
+                                }
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.menu)
+                            .controlSize(.small)
+                            .frame(width: 158)
+
+                            Picker("Colormap", selection: $colormap) {
+                                ForEach(MeshColormap.allCases) { c in
+                                    Text(c.rawValue).tag(c)
+                                }
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.menu)
+                            .controlSize(.small)
+                            .frame(width: 102)
+
+                            Toggle("Mesh", isOn: $showWireframe)
+                                .toggleStyle(.checkbox)
+                                .font(.caption)
+                                .fixedSize()
+
+                            if hasGrainGeometry {
+                                Toggle("GBs", isOn: $showGrainBoundaries)
+                                    .toggleStyle(.checkbox)
+                                    .font(.caption)
+                                    .fixedSize()
+                                    .help("Overlay polycrystal Voronoi grain boundaries on the 2D field")
+                            }
+
+                            if supportsCrackOverlay {
+                                Toggle("Cracks α", isOn: $showCrackOverlay)
+                                    .toggleStyle(.checkbox)
+                                    .font(.caption)
+                                    .fixedSize()
+                                    .help("Overlay damage phase field α(X) directly onto the polycrystal grains")
+                            }
+
+                            let isSubOv = activeSnap.meshKindLabel.contains("Substrate")
+                            let quiverSym = isSubOv ? "wˢ" : activeSnap.quiverSymbol
+                            let quiverHelp = activeSnap.isPhaseField
+                                ? (isSubOv
+                                    ? "Overlay arrows for the substrate in-plane displacement fluctuation wˢ = uˢ − ε̄E₀(X − X_c), scaled to max |wˢ|."
+                                    : (activeSnap.isBilayer
+                                        ? "Overlay arrows for the film in-plane displacement fluctuation wᶠ = uᶠ − ε̄E₀(X − X_c), scaled to max |wᶠ|."
+                                        : "Overlay arrows for the in-plane displacement fluctuation w = u − ε̄E₀(X − X_c), scaled to max |w|."))
+                                : "Overlay arrows for the 2D strain gradient ∇u = (u,₁, u,₂), scaled to max |∇u|."
+                            Toggle("Quiver \(quiverSym)", isOn: $showQuiver)
+                                .toggleStyle(.checkbox)
+                                .font(.caption)
+                                .fixedSize()
+                                .help(quiverHelp)
+
+                            if snapshot.supportsRegularFFT {
+                                Toggle("FFT(α)", isOn: $showFFT)
+                                    .toggleStyle(.checkbox)
+                                    .font(.caption)
+                                    .fixedSize()
+                                    .help("Show live 2D Fourier power spectrum |α̂(q)|² with analytical linear-stability modes overlaid.")
+                            }
+
+                            if snapshot.isPhaseField {
+                                Toggle("Topology", isOn: $showTopology)
+                                    .toggleStyle(.checkbox)
+                                    .font(.caption)
+                                    .fixedSize()
+                                    .help("Analyze crack-network fragmentation, medial-axis skeleton, spacing, tips, T/Y junctions, and orientation rose diagram.")
+                            }
+
+                            if snapshot.isPhaseField {
+                                HStack(spacing: 4) {
+                                    Text("Deform")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    Slider(value: $deformScale, in: 0.0...2.0, step: 0.05)
+                                        .controlSize(.small)
+                                        .frame(width: 68)
+                                    Text(posixFormat("%.2f×", deformScale))
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 34, alignment: .trailing)
+                                }
+                                .fixedSize()
+                            }
+
+                            Divider().frame(height: 14)
+
+                            Button { zoomInToken += 1 } label: { Image(systemName: "plus.magnifyingglass") }
+                                .buttonStyle(.borderless).help("Zoom In")
+                            Button { zoomOutToken += 1 } label: { Image(systemName: "minus.magnifyingglass") }
+                                .buttonStyle(.borderless).help("Zoom Out")
+                            Button { boxZoomActive.toggle() } label: {
+                                Image(systemName: "rectangle.dashed")
+                                    .foregroundStyle(boxZoomActive ? Color.accentColor : Color.primary)
+                            }
+                            .buttonStyle(.borderless)
+                            .help("Box Zoom (or hold Shift + drag)")
+                            Button { fitToken += 1 } label: { Image(systemName: "arrow.up.left.and.arrow.down.right") }
+                                .buttonStyle(.borderless).help("Fit to View (or double-click)")
+                        }
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 30, alignment: .center)
                     }
-                )) {
-                    ForEach(availableModes) { m in
-                        Text(m.menuLabel(for: snapshot)).tag(m)
-                    }
                 }
-                .labelsHidden()
-                .pickerStyle(.menu)
-                .controlSize(.small)
-                .frame(width: 158)
-
-                Picker("Colormap", selection: $colormap) {
-                    ForEach(MeshColormap.allCases) { c in
-                        Text(c.rawValue).tag(c)
-                    }
-                }
-                .labelsHidden()
-                .pickerStyle(.menu)
-                .controlSize(.small)
-                .frame(width: 102)
-
-                Toggle("Mesh", isOn: $showWireframe)
-                    .toggleStyle(.checkbox)
-                    .font(.caption)
-                    .fixedSize()
-
-                if hasGrainGeometry {
-                    Toggle("GBs", isOn: $showGrainBoundaries)
-                        .toggleStyle(.checkbox)
-                        .font(.caption)
-                        .fixedSize()
-                        .help("Overlay polycrystal Voronoi grain boundaries on the 2D field")
-                }
-
-                if supportsCrackOverlay {
-                    Toggle("Cracks α", isOn: $showCrackOverlay)
-                        .toggleStyle(.checkbox)
-                        .font(.caption)
-                        .fixedSize()
-                        .help("Overlay damage phase field α(X) directly onto the polycrystal grains")
-                }
-
-                let isSubOv = activeSnap.meshKindLabel.contains("Substrate")
-                let quiverSym = isSubOv ? "wˢ" : activeSnap.quiverSymbol
-                let quiverHelp = activeSnap.isPhaseField
-                    ? (isSubOv
-                        ? "Overlay arrows for the substrate in-plane displacement fluctuation wˢ = uˢ − ε̄E₀(X − X_c), scaled to max |wˢ|."
-                        : (activeSnap.isBilayer
-                            ? "Overlay arrows for the film in-plane displacement fluctuation wᶠ = uᶠ − ε̄E₀(X − X_c), scaled to max |wᶠ|."
-                            : "Overlay arrows for the in-plane displacement fluctuation w = u − ε̄E₀(X − X_c), scaled to max |w|."))
-                    : "Overlay arrows for the 2D strain gradient ∇u = (u,₁, u,₂), scaled to max |∇u|."
-                Toggle("Quiver \(quiverSym)", isOn: $showQuiver)
-                    .toggleStyle(.checkbox)
-                    .font(.caption)
-                    .fixedSize()
-                    .help(quiverHelp)
-
-                if snapshot.supportsRegularFFT {
-                    Toggle("FFT(α)", isOn: $showFFT)
-                        .toggleStyle(.checkbox)
-                        .font(.caption)
-                        .fixedSize()
-                        .help("Show live 2D Fourier power spectrum |α̂(q)|² with analytical linear-stability modes overlaid.")
-                }
-
-                if snapshot.isPhaseField {
-                    Toggle("Topology", isOn: $showTopology)
-                        .toggleStyle(.checkbox)
-                        .font(.caption)
-                        .fixedSize()
-                        .help("Analyze crack-network fragmentation, medial-axis skeleton, spacing, tips, T/Y junctions, and orientation rose diagram.")
-                }
-
-                if snapshot.isPhaseField {
-                    HStack(spacing: 4) {
-                        Text("Deform")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Slider(value: $deformScale, in: 0.0...2.0, step: 0.05)
-                            .frame(width: 68)
-                        Text(String(format: "%.2f×", deformScale))
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 34, alignment: .trailing)
-                    }
-                    .fixedSize()
-                }
-
-                Divider().frame(height: 14)
-
-                Button { zoomInToken += 1 } label: { Image(systemName: "plus.magnifyingglass") }
-                    .buttonStyle(.borderless).help("Zoom In")
-                Button { zoomOutToken += 1 } label: { Image(systemName: "minus.magnifyingglass") }
-                    .buttonStyle(.borderless).help("Zoom Out")
-                Button { boxZoomActive.toggle() } label: {
-                    Image(systemName: "rectangle.dashed")
-                        .foregroundStyle(boxZoomActive ? Color.accentColor : Color.primary)
-                }
-                .buttonStyle(.borderless)
-                .help("Box Zoom (or hold Shift + drag)")
-                Button { fitToken += 1 } label: { Image(systemName: "arrow.up.left.and.arrow.down.right") }
-                    .buttonStyle(.borderless).help("Fit to View (or double-click)")
-
-                Spacer(minLength: 4)
-
-                Field2DHoverReadoutView(
-                    snapshot: activeSnap,
-                    snapshotKey: activeSnapKey,
-                    cache: cache,
-                    displayMode: mode,
-                    deformScale: effDeform,
-                    hud: hud,
-                    topoResult: topoResult
-                )
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(Color(nsColor: .controlBackgroundColor).opacity(0.65))
+                .clipped()
+                .background(Color(nsColor: .controlBackgroundColor).opacity(0.65))
 
             Divider()
 
@@ -491,7 +492,7 @@ public struct Field2DInspectorView: View {
 
                     Field2DBoxMarqueeOverlay(hud: hud)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .frame(minWidth: 90, idealWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
 
                 // Compact vertical colorbar
                 Colorbar2DView(
@@ -513,7 +514,7 @@ public struct Field2DInspectorView: View {
                         stabilityMap: stabilityMap,
                         logScale: $fftLogScale
                     )
-                    .frame(width: 248)
+                    .frame(minWidth: 165, idealWidth: 248, maxWidth: 248)
                     .background(Color(nsColor: .windowBackgroundColor))
                 }
 
@@ -542,11 +543,31 @@ public struct Field2DInspectorView: View {
                             }
                         }
                     )
-                    .frame(width: 258)
+                    .frame(minWidth: 170, idealWidth: 258, maxWidth: 258)
                     .background(Color(nsColor: .windowBackgroundColor))
                 }
             }
+
+            Divider()
+            Color.clear
+                .frame(minWidth: 0, idealWidth: 0, maxWidth: .infinity, minHeight: 22, maxHeight: 22)
+                .overlay(alignment: .leading) {
+                    Field2DHoverReadoutView(
+                        snapshot: activeSnap,
+                        snapshotKey: activeSnapKey,
+                        cache: cache,
+                        displayMode: mode,
+                        deformScale: effDeform,
+                        hud: hud,
+                        topoResult: topoResult
+                    )
+                    .truncationMode(.tail)
+                    .padding(.horizontal, 10)
+                }
+                .clipped()
+                .background(Color(nsColor: .controlBackgroundColor).opacity(0.65))
         }
+        .frame(minWidth: 0, idealWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
         .onChange(of: branchEvolutionKey) { _, _ in
             evolutionGeneration &+= 1
             evolutionTask?.cancel()
@@ -575,9 +596,10 @@ public struct Field2DInspectorView: View {
         }
         .onChange(of: snapshot.elementCount) { oldCount, newCount in
             guard !suppressAutoDisplaySync else { return }
-            if newCount > 3600 {
+            let wfCap = snapshot.isTriangular ? 7200 : 3600
+            if newCount > wfCap {
                 showWireframe = false
-            } else if oldCount > 3600 {
+            } else if oldCount > wfCap {
                 showWireframe = true
             }
         }
@@ -675,7 +697,8 @@ public struct Field2DInspectorView: View {
             colormap = target.defaultColormap(for: snapshot)
         }
         if forceReset {
-            showWireframe = snapshot.elementCount <= 3600
+            let wfCap = snapshot.isTriangular ? 7200 : 3600
+            showWireframe = snapshot.elementCount <= wfCap
         }
     }
 }
@@ -693,7 +716,7 @@ private struct Field2DQuiverLegendPill: View {
         let sym = isSubOv ? "wˢ" : snapshot.quiverSymbol
         let baseText: String = {
             if let q = quiver, q.arrowCount > 0 {
-                let magStr = String(format: "%.3g", q.maxMagnitude)
+                let magStr = posixFormat("%.3g", q.maxMagnitude)
                 if snapshot.isPhaseField {
                     let desc = isSubOv
                         ? "wˢ = uˢ−ε̄E₀(X−X_c)"
@@ -702,7 +725,7 @@ private struct Field2DQuiverLegendPill: View {
                 }
                 return "∇u = (u,₁, u,₂) · max |∇u| = \(magStr)"
             } else if let q = quiver, q.maxMagnitude > 1e-12 {
-                return "Quiver \(sym): localized off-grid · max |\(sym)| = \(String(format: "%.3g", q.maxMagnitude))"
+                return "Quiver \(sym): localized off-grid · max |\(sym)| = \(posixFormat("%.3g", q.maxMagnitude))"
             } else if snapshot.isPhaseField {
                 return "Quiver \(sym): zero fluctuation (homogeneous)"
             } else {
@@ -715,7 +738,7 @@ private struct Field2DQuiverLegendPill: View {
                   let qyVal = cache.sample(snap: snapshot, version: snapshotKey, field: snapshot.gy, at: pt, deformScale: deformScale) else {
                 return ""
             }
-            return " · \(sym)=\(String(format: "(%.3g, %.3g)", qxVal, qyVal))"
+            return " · \(sym)=\(posixFormat("(%.3g, %.3g)", qxVal, qyVal))"
         }()
 
         HStack(spacing: 5) {
@@ -754,7 +777,7 @@ private struct Field2DHoverReadoutView: View {
             let sampledID = cache.sample(snap: snapshot, version: snapshotKey, field: fragField, at: pt, deformScale: deformScale)
             let aVal = snapshot.alpha.flatMap { cache.sample(snap: snapshot, version: snapshotKey, field: $0, at: pt, deformScale: deformScale) }
             HStack(spacing: 6) {
-                Text(String(format: "(%.3f, %.3f)", pt.x, pt.y))
+                Text(posixFormat("(%.3f, %.3f)", pt.x, pt.y))
                 if let fidRaw = sampledID {
                     let fid = Int(fidRaw.rounded())
                     if fid < 0 {
@@ -763,12 +786,12 @@ private struct Field2DHoverReadoutView: View {
                             .foregroundStyle(.red)
                     } else if fid < topo.fragments.count {
                         let area = topo.fragments[fid].area
-                        Text(String(format: "Frag #%d (A=%.3g)", fid, area))
+                        Text(posixFormat("Frag #%d (A=%.3g)", fid, area))
                             .fontWeight(.semibold)
                     }
                 }
                 if let aVal {
-                    Text(String(format: "α=%.2f", aVal))
+                    Text(posixFormat("α=%.2f", aVal))
                         .foregroundStyle(.primary)
                 }
             }
@@ -778,15 +801,15 @@ private struct Field2DHoverReadoutView: View {
         } else if let pt = hud.hoveredWorld,
                   let val = cache.sample(snap: snapshot, version: snapshotKey, field: displayMode.values(from: snapshot), at: pt, deformScale: deformScale) {
             HStack(spacing: 6) {
-                Text(String(format: "(%.3f, %.3f)", pt.x, pt.y))
-                Text("\(displayMode.shortLabel(for: snapshot))=\(String(format: "%.4g", val))")
+                Text(posixFormat("(%.3f, %.3f)", pt.x, pt.y))
+                Text("\(displayMode.shortLabel(for: snapshot))=\(posixFormat("%.4g", val))")
                     .fontWeight(.semibold)
                 if snapshot.isPhaseField {
                     let aVal: Double? = (displayMode == .damageAlpha)
                         ? val
                         : (snapshot.alpha.flatMap { cache.sample(snap: snapshot, version: snapshotKey, field: $0, at: pt, deformScale: deformScale) })
                     if (displayMode == .grainOrientation || displayMode == .grainModulus), let aVal {
-                        Text(String(format: "α=%.2f", aVal))
+                        Text(posixFormat("α=%.2f", aVal))
                             .foregroundStyle(.primary)
                     }
                     if let aVal, aVal > 0.85 {
@@ -812,8 +835,8 @@ private struct Field2DHoverReadoutView: View {
             .foregroundStyle(.secondary)
             .lineLimit(1)
         } else {
-            let wzSuffix = (snapshot.wz != nil) ? String(format: " · max|w_z|=%.3g", snapshot.maxAbsWz) : ""
-            let dimLabel = snapshot.isUnstructured ? "\(snapshot.elementCount) quads" : "\(snapshot.nx)×\(snapshot.ny)"
+            let wzSuffix = (snapshot.wz != nil) ? posixFormat(" · max|w_z|=%.3g", snapshot.maxAbsWz) : ""
+            let dimLabel = snapshot.isUnstructured ? "\(snapshot.elementCount) \(snapshot.isTriangular ? "tris" : "quads")" : "\(snapshot.nx)×\(snapshot.ny)"
             Text("\(dimLabel) \(snapshot.meshKindLabel)\(wzSuffix) · \(Int(round(hud.zoomRel * 100)))% · scroll zoom · drag pan · 2×click fit")
                 .font(.system(size: 10, design: .monospaced))
                 .foregroundStyle(.tertiary)
@@ -881,8 +904,8 @@ private struct Colorbar2DView: View {
     private func formatTick(_ v: Double) -> String {
         guard v.isFinite else { return "—" }
         if abs(v) < 1e-12 { return "0" }
-        if abs(v) >= 100 || abs(v) < 1e-2 { return String(format: "%.2e", v) }
-        return String(format: "%.3f", v)
+        if abs(v) >= 100 || abs(v) < 1e-2 { return posixFormat("%.2e", v) }
+        return posixFormat("%.3f", v)
     }
 }
 
@@ -901,7 +924,7 @@ private struct AlphaFourierSpectrumPanelView: View {
                     .foregroundStyle(.primary)
                 Spacer()
                 if let spec = spectrum, spec.isValid {
-                    Text(String(format: "±%.1f", spec.qMax))
+                    Text(posixFormat("±%.1f", spec.qMax))
                         .font(.system(size: 9.5, design: .monospaced))
                         .foregroundStyle(.secondary)
                 }
@@ -1055,7 +1078,7 @@ private struct AlphaFourierSpectrumPanelView: View {
                     let tickFracs: [Double] = [-1.0, -0.5, 0.0, 0.5, 1.0]
                     func fmtQ(_ v: Double) -> String {
                         if abs(v) < 1e-6 { return "0" }
-                        return abs(qMax) >= 10.0 ? String(format: "%.0f", v) : String(format: "%.1f", v)
+                        return abs(qMax) >= 10.0 ? posixFormat("%.0f", v) : posixFormat("%.1f", v)
                     }
                     var tickPath = Path()
                     for f in tickFracs {
@@ -1100,7 +1123,7 @@ private struct AlphaFourierSpectrumPanelView: View {
                     .frame(height: 6)
                     .clipShape(RoundedRectangle(cornerRadius: 2))
                     .overlay(RoundedRectangle(cornerRadius: 2).stroke(Color.primary.opacity(0.18), lineWidth: 0.5))
-                    Text(spec.hasSignal ? String(format: "%.1e", spec.maxPower) : "P_max")
+                    Text(spec.hasSignal ? posixFormat("%.1e", spec.maxPower) : "P_max")
                         .font(.system(size: 8, design: .monospaced))
                         .foregroundStyle(.secondary)
                 }
@@ -1126,30 +1149,30 @@ private struct AlphaFourierSpectrumPanelView: View {
                 // Live quantitative mode comparison
                 VStack(alignment: .leading, spacing: 2) {
                     if let dom = spec.dominantPeak, spec.hasSignal {
-                        Text(String(format: "q_obs=(%.2f, %.2f) · |q|=%.2f", dom.qx, dom.qy, dom.qMag))
+                        Text(posixFormat("q_obs=(%.2f, %.2f) · |q|=%.2f", dom.qx, dom.qy, dom.qMag))
                             .font(.system(size: 9, weight: .medium, design: .monospaced))
                             .foregroundStyle(.cyan)
                             .lineLimit(1)
                             .minimumScaleFactor(0.80)
                         if let sm = stabilityMap, sm.isValid, sm.lambdaGrowth.isFinite {
                             let pctStr = spec.wavelengthDiffFraction.isFinite
-                                ? String(format: " (%+.1f%%)", spec.wavelengthDiffFraction * 100.0)
+                                ? posixFormat(" (%+.1f%%)", spec.wavelengthDiffFraction * 100.0)
                                 : ""
-                            Text(String(format: "λ=%.3f · λ_an=%.3f%@", dom.wavelength, sm.lambdaGrowth, pctStr))
+                            Text(posixFormat("λ=%.3f · λ_an=%.3f%@", dom.wavelength, sm.lambdaGrowth, pctStr))
                                 .font(.system(size: 9.5, weight: .medium, design: .monospaced))
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.82)
-                            Text(String(format: "⟨|q|⟩=%.2f · |q|_an=%.2f", spec.meanWavenumber, sm.qGrowth))
+                            Text(posixFormat("⟨|q|⟩=%.2f · |q|_an=%.2f", spec.meanWavenumber, sm.qGrowth))
                                 .font(.system(size: 9, design: .monospaced))
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.82)
                             let angStr = spec.angleDiffDeg.isFinite
-                                ? String(format: "θ=%.1f° (Δθ=%.1f°)", dom.angleDeg, spec.angleDiffDeg)
-                                : String(format: "θ=%.1f°", dom.angleDeg)
+                                ? posixFormat("θ=%.1f° (Δθ=%.1f°)", dom.angleDeg, spec.angleDiffDeg)
+                                : posixFormat("θ=%.1f°", dom.angleDeg)
                             let inBandStr = spec.powerFractionInUnstableBand.isFinite
-                                ? String(format: " · in σ>0: %.0f%%", spec.powerFractionInUnstableBand * 100.0)
+                                ? posixFormat(" · in σ>0: %.0f%%", spec.powerFractionInUnstableBand * 100.0)
                                 : ""
                             Text(angStr + inBandStr)
                                 .font(.system(size: 9, design: .monospaced))
@@ -1161,7 +1184,7 @@ private struct AlphaFourierSpectrumPanelView: View {
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.82)
                         } else {
-                            Text(String(format: "λ_obs=%.3f · ⟨|q|⟩=%.2f · θ=%.1f°", dom.wavelength, spec.meanWavenumber, dom.angleDeg))
+                            Text(posixFormat("λ_obs=%.3f · ⟨|q|⟩=%.2f · θ=%.1f°", dom.wavelength, spec.meanWavenumber, dom.angleDeg))
                                 .font(.system(size: 9, design: .monospaced))
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)

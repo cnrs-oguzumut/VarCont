@@ -349,7 +349,68 @@ public struct PolycrystalMicrostructure2D: Sendable {
             copy.grains = updated
             return copy
         }
-        guard !mesh.isStructured, !mesh.elements.isEmpty, !grains.isEmpty else { return self }
+        guard !mesh.isStructured, !mesh.hasPeriodicBC, !mesh.elements.isEmpty, !grains.isEmpty else { return self }
+        if mesh.isTriangular {
+            var cx = [Double](), cy = [Double]()
+            cx.reserveCapacity(mesh.elements.count); cy.reserveCapacity(mesh.elements.count)
+            for (ei, el) in mesh.elements.enumerated() {
+                if let ec = mesh.elemPhysicalCoords {
+                    let c = ec[ei]
+                    cx.append((c.0.0 + c.1.0 + c.2.0) / 3.0)
+                    cy.append((c.0.1 + c.1.1 + c.2.1) / 3.0)
+                } else {
+                    let nds = el.nodes
+                    cx.append((mesh.nodeX[nds.0] + mesh.nodeX[nds.1] + mesh.nodeX[nds.2]) / 3.0)
+                    cy.append((mesh.nodeY[nds.0] + mesh.nodeY[nds.1] + mesh.nodeY[nds.2]) / 3.0)
+                }
+            }
+            // Check exact point-in-triangle inclusion before clamping so valid seeds inside coarse graded triangles stay put.
+            let nTris = mesh.elements.count
+            var needsClampTris = [Bool](repeating: false, count: grains.count)
+            var usedCentroids = Set<Int>()
+            usedCentroids.reserveCapacity(grains.count)
+            for k in 0..<grains.count {
+                let px = grains[k].seedX, py = grains[k].seedY
+                var inside = false
+                for ei in 0..<nTris {
+                    let nds = mesh.elements[ei].nodes
+                    let x0 = mesh.nodeX[nds.0], y0 = mesh.nodeY[nds.0]
+                    let x1 = mesh.nodeX[nds.1], y1 = mesh.nodeY[nds.1]
+                    let x2 = mesh.nodeX[nds.2], y2 = mesh.nodeY[nds.2]
+                    let det = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
+                    guard abs(det) > 1e-24 else { continue }
+                    let l0 = ((y1 - y2) * (px - x2) + (x2 - x1) * (py - y2)) / det
+                    let l1 = ((y2 - y0) * (px - x2) + (x0 - x2) * (py - y2)) / det
+                    let l2 = 1.0 - l0 - l1
+                    if l0 >= -1e-6 && l1 >= -1e-6 && l2 >= -1e-6 {
+                        inside = true
+                        usedCentroids.insert(ei)
+                        break
+                    }
+                }
+                if !inside { needsClampTris[k] = true }
+            }
+            if !needsClampTris.contains(true) { return self }
+            var copy = self
+            var moved = copy.grains
+            for k in 0..<moved.count where needsClampTris[k] {
+                let sx = moved[k].seedX, sy = moved[k].seedY
+                var bestFreeIdx = -1, bestFreeD2 = Double.infinity
+                var bestAnyIdx = 0, bestAnyD2 = Double.infinity
+                for ei in 0..<cx.count {
+                    let dx = cx[ei] - sx, dy = cy[ei] - sy
+                    let d2 = dx * dx + dy * dy
+                    if d2 < bestAnyD2 { bestAnyD2 = d2; bestAnyIdx = ei }
+                    if !usedCentroids.contains(ei) && d2 < bestFreeD2 { bestFreeD2 = d2; bestFreeIdx = ei }
+                }
+                let chosen = (bestFreeIdx >= 0) ? bestFreeIdx : bestAnyIdx
+                usedCentroids.insert(chosen)
+                moved[k].seedX = cx[chosen]
+                moved[k].seedY = cy[chosen]
+            }
+            copy.grains = moved
+            return copy
+        }
         var quads: [(Int, Int, Int, Int)] = []
         quads.reserveCapacity(mesh.elements.count)
         for el in mesh.elements { quads.append(el.nodes) }
@@ -528,13 +589,32 @@ public struct PolycrystalMicrostructure2D: Sendable {
         for ei in 0..<nElems {
             let elem = mesh.elements[ei]
             let nds = elem.nodes
-            // Exact seam unwrap matching QuadMesh2D so jittered periodic boundary elements wrap cleanly.
-            let wrapX1 = (perX && elem.ex == mesh.nx - 1) ? mesh.lx : 0.0
-            let wrapY1 = (perY && elem.ey == mesh.ny - 1) ? mesh.ly : 0.0
-            let cxRaw = 0.25 * (nodeX[nds.0] + nodeX[nds.1] + wrapX1 + nodeX[nds.2] + wrapX1 + nodeX[nds.3])
-            let cyRaw = 0.25 * (nodeY[nds.0] + nodeY[nds.1] + nodeY[nds.2] + wrapY1 + nodeY[nds.3] + wrapY1)
-            let cx = perX ? Self.wrapPos(cxRaw, mesh.lx) : cxRaw
-            let cy = perY ? Self.wrapPos(cyRaw, mesh.ly) : cyRaw
+            let cx: Double
+            let cy: Double
+            if mesh.isTriangular {
+                let perTX = (mesh.bcX == .periodic)
+                let perTY = (mesh.bcY == .periodic)
+                let cxRaw: Double
+                let cyRaw: Double
+                if let ec = mesh.elemPhysicalCoords {
+                    let c = ec[ei]
+                    cxRaw = (c.0.0 + c.1.0 + c.2.0) / 3.0
+                    cyRaw = (c.0.1 + c.1.1 + c.2.1) / 3.0
+                } else {
+                    cxRaw = (nodeX[nds.0] + nodeX[nds.1] + nodeX[nds.2]) / 3.0
+                    cyRaw = (nodeY[nds.0] + nodeY[nds.1] + nodeY[nds.2]) / 3.0
+                }
+                cx = perTX ? Self.wrapPos(cxRaw, mesh.lx) : cxRaw
+                cy = perTY ? Self.wrapPos(cyRaw, mesh.ly) : cyRaw
+            } else {
+                // Exact seam unwrap matching QuadMesh2D so jittered periodic boundary elements wrap cleanly.
+                let wrapX1 = (perX && elem.ex == mesh.nx - 1) ? mesh.lx : 0.0
+                let wrapY1 = (perY && elem.ey == mesh.ny - 1) ? mesh.ly : 0.0
+                let cxRaw = 0.25 * (nodeX[nds.0] + nodeX[nds.1] + wrapX1 + nodeX[nds.2] + wrapX1 + nodeX[nds.3])
+                let cyRaw = 0.25 * (nodeY[nds.0] + nodeY[nds.1] + nodeY[nds.2] + wrapY1 + nodeY[nds.3] + wrapY1)
+                cx = perX ? Self.wrapPos(cxRaw, mesh.lx) : cxRaw
+                cy = perY ? Self.wrapPos(cyRaw, mesh.ly) : cyRaw
+            }
 
             let hit = nearestTwoGrains(x: cx, y: cy)
             let g = hit.g1

@@ -274,13 +274,14 @@ enum SpectralModelWrapper: Sendable {
     var summaryTitle: String {
         switch self {
         case .pf2D(let m):
-            let bcTag = (m.mesh.isStructured && (m.mesh.bcX == .periodic || m.mesh.bcY == .periodic)) ? "Periodic" : "Non-Periodic"
-            let geoTag = m.mesh.isStructured ? "Rect" : "Custom Q1"
+            let bcTag = (m.mesh.bcX == .periodic || m.mesh.bcY == .periodic) ? "Periodic" : "Non-Periodic"
+            let geoTag = m.mesh.isTriangular ? "P1 Tri" : (m.mesh.isStructured ? "Rect" : "Custom Q1")
             let irrevTag = m.irreversible ? "Irrev" : "Rev"
             return "2D Phase-Field · \(geoTag) · \(bcTag) · \(m.pfKind.rawValue.uppercased()) \(irrevTag)"
         case .bilayer2D(let m):
             let irrevTag = m.film.irreversible ? "Irrev" : "Rev"
-            return "2D 5-DOF Bilayer · \(m.film.mesh.isStructured ? "Structured" : "Custom Q1") · \(m.film.pfKind.rawValue.uppercased()) \(irrevTag)"
+            let geoTag = m.film.mesh.isTriangular ? "P1 Tri" : (m.film.mesh.isStructured ? "Structured" : "Custom Q1")
+            return "2D 5-DOF Bilayer · \(geoTag) · \(m.film.pfKind.rawValue.uppercased()) \(irrevTag)"
         case .pf1D(let m):
             let subTag: String
             switch m.substrateMode {
@@ -1106,7 +1107,15 @@ public final class SpectralStabilityCoordinator {
                     w1Nodes[nd] = (d1 >= 0 && d1 < filmSlice.count) ? filmSlice[d1] : 0.0
                     w2Nodes[nd] = (d2 >= 0 && d2 < filmSlice.count) ? filmSlice[d2] : 0.0
                 }
-                return (baseSnap.withPerturbationVector(w1: w1Nodes, w2: w2Nodes), .dispMag, .viridis, true)
+                return (
+                    baseSnap.withPerturbationVector(
+                        w1: mesh.mapNodalToDisplay(w1Nodes),
+                        w2: mesh.mapNodalToDisplay(w2Nodes)
+                    ),
+                    .dispMag,
+                    .viridis,
+                    true
+                )
             }
             let fields = mesh.extractDisplayGridFields(filmSlice)
             return (baseSnap.withPerturbationVector(w1: fields.w1, w2: fields.w2), .dispMag, .viridis, true)

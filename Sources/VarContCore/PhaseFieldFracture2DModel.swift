@@ -235,7 +235,7 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
     @inline(__always)
     func baseStrainAtGP(elemIndex: Int, gpIndex: Int) -> (Double, Double, Double) {
         if let lift = mesh.elemGPLiftingStrain {
-            return lift[elemIndex * 4 + gpIndex]
+            return lift[elemIndex * mesh.gpPerElement + gpIndex]
         }
         return (e0_11, e0_22, e0_g12)
     }
@@ -420,11 +420,12 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
                     at1Force[nds.0] += wLocC * nArr.0
                     at1Force[nds.1] += wLocC * nArr.1
                     at1Force[nds.2] += wLocC * nArr.2
-                    at1Force[nds.3] += wLocC * nArr.3
+                    if nds.3 >= 0 { at1Force[nds.3] += wLocC * nArr.3 }
 
                     // Weighted L_alpha and M_alpha on patternAlpha
+                    let nA = elem.activeAlphaCorners.count
                     var sIdxA = 0
-                    for a in 0..<4 {
+                    for a in 0..<nA {
                         let ca = elem.activeAlphaCorners[a]
                         let na: Double, gxa: Double, gya: Double
                         switch ca {
@@ -433,7 +434,7 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
                         case 2: na = nArr.2; gxa = gxArr.2; gya = gyArr.2
                         default: na = nArr.3; gxa = gxArr.3; gya = gyArr.3
                         }
-                        for b in a..<4 {
+                        for b in a..<nA {
                             let cb = elem.activeAlphaCorners[b]
                             let nb: Double, gxb: Double, gyb: Double
                             switch cb {
@@ -519,19 +520,20 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
 
         if self.kFound > 0.0 && self.substratePlasticity == .linearElastic,
            let gpDu0 = mesh.elemGPInterfaceDeltaU0,
-           gpDu0.count == 4 * mesh.elements.count {
+           gpDu0.count == mesh.totalGaussPoints {
             var fC = [Double](repeating: 0.0, count: mesh.nFree)
             var fU = [Double](repeating: 0.0, count: mesh.nFreeU)
             var qCoeff = 0.0
             let kF = self.kFound
+            let gpPerElem = mesh.gpPerElement
             for ei in 0..<mesh.elements.count {
                 let elem = mesh.elements[ei]
                 let n0 = elem.nodes.0, n1 = elem.nodes.1, n2 = elem.nodes.2, n3 = elem.nodes.3
-                let c1 = (mesh.u1DOF[n0], mesh.u1DOF[n1], mesh.u1DOF[n2], mesh.u1DOF[n3])
-                let c2 = (mesh.u2DOF[n0], mesh.u2DOF[n1], mesh.u2DOF[n2], mesh.u2DOF[n3])
-                let s1 = (mesh.u1SubDOF[n0], mesh.u1SubDOF[n1], mesh.u1SubDOF[n2], mesh.u1SubDOF[n3])
-                let s2 = (mesh.u2SubDOF[n0], mesh.u2SubDOF[n1], mesh.u2SubDOF[n2], mesh.u2SubDOF[n3])
-                let gpBase = ei * 4
+                let c1 = (mesh.u1DOF[n0], mesh.u1DOF[n1], mesh.u1DOF[n2], n3 >= 0 ? mesh.u1DOF[n3] : -1)
+                let c2 = (mesh.u2DOF[n0], mesh.u2DOF[n1], mesh.u2DOF[n2], n3 >= 0 ? mesh.u2DOF[n3] : -1)
+                let s1 = (mesh.u1SubDOF[n0], mesh.u1SubDOF[n1], mesh.u1SubDOF[n2], n3 >= 0 ? mesh.u1SubDOF[n3] : -1)
+                let s2 = (mesh.u2SubDOF[n0], mesh.u2SubDOF[n1], mesh.u2SubDOF[n2], n3 >= 0 ? mesh.u2SubDOF[n3] : -1)
+                let gpBase = ei * gpPerElem
                 for gIdx in 0..<elem.gaussPoints.count {
                     let gp = elem.gaussPoints[gIdx]
                     let wt = gp.weight * kF
@@ -607,7 +609,7 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
 
         // Determine whether the damaged homogeneous state z_hom(mu) = (0, alpha_hom(mu)) is an exact equilibrium
         // (catches nonzero boundary traction on `.natural` edges under Poisson effect or Miehe split!).
-        if !mesh.isStructured || mesh.hasCustomLifting || mesh.hasInterfaceDeltaU0 || notchKind != .none || !explicitPinnedDamageNodes.isEmpty || safeSigmaG > 0.0 || polyActive {
+        if mesh.hasCustomLifting || mesh.hasInterfaceDeltaU0 || notchKind != .none || !explicitPinnedDamageNodes.isEmpty || safeSigmaG > 0.0 || polyActive {
             self.hasTrivialBranch = false
         } else if mesh.bcX != .natural && mesh.bcY != .natural {
             self.hasTrivialBranch = true
@@ -852,8 +854,8 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
         let elems = mesh.elements
         let nodeX = mesh.nodeX
         let nodeY = mesh.nodeY
-        let perX = mesh.isStructured && (mesh.bcX == .periodic)
-        let perY = mesh.isStructured && (mesh.bcY == .periodic)
+        let perX = (mesh.bcX == .periodic)
+        let perY = (mesh.bcY == .periodic)
         let hx = mesh.hx
         let hy = mesh.hy
 
@@ -873,8 +875,29 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
                 func unwrapY(_ y: Double) -> Double {
                     perY ? (refY + (y - refY) - ly * ((y - refY) / ly).rounded()) : y
                 }
-                let cx = 0.25 * (unwrapX(nodeX[nds.0]) + unwrapX(nodeX[nds.1]) + unwrapX(nodeX[nds.2]) + unwrapX(nodeX[nds.3]))
-                let cy = 0.25 * (unwrapY(nodeY[nds.0]) + unwrapY(nodeY[nds.1]) + unwrapY(nodeY[nds.2]) + unwrapY(nodeY[nds.3]))
+                let cx: Double
+                let cy: Double
+                if let ec = mesh.elemPhysicalCoords, ei < ec.count {
+                    let c = ec[ei]
+                    var rawX = (c.0.0 + c.1.0 + c.2.0) / 3.0
+                    var rawY = (c.0.1 + c.1.1 + c.2.1) / 3.0
+                    if perX {
+                        rawX = mesh.xMin + (rawX - mesh.xMin).truncatingRemainder(dividingBy: lx)
+                        if rawX < mesh.xMin { rawX += lx }
+                    }
+                    if perY {
+                        rawY = mesh.yMin + (rawY - mesh.yMin).truncatingRemainder(dividingBy: ly)
+                        if rawY < mesh.yMin { rawY += ly }
+                    }
+                    cx = rawX
+                    cy = rawY
+                } else if nds.3 >= 0 {
+                    cx = 0.25 * (unwrapX(nodeX[nds.0]) + unwrapX(nodeX[nds.1]) + unwrapX(nodeX[nds.2]) + unwrapX(nodeX[nds.3]))
+                    cy = 0.25 * (unwrapY(nodeY[nds.0]) + unwrapY(nodeY[nds.1]) + unwrapY(nodeY[nds.2]) + unwrapY(nodeY[nds.3]))
+                } else {
+                    cx = (unwrapX(nodeX[nds.0]) + unwrapX(nodeX[nds.1]) + unwrapX(nodeX[nds.2])) / 3.0
+                    cy = (unwrapY(nodeY[nds.0]) + unwrapY(nodeY[nds.1]) + unwrapY(nodeY[nds.2])) / 3.0
+                }
 
                 var val = 0.0
                 for k in 0..<mCount {
@@ -962,14 +985,14 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
             nodeSum[nds.0] += gVal; nodeCnt[nds.0] += 1.0
             nodeSum[nds.1] += gVal; nodeCnt[nds.1] += 1.0
             nodeSum[nds.2] += gVal; nodeCnt[nds.2] += 1.0
-            nodeSum[nds.3] += gVal; nodeCnt[nds.3] += 1.0
+            if nds.3 >= 0 { nodeSum[nds.3] += gVal; nodeCnt[nds.3] += 1.0 }
         }
         guard mesh.isStructured else {
             var out = [Double](repeating: gcMean, count: mesh.nNodes)
             for nd in 0..<mesh.nNodes {
                 out[nd] = nodeSum[nd] / max(1.0, nodeCnt[nd])
             }
-            return (gMin, gMax, out)
+            return (gMin, gMax, mesh.mapNodalToDisplay(out))
         }
         let gnx = mesh.nx + 1
         let gny = mesh.ny + 1
@@ -1021,8 +1044,8 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
                 z ^= (z >> 31)
                 return Double(z >> 11) * (1.0 / 9007199254740992.0)
             }
-            let perX = mesh.isStructured && (mesh.bcX == .periodic)
-            let perY = mesh.isStructured && (mesh.bcY == .periodic)
+            let perX = (mesh.bcX == .periodic)
+            let perY = (mesh.bcY == .periodic)
             let lx = mesh.lx
             let ly = mesh.ly
             let effRadius = max(pinholeRadius, 0.55 * min(mesh.hx, mesh.hy))
@@ -1432,7 +1455,7 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
     }
 
     public func makeZeroSubstrateHistory() -> SubstratePlasticHistory {
-        SubstratePlasticHistory.zero(nGaussPoints: 4 * mesh.elements.count)
+        SubstratePlasticHistory.zero(nGaussPoints: mesh.totalGaussPoints)
     }
 
     /// Commit converged Gauss-point plastic slip `(w^p_1, w^p_2, p)` at the end of a load step.
@@ -1442,7 +1465,8 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
         previous: SubstratePlasticHistory?
     ) -> SubstratePlasticHistory {
         let nElems = mesh.elements.count
-        let nGP = 4 * nElems
+        let gpPerElem = mesh.gpPerElement
+        let nGP = mesh.totalGaussPoints
         guard usesPlasticSubstrateHistory, zFree.count == mesh.nFree else {
             return previous ?? makeZeroSubstrateHistory()
         }
@@ -1461,13 +1485,13 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
             let u10 = u1DOF[n0] >= 0 ? zFree[u1DOF[n0]] : 0.0
             let u11 = u1DOF[n1] >= 0 ? zFree[u1DOF[n1]] : 0.0
             let u12 = u1DOF[n2] >= 0 ? zFree[u1DOF[n2]] : 0.0
-            let u13 = u1DOF[n3] >= 0 ? zFree[u1DOF[n3]] : 0.0
+            let u13 = (n3 >= 0 && u1DOF[n3] >= 0) ? zFree[u1DOF[n3]] : 0.0
             let u20 = u2DOF[n0] >= 0 ? zFree[u2DOF[n0]] : 0.0
             let u21 = u2DOF[n1] >= 0 ? zFree[u2DOF[n1]] : 0.0
             let u22 = u2DOF[n2] >= 0 ? zFree[u2DOF[n2]] : 0.0
-            let u23 = u2DOF[n3] >= 0 ? zFree[u2DOF[n3]] : 0.0
-            let base = ei * 4
-            for gIdx in 0..<4 {
+            let u23 = (n3 >= 0 && u2DOF[n3] >= 0) ? zFree[u2DOF[n3]] : 0.0
+            let base = ei * gpPerElem
+            for gIdx in 0..<gpPerElem {
                 let gp = elem.gaussPoints[gIdx]
                 let idx = base + gIdx
                 let du0 = (duGPs != nil) ? duGPs![idx] : (0.0, 0.0)
@@ -1496,7 +1520,9 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
         let nNodes = mesh.nNodes
         guard hasNonlinearSubstrate, zFree.count == mesh.nFree else { return [] }
         let nElems = mesh.elements.count
-        let hasHist = (usesPlasticSubstrateHistory && previous?.count == 4 * nElems)
+        let gpPerElem = mesh.gpPerElement
+        let invGP = 1.0 / Double(gpPerElem)
+        let hasHist = (usesPlasticSubstrateHistory && previous?.count == mesh.totalGaussPoints)
         var nodeSum = [Double](repeating: 0.0, count: nNodes)
         var nodeCnt = [Double](repeating: 0.0, count: nNodes)
         let u1DOF = mesh.u1DOF
@@ -1512,14 +1538,14 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
             let u10 = u1DOF[n0] >= 0 ? zFree[u1DOF[n0]] : 0.0
             let u11 = u1DOF[n1] >= 0 ? zFree[u1DOF[n1]] : 0.0
             let u12 = u1DOF[n2] >= 0 ? zFree[u1DOF[n2]] : 0.0
-            let u13 = u1DOF[n3] >= 0 ? zFree[u1DOF[n3]] : 0.0
+            let u13 = (n3 >= 0 && u1DOF[n3] >= 0) ? zFree[u1DOF[n3]] : 0.0
             let u20 = u2DOF[n0] >= 0 ? zFree[u2DOF[n0]] : 0.0
             let u21 = u2DOF[n1] >= 0 ? zFree[u2DOF[n1]] : 0.0
             let u22 = u2DOF[n2] >= 0 ? zFree[u2DOF[n2]] : 0.0
-            let u23 = u2DOF[n3] >= 0 ? zFree[u2DOF[n3]] : 0.0
-            let base = ei * 4
+            let u23 = (n3 >= 0 && u2DOF[n3] >= 0) ? zFree[u2DOF[n3]] : 0.0
+            let base = ei * gpPerElem
             var pElem = 0.0
-            for gIdx in 0..<4 {
+            for gIdx in 0..<gpPerElem {
                 let gp = elem.gaussPoints[gIdx]
                 let idx = base + gIdx
                 let du0 = (duGPs != nil) ? duGPs![idx] : (0.0, 0.0)
@@ -1532,12 +1558,12 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
                     pOld: hasHist ? previous!.p[idx] : 0.0,
                     kFound: kF, tauY: tauY, hardH: hardH
                 )
-                pElem += 0.25 * res.pNew
+                pElem += invGP * res.pNew
             }
             nodeSum[n0] += pElem; nodeCnt[n0] += 1.0
             nodeSum[n1] += pElem; nodeCnt[n1] += 1.0
             nodeSum[n2] += pElem; nodeCnt[n2] += 1.0
-            nodeSum[n3] += pElem; nodeCnt[n3] += 1.0
+            if n3 >= 0 { nodeSum[n3] += pElem; nodeCnt[n3] += 1.0 }
         }
         var out = [Float](repeating: 0.0, count: nNodes)
         for nd in 0..<nNodes {
@@ -1612,7 +1638,8 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
         var shapeN = [Double](repeating: 0.0, count: 12)
 
         let nlSub = hasNonlinearSubstrate
-        let hasSubHist = (usesPlasticSubstrateHistory && substrateHistory?.count == 4 * mesh.elements.count)
+        let gpPerElem = mesh.gpPerElement
+        let hasSubHist = (usesPlasticSubstrateHistory && substrateHistory?.count == mesh.totalGaussPoints)
         let duGPs = mesh.elemGPInterfaceDeltaU0
 
         for ei in 0..<mesh.elements.count {
@@ -1623,23 +1650,23 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
                 mesh.u1DOF[n0] >= 0 ? zFree[mesh.u1DOF[n0]] : 0.0,
                 mesh.u1DOF[n1] >= 0 ? zFree[mesh.u1DOF[n1]] : 0.0,
                 mesh.u1DOF[n2] >= 0 ? zFree[mesh.u1DOF[n2]] : 0.0,
-                mesh.u1DOF[n3] >= 0 ? zFree[mesh.u1DOF[n3]] : 0.0
+                (n3 >= 0 && mesh.u1DOF[n3] >= 0) ? zFree[mesh.u1DOF[n3]] : 0.0
             )
             localU2 = (
                 mesh.u2DOF[n0] >= 0 ? zFree[mesh.u2DOF[n0]] : 0.0,
                 mesh.u2DOF[n1] >= 0 ? zFree[mesh.u2DOF[n1]] : 0.0,
                 mesh.u2DOF[n2] >= 0 ? zFree[mesh.u2DOF[n2]] : 0.0,
-                mesh.u2DOF[n3] >= 0 ? zFree[mesh.u2DOF[n3]] : 0.0
+                (n3 >= 0 && mesh.u2DOF[n3] >= 0) ? zFree[mesh.u2DOF[n3]] : 0.0
             )
             localA = (
                 zFree[mesh.alphaDOF[n0]],
                 zFree[mesh.alphaDOF[n1]],
                 zFree[mesh.alphaDOF[n2]],
-                zFree[mesh.alphaDOF[n3]]
+                n3 >= 0 ? zFree[mesh.alphaDOF[n3]] : 0.0
             )
 
             let m = elem.activeCoupledDOFs.count
-            let gpBase = ei * 4
+            let gpBase = ei * gpPerElem
 
             for gIdx in 0..<elem.gaussPoints.count {
                 let gp = elem.gaussPoints[gIdx]
@@ -1895,7 +1922,8 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
         var rU = [Double](repeating: 0.0, count: nU)
         var kVals = [Double](repeating: 0.0, count: mesh.patternU.nnz)
         let nlSub = hasNonlinearSubstrate
-        let hasSubHist = (usesPlasticSubstrateHistory && substrateHistory?.count == 4 * mesh.elements.count)
+        let gpPerElem = mesh.gpPerElement
+        let hasSubHist = (usesPlasticSubstrateHistory && substrateHistory?.count == mesh.totalGaussPoints)
         if kFound > 0.0 && !nlSub {
             let kSub = mesh.MuSub.values
             for i in 0..<kVals.count { kVals[i] = kFound * kSub[i] }
@@ -1926,17 +1954,17 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
                 mesh.u1SubDOF[n0] >= 0 ? uSub[mesh.u1SubDOF[n0]] : 0.0,
                 mesh.u1SubDOF[n1] >= 0 ? uSub[mesh.u1SubDOF[n1]] : 0.0,
                 mesh.u1SubDOF[n2] >= 0 ? uSub[mesh.u1SubDOF[n2]] : 0.0,
-                mesh.u1SubDOF[n3] >= 0 ? uSub[mesh.u1SubDOF[n3]] : 0.0
+                (n3 >= 0 && mesh.u1SubDOF[n3] >= 0) ? uSub[mesh.u1SubDOF[n3]] : 0.0
             )
             let lU2 = (
                 mesh.u2SubDOF[n0] >= 0 ? uSub[mesh.u2SubDOF[n0]] : 0.0,
                 mesh.u2SubDOF[n1] >= 0 ? uSub[mesh.u2SubDOF[n1]] : 0.0,
                 mesh.u2SubDOF[n2] >= 0 ? uSub[mesh.u2SubDOF[n2]] : 0.0,
-                mesh.u2SubDOF[n3] >= 0 ? uSub[mesh.u2SubDOF[n3]] : 0.0
+                (n3 >= 0 && mesh.u2SubDOF[n3] >= 0) ? uSub[mesh.u2SubDOF[n3]] : 0.0
             )
-            let lA = (alphaNodes[n0], alphaNodes[n1], alphaNodes[n2], alphaNodes[n3])
+            let lA = (alphaNodes[n0], alphaNodes[n1], alphaNodes[n2], n3 >= 0 ? alphaNodes[n3] : 0.0)
             let m = elem.activeUDOFs.count
-            let gpBase = ei * 4
+            let gpBase = ei * gpPerElem
 
             for gIdx in 0..<elem.gaussPoints.count {
                 let gp = elem.gaussPoints[gIdx]
@@ -2087,13 +2115,13 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
                 mesh.u1SubDOF[n0] >= 0 ? uSub[mesh.u1SubDOF[n0]] : 0.0,
                 mesh.u1SubDOF[n1] >= 0 ? uSub[mesh.u1SubDOF[n1]] : 0.0,
                 mesh.u1SubDOF[n2] >= 0 ? uSub[mesh.u1SubDOF[n2]] : 0.0,
-                mesh.u1SubDOF[n3] >= 0 ? uSub[mesh.u1SubDOF[n3]] : 0.0
+                (n3 >= 0 && mesh.u1SubDOF[n3] >= 0) ? uSub[mesh.u1SubDOF[n3]] : 0.0
             )
             let lU2 = (
                 mesh.u2SubDOF[n0] >= 0 ? uSub[mesh.u2SubDOF[n0]] : 0.0,
                 mesh.u2SubDOF[n1] >= 0 ? uSub[mesh.u2SubDOF[n1]] : 0.0,
                 mesh.u2SubDOF[n2] >= 0 ? uSub[mesh.u2SubDOF[n2]] : 0.0,
-                mesh.u2SubDOF[n3] >= 0 ? uSub[mesh.u2SubDOF[n3]] : 0.0
+                (n3 >= 0 && mesh.u2SubDOF[n3] >= 0) ? uSub[mesh.u2SubDOF[n3]] : 0.0
             )
 
             for (gIdx, gp) in elem.gaussPoints.enumerated() {
@@ -2107,13 +2135,14 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
                 let psiP = matE.evaluate(e11: mu * baseE.0 + w1x, e22: mu * baseE.1 + w2y, g12: mu * baseE.2 + w1y + w2x).psiPlus
                 let twoPsiP = 2.0 * psiP
 
-                for a in 0..<4 {
+                let nA = elem.activeAlphaCorners.count
+                for a in 0..<nA {
                     rhs[elem.activeAlphaDOFs[a]] += wt * twoPsiP * q4Val(gp.n, elem.activeAlphaCorners[a])
                 }
                 var sIdx = 0
-                for a in 0..<4 {
+                for a in 0..<nA {
                     let nAVal = q4Val(gp.n, elem.activeAlphaCorners[a])
-                    for b in a..<4 {
+                    for b in a..<nA {
                         hVals[elem.scatterAlpha[sIdx]] += wt * twoPsiP * nAVal * q4Val(gp.n, elem.activeAlphaCorners[b])
                         sIdx += 1
                     }
@@ -2160,15 +2189,15 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
                 mesh.u1SubDOF[n0] >= 0 ? uSub[mesh.u1SubDOF[n0]] : 0.0,
                 mesh.u1SubDOF[n1] >= 0 ? uSub[mesh.u1SubDOF[n1]] : 0.0,
                 mesh.u1SubDOF[n2] >= 0 ? uSub[mesh.u1SubDOF[n2]] : 0.0,
-                mesh.u1SubDOF[n3] >= 0 ? uSub[mesh.u1SubDOF[n3]] : 0.0
+                (n3 >= 0 && mesh.u1SubDOF[n3] >= 0) ? uSub[mesh.u1SubDOF[n3]] : 0.0
             )
             let lU2 = (
                 mesh.u2SubDOF[n0] >= 0 ? uSub[mesh.u2SubDOF[n0]] : 0.0,
                 mesh.u2SubDOF[n1] >= 0 ? uSub[mesh.u2SubDOF[n1]] : 0.0,
                 mesh.u2SubDOF[n2] >= 0 ? uSub[mesh.u2SubDOF[n2]] : 0.0,
-                mesh.u2SubDOF[n3] >= 0 ? uSub[mesh.u2SubDOF[n3]] : 0.0
+                (n3 >= 0 && mesh.u2SubDOF[n3] >= 0) ? uSub[mesh.u2SubDOF[n3]] : 0.0
             )
-            let lA = (alphaNodes[n0], alphaNodes[n1], alphaNodes[n2], alphaNodes[n3])
+            let lA = (alphaNodes[n0], alphaNodes[n1], alphaNodes[n2], n3 >= 0 ? alphaNodes[n3] : 0.0)
 
             for (gIdx, gp) in elem.gaussPoints.enumerated() {
                 let wt = gp.weight
@@ -2189,13 +2218,14 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
                 let hRaw = gJ.d2 * psiP + locScale * wJ.d2
                 let hCoeff = spdFloor ? max(minReactionFloorScale * locScale, hRaw) : hRaw
 
-                for a in 0..<4 {
+                let nA = elem.activeAlphaCorners.count
+                for a in 0..<nA {
                     grad[elem.activeAlphaDOFs[a]] += wt * rCoeff * q4Val(gp.n, elem.activeAlphaCorners[a])
                 }
                 var sIdx = 0
-                for a in 0..<4 {
+                for a in 0..<nA {
                     let nAVal = q4Val(gp.n, elem.activeAlphaCorners[a])
-                    for b in a..<4 {
+                    for b in a..<nA {
                         hVals[elem.scatterAlpha[sIdx]] += wt * hCoeff * nAVal * q4Val(gp.n, elem.activeAlphaCorners[b])
                         sIdx += 1
                     }
@@ -2280,7 +2310,7 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
                 var gpuGrad = [Double](repeating: 0.0, count: nFree)
                 var linShiftEnergy = 0.0
                 var linShiftSigma = 0.0
-                let subHistGPU = (usesPlasticSubstrateHistory && substrateHistory?.count == 4 * nElems) ? substrateHistory : nil
+                let subHistGPU = (usesPlasticSubstrateHistory && substrateHistory?.count == mesh.totalGaussPoints) ? substrateHistory : nil
                 if let gpuRes = gpuEval.evaluate(
                     zFree: zFree,
                     mu: mu,
@@ -2354,7 +2384,8 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
         let useParallel = nElems >= 512
         let nChunks = useParallel ? min(max(2, ProcessInfo.processInfo.activeProcessorCount), max(2, nElems / 128)) : 1
         let nlSub = hasNonlinearSubstrate
-        let subHist = (usesPlasticSubstrateHistory && substrateHistory?.count == 4 * nElems) ? substrateHistory : nil
+        let gpPerElem = mesh.gpPerElement
+        let subHist = (usesPlasticSubstrateHistory && substrateHistory?.count == mesh.totalGaussPoints) ? substrateHistory : nil
         let tauY = substrateYieldStress
         let hardH = substrateHardeningH
 
@@ -2396,14 +2427,14 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
                 let u10 = u1DOF[n0] >= 0 ? zFree[u1DOF[n0]] : 0.0
                 let u11 = u1DOF[n1] >= 0 ? zFree[u1DOF[n1]] : 0.0
                 let u12 = u1DOF[n2] >= 0 ? zFree[u1DOF[n2]] : 0.0
-                let u13 = u1DOF[n3] >= 0 ? zFree[u1DOF[n3]] : 0.0
+                let u13 = (n3 >= 0 && u1DOF[n3] >= 0) ? zFree[u1DOF[n3]] : 0.0
                 let u20 = u2DOF[n0] >= 0 ? zFree[u2DOF[n0]] : 0.0
                 let u21 = u2DOF[n1] >= 0 ? zFree[u2DOF[n1]] : 0.0
                 let u22 = u2DOF[n2] >= 0 ? zFree[u2DOF[n2]] : 0.0
-                let u23 = u2DOF[n3] >= 0 ? zFree[u2DOF[n3]] : 0.0
-                let a0 = zFree[aDOF[n0]], a1 = zFree[aDOF[n1]], a2 = zFree[aDOF[n2]], a3 = zFree[aDOF[n3]]
+                let u23 = (n3 >= 0 && u2DOF[n3] >= 0) ? zFree[u2DOF[n3]] : 0.0
+                let a0 = zFree[aDOF[n0]], a1 = zFree[aDOF[n1]], a2 = zFree[aDOF[n2]], a3 = n3 >= 0 ? zFree[aDOF[n3]] : 0.0
                 let m = elem.activeCoupledDOFs.count
-                let gpBase = ei * 4
+                let gpBase = ei * gpPerElem
 
                 for gIdx in 0..<elem.gaussPoints.count {
                     let gp = elem.gaussPoints[gIdx]
@@ -2831,26 +2862,32 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
             var psiNodeSum = [Double](repeating: 0.0, count: nPts)
             var nodeCounts = [Double](repeating: 0.0, count: nPts)
 
+            let invNPE = 1.0 / Double(mesh.nodesPerElement)
             for ei in 0..<mesh.elements.count {
                 let elem = mesh.elements[ei]
                 let matE = elementMaterial(ei)
                 let nds = elem.nodes
                 let gx = elem.centroidGradX
                 let gy = elem.centroidGradY
-                let w1x = gx.0 * w1N[nds.0] + gx.1 * w1N[nds.1] + gx.2 * w1N[nds.2] + gx.3 * w1N[nds.3]
-                let w1y = gy.0 * w1N[nds.0] + gy.1 * w1N[nds.1] + gy.2 * w1N[nds.2] + gy.3 * w1N[nds.3]
-                let w2x = gx.0 * w2N[nds.0] + gx.1 * w2N[nds.1] + gx.2 * w2N[nds.2] + gx.3 * w2N[nds.3]
-                let w2y = gy.0 * w2N[nds.0] + gy.1 * w2N[nds.1] + gy.2 * w2N[nds.2] + gy.3 * w2N[nds.3]
-                let aC = 0.25 * (aN[nds.0] + aN[nds.1] + aN[nds.2] + aN[nds.3])
+                let w1_3 = nds.3 >= 0 ? w1N[nds.3] : 0.0
+                let w2_3 = nds.3 >= 0 ? w2N[nds.3] : 0.0
+                let a_3 = nds.3 >= 0 ? aN[nds.3] : 0.0
+                let w1x = gx.0 * w1N[nds.0] + gx.1 * w1N[nds.1] + gx.2 * w1N[nds.2] + gx.3 * w1_3
+                let w1y = gy.0 * w1N[nds.0] + gy.1 * w1N[nds.1] + gy.2 * w1N[nds.2] + gy.3 * w1_3
+                let w2x = gx.0 * w2N[nds.0] + gx.1 * w2N[nds.1] + gx.2 * w2N[nds.2] + gx.3 * w2_3
+                let w2y = gy.0 * w2N[nds.0] + gy.1 * w2N[nds.1] + gy.2 * w2N[nds.2] + gy.3 * w2_3
+                let aC = invNPE * (aN[nds.0] + aN[nds.1] + aN[nds.2] + a_3)
 
                 let cE0_11: Double
                 let cE0_22: Double
                 let cE0_g12: Double
                 if let l1 = u0_1Arr, let l2 = u0_2Arr {
-                    cE0_11 = gx.0 * l1[nds.0] + gx.1 * l1[nds.1] + gx.2 * l1[nds.2] + gx.3 * l1[nds.3]
-                    cE0_22 = gy.0 * l2[nds.0] + gy.1 * l2[nds.1] + gy.2 * l2[nds.2] + gy.3 * l2[nds.3]
-                    let u1y0 = gy.0 * l1[nds.0] + gy.1 * l1[nds.1] + gy.2 * l1[nds.2] + gy.3 * l1[nds.3]
-                    let u2x0 = gx.0 * l2[nds.0] + gx.1 * l2[nds.1] + gx.2 * l2[nds.2] + gx.3 * l2[nds.3]
+                    let l1_3 = nds.3 >= 0 ? l1[nds.3] : 0.0
+                    let l2_3 = nds.3 >= 0 ? l2[nds.3] : 0.0
+                    cE0_11 = gx.0 * l1[nds.0] + gx.1 * l1[nds.1] + gx.2 * l1[nds.2] + gx.3 * l1_3
+                    cE0_22 = gy.0 * l2[nds.0] + gy.1 * l2[nds.1] + gy.2 * l2[nds.2] + gy.3 * l2_3
+                    let u1y0 = gy.0 * l1[nds.0] + gy.1 * l1[nds.1] + gy.2 * l1[nds.2] + gy.3 * l1_3
+                    let u2x0 = gx.0 * l2[nds.0] + gx.1 * l2[nds.1] + gx.2 * l2[nds.2] + gx.3 * l2_3
                     cE0_g12 = u1y0 + u2x0
                 } else {
                     cE0_11 = e0_11
@@ -2870,7 +2907,7 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
                 vmNodeSum[nds.0] += vm; psiNodeSum[nds.0] += ev.psiPlus; nodeCounts[nds.0] += 1.0
                 vmNodeSum[nds.1] += vm; psiNodeSum[nds.1] += ev.psiPlus; nodeCounts[nds.1] += 1.0
                 vmNodeSum[nds.2] += vm; psiNodeSum[nds.2] += ev.psiPlus; nodeCounts[nds.2] += 1.0
-                vmNodeSum[nds.3] += vm; psiNodeSum[nds.3] += ev.psiPlus; nodeCounts[nds.3] += 1.0
+                if nds.3 >= 0 { vmNodeSum[nds.3] += vm; psiNodeSum[nds.3] += ev.psiPlus; nodeCounts[nds.3] += 1.0 }
             }
 
             var vmN = [Double](repeating: 0.0, count: nPts)
@@ -2900,6 +2937,55 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
                 geomTag += "_p\(pc.grainCount)_\(pc.seed)_\(pc.orientationMode.rawValue)_\(Int(round(pc.minMisorientationDeg)))"
             }
 
+            let dispX = mesh.displayVertexX ?? mesh.nodeX
+            let dispY = mesh.displayVertexY ?? mesh.nodeY
+            let dispCount = dispX.count
+            let dispW1 = mesh.mapNodalToDisplay(w1N)
+            let dispW2 = mesh.mapNodalToDisplay(w2N)
+            let dispA = mesh.mapNodalToDisplay(aN)
+            let dispVM = mesh.mapNodalToDisplay(vmN)
+            let dispPsi = mesh.mapNodalToDisplay(psiN)
+            let dispSlip = slipGrid.map { mesh.mapNodalToDisplay($0) }
+            let dispU1: [Double]
+            let dispU2: [Double]
+            let dispWMag: [Double]
+            let dispUMag: [Double]
+            if dispCount == nPts && !mesh.hasPeriodicBC {
+                dispU1 = u1N
+                dispU2 = u2N
+                dispWMag = wMag
+                dispUMag = uMag
+            } else {
+                var du1 = [Double](repeating: 0.0, count: dispCount)
+                var du2 = [Double](repeating: 0.0, count: dispCount)
+                var dwm = [Double](repeating: 0.0, count: dispCount)
+                var dum = [Double](repeating: 0.0, count: dispCount)
+                maxAbsU1 = 0.0
+                maxAbsU2 = 0.0
+                for vi in 0..<dispCount {
+                    let dx = dispX[vi] - xc
+                    let dy = dispY[vi] - yc
+                    let u1 = eBar11 * dx + eBar12 * dy + dispW1[vi]
+                    let u2 = eBar12 * dx + eBar22 * dy + dispW2[vi]
+                    du1[vi] = u1
+                    du2[vi] = u2
+                    maxAbsU1 = max(maxAbsU1, abs(u1))
+                    maxAbsU2 = max(maxAbsU2, abs(u2))
+                    dwm[vi] = hypot(dispW1[vi], dispW2[vi])
+                    dum[vi] = hypot(u1, u2)
+                }
+                dispU1 = du1
+                dispU2 = du2
+                dispWMag = dwm
+                dispUMag = dum
+            }
+            let dispGrainOrient = polycrystalAssignment.map { mesh.mapElementToDisplay($0.elemOrientation) }
+            let dispGrainMod = polycrystalAssignment.map { mesh.mapElementToDisplay($0.elemBiaxialModulus) }
+            let dispGrainID = polycrystalAssignment.map { mesh.mapElementIntToDisplay($0.elemGrainRowMajor) }
+            let meshLabel: String = mesh.isTriangular
+                ? (mesh.hasPeriodicBC ? "C⁰ P1 Tri Periodic" : "C⁰ P1 Tri Non-Uniform")
+                : "C⁰ Q1 Unstructured"
+
             return FieldSnapshot2D(
                 nx: mesh.nx,
                 ny: mesh.ny,
@@ -2908,37 +2994,38 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
                 ly: mesh.ly,
                 xs: [mesh.xMin, mesh.xMin + mesh.lx],
                 ys: [mesh.yMin, mesh.yMin + mesh.ly],
-                w: wMag,
-                u: uMag,
-                gx: w1N,
-                gy: w2N,
-                gradNorm: wMag,
-                minEllipticity: [Double](repeating: 1.0, count: nPts),
-                u1: u1N,
-                u2: u2N,
-                w1: w1N,
-                w2: w2N,
-                alpha: aN,
-                vonMises: vmN,
-                psiPlus: psiN,
+                w: dispWMag,
+                u: dispUMag,
+                gx: dispW1,
+                gy: dispW2,
+                gradNorm: dispWMag,
+                minEllipticity: [Double](repeating: 1.0, count: dispCount),
+                u1: dispU1,
+                u2: dispU2,
+                w1: dispW1,
+                w2: dispW2,
+                alpha: dispA,
+                vonMises: dispVM,
+                psiPlus: dispPsi,
                 gcField: gcDisplayGrid,
-                grainOrientation: polycrystalAssignment?.elemOrientation,
+                grainOrientation: dispGrainOrient,
                 grainOrientationMode: polycrystalStorage?.config.orientationMode,
-                grainModulus: polycrystalAssignment?.elemBiaxialModulus,
-                grainID: polycrystalAssignment?.elemGrainRowMajor,
-                substrateSlip: slipGrid,
-                vertexX: mesh.nodeX,
-                vertexY: mesh.nodeY,
-                quadIndices: mesh.quadIndices,
+                grainModulus: dispGrainMod,
+                grainID: dispGrainID,
+                substrateSlip: dispSlip,
+                vertexX: dispX,
+                vertexY: dispY,
+                quadIndices: mesh.isTriangular ? nil : mesh.quadIndices,
+                triIndices: mesh.triIndices,
                 boundaryEdges: mesh.boundaryEdges,
                 xMin: mesh.xMin,
                 yMin: mesh.yMin,
                 maxAbsU1: maxAbsU1,
                 maxAbsU2: maxAbsU2,
-                meshKindLabel: "C⁰ Q1 Unstructured",
+                meshKindLabel: meshLabel,
                 meshGeometryTag: geomTag,
-                periodicX: false,
-                periodicY: false,
+                periodicX: mesh.bcX == .periodic,
+                periodicY: mesh.bcY == .periodic,
                 pfEll: ell
             )
         }
@@ -3133,7 +3220,8 @@ public struct PhaseFieldFracture2DModel: PhaseField2DInspectable {
     /// onto the `(mesh.nx + 1) * (mesh.ny + 1)` display grid with exact periodic seam wraparound.
     public func extractAlphaDisplayGrid(_ alphaNodes: [Double]) -> [Double] {
         guard mesh.isStructured else {
-            return alphaNodes.count == mesh.nNodes ? alphaNodes : [Double](repeating: 0.0, count: mesh.nNodes)
+            let safe = alphaNodes.count == mesh.nNodes ? alphaNodes : [Double](repeating: 0.0, count: mesh.nNodes)
+            return mesh.mapNodalToDisplay(safe)
         }
         let gnx = mesh.nx + 1
         let gny = mesh.ny + 1

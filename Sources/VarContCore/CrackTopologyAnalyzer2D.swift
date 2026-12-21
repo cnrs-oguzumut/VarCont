@@ -214,6 +214,36 @@ public enum CrackTopologyAnalyzer2D {
             return emptyResult(alphaThreshold: options.alphaThreshold, bins: options.orientationBins)
         }
 
+        if mesh.isTriangular {
+            var tris: [(Int, Int, Int)] = []
+            tris.reserveCapacity(nElem)
+            for el in mesh.elements {
+                tris.append((el.nodes.0, el.nodes.1, el.nodes.2))
+            }
+            let input = MeshInput(
+                nodeX: mesh.nodeX,
+                nodeY: mesh.nodeY,
+                quads: [],
+                tris: tris,
+                triPhysicalCoords: mesh.elemPhysicalCoords,
+                structuredCellCoords: nil,
+                canonicalNodeID: { $0 },
+                alpha: alphaAtNodes.prefix(nNodes).map { $0.isFinite ? $0 : 0.0 },
+                xMin: mesh.xMin,
+                yMin: mesh.yMin,
+                lx: mesh.lx,
+                ly: mesh.ly,
+                periodicX: mesh.bcX == .periodic,
+                periodicY: mesh.bcY == .periodic,
+                isUnstructured: true,
+                hasPerturbedVertices: true,
+                refNx: 0,
+                refNy: 0,
+                ell: max(0.0, ell)
+            )
+            return runAnalysis(input: input, options: options)
+        }
+
         var quads: [(Int, Int, Int, Int)] = []
         quads.reserveCapacity(nElem)
         var cellCoords: [(Int, Int)]? = mesh.isStructured ? [] : nil
@@ -254,6 +284,94 @@ public enum CrackTopologyAnalyzer2D {
     ) -> CrackTopologyResult2D? {
         guard snapshot.isPhaseField, let alpha = snapshot.alpha else { return nil }
         let ell = snapshot.pfEll > 0.0 ? snapshot.pfEll : (snapshot.lx / Double(max(1, snapshot.nx)) * 2.0)
+
+        if snapshot.isUnstructured,
+           let tIdx = snapshot.triIndices,
+           let vx = snapshot.vertexX,
+           let vy = snapshot.vertexY,
+           !tIdx.isEmpty,
+           vx.count == vy.count,
+           alpha.count >= vx.count {
+            let nElem = tIdx.count / 3
+            var tris: [(Int, Int, Int)] = []
+            tris.reserveCapacity(nElem)
+            for e in 0..<nElem {
+                let b = e * 3
+                tris.append((Int(tIdx[b]), Int(tIdx[b + 1]), Int(tIdx[b + 2])))
+            }
+            let perX = snapshot.periodicX
+            let perY = snapshot.periodicY
+            let canonical: (Int) -> Int
+            if perX || perY {
+                let tol = max(1e-9, 1e-5 * min(snapshot.lx, snapshot.ly))
+                let invTol = 1.0 / tol
+                struct QKey: Hashable { let ix: Int64; let iy: Int64 }
+                var buckets: [QKey: [Int]] = [:]
+                buckets.reserveCapacity(vx.count)
+                var wx = [Double](repeating: 0.0, count: vx.count)
+                var wy = [Double](repeating: 0.0, count: vx.count)
+                var canonIDs = [Int](repeating: 0, count: vx.count)
+                for i in 0..<vx.count {
+                    var x = vx[i]
+                    var y = vy[i]
+                    if perX { x = wrapCoord(x, minVal: snapshot.xMin, period: snapshot.lx) }
+                    if perY { y = wrapCoord(y, minVal: snapshot.yMin, period: snapshot.ly) }
+                    if perX && abs((x - snapshot.xMin) - snapshot.lx) <= tol { x = snapshot.xMin }
+                    if perY && abs((y - snapshot.yMin) - snapshot.ly) <= tol { y = snapshot.yMin }
+                    wx[i] = x
+                    wy[i] = y
+                    let ix = Int64(((x - snapshot.xMin) * invTol).rounded())
+                    let iy = Int64(((y - snapshot.yMin) * invTol).rounded())
+                    var matched = -1
+                    outer: for dx in Int64(-1)...Int64(1) {
+                        for dy in Int64(-1)...Int64(1) {
+                            guard let arr = buckets[QKey(ix: ix + dx, iy: iy + dy)] else { continue }
+                            for cand in arr {
+                                var rx = x - wx[cand]
+                                var ry = y - wy[cand]
+                                if perX { rx -= snapshot.lx * (rx / snapshot.lx).rounded() }
+                                if perY { ry -= snapshot.ly * (ry / snapshot.ly).rounded() }
+                                if hypot(rx, ry) < tol {
+                                    matched = cand
+                                    break outer
+                                }
+                            }
+                        }
+                    }
+                    if matched >= 0 {
+                        canonIDs[i] = matched
+                    } else {
+                        buckets[QKey(ix: ix, iy: iy), default: []].append(i)
+                        canonIDs[i] = i
+                    }
+                }
+                canonical = { idx in (idx >= 0 && idx < canonIDs.count) ? canonIDs[idx] : idx }
+            } else {
+                canonical = { $0 }
+            }
+            let input = MeshInput(
+                nodeX: vx,
+                nodeY: vy,
+                quads: [],
+                tris: tris,
+                triPhysicalCoords: nil,
+                structuredCellCoords: nil,
+                canonicalNodeID: canonical,
+                alpha: alpha.map { $0.isFinite ? $0 : 0.0 },
+                xMin: snapshot.xMin,
+                yMin: snapshot.yMin,
+                lx: snapshot.lx,
+                ly: snapshot.ly,
+                periodicX: perX,
+                periodicY: perY,
+                isUnstructured: true,
+                hasPerturbedVertices: true,
+                refNx: 0,
+                refNy: 0,
+                ell: ell
+            )
+            return runAnalysis(input: input, options: options)
+        }
 
         if snapshot.isUnstructured,
            let qIdx = snapshot.quadIndices,
@@ -408,6 +526,8 @@ public enum CrackTopologyAnalyzer2D {
         let nodeX: [Double]
         let nodeY: [Double]
         let quads: [(Int, Int, Int, Int)]
+        var tris: [(Int, Int, Int)]? = nil
+        var triPhysicalCoords: [((Double, Double), (Double, Double), (Double, Double))]? = nil
         let structuredCellCoords: [(Int, Int)]?
         let canonicalNodeID: (Int) -> Int
         let alpha: [Double]
@@ -460,7 +580,8 @@ public enum CrackTopologyAnalyzer2D {
             maxRasterSide: rawOptions.maxRasterSide,
             orientationBins: rawOptions.orientationBins
         )
-        let nElem = input.quads.count
+        let trisOpt = input.tris
+        let nElem = trisOpt?.count ?? input.quads.count
         guard nElem > 0, input.lx > 0.0, input.ly > 0.0 else {
             return emptyResult(alphaThreshold: options.alphaThreshold, bins: options.orientationBins)
         }
@@ -476,53 +597,93 @@ public enum CrackTopologyAnalyzer2D {
         var totalArea = 0.0
         var intactArea = 0.0
 
-        for e in 0..<nElem {
-            let (n0, n1, n2, n3) = input.quads[e]
-            let x0 = input.nodeX[n0], y0 = input.nodeY[n0]
-            var xs = (x0, input.nodeX[n1], input.nodeX[n2], input.nodeX[n3])
-            var ys = (y0, input.nodeY[n1], input.nodeY[n2], input.nodeY[n3])
-            if input.periodicX {
-                xs.1 = unwrapPeriodic(xs.1, ref: x0, period: input.lx)
-                xs.2 = unwrapPeriodic(xs.2, ref: x0, period: input.lx)
-                xs.3 = unwrapPeriodic(xs.3, ref: x0, period: input.lx)
+        if let tris = trisOpt {
+            let phys = input.triPhysicalCoords
+            for e in 0..<nElem {
+                let (n0, n1, n2) = tris[e]
+                let x0: Double, y0: Double, x1: Double, y1: Double, x2: Double, y2: Double
+                if let p = phys, e < p.count {
+                    let c = p[e]
+                    x0 = c.0.0; y0 = c.0.1; x1 = c.1.0; y1 = c.1.1; x2 = c.2.0; y2 = c.2.1
+                } else {
+                    let rx = input.nodeX[n0], ry = input.nodeY[n0]
+                    x0 = rx; y0 = ry
+                    x1 = input.periodicX ? unwrapPeriodic(input.nodeX[n1], ref: rx, period: input.lx) : input.nodeX[n1]
+                    x2 = input.periodicX ? unwrapPeriodic(input.nodeX[n2], ref: rx, period: input.lx) : input.nodeX[n2]
+                    y1 = input.periodicY ? unwrapPeriodic(input.nodeY[n1], ref: ry, period: input.ly) : input.nodeY[n1]
+                    y2 = input.periodicY ? unwrapPeriodic(input.nodeY[n2], ref: ry, period: input.ly) : input.nodeY[n2]
+                }
+                let a = 0.5 * abs((x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0))
+                let safeA = max(0.0, a.isFinite ? a : 0.0)
+                elemArea[e] = safeA
+                let minEX = min(x0, min(x1, x2)), maxEX = max(x0, max(x1, x2))
+                let minEY = min(y0, min(y1, y2)), maxEY = max(y0, max(y1, y2))
+                let exSpan = max(0.0, maxEX - minEX)
+                let eySpan = max(0.0, maxEY - minEY)
+                elemIxx[e] = safeA * (exSpan * exSpan / 18.0)
+                elemIyy[e] = safeA * (eySpan * eySpan / 18.0)
+                var cx = (x0 + x1 + x2) / 3.0
+                var cy = (y0 + y1 + y2) / 3.0
+                if input.periodicX { cx = wrapCoord(cx, minVal: input.xMin, period: input.lx) }
+                if input.periodicY { cy = wrapCoord(cy, minVal: input.yMin, period: input.ly) }
+                elemCX[e] = cx
+                elemCY[e] = cy
+                let am = (input.alpha[n0] + input.alpha[n1] + input.alpha[n2]) / 3.0
+                elemAlpha[e] = am
+                let intact = am < options.alphaThreshold
+                elemIntact[e] = intact
+                totalArea += safeA
+                if intact { intactArea += safeA }
             }
-            if input.periodicY {
-                ys.1 = unwrapPeriodic(ys.1, ref: y0, period: input.ly)
-                ys.2 = unwrapPeriodic(ys.2, ref: y0, period: input.ly)
-                ys.3 = unwrapPeriodic(ys.3, ref: y0, period: input.ly)
+        } else {
+            for e in 0..<nElem {
+                let (n0, n1, n2, n3) = input.quads[e]
+                let x0 = input.nodeX[n0], y0 = input.nodeY[n0]
+                var xs = (x0, input.nodeX[n1], input.nodeX[n2], input.nodeX[n3])
+                var ys = (y0, input.nodeY[n1], input.nodeY[n2], input.nodeY[n3])
+                if input.periodicX {
+                    xs.1 = unwrapPeriodic(xs.1, ref: x0, period: input.lx)
+                    xs.2 = unwrapPeriodic(xs.2, ref: x0, period: input.lx)
+                    xs.3 = unwrapPeriodic(xs.3, ref: x0, period: input.lx)
+                }
+                if input.periodicY {
+                    ys.1 = unwrapPeriodic(ys.1, ref: y0, period: input.ly)
+                    ys.2 = unwrapPeriodic(ys.2, ref: y0, period: input.ly)
+                    ys.3 = unwrapPeriodic(ys.3, ref: y0, period: input.ly)
+                }
+                let a = 0.5 * abs(
+                    (xs.0 * ys.1 - xs.1 * ys.0) +
+                    (xs.1 * ys.2 - xs.2 * ys.1) +
+                    (xs.2 * ys.3 - xs.3 * ys.2) +
+                    (xs.3 * ys.0 - xs.0 * ys.3)
+                )
+                let safeA = max(0.0, a.isFinite ? a : 0.0)
+                elemArea[e] = safeA
+                let minEX = min(min(xs.0, xs.1), min(xs.2, xs.3))
+                let maxEX = max(max(xs.0, xs.1), max(xs.2, xs.3))
+                let minEY = min(min(ys.0, ys.1), min(ys.2, ys.3))
+                let maxEY = max(max(ys.0, ys.1), max(ys.2, ys.3))
+                let exSpan = max(0.0, maxEX - minEX)
+                let eySpan = max(0.0, maxEY - minEY)
+                elemIxx[e] = safeA * (exSpan * exSpan / 12.0)
+                elemIyy[e] = safeA * (eySpan * eySpan / 12.0)
+                var cx = 0.25 * (xs.0 + xs.1 + xs.2 + xs.3)
+                var cy = 0.25 * (ys.0 + ys.1 + ys.2 + ys.3)
+                if input.periodicX {
+                    cx = wrapCoord(cx, minVal: input.xMin, period: input.lx)
+                }
+                if input.periodicY {
+                    cy = wrapCoord(cy, minVal: input.yMin, period: input.ly)
+                }
+                elemCX[e] = cx
+                elemCY[e] = cy
+                let am = 0.25 * (input.alpha[n0] + input.alpha[n1] + input.alpha[n2] + input.alpha[n3])
+                elemAlpha[e] = am
+                let intact = am < options.alphaThreshold
+                elemIntact[e] = intact
+                totalArea += safeA
+                if intact { intactArea += safeA }
             }
-            let a = 0.5 * abs(
-                (xs.0 * ys.1 - xs.1 * ys.0) +
-                (xs.1 * ys.2 - xs.2 * ys.1) +
-                (xs.2 * ys.3 - xs.3 * ys.2) +
-                (xs.3 * ys.0 - xs.0 * ys.3)
-            )
-            let safeA = max(0.0, a.isFinite ? a : 0.0)
-            elemArea[e] = safeA
-            let minEX = min(min(xs.0, xs.1), min(xs.2, xs.3))
-            let maxEX = max(max(xs.0, xs.1), max(xs.2, xs.3))
-            let minEY = min(min(ys.0, ys.1), min(ys.2, ys.3))
-            let maxEY = max(max(ys.0, ys.1), max(ys.2, ys.3))
-            let exSpan = max(0.0, maxEX - minEX)
-            let eySpan = max(0.0, maxEY - minEY)
-            elemIxx[e] = safeA * (exSpan * exSpan / 12.0)
-            elemIyy[e] = safeA * (eySpan * eySpan / 12.0)
-            var cx = 0.25 * (xs.0 + xs.1 + xs.2 + xs.3)
-            var cy = 0.25 * (ys.0 + ys.1 + ys.2 + ys.3)
-            if input.periodicX {
-                cx = wrapCoord(cx, minVal: input.xMin, period: input.lx)
-            }
-            if input.periodicY {
-                cy = wrapCoord(cy, minVal: input.yMin, period: input.ly)
-            }
-            elemCX[e] = cx
-            elemCY[e] = cy
-            let am = 0.25 * (input.alpha[n0] + input.alpha[n1] + input.alpha[n2] + input.alpha[n3])
-            elemAlpha[e] = am
-            let intact = am < options.alphaThreshold
-            elemIntact[e] = intact
-            totalArea += safeA
-            if intact { intactArea += safeA }
         }
 
         // 2. Canonical edge incidence for exact fragment BFS (works on periodic & unstructured meshes)
@@ -531,24 +692,58 @@ public enum CrackTopologyAnalyzer2D {
         var elemEdgeLengths: [[Double]] = Array(repeating: [0, 0, 0, 0], count: nElem)
         var elemEdgeKeys: [[EdgeKey]] = Array(repeating: [], count: nElem)
 
-        for e in 0..<nElem {
-            let (n0, n1, n2, n3) = input.quads[e]
-            let rawNodes = [n0, n1, n2, n3]
-            var keys: [EdgeKey] = []
-            keys.reserveCapacity(4)
-            for k in 0..<4 {
-                let u = rawNodes[k]
-                let v = rawNodes[(k + 1) & 3]
-                let key = EdgeKey(input.canonicalNodeID(u), input.canonicalNodeID(v))
-                keys.append(key)
-                edgeOwners[key, default: []].append(e)
-                var dx = input.nodeX[v] - input.nodeX[u]
-                var dy = input.nodeY[v] - input.nodeY[u]
-                if input.periodicX { dx -= (dx / input.lx).rounded() * input.lx }
-                if input.periodicY { dy -= (dy / input.ly).rounded() * input.ly }
-                elemEdgeLengths[e][k] = hypot(dx, dy)
+        if let tris = trisOpt {
+            let phys = input.triPhysicalCoords
+            for e in 0..<nElem {
+                let (n0, n1, n2) = tris[e]
+                let rawNodes = (n0, n1, n2)
+                var keys: [EdgeKey] = []
+                keys.reserveCapacity(3)
+                let edges = [(rawNodes.0, rawNodes.1), (rawNodes.1, rawNodes.2), (rawNodes.2, rawNodes.0)]
+                let pCoords: ((Double, Double), (Double, Double), (Double, Double))? = (phys != nil && e < phys!.count) ? phys![e] : nil
+                let pxArr = pCoords.map { [$0.0, $0.1, $0.2] }
+                for k in 0..<3 {
+                    let (u, v) = edges[k]
+                    let key = EdgeKey(input.canonicalNodeID(u), input.canonicalNodeID(v))
+                    keys.append(key)
+                    edgeOwners[key, default: []].append(e)
+                    var dx: Double
+                    var dy: Double
+                    if let pc = pxArr {
+                        let p0 = pc[k]
+                        let p1 = pc[(k + 1) % 3]
+                        dx = p1.0 - p0.0
+                        dy = p1.1 - p0.1
+                    } else {
+                        dx = input.nodeX[v] - input.nodeX[u]
+                        dy = input.nodeY[v] - input.nodeY[u]
+                        if input.periodicX { dx -= (dx / input.lx).rounded() * input.lx }
+                        if input.periodicY { dy -= (dy / input.ly).rounded() * input.ly }
+                    }
+                    elemEdgeLengths[e][k] = hypot(dx, dy)
+                }
+                elemEdgeKeys[e] = keys
             }
-            elemEdgeKeys[e] = keys
+        } else {
+            for e in 0..<nElem {
+                let (n0, n1, n2, n3) = input.quads[e]
+                let rawNodes = [n0, n1, n2, n3]
+                var keys: [EdgeKey] = []
+                keys.reserveCapacity(4)
+                for k in 0..<4 {
+                    let u = rawNodes[k]
+                    let v = rawNodes[(k + 1) & 3]
+                    let key = EdgeKey(input.canonicalNodeID(u), input.canonicalNodeID(v))
+                    keys.append(key)
+                    edgeOwners[key, default: []].append(e)
+                    var dx = input.nodeX[v] - input.nodeX[u]
+                    var dy = input.nodeY[v] - input.nodeY[u]
+                    if input.periodicX { dx -= (dx / input.lx).rounded() * input.lx }
+                    if input.periodicY { dy -= (dy / input.ly).rounded() * input.ly }
+                    elemEdgeLengths[e][k] = hypot(dx, dy)
+                }
+                elemEdgeKeys[e] = keys
+            }
         }
 
         // Compute connected components of intact elements
@@ -587,7 +782,7 @@ public enum CrackTopologyAnalyzer2D {
                 sumAY += ae * relY[e]
 
                 let keys = elemEdgeKeys[e]
-                for k in 0..<4 {
+                for k in 0..<keys.count {
                     let key = keys[k]
                     let owners = edgeOwners[key] ?? []
                     if owners.count == 1 {
@@ -802,9 +997,10 @@ public enum CrackTopologyAnalyzer2D {
         }
 
         // General isotropic grid (unstructured, carved, jittered, or non-square aspect ratio)
+        let nElemRaster = input.tris?.count ?? input.quads.count
         let approxSide: Int
         if input.isUnstructured {
-            approxSide = Int((sqrt(Double(max(1, input.quads.count))) * 1.4).rounded())
+            approxSide = Int((sqrt(Double(max(1, nElemRaster))) * 1.4).rounded())
         } else {
             let refLong = max(input.refNx, input.refNy)
             approxSide = max(refLong, 64)
@@ -818,6 +1014,79 @@ public enum CrackTopologyAnalyzer2D {
 
         var domainMask = [Bool](repeating: false, count: w * ht)
         var crackMask = [Bool](repeating: false, count: w * ht)
+
+        if let tris = input.tris {
+            let phys = input.triPhysicalCoords
+            for e in 0..<tris.count {
+                let (n0, n1, n2) = tris[e]
+                let x0: Double, y0: Double, x1: Double, y1: Double, x2: Double, y2: Double
+                if let p = phys, e < p.count {
+                    let c = p[e]
+                    x0 = c.0.0; y0 = c.0.1; x1 = c.1.0; y1 = c.1.1; x2 = c.2.0; y2 = c.2.1
+                } else {
+                    let rx = input.nodeX[n0], ry = input.nodeY[n0]
+                    x0 = rx; y0 = ry
+                    x1 = input.periodicX ? unwrapPeriodic(input.nodeX[n1], ref: rx, period: lx) : input.nodeX[n1]
+                    x2 = input.periodicX ? unwrapPeriodic(input.nodeX[n2], ref: rx, period: lx) : input.nodeX[n2]
+                    y1 = input.periodicY ? unwrapPeriodic(input.nodeY[n1], ref: ry, period: ly) : input.nodeY[n1]
+                    y2 = input.periodicY ? unwrapPeriodic(input.nodeY[n2], ref: ry, period: ly) : input.nodeY[n2]
+                }
+                let det = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
+                guard abs(det) > 1e-24 else { continue }
+                let invDet = 1.0 / det
+                let minX = min(x0, min(x1, x2)), maxX = max(x0, max(x1, x2))
+                let minY = min(y0, min(y1, y2)), maxY = max(y0, max(y1, y2))
+                guard minX.isFinite && maxX.isFinite && minY.isFinite && maxY.isFinite else { continue }
+                var ix0 = Int(floor((minX - input.xMin) / dx))
+                var ix1 = Int(ceil((maxX - input.xMin) / dx))
+                var iy0 = Int(floor((minY - input.yMin) / dy))
+                var iy1 = Int(ceil((maxY - input.yMin) / dy))
+                if input.periodicX {
+                    if ix1 - ix0 >= w { ix0 = 0; ix1 = w - 1 }
+                } else {
+                    ix0 = max(0, ix0); ix1 = min(w - 1, ix1)
+                }
+                if input.periodicY {
+                    if iy1 - iy0 >= ht { iy0 = 0; iy1 = ht - 1 }
+                } else {
+                    iy0 = max(0, iy0); iy1 = min(ht - 1, iy1)
+                }
+                if ix0 > ix1 || iy0 > iy1 { continue }
+
+                let a0 = input.alpha[n0], a1 = input.alpha[n1], a2 = input.alpha[n2]
+                let isElemAllHigh = min(a0, min(a1, a2)) >= alphaThreshold
+                let isElemAllLow = max(a0, max(a1, a2)) < alphaThreshold
+
+                for iy in iy0...iy1 {
+                    let py = input.yMin + (Double(iy) + 0.5) * dy
+                    let wy = input.periodicY ? (((iy % ht) + ht) % ht) : iy
+                    let row = wy * w
+                    for ix in ix0...ix1 {
+                        let px = input.xMin + (Double(ix) + 0.5) * dx
+                        let wx = input.periodicX ? (((ix % w) + w) % w) : ix
+                        let l0 = ((y1 - y2) * (px - x2) + (x2 - x1) * (py - y2)) * invDet
+                        let l1 = ((y2 - y0) * (px - x2) + (x0 - x2) * (py - y2)) * invDet
+                        let l2 = 1.0 - l0 - l1
+                        if l0 >= -1e-9 && l1 >= -1e-9 && l2 >= -1e-9 {
+                            domainMask[row + wx] = true
+                            if isElemAllHigh {
+                                crackMask[row + wx] = true
+                            } else if !isElemAllLow {
+                                if l0 * a0 + l1 * a1 + l2 * a2 >= alphaThreshold {
+                                    crackMask[row + wx] = true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return RasterGrid(
+                width: w, height: ht,
+                xMin: input.xMin, yMin: input.yMin,
+                dx: dx, dy: dy, lx: lx, ly: ly,
+                domainMask: domainMask, crackMask: crackMask
+            )
+        }
 
         for e in 0..<input.quads.count {
             let (n0, n1, n2, n3) = input.quads[e]

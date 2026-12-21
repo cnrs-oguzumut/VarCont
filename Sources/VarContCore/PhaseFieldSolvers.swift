@@ -715,7 +715,7 @@ public enum PhaseFieldSolvers {
         } else if kFull.n > 1500 {
             let kQuery = min(max(trackedEigsCount, 6), max(1, freeCount))
             var deflateModes: [[Double]] = []
-            if model.mesh.isStructured && !model.mesh.pinRigidModes && model.kFound == 0.0 && model.mesh.bcX == .periodic && model.mesh.bcY == .periodic {
+            if !model.mesh.pinRigidModes && model.kFound == 0.0 && model.mesh.bcX == .periodic && model.mesh.bcY == .periodic {
                 var r1 = [Double](repeating: 0.0, count: kFull.n)
                 var r2 = [Double](repeating: 0.0, count: kFull.n)
                 for nd in 0..<model.mesh.nNodes {

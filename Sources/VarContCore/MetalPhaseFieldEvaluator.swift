@@ -531,6 +531,8 @@ private final class MetalPhaseFieldContext: @unchecked Sendable {
         uint hasCustomLift;  // 0: e0, 1: liftGPs
         uint hasDeltaU0;     // 0: zero, 1: duGPs
         uint wKind;          // 0: AT2, 1: AT1, 2: Wu (2a-a^2)
+        uint nodesPerElem;   // 4: Q1 quad, 3: P1 triangle
+        uint gpPerElem;      // 4: Q1 2x2 Gauss, 3: P1 Dunavant-3
         uint _pad1;
 
         df mu;
@@ -578,11 +580,16 @@ private final class MetalPhaseFieldContext: @unchecked Sendable {
         int n[4] = { nds.x, nds.y, nds.z, nds.w };
         df u1[4], u2[4], aN[4];
         df f1[4], f2[4], fa[4];
+        int npe = int(P.nodesPerElem);
         for (int i = 0; i < 4; ++i) {
-            int4 d = dofs[n[i]];
-            u1[i] = (d.x >= 0) ? df_make(zHi[d.x], zLo[d.x]) : df{ 0.0f, 0.0f };
-            u2[i] = (d.y >= 0) ? df_make(zHi[d.y], zLo[d.y]) : df{ 0.0f, 0.0f };
-            aN[i] = (d.z >= 0) ? df_make(zHi[d.z], zLo[d.z]) : df{ 0.0f, 0.0f };
+            if (i < npe && n[i] >= 0) {
+                int4 d = dofs[n[i]];
+                u1[i] = (d.x >= 0) ? df_make(zHi[d.x], zLo[d.x]) : df{ 0.0f, 0.0f };
+                u2[i] = (d.y >= 0) ? df_make(zHi[d.y], zLo[d.y]) : df{ 0.0f, 0.0f };
+                aN[i] = (d.z >= 0) ? df_make(zHi[d.z], zLo[d.z]) : df{ 0.0f, 0.0f };
+            } else {
+                u1[i] = { 0.0f, 0.0f }; u2[i] = { 0.0f, 0.0f }; aN[i] = { 0.0f, 0.0f };
+            }
             f1[i] = { 0.0f, 0.0f }; f2[i] = { 0.0f, 0.0f }; fa[i] = { 0.0f, 0.0f };
         }
 
@@ -592,10 +599,10 @@ private final class MetalPhaseFieldContext: @unchecked Sendable {
 
         df eEl = { 0.0f, 0.0f }, eFr = { 0.0f, 0.0f }, eSub = { 0.0f, 0.0f }, sMac = { 0.0f, 0.0f };
         df cOne = { 1.0f, 0.0f }, cHalf = { 0.5f, 0.0f };
-        uint nGP = P.nElems * 4u;
-        uint gpBase = ei * 4u;
+        uint nGP = P.nElems * P.gpPerElem;
+        uint gpBase = ei * P.gpPerElem;
 
-        for (uint g = 0u; g < 4u; ++g) {
+        for (uint g = 0u; g < P.gpPerElem; ++g) {
             uint flatGP = gpBase + g;
             uint off = flatGP * 13u;
             df wt = gpData[off + 0u];
@@ -1005,6 +1012,8 @@ private final class MetalPhaseFieldContext: @unchecked Sendable {
         uint hasSubLift;     // 0: e0, 1: subLiftGPs
         uint hasDeltaU0;     // 0: zero, 1: duGPs
         uint wKind;          // 0: AT2, 1: AT1, 2: Wu (2a-a^2)
+        uint nodesPerElem;   // 4: Q1 quad, 3: P1 triangle
+        uint gpPerElem;      // 4: Q1 2x2 Gauss, 3: P1 Dunavant-3
         uint _pad1;
 
         df mu;
@@ -1074,16 +1083,25 @@ private final class MetalPhaseFieldContext: @unchecked Sendable {
 
         df wf1[4], wf2[4], aN[4], ws1[4], ws2[4];
         df f_wf1[4], f_wf2[4], f_a[4], f_ws1[4], f_ws2[4];
+        int npe = int(P.nodesPerElem);
         for (int i = 0; i < 4; ++i) {
-            int4 fd = filmDOFs[fn[i]];
-            wf1[i] = (fd.x >= 0) ? df_make(zHi[fd.x], zLo[fd.x]) : df{ 0.0f, 0.0f };
-            wf2[i] = (fd.y >= 0) ? df_make(zHi[fd.y], zLo[fd.y]) : df{ 0.0f, 0.0f };
-            aN[i]  = (fd.z >= 0) ? df_make(zHi[fd.z], zLo[fd.z]) : df{ 0.0f, 0.0f };
-            int4 sd = subDOFs[sn[i]];
-            int sIdx1 = (sd.x >= 0) ? (int(P.nFilmDOFs) + sd.x) : -1;
-            int sIdx2 = (sd.y >= 0) ? (int(P.nFilmDOFs) + sd.y) : -1;
-            ws1[i] = (sIdx1 >= 0) ? df_make(zHi[sIdx1], zLo[sIdx1]) : df{ 0.0f, 0.0f };
-            ws2[i] = (sIdx2 >= 0) ? df_make(zHi[sIdx2], zLo[sIdx2]) : df{ 0.0f, 0.0f };
+            if (i < npe && fn[i] >= 0) {
+                int4 fd = filmDOFs[fn[i]];
+                wf1[i] = (fd.x >= 0) ? df_make(zHi[fd.x], zLo[fd.x]) : df{ 0.0f, 0.0f };
+                wf2[i] = (fd.y >= 0) ? df_make(zHi[fd.y], zLo[fd.y]) : df{ 0.0f, 0.0f };
+                aN[i]  = (fd.z >= 0) ? df_make(zHi[fd.z], zLo[fd.z]) : df{ 0.0f, 0.0f };
+            } else {
+                wf1[i] = {0,0}; wf2[i] = {0,0}; aN[i] = {0,0};
+            }
+            if (i < npe && sn[i] >= 0) {
+                int4 sd = subDOFs[sn[i]];
+                int sIdx1 = (sd.x >= 0) ? (int(P.nFilmDOFs) + sd.x) : -1;
+                int sIdx2 = (sd.y >= 0) ? (int(P.nFilmDOFs) + sd.y) : -1;
+                ws1[i] = (sIdx1 >= 0) ? df_make(zHi[sIdx1], zLo[sIdx1]) : df{ 0.0f, 0.0f };
+                ws2[i] = (sIdx2 >= 0) ? df_make(zHi[sIdx2], zLo[sIdx2]) : df{ 0.0f, 0.0f };
+            } else {
+                ws1[i] = {0,0}; ws2[i] = {0,0};
+            }
             f_wf1[i] = {0,0}; f_wf2[i] = {0,0}; f_a[i] = {0,0}; f_ws1[i] = {0,0}; f_ws2[i] = {0,0};
         }
 
@@ -1093,10 +1111,10 @@ private final class MetalPhaseFieldContext: @unchecked Sendable {
 
         df eElF={0,0}, eFr={0,0}, eInt={0,0}, eSub={0,0}, sFilm={0,0}, sSub={0,0};
         df cOne = { 1.0f, 0.0f }, cHalf = { 0.5f, 0.0f };
-        uint nGP = P.nElems * 4u;
-        uint gpBase = ei * 4u;
+        uint nGP = P.nElems * P.gpPerElem;
+        uint gpBase = ei * P.gpPerElem;
 
-        for (uint g = 0u; g < 4u; ++g) {
+        for (uint g = 0u; g < P.gpPerElem; ++g) {
             uint flatGP = gpBase + g;
             uint off = flatGP * 13u;
 
@@ -2223,28 +2241,32 @@ private func buildMeshCSRAndGPBuffers(
 )? {
     let nElems = mesh.elements.count
     let nNodes = mesh.nNodes
+    let npe = mesh.nodesPerElement
+    let gpPerElem = mesh.gpPerElement
+    let nGP = nElems * gpPerElem
     guard nElems > 0, nNodes > 0 else { return nil }
 
     guard let nodesBuf = device.makeBuffer(length: nElems * MemoryLayout<SIMD4<Int32>>.stride, options: .storageModeShared),
           let dofsBuf = device.makeBuffer(length: nNodes * MemoryLayout<SIMD4<Int32>>.stride, options: .storageModeShared),
-          let gpBuf = device.makeBuffer(length: nElems * 4 * 13 * MemoryLayout<DFHost>.stride, options: .storageModeShared),
+          let gpBuf = device.makeBuffer(length: max(1, nGP) * 13 * MemoryLayout<DFHost>.stride, options: .storageModeShared),
           let rowPtrBuf = device.makeBuffer(length: (nNodes + 1) * MemoryLayout<UInt32>.stride, options: .storageModeShared),
-          let incSlotBuf = device.makeBuffer(length: nElems * 4 * MemoryLayout<UInt32>.stride, options: .storageModeShared) else {
+          let incSlotBuf = device.makeBuffer(length: max(1, nElems * npe) * MemoryLayout<UInt32>.stride, options: .storageModeShared) else {
         return nil
     }
 
     let nPtr = nodesBuf.contents().bindMemory(to: SIMD4<Int32>.self, capacity: nElems)
-    let gpPtr = gpBuf.contents().bindMemory(to: DFHost.self, capacity: nElems * 4 * 13)
+    let gpPtr = gpBuf.contents().bindMemory(to: DFHost.self, capacity: max(1, nGP) * 13)
     var counts = [UInt32](repeating: 0, count: nNodes)
 
     for ei in 0..<nElems {
         let elem = mesh.elements[ei]
         let (a, b, c, d) = elem.nodes
         nPtr[ei] = SIMD4(Int32(a), Int32(b), Int32(c), Int32(d))
-        counts[a] += 1; counts[b] += 1; counts[c] += 1; counts[d] += 1
+        counts[a] += 1; counts[b] += 1; counts[c] += 1
+        if npe >= 4 && d >= 0 { counts[d] += 1 }
 
-        let gpBase = ei * 4
-        for g in 0..<4 {
+        let gpBase = ei * gpPerElem
+        for g in 0..<gpPerElem {
             let gp = elem.gaussPoints[g]
             let off = (gpBase + g) * 13
             gpPtr[off + 0] = dfHost(gp.weight)
@@ -2283,18 +2305,18 @@ private func buildMeshCSRAndGPBuffers(
     rPtr[nNodes] = acc
 
     var cursor = [UInt32](repeating: 0, count: nNodes)
-    let iPtr = incSlotBuf.contents().bindMemory(to: UInt32.self, capacity: nElems * 4)
+    let iPtr = incSlotBuf.contents().bindMemory(to: UInt32.self, capacity: max(1, nElems * npe))
     for ei in 0..<nElems {
         let nds = mesh.elements[ei].nodes
         let slotBase = ei * 4
-        let arr = (nds.0, nds.1, nds.2, nds.3)
-        let pos0 = Int(rPtr[arr.0] + cursor[arr.0]); cursor[arr.0] += 1; iPtr[pos0] = UInt32(slotBase + 0)
-        let pos1 = Int(rPtr[arr.1] + cursor[arr.1]); cursor[arr.1] += 1; iPtr[pos1] = UInt32(slotBase + 1)
-        let pos2 = Int(rPtr[arr.2] + cursor[arr.2]); cursor[arr.2] += 1; iPtr[pos2] = UInt32(slotBase + 2)
-        let pos3 = Int(rPtr[arr.3] + cursor[arr.3]); cursor[arr.3] += 1; iPtr[pos3] = UInt32(slotBase + 3)
+        let pos0 = Int(rPtr[nds.0] + cursor[nds.0]); cursor[nds.0] += 1; iPtr[pos0] = UInt32(slotBase + 0)
+        let pos1 = Int(rPtr[nds.1] + cursor[nds.1]); cursor[nds.1] += 1; iPtr[pos1] = UInt32(slotBase + 1)
+        let pos2 = Int(rPtr[nds.2] + cursor[nds.2]); cursor[nds.2] += 1; iPtr[pos2] = UInt32(slotBase + 2)
+        if npe >= 4 && nds.3 >= 0 {
+            let pos3 = Int(rPtr[nds.3] + cursor[nds.3]); cursor[nds.3] += 1; iPtr[pos3] = UInt32(slotBase + 3)
+        }
     }
 
-    let nGP = nElems * 4
     let liftCount = (mesh.elemGPLiftingStrain != nil) ? nGP * 3 : 3
     let duCount = (mesh.elemGPInterfaceDeltaU0 != nil) ? nGP * 2 : 2
     guard let liftBuf = device.makeBuffer(length: liftCount * MemoryLayout<DFHost>.stride, options: .storageModeShared),
@@ -2381,6 +2403,8 @@ internal final class MetalPhaseField3DEvaluator: @unchecked Sendable {
         var hasCustomLift: UInt32
         var hasDeltaU0: UInt32
         var wKind: UInt32 = 0
+        var nodesPerElem: UInt32 = 4
+        var gpPerElem: UInt32 = 4
         var _pad1: UInt32 = 0
 
         var mu: DFHost
@@ -2411,6 +2435,7 @@ internal final class MetalPhaseField3DEvaluator: @unchecked Sendable {
     let nElems: Int
     let nNodes: Int
     let nFree: Int
+    let gpPerElem: Int
     let splitCodeVal: UInt32
     let usesSubHist: Bool
     let nGroups: Int
@@ -2454,7 +2479,8 @@ internal final class MetalPhaseField3DEvaluator: @unchecked Sendable {
         let nElems = model.mesh.elements.count
         let nNodes = model.mesh.nNodes
         let nFree = model.mesh.nFree
-        let nGP = nElems * 4
+        let gpPerElem = model.mesh.gpPerElement
+        let nGP = nElems * gpPerElem
         let tgRed = powerOfTwoThreadgroupSize(maxThreads: ctx.pso3DReduce.maxTotalThreadsPerThreadgroup)
         let nGroups = min(256, max(1, (nElems + tgRed - 1) / tgRed))
 
@@ -2506,6 +2532,7 @@ internal final class MetalPhaseField3DEvaluator: @unchecked Sendable {
         self.nElems = nElems
         self.nNodes = nNodes
         self.nFree = nFree
+        self.gpPerElem = gpPerElem
         self.splitCodeVal = sCode
         self.usesSubHist = model.usesPlasticSubstrateHistory
         self.nGroups = nGroups
@@ -2548,6 +2575,8 @@ internal final class MetalPhaseField3DEvaluator: @unchecked Sendable {
             hasCustomLift: (model.mesh.elemGPLiftingStrain?.count == nGP) ? 1 : 0,
             hasDeltaU0: (model.mesh.elemGPInterfaceDeltaU0?.count == nGP) ? 1 : 0,
             wKind: dmgDesc.wKind,
+            nodesPerElem: UInt32(model.mesh.nodesPerElement),
+            gpPerElem: UInt32(gpPerElem),
             mu: .zero,
             lameLam: dfHost(model.material.lameLambda),
             shearG: dfHost(model.material.shearG),
@@ -2588,7 +2617,7 @@ internal final class MetalPhaseField3DEvaluator: @unchecked Sendable {
 
         var params = baseParams
         params.mu = dfHost(mu)
-        let nGP = nElems * 4
+        let nGP = nElems * gpPerElem
         if usesSubHist, let sh = substrateHistory,
            sh.wp1.count == nGP && sh.wp2.count == nGP && sh.p.count == nGP {
             params.hasSubHist = 1
@@ -2719,6 +2748,8 @@ internal final class MetalBilayer5DEvaluator: @unchecked Sendable {
         var hasSubLift: UInt32
         var hasDeltaU0: UInt32
         var wKind: UInt32 = 0
+        var nodesPerElem: UInt32 = 4
+        var gpPerElem: UInt32 = 4
         var _pad1: UInt32 = 0
 
         var mu: DFHost
@@ -2759,6 +2790,7 @@ internal final class MetalBilayer5DEvaluator: @unchecked Sendable {
     private let lock = NSLock()
 
     let nElems: Int
+    let gpPerElem: Int
     let nFilmNodes: Int
     let nSubNodes: Int
     let nFilmDOFs: Int
@@ -2809,6 +2841,8 @@ internal final class MetalBilayer5DEvaluator: @unchecked Sendable {
 
     init?(model: BilayerFracture2DModel) {
         guard model.isMatchedConformal,
+              model.film.mesh.elementTopology == model.subMesh.elementTopology,
+              model.film.mesh.gpPerElement == model.subMesh.gpPerElement,
               let ctx = MetalPhaseFieldContext.shared,
               let sCode = splitCode(for: model.film.material.split),
               model.film.mesh.elements.count > 0,
@@ -2820,7 +2854,8 @@ internal final class MetalBilayer5DEvaluator: @unchecked Sendable {
         }
 
         let nElems = model.film.mesh.elements.count
-        let nGP = nElems * 4
+        let gpPerElem = model.film.mesh.gpPerElement
+        let nGP = nElems * gpPerElem
         let nFree = model.nFreeDOFs
         let tgRed = powerOfTwoThreadgroupSize(maxThreads: ctx.pso5DReduce.maxTotalThreadsPerThreadgroup)
         let nGroups = min(256, max(1, (nElems + tgRed - 1) / tgRed))
@@ -2875,6 +2910,7 @@ internal final class MetalBilayer5DEvaluator: @unchecked Sendable {
 
         self.ctx = ctx
         self.nElems = nElems
+        self.gpPerElem = gpPerElem
         self.nFilmNodes = model.film.mesh.nNodes
         self.nSubNodes = model.subMesh.nNodes
         self.nFilmDOFs = model.nFilmDOFs
@@ -2946,6 +2982,8 @@ internal final class MetalBilayer5DEvaluator: @unchecked Sendable {
             hasSubLift: (model.subMesh.elemGPLiftingStrain?.count == nGP) ? 1 : 0,
             hasDeltaU0: (model.film.mesh.elemGPInterfaceDeltaU0?.count == nGP) ? 1 : 0,
             wKind: dmgDesc.wKind,
+            nodesPerElem: UInt32(model.film.mesh.nodesPerElement),
+            gpPerElem: UInt32(gpPerElem),
             mu: .zero,
             lameLam: dfHost(model.film.material.lameLambda),
             shearG: dfHost(model.film.material.shearG),
@@ -2999,7 +3037,7 @@ internal final class MetalBilayer5DEvaluator: @unchecked Sendable {
 
         var params = baseParams
         params.mu = dfHost(mu)
-        let nGP = nElems * 4
+        let nGP = nElems * gpPerElem
 
         if usesIntHist, let ih = intSlipHistory,
            ih.wp1.count == nGP && ih.wp2.count == nGP && ih.p.count == nGP {

@@ -1,13 +1,49 @@
 import Foundation
 import Accelerate
 
-/// Boundary condition along an axis (`X1` or `X2`) of a rectangular 2D Q1 finite-element domain.
+/// Boundary condition along an axis (`X1` or `X2`) of a rectangular 2D finite-element domain.
 public enum EdgeBC2D: String, CaseIterable, Identifiable, Sendable, Codable {
     case dirichlet = "Dirichlet"
     case natural = "Natural"
     case periodic = "Periodic"
 
     public var id: String { rawValue }
+}
+
+/// Finite-element topology for 2D `QuadMesh2D` (4-node bilinear Q1 quads or 3-node linear P1 triangles).
+public enum ElementTopology2D: String, CaseIterable, Identifiable, Sendable, Codable {
+    case q1Quad = "Q1 Quads"
+    case p1Tri = "P1 Triangles"
+
+    public var id: String { rawValue }
+}
+
+/// Barycentric interpolation rule mapping up to 3 unique FEM nodes onto a periodic display vertex.
+public struct DisplayVertexInterp2D: Sendable, Equatable {
+    public let nodeA: Int
+    public let nodeB: Int
+    public let nodeC: Int
+    public let wA: Double
+    public let wB: Double
+    public let wC: Double
+
+    public init(nodeA: Int, nodeB: Int, t: Double) {
+        self.nodeA = nodeA
+        self.nodeB = nodeB
+        self.nodeC = nodeA
+        self.wA = 1.0 - t
+        self.wB = t
+        self.wC = 0.0
+    }
+
+    public init(nodeA: Int, nodeB: Int, nodeC: Int, wA: Double, wB: Double, wC: Double) {
+        self.nodeA = nodeA
+        self.nodeB = nodeB
+        self.nodeC = nodeC
+        self.wA = wA
+        self.wB = wB
+        self.wC = wC
+    }
 }
 
 /// Precomputed 2x2 Gauss-point shape values and exact isoparametric physical derivatives for a Q1 quadrilateral.
@@ -54,6 +90,16 @@ struct QuadElement2D: Sendable {
 /// **Doubly-Periodic (`Periodic x Periodic`, T^2)** with seamless modulo-`(nx, ny)` wrapping
 /// across all three nodal fields `(w1, w2, alpha)` and zero Lagrange multipliers.
 public struct QuadMesh2D: Sendable {
+    public let elementTopology: ElementTopology2D
+    public let nodesPerElement: Int
+    public let gpPerElement: Int
+    public var isTriangular: Bool { elementTopology == .p1Tri }
+    public var totalGaussPoints: Int { elements.count * gpPerElement }
+    public var elementCount: Int { elements.count }
+    public var triangleNodeTuples: [(Int, Int, Int)] {
+        elements.map { ($0.nodes.0, $0.nodes.1, $0.nodes.2) }
+    }
+
     public let nx: Int
     public let ny: Int
     public let isStructured: Bool
@@ -101,9 +147,89 @@ public struct QuadMesh2D: Sendable {
     /// Precomputed `Delta u_0(X) = u_0^f - u_0^s` at every Gauss point (`4 * elements.count`) when `hasInterfaceDeltaU0`.
     internal let elemGPInterfaceDeltaU0: [(Double, Double)]?
 
-    /// Flat CCW node indices `(n0, n1, n2, n3)` for every element (length `4 * elements.count`) and boundary outline segments (`2 * nBdyEdges`).
+    /// Flat CCW node indices `(n0, n1, n2, n3)` for every Q1 element (`4 * elements.count`; empty for P1 tris).
     public let quadIndices: [Int32]
+
+    /// Heap-boxed P1-only display/periodic arrays so `QuadMesh2D` stays compact in value-type models.
+    private final class P1DisplayStorage: Sendable {
+        let triIndices: [Int32]?
+        let displayVertexX: [Double]?
+        let displayVertexY: [Double]?
+        let displayVertexInterp: [DisplayVertexInterp2D]?
+        let displayTriToElement: [Int]?
+        let elemPhysicalCoords: [((Double, Double), (Double, Double), (Double, Double))]?
+
+        init(
+            triIndices: [Int32]?,
+            displayVertexX: [Double]?,
+            displayVertexY: [Double]?,
+            displayVertexInterp: [DisplayVertexInterp2D]?,
+            displayTriToElement: [Int]?,
+            elemPhysicalCoords: [((Double, Double), (Double, Double), (Double, Double))]?
+        ) {
+            self.triIndices = triIndices
+            self.displayVertexX = displayVertexX
+            self.displayVertexY = displayVertexY
+            self.displayVertexInterp = displayVertexInterp
+            self.displayTriToElement = displayTriToElement
+            self.elemPhysicalCoords = elemPhysicalCoords
+        }
+    }
+
+    private let p1Storage: P1DisplayStorage?
+
+    /// Flat CCW display triangle indices `(n0, n1, n2)` for P1 triangular meshes (`nil` for Q1 quads).
+    public var triIndices: [Int32]? { p1Storage?.triIndices }
+    /// Optional unwrapped/clipped display vertex coordinates for periodic P1 triangular meshes.
+    public var displayVertexX: [Double]? { p1Storage?.displayVertexX }
+    public var displayVertexY: [Double]? { p1Storage?.displayVertexY }
+    /// Optional linear interpolation rules mapping unique FEM nodes onto `displayVertexX/Y` (periodic P1).
+    public var displayVertexInterp: [DisplayVertexInterp2D]? { p1Storage?.displayVertexInterp }
+    /// Optional map from display triangle index to FEM element index (when periodic straddling tris are clipped).
+    public var displayTriToElement: [Int]? { p1Storage?.displayTriToElement }
+    /// Optional unwrapped physical corner coordinates per FEM element for periodic torus P1 meshes.
+    public var elemPhysicalCoords: [((Double, Double), (Double, Double), (Double, Double))]? { p1Storage?.elemPhysicalCoords }
+    /// Boundary outline segments (`2 * nBdyEdges`, indexing display vertices when present).
     public let boundaryEdges: [Int32]
+
+    /// Map a per-unique-node scalar array onto display vertices (identity when `displayVertexInterp == nil`).
+    public func mapNodalToDisplay(_ nodal: [Double]) -> [Double] {
+        guard let interp = displayVertexInterp else { return nodal }
+        var out = [Double](repeating: 0.0, count: interp.count)
+        let n = nodal.count
+        for i in 0..<interp.count {
+            let r = interp[i]
+            let a = (r.nodeA >= 0 && r.nodeA < n) ? nodal[r.nodeA] : 0.0
+            let b = (r.nodeB >= 0 && r.nodeB < n) ? nodal[r.nodeB] : a
+            let c = (r.nodeC >= 0 && r.nodeC < n) ? nodal[r.nodeC] : a
+            out[i] = r.wA * a + r.wB * b + r.wC * c
+        }
+        return out
+    }
+
+    /// Map a per-element scalar array onto display triangles (identity when `displayTriToElement == nil`).
+    public func mapElementToDisplay(_ elemVals: [Double]) -> [Double] {
+        guard let map = displayTriToElement else { return elemVals }
+        var out = [Double](repeating: 0.0, count: map.count)
+        let n = elemVals.count
+        for i in 0..<map.count {
+            let ei = map[i]
+            if ei >= 0 && ei < n { out[i] = elemVals[ei] }
+        }
+        return out
+    }
+
+    /// Map a per-element integer array onto display triangles (identity when `displayTriToElement == nil`).
+    public func mapElementIntToDisplay(_ elemVals: [Int]) -> [Int] {
+        guard let map = displayTriToElement else { return elemVals }
+        var out = [Int](repeating: 0, count: map.count)
+        let n = elemVals.count
+        for i in 0..<map.count {
+            let ei = map[i]
+            if ei >= 0 && ei < n { out[i] = elemVals[ei] }
+        }
+        return out
+    }
 
     /// Representative left, right, and center probe node indices (safe for both structured and carved unstructured meshes).
     public let probeLeftNode: Int
@@ -181,7 +307,7 @@ public struct QuadMesh2D: Sendable {
     }
 
     /// True if at least one axis has periodic boundary conditions.
-    public var hasPeriodicBC: Bool { isStructured && (bcX == .periodic || bcY == .periodic) }
+    public var hasPeriodicBC: Bool { bcX == .periodic || bcY == .periodic }
     /// Maximum exact periodic symmetry multiplicity (4 on T^2, 2 on semi-periodic, 1 if unstructured, jittered, or non-periodic).
     public var periodicMultiplicityCap: Int {
         if !isStructured || hasPerturbedVertices { return 1 }
@@ -251,6 +377,7 @@ public struct QuadMesh2D: Sendable {
         nNodes: Int,
         nFree: Int,
         nFreeU: Int,
+        nodesPerElement: Int = 4,
         elemConnectivities: [(ex: Int, ey: Int, nodes: (Int, Int, Int, Int))],
         u1Map: [Int],
         u2Map: [Int],
@@ -273,6 +400,7 @@ public struct QuadMesh2D: Sendable {
         SuuCoupled: SparseSymmetricCSC,
         nodalAreaWeights: [Double]
     ) {
+        let npe = nodesPerElement
         var upperCoupled = Array(repeating: [Int](), count: nFree)
         var upperU = Array(repeating: [Int](), count: nFreeU)
         var upperAlpha = Array(repeating: [Int](), count: nNodes)
@@ -284,14 +412,14 @@ public struct QuadMesh2D: Sendable {
             let (n0, n1, n2, n3) = item.nodes
             let cornerNodes = [n0, n1, n2, n3]
 
-            var cSlots: [Int] = []; cSlots.reserveCapacity(12)
-            var cDOFs: [Int] = []; cDOFs.reserveCapacity(12)
-            var uSlots: [Int] = []; uSlots.reserveCapacity(8)
-            var uDOFs: [Int] = []; uDOFs.reserveCapacity(8)
-            var aCorners: [Int] = []; aCorners.reserveCapacity(4)
-            var aDOFs: [Int] = []; aDOFs.reserveCapacity(4)
+            var cSlots: [Int] = []; cSlots.reserveCapacity(npe * 3)
+            var cDOFs: [Int] = []; cDOFs.reserveCapacity(npe * 3)
+            var uSlots: [Int] = []; uSlots.reserveCapacity(npe * 2)
+            var uDOFs: [Int] = []; uDOFs.reserveCapacity(npe * 2)
+            var aCorners: [Int] = []; aCorners.reserveCapacity(npe)
+            var aDOFs: [Int] = []; aDOFs.reserveCapacity(npe)
 
-            for c in 0..<4 {
+            for c in 0..<npe {
                 let nd = cornerNodes[c]
                 let dU1 = u1Map[nd]
                 if dU1 >= 0 {
@@ -407,14 +535,14 @@ public struct QuadMesh2D: Sendable {
                 let gxArr = [gp.dNdx.0, gp.dNdx.1, gp.dNdx.2, gp.dNdx.3]
                 let gyArr = [gp.dNdy.0, gp.dNdy.1, gp.dNdy.2, gp.dNdy.3]
 
-                for c in 0..<4 {
+                for c in 0..<npe {
                     nodalW[cn[c]] += wt * nArr[c]
                 }
 
                 var sAIdx = 0
-                for a in 0..<4 {
+                for a in 0..<npe {
                     let ca = raw.aCorners[a]
-                    for b in a..<4 {
+                    for b in a..<npe {
                         let cb = raw.aCorners[b]
                         let kIdx = scA[sAIdx]
                         sAIdx += 1
@@ -511,17 +639,50 @@ public struct QuadMesh2D: Sendable {
         return out
     }
 
+    private static func computeBoundaryEdges(tris: [(Int, Int, Int)]) -> [Int32] {
+        struct EdgeKey: Hashable {
+            let a: Int
+            let b: Int
+            init(_ u: Int, _ v: Int) {
+                if u < v { a = u; b = v } else { a = v; b = u }
+            }
+        }
+        var edgeCounts: [EdgeKey: Int] = [:]
+        edgeCounts.reserveCapacity(tris.count * 2)
+        var orderedEdges: [(Int, Int)] = []
+        orderedEdges.reserveCapacity(tris.count * 3)
+        for t in tris {
+            let e = [(t.0, t.1), (t.1, t.2), (t.2, t.0)]
+            for (u, v) in e {
+                let k = EdgeKey(u, v)
+                edgeCounts[k, default: 0] += 1
+                orderedEdges.append((u, v))
+            }
+        }
+        var out: [Int32] = []
+        for (u, v) in orderedEdges {
+            if edgeCounts[EdgeKey(u, v)] == 1 {
+                out.append(Int32(u))
+                out.append(Int32(v))
+            }
+        }
+        return out
+    }
+
     private static func computeInterfaceDeltaGP(
         elements: [QuadElement2D],
+        nodesPerElement: Int,
+        gpPerElement: Int,
         du1: [Double],
         du2: [Double]
     ) -> [(Double, Double)] {
         var out: [(Double, Double)] = []
-        out.reserveCapacity(elements.count * 4)
+        out.reserveCapacity(elements.count * gpPerElement)
+        let isTri = (nodesPerElement == 3)
         for elem in elements {
             let (n0, n1, n2, n3) = elem.nodes
-            let d1_0 = du1[n0], d1_1 = du1[n1], d1_2 = du1[n2], d1_3 = du1[n3]
-            let d2_0 = du2[n0], d2_1 = du2[n1], d2_2 = du2[n2], d2_3 = du2[n3]
+            let d1_0 = du1[n0], d1_1 = du1[n1], d1_2 = du1[n2], d1_3 = isTri ? 0.0 : du1[n3]
+            let d2_0 = du2[n0], d2_1 = du2[n1], d2_2 = du2[n2], d2_3 = isTri ? 0.0 : du2[n3]
             for gp in elem.gaussPoints {
                 let v1 = gp.n.0 * d1_0 + gp.n.1 * d1_1 + gp.n.2 * d1_2 + gp.n.3 * d1_3
                 let v2 = gp.n.0 * d2_0 + gp.n.1 * d2_1 + gp.n.2 * d2_2 + gp.n.3 * d2_3
@@ -533,15 +694,18 @@ public struct QuadMesh2D: Sendable {
 
     private static func computeLiftingGPBaseStrain(
         elements: [QuadElement2D],
+        nodesPerElement: Int,
+        gpPerElement: Int,
         u0_1: [Double],
         u0_2: [Double]
     ) -> [(Double, Double, Double)] {
         var out: [(Double, Double, Double)] = []
-        out.reserveCapacity(elements.count * 4)
+        out.reserveCapacity(elements.count * gpPerElement)
+        let isTri = (nodesPerElement == 3)
         for elem in elements {
             let (n0, n1, n2, n3) = elem.nodes
-            let u1_0 = u0_1[n0], u1_1 = u0_1[n1], u1_2 = u0_1[n2], u1_3 = u0_1[n3]
-            let u2_0 = u0_2[n0], u2_1 = u0_2[n1], u2_2 = u0_2[n2], u2_3 = u0_2[n3]
+            let u1_0 = u0_1[n0], u1_1 = u0_1[n1], u1_2 = u0_1[n2], u1_3 = isTri ? 0.0 : u0_1[n3]
+            let u2_0 = u0_2[n0], u2_1 = u0_2[n1], u2_2 = u0_2[n2], u2_3 = isTri ? 0.0 : u0_2[n3]
             for gp in elem.gaussPoints {
                 let e11 = gp.dNdx.0 * u1_0 + gp.dNdx.1 * u1_1 + gp.dNdx.2 * u1_2 + gp.dNdx.3 * u1_3
                 let e22 = gp.dNdy.0 * u2_0 + gp.dNdy.1 * u2_1 + gp.dNdy.2 * u2_2 + gp.dNdy.3 * u2_3
@@ -573,6 +737,10 @@ public struct QuadMesh2D: Sendable {
         let safeLy = max(1e-4, ly.isFinite ? ly : 0.6)
         let safeJitter = min(0.25, max(0.0, meshJitter.isFinite ? meshJitter : 0.0))
 
+        self.elementTopology = .q1Quad
+        self.nodesPerElement = 4
+        self.gpPerElement = 4
+        self.p1Storage = nil
         self.nx = safeNx
         self.ny = safeNy
         self.isStructured = true
@@ -966,6 +1134,10 @@ public struct QuadMesh2D: Sendable {
         let safeNodeY = useFallbackQuad ? [0.0, 0.0, 1.0, 1.0] : Array(nodeY.prefix(rawValidCount))
         let safeQuads = (useFallbackQuad || quads.isEmpty) ? [(0, 1, 2, 3)] : quads
         let nNodesLoc = safeNodeX.count
+        self.elementTopology = .q1Quad
+        self.nodesPerElement = 4
+        self.gpPerElement = 4
+        self.p1Storage = nil
         self.nNodes = nNodesLoc
         self.nodeX = safeNodeX
         self.nodeY = safeNodeY
@@ -1217,7 +1389,9 @@ public struct QuadMesh2D: Sendable {
         if !useFallbackQuad, let u1L = liftingU0_1, let u2L = liftingU0_2, u1L.count == nNodesLoc, u2L.count == nNodesLoc {
             self.u0_1 = u1L
             self.u0_2 = u2L
-            self.elemGPLiftingStrain = Self.computeLiftingGPBaseStrain(elements: built.elements, u0_1: u1L, u0_2: u2L)
+            self.elemGPLiftingStrain = Self.computeLiftingGPBaseStrain(
+                elements: built.elements, nodesPerElement: 4, gpPerElement: 4, u0_1: u1L, u0_2: u2L
+            )
         } else {
             self.u0_1 = nil
             self.u0_2 = nil
@@ -1227,7 +1401,9 @@ public struct QuadMesh2D: Sendable {
         if !useFallbackQuad, let d1 = interfaceDeltaU0_1, let d2 = interfaceDeltaU0_2, d1.count == nNodesLoc, d2.count == nNodesLoc {
             self.interfaceDeltaU0_1 = d1
             self.interfaceDeltaU0_2 = d2
-            self.elemGPInterfaceDeltaU0 = Self.computeInterfaceDeltaGP(elements: built.elements, du1: d1, du2: d2)
+            self.elemGPInterfaceDeltaU0 = Self.computeInterfaceDeltaGP(
+                elements: built.elements, nodesPerElement: 4, gpPerElement: 4, du1: d1, du2: d2
+            )
         } else {
             self.interfaceDeltaU0_1 = nil
             self.interfaceDeltaU0_2 = nil
@@ -1241,6 +1417,394 @@ public struct QuadMesh2D: Sendable {
             nodeX: self.nodeX,
             nodeY: self.nodeY,
             quadIndices: self.quadIndices,
+            boundaryEdges: self.boundaryEdges,
+            interfaceDeltaU0_1: self.interfaceDeltaU0_1,
+            interfaceDeltaU0_2: self.interfaceDeltaU0_2
+        )
+    }
+
+    /// General unstructured or periodic torus P1 linear triangular (`T3`) mesh initializer
+    /// using exact constant P1 gradients and exact 3-point degree-2 interior Dunavant quadrature
+    /// (guaranteeing SPD consistent mass matrices for phase-field, Winkler, and interface operators).
+    public init(
+        triNodeX: [Double],
+        triNodeY: [Double],
+        tris: [(Int, Int, Int)],
+        elemCoords: [((Double, Double), (Double, Double), (Double, Double))]? = nil,
+        displayVertexX: [Double]? = nil,
+        displayVertexY: [Double]? = nil,
+        displayTriIndices: [Int32]? = nil,
+        displayVertexInterp: [DisplayVertexInterp2D]? = nil,
+        displayTriToElement: [Int]? = nil,
+        bcX: EdgeBC2D = .natural,
+        bcY: EdgeBC2D = .natural,
+        lx domainLx: Double? = nil,
+        ly domainLy: Double? = nil,
+        xMin domainXMin: Double? = nil,
+        yMin domainYMin: Double? = nil,
+        fixedU1Nodes fixU1: [Bool],
+        fixedU2Nodes fixU2: [Bool],
+        liftingU0_1: [Double]? = nil,
+        liftingU0_2: [Double]? = nil,
+        interfaceDeltaU0_1: [Double]? = nil,
+        interfaceDeltaU0_2: [Double]? = nil,
+        pinRigidModes: Bool = true
+    ) {
+        let rawValidCount = min(triNodeX.count, triNodeY.count)
+        let useFallback = (rawValidCount < 3 || tris.isEmpty)
+        let safeNodeX = useFallback ? [0.0, 1.0, 0.0] : Array(triNodeX.prefix(rawValidCount))
+        let safeNodeY = useFallback ? [0.0, 0.0, 1.0] : Array(triNodeY.prefix(rawValidCount))
+        let safeTris = useFallback ? [(0, 1, 2)] : tris
+        let nNodesLoc = safeNodeX.count
+
+        self.elementTopology = .p1Tri
+        self.nodesPerElement = 3
+        self.gpPerElement = 3
+        self.nNodes = nNodesLoc
+        self.nodeX = safeNodeX
+        self.nodeY = safeNodeY
+        self.isStructured = false
+        self.bcX = useFallback ? .natural : bcX
+        self.bcY = useFallback ? .natural : bcY
+        self.pinRigidModes = pinRigidModes
+        self.meshJitter = 0.0
+        self.meshJitterSeed = 0
+        self.hasGBSnap = false
+        self.gbSnapSeedCoords = nil
+
+        var minX = domainXMin ?? Double.infinity
+        var maxX = (domainXMin != nil && domainLx != nil) ? (domainXMin! + domainLx!) : -Double.infinity
+        var minY = domainYMin ?? Double.infinity
+        var maxY = (domainYMin != nil && domainLy != nil) ? (domainYMin! + domainLy!) : -Double.infinity
+        if !minX.isFinite || !maxX.isFinite || !minY.isFinite || !maxY.isFinite {
+            minX = .infinity; maxX = -.infinity; minY = .infinity; maxY = -.infinity
+            let bx = displayVertexX ?? safeNodeX
+            let by = displayVertexY ?? safeNodeY
+            for i in 0..<min(bx.count, by.count) {
+                let x = bx[i], y = by[i]
+                if x < minX { minX = x }
+                if x > maxX { maxX = x }
+                if y < minY { minY = y }
+                if y > maxY { maxY = y }
+            }
+            if !minX.isFinite { minX = 0.0; maxX = 1.0 }
+            if !minY.isFinite { minY = 0.0; maxY = 1.0 }
+        }
+        let safeLx = max(1e-4, maxX - minX)
+        let safeLy = max(1e-4, maxY - minY)
+        self.xMin = minX
+        self.yMin = minY
+        self.lx = safeLx
+        self.ly = safeLy
+
+        // Orient every triangle CCW in its unwrapped physical coordinates and compute total area.
+        let useExplicitCoords = (!useFallback && elemCoords != nil && elemCoords!.count == safeTris.count)
+        var orientedTris: [(Int, Int, Int)] = []
+        var orientedCoords: [((Double, Double), (Double, Double), (Double, Double))] = []
+        orientedTris.reserveCapacity(safeTris.count)
+        orientedCoords.reserveCapacity(safeTris.count)
+        var rawArea = 0.0
+        for (ei, rawT) in safeTris.enumerated() {
+            guard rawT.0 >= 0 && rawT.0 < nNodesLoc &&
+                  rawT.1 >= 0 && rawT.1 < nNodesLoc &&
+                  rawT.2 >= 0 && rawT.2 < nNodesLoc else { continue }
+            var t = rawT
+            var c = useExplicitCoords
+                ? elemCoords![ei]
+                : ((safeNodeX[t.0], safeNodeY[t.0]), (safeNodeX[t.1], safeNodeY[t.1]), (safeNodeX[t.2], safeNodeY[t.2]))
+            let twiceA = (c.1.0 - c.0.0) * (c.2.1 - c.0.1) - (c.1.1 - c.0.1) * (c.2.0 - c.0.0)
+            if twiceA < 0.0 {
+                t = (t.0, t.2, t.1)
+                c = (c.0, c.2, c.1)
+            }
+            let triArea = max(1e-18, 0.5 * abs(twiceA))
+            orientedTris.append(t)
+            orientedCoords.append(c)
+            rawArea += triArea
+        }
+        if orientedTris.isEmpty {
+            orientedTris = [(0, 1, 2)]
+            orientedCoords = [((0.0, 0.0), (1.0, 0.0), (0.0, 1.0))]
+            rawArea = 0.5
+        }
+        let safeArea = max(1e-12, rawArea)
+        let invAreaLoc = 1.0 / safeArea
+        self.area = safeArea
+        self.invArea = invAreaLoc
+
+        let approxSide = max(1, Int(round(sqrt(0.5 * Double(max(1, orientedTris.count))))))
+        self.nx = approxSide
+        self.ny = approxSide
+        self.nNodeX = approxSide + 1
+        self.nNodeY = approxSide + 1
+        let hCharLoc = sqrt(2.0 * safeArea / Double(max(1, orientedTris.count)))
+        self.hx = hCharLoc
+        self.hy = hCharLoc
+        self.hChar = hCharLoc
+
+        var fixU1Arr = (!useFallback && fixU1.count == nNodesLoc) ? fixU1 : [Bool](repeating: false, count: nNodesLoc)
+        var fixU2Arr = (!useFallback && fixU2.count == nNodesLoc) ? fixU2 : [Bool](repeating: false, count: nNodesLoc)
+        let isAnyPeriodic = (self.bcX == .periodic || self.bcY == .periodic)
+        let isDoublyPeriodic = (self.bcX == .periodic && self.bcY == .periodic)
+        let initCountU1 = fixU1Arr.reduce(0) { $0 + ($1 ? 1 : 0) }
+        let initCountU2 = fixU2Arr.reduce(0) { $0 + ($1 ? 1 : 0) }
+        self.hasDirichletU = isAnyPeriodic
+            ? (initCountU1 >= 1 && initCountU2 >= 1)
+            : (initCountU1 >= 1 && initCountU2 >= 1 && (initCountU1 + initCountU2) >= 3)
+
+        if pinRigidModes {
+            var countU1 = fixU1Arr.reduce(0) { $0 + ($1 ? 1 : 0) }
+            var countU2 = fixU2Arr.reduce(0) { $0 + ($1 ? 1 : 0) }
+            var minXNode = 0
+            var maxXNode = 0
+            for nd in 1..<nNodesLoc {
+                if self.nodeX[nd] < self.nodeX[minXNode] || (self.nodeX[nd] == self.nodeX[minXNode] && self.nodeY[nd] < self.nodeY[minXNode]) {
+                    minXNode = nd
+                }
+                if self.nodeX[nd] > self.nodeX[maxXNode] || (self.nodeX[nd] == self.nodeX[maxXNode] && self.nodeY[nd] < self.nodeY[maxXNode]) {
+                    maxXNode = nd
+                }
+            }
+            if countU1 == 0 {
+                fixU1Arr[minXNode] = true
+                countU1 += 1
+            }
+            if countU2 == 0 {
+                fixU2Arr[minXNode] = true
+                countU2 += 1
+            }
+            if !isDoublyPeriodic && !isAnyPeriodic && (countU1 + countU2 < 3) {
+                var baseNode = -1
+                for nd in 0..<nNodesLoc where fixU1Arr[nd] || fixU2Arr[nd] {
+                    baseNode = nd
+                    break
+                }
+                if baseNode < 0 { baseNode = minXNode }
+                var farNode = maxXNode
+                var bestD2 = -1.0
+                for nd in 0..<nNodesLoc where nd != baseNode {
+                    let dx = self.nodeX[nd] - self.nodeX[baseNode]
+                    let dy = self.nodeY[nd] - self.nodeY[baseNode]
+                    let d2 = dx * dx + dy * dy
+                    if d2 > bestD2 { bestD2 = d2; farNode = nd }
+                }
+                let dx = abs(self.nodeX[farNode] - self.nodeX[baseNode])
+                let dy = abs(self.nodeY[farNode] - self.nodeY[baseNode])
+                if dx >= dy && !fixU2Arr[farNode] {
+                    fixU2Arr[farNode] = true
+                } else if !fixU1Arr[farNode] {
+                    fixU1Arr[farNode] = true
+                } else {
+                    fixU2Arr[farNode] = true
+                }
+            }
+        }
+
+        self.fixedU1Nodes = fixU1Arr
+        self.fixedU2Nodes = fixU2Arr
+
+        var u1Map = [Int](repeating: -1, count: nNodesLoc)
+        var u2Map = [Int](repeating: -1, count: nNodesLoc)
+        var aMap = [Int](repeating: -1, count: nNodesLoc)
+        var u1Sub = [Int](repeating: -1, count: nNodesLoc)
+        var u2Sub = [Int](repeating: -1, count: nNodesLoc)
+        var uSubToC: [Int] = []
+        var aNodeToC = [Int](repeating: -1, count: nNodesLoc)
+        var cToANode: [Int] = []
+        var nextCoupled = 0
+        var nextU = 0
+        for nd in 0..<nNodesLoc {
+            if !fixU1Arr[nd] {
+                u1Map[nd] = nextCoupled
+                u1Sub[nd] = nextU
+                uSubToC.append(nextCoupled)
+                cToANode.append(-1)
+                nextCoupled += 1
+                nextU += 1
+            }
+            if !fixU2Arr[nd] {
+                u2Map[nd] = nextCoupled
+                u2Sub[nd] = nextU
+                uSubToC.append(nextCoupled)
+                cToANode.append(-1)
+                nextCoupled += 1
+                nextU += 1
+            }
+            aMap[nd] = nextCoupled
+            aNodeToC[nd] = nextCoupled
+            cToANode.append(nd)
+            nextCoupled += 1
+        }
+        self.nFree = nextCoupled
+        self.nFreeU = nextU
+        self.nFreeAlpha = nNodesLoc
+        self.u1DOF = u1Map
+        self.u2DOF = u2Map
+        self.alphaDOF = aMap
+        self.u1SubDOF = u1Sub
+        self.u2SubDOF = u2Sub
+        self.uSubToCoupled = uSubToC
+        self.alphaNodeToCoupled = aNodeToC
+        self.coupledToAlphaNode = cToANode
+
+        let nxLoc = self.nodeX
+        let nyLoc = self.nodeY
+        func nearestNode(_ tx: Double, _ ty: Double) -> Int {
+            var best = 0
+            var bestD2 = Double.infinity
+            for nd in 0..<nNodesLoc {
+                let dx = nxLoc[nd] - tx, dy = nyLoc[nd] - ty
+                let d2 = dx * dx + dy * dy
+                if d2 < bestD2 { bestD2 = d2; best = nd }
+            }
+            return best
+        }
+        let yMid = 0.5 * (minY + maxY)
+        let xMid = 0.5 * (minX + maxX)
+        self.probeLeftNode = nearestNode(minX, yMid)
+        self.probeRightNode = nearestNode(maxX, yMid)
+        self.probeMidNode = nearestNode(xMid, yMid)
+        self.gaussPoints = []
+        self.quadIndices = []
+
+        let storedDVX: [Double]?
+        let storedDVY: [Double]?
+        let storedTriIdx: [Int32]
+        let storedDVI: [DisplayVertexInterp2D]?
+        let storedDTE: [Int]?
+        if let dvx = displayVertexX, let dvy = displayVertexY,
+           let dti = displayTriIndices, let dvi = displayVertexInterp,
+           let dte = displayTriToElement,
+           dvx.count == dvy.count, dvx.count == dvi.count, dti.count == dte.count * 3 {
+            storedDVX = dvx
+            storedDVY = dvy
+            storedTriIdx = dti
+            storedDVI = dvi
+            storedDTE = dte
+            var dTris: [(Int, Int, Int)] = []
+            dTris.reserveCapacity(dti.count / 3)
+            var i = 0
+            while i + 2 < dti.count {
+                dTris.append((Int(dti[i]), Int(dti[i + 1]), Int(dti[i + 2])))
+                i += 3
+            }
+            self.boundaryEdges = isDoublyPeriodic ? [] : Self.computeBoundaryEdges(tris: dTris)
+        } else {
+            storedDVX = nil
+            storedDVY = nil
+            var tIdx: [Int32] = []
+            tIdx.reserveCapacity(orientedTris.count * 3)
+            for t in orientedTris {
+                tIdx.append(Int32(t.0)); tIdx.append(Int32(t.1)); tIdx.append(Int32(t.2))
+            }
+            storedTriIdx = tIdx
+            storedDVI = nil
+            storedDTE = nil
+            self.boundaryEdges = isDoublyPeriodic ? [] : Self.computeBoundaryEdges(tris: orientedTris)
+        }
+        self.p1Storage = P1DisplayStorage(
+            triIndices: storedTriIdx,
+            displayVertexX: storedDVX,
+            displayVertexY: storedDVY,
+            displayVertexInterp: storedDVI,
+            displayTriToElement: storedDTE,
+            elemPhysicalCoords: useExplicitCoords ? orientedCoords : nil
+        )
+
+        var conn: [(ex: Int, ey: Int, nodes: (Int, Int, Int, Int))] = []
+        conn.reserveCapacity(orientedTris.count)
+        for (ei, t) in orientedTris.enumerated() {
+            conn.append((ei, 0, (t.0, t.1, t.2, -1)))
+        }
+
+        // Exact 3-point degree-2 Dunavant interior quadrature (exact for quadratic mass & reaction matrices).
+        let dunavantBary: [(Double, Double, Double)] = [
+            (2.0 / 3.0, 1.0 / 6.0, 1.0 / 6.0),
+            (1.0 / 6.0, 2.0 / 3.0, 1.0 / 6.0),
+            (1.0 / 6.0, 1.0 / 6.0, 2.0 / 3.0)
+        ]
+
+        let massStab: Double = (self.hasDirichletU && !isAnyPeriodic) ? 0.0 : 1e-3
+        let built = Self.buildSparseOperatorsAndElements(
+            nNodes: nNodesLoc, nFree: nextCoupled, nFreeU: nextU, nodesPerElement: 3,
+            elemConnectivities: conn, u1Map: u1Map, u2Map: u2Map, aMap: aMap, u1Sub: u1Sub, u2Sub: u2Sub,
+            massStab: massStab
+        ) { rawIdx, _ in
+            let c = orientedCoords[rawIdx]
+            let x0 = c.0.0, y0 = c.0.1
+            let x1 = c.1.0, y1 = c.1.1
+            let x2 = c.2.0, y2 = c.2.1
+            let twiceA = max(1e-18, (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0))
+            let inv2A = 1.0 / twiceA
+            let gx0 = (y1 - y2) * inv2A
+            let gx1 = (y2 - y0) * inv2A
+            let gx2 = (y0 - y1) * inv2A
+            let gy0 = (x2 - x1) * inv2A
+            let gy1 = (x0 - x2) * inv2A
+            let gy2 = (x1 - x0) * inv2A
+            let triW = (0.5 * twiceA) * invAreaLoc
+            let gpW = triW / 3.0
+            let egp = dunavantBary.map { b in
+                QuadQ1GaussPoint(
+                    n: (b.0, b.1, b.2, 0.0),
+                    dNdx: (gx0, gx1, gx2, 0.0),
+                    dNdy: (gy0, gy1, gy2, 0.0),
+                    weight: gpW
+                )
+            }
+            let cg = QuadQ1GaussPoint(
+                n: (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 0.0),
+                dNdx: (gx0, gx1, gx2, 0.0),
+                dNdy: (gy0, gy1, gy2, 0.0),
+                weight: triW
+            )
+            return (egp, cg)
+        }
+
+        self.patternCoupled = built.patternCoupled
+        self.patternU = built.patternU
+        self.patternAlpha = built.patternAlpha
+        self.elements = built.elements
+        self.LAlpha = built.LAlpha
+        self.MAlpha = built.MAlpha
+        self.LAlphaCoupled = built.LAlphaCoupled
+        self.MAlphaCoupled = built.MAlphaCoupled
+        self.MuCoupled = built.MuCoupled
+        self.MuSub = built.MuSub
+        self.SuuCoupled = built.SuuCoupled
+        self.nodalAreaWeights = built.nodalAreaWeights
+
+        if !useFallback, let u1L = liftingU0_1, let u2L = liftingU0_2, u1L.count == nNodesLoc, u2L.count == nNodesLoc {
+            self.u0_1 = u1L
+            self.u0_2 = u2L
+            self.elemGPLiftingStrain = Self.computeLiftingGPBaseStrain(
+                elements: built.elements, nodesPerElement: 3, gpPerElement: 3, u0_1: u1L, u0_2: u2L
+            )
+        } else {
+            self.u0_1 = nil
+            self.u0_2 = nil
+            self.elemGPLiftingStrain = nil
+        }
+
+        if !useFallback, let d1 = interfaceDeltaU0_1, let d2 = interfaceDeltaU0_2, d1.count == nNodesLoc, d2.count == nNodesLoc {
+            self.interfaceDeltaU0_1 = d1
+            self.interfaceDeltaU0_2 = d2
+            self.elemGPInterfaceDeltaU0 = Self.computeInterfaceDeltaGP(
+                elements: built.elements, nodesPerElement: 3, gpPerElement: 3, du1: d1, du2: d2
+            )
+        } else {
+            self.interfaceDeltaU0_1 = nil
+            self.interfaceDeltaU0_2 = nil
+            self.elemGPInterfaceDeltaU0 = nil
+        }
+
+        self.geometryFingerprint = Self.computeGeometryFingerprint(
+            isStructured: false,
+            bcX: self.bcX,
+            bcY: self.bcY,
+            nodeX: self.nodeX,
+            nodeY: self.nodeY,
+            quadIndices: storedTriIdx,
             boundaryEdges: self.boundaryEdges,
             interfaceDeltaU0_1: self.interfaceDeltaU0_1,
             interfaceDeltaU0_2: self.interfaceDeltaU0_2

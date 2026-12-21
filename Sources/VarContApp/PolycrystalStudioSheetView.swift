@@ -105,9 +105,10 @@ public struct PolycrystalStudioSheetView: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text("Polycrystal Microstructure Studio")
                     .font(.headline)
+                let polyElemTag = (!vm.pfUseOutOfPlane && (vm.pfGeometry.enabled ? vm.pfGeometry.elementTopology == .p1Tri : vm.pfElementTopology == .p1Tri)) ? "P1 Tri" : "Q1"
                 Text(String(
-                    format: "Domain %.3g × %.3g · X₁ %@ · X₂ %@ · %dx%d Q1",
-                    safeLx, safeLy, vm.pfBCX.rawValue, vm.pfBCY.rawValue, vm.pfNx, vm.pfNy
+                    format: "Domain %.3g × %.3g · X₁ %@ · X₂ %@ · %dx%d %@",
+                    safeLx, safeLy, vm.pfBCX.rawValue, vm.pfBCY.rawValue, vm.pfNx, vm.pfNy, polyElemTag
                 ))
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
@@ -123,9 +124,10 @@ public struct PolycrystalStudioSheetView: View {
 
     private var footerBar: some View {
         HStack(spacing: 12) {
+            let polyElemName = (!vm.pfUseOutOfPlane && (vm.pfGeometry.enabled ? vm.pfGeometry.elementTopology == .p1Tri : vm.pfElementTopology == .p1Tri)) ? "P1" : "Q1"
             Text(
                 vm.pfUsePolycrystal
-                    ? "Active: each Q1 element receives its Voronoi grain stiffness and smooth bisector G_c(X)."
+                    ? "Active: each \(polyElemName) element receives its Voronoi grain stiffness and smooth bisector G_c(X)."
                     : "Polycrystal is currently disabled (single-crystal / homogeneous film)."
             )
             .font(.caption)

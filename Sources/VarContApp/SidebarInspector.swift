@@ -1,40 +1,194 @@
 import SwiftUI
+import AppKit
 import VarContCore
 
-/// Left inspector sidebar: Presets, Formulation & Custom Potential Editor (with live W/W'/W'' mini-plot),
-/// Physical Parameters, Mesh, and Recursive Continuation controls.
+private let posixLocale = Locale(identifier: "en_US_POSIX")
+private func posixFormat(_ format: String, _ args: CVarArg...) -> String {
+    String(format: format, locale: posixLocale, arguments: args)
+}
+
+private struct SidebarSolverClassification {
+    let bilayerActive2D: Bool
+    let is2DPFLBFGS: Bool
+    let is1DPFLBFGS: Bool
+    let is1DElasticLBFGS: Bool
+    let is2DPDAS: Bool
+    let is1DPDAS: Bool
+    let isReversibleBilayerPDAS: Bool
+    let isLBFGS: Bool
+    let isIrrevPDAS: Bool
+    let isContinuation: Bool
+    let outputHasActiveDiagnostics: Bool
+
+    @MainActor
+    init(vm: StudioViewModel) {
+        let bilayer2D = vm.useElasticFoundation && vm.pfUseBilayerSubstrate
+        let p2LBFGS = vm.isPhaseField2DMode && vm.pfSolverMode == .quasiStaticLBFGS
+        let p1LBFGS = vm.isPhaseField1DMode && vm.effectivePF1DSolverMode == .quasiStaticLBFGS
+        let e1LBFGS = vm.is1DElasticMode && vm.oneDSolverMode == .quasiStaticLBFGS
+        let p2PDAS = vm.isPhaseField2DMode && !vm.pfUseOutOfPlane && vm.pfSolverMode == .continuation
+            && (vm.pfIrreversible || vm.pf2DRequiresIrreversibility || bilayer2D)
+        let p1PDAS = vm.isPhaseField1DMode && vm.effectivePF1DSolverMode == .continuation
+            && (vm.pf1DIrreversible || vm.pf1DRequiresIrreversibility)
+        let revBilayerPDAS = p2PDAS && bilayer2D && !(vm.pfIrreversible || vm.pf2DRequiresIrreversibility)
+        let lbfgs = p2LBFGS || p1LBFGS || e1LBFGS
+        let pdas = p2PDAS || p1PDAS
+
+        self.bilayerActive2D = bilayer2D
+        self.is2DPFLBFGS = p2LBFGS
+        self.is1DPFLBFGS = p1LBFGS
+        self.is1DElasticLBFGS = e1LBFGS
+        self.is2DPDAS = p2PDAS
+        self.is1DPDAS = p1PDAS
+        self.isReversibleBilayerPDAS = revBilayerPDAS
+        self.isLBFGS = lbfgs
+        self.isIrrevPDAS = pdas
+        self.isContinuation = !lbfgs && !pdas
+
+        if p2LBFGS {
+            self.outputHasActiveDiagnostics = vm.pfLiveInnerPreview
+                || vm.pfRecordInnerSteps
+                || (!vm.pfUseOutOfPlane && (vm.pfLBFGSComputeStability || vm.pfLBFGSAlgorithm3Escape))
+        } else if p2PDAS {
+            self.outputHasActiveDiagnostics = vm.pfLiveInnerPreview
+                || vm.pfRecordInnerSteps
+                || vm.pfPDASConicStability
+                || vm.computeH1
+        } else if p1LBFGS {
+            self.outputHasActiveDiagnostics = vm.pfLiveInnerPreview
+                || vm.pfRecordInnerSteps
+                || (!vm.pf1DRequiresLBFGS && vm.pfLBFGSComputeStability)
+        } else if p1PDAS {
+            self.outputHasActiveDiagnostics = vm.pfLiveInnerPreview || vm.computeH1
+        } else if e1LBFGS {
+            self.outputHasActiveDiagnostics = vm.pfLiveInnerPreview
+                || vm.pfRecordInnerSteps
+                || vm.pfLBFGSComputeStability
+        } else {
+            self.outputHasActiveDiagnostics = vm.computeH1
+        }
+    }
+}
+
+private struct SidebarMeshDiagnostics {
+    let maxMesh: Int
+    let cNx: Int
+    let cNy: Int
+    let ellOverH: Double
+    let nNodesEst: Int
+    let nActiveSubBC: Int
+    let nActiveFilmBC: Int
+    let customGeometryMissingBCs: Bool
+    let nonCustomZeroLoad: Bool
+    let gridClamped: Bool
+    let underResolved2D: Bool
+
+    let safeNe1D: Int
+    let h1D: Double
+    let ellOverH1D: Double
+    let underResolved1D: Bool
+
+    let hasMeshWarning: Bool
+
+    @MainActor
+    init(vm: StudioViewModel) {
+        let minNx = (!vm.pfGeometry.enabled && vm.pfBCX == .periodic) ? 3 : 4
+        let minNy = (!vm.pfGeometry.enabled && vm.pfBCY == .periodic) ? 3 : 4
+        let maxM = 1024
+        let cx = max(minNx, min(maxM, vm.pfNx))
+        let cy = max(minNy, min(maxM, vm.pfNy))
+        let hMax = max(max(0.1, vm.pfLx) / Double(cx), max(0.1, vm.pfLy) / Double(cy))
+        let eh2D = max(1e-4, vm.pfEll) / max(1e-6, hMax)
+        let nEst = ((!vm.pfGeometry.enabled && vm.pfBCX == .periodic) ? cx : (cx + 1))
+            * ((!vm.pfGeometry.enabled && vm.pfBCY == .periodic) ? cy : (cy + 1))
+        let nSubBC = vm.pfGeometry.bcRules.filter { $0.enabled && $0.kind != .free }.count
+        let nFilmBC = vm.pfGeometry.filmBCRules.filter { $0.enabled && $0.kind != .free }.count
+        let missingBC = vm.pfGeometry.enabled && nSubBC == 0
+            && !(vm.useElasticFoundation && vm.pfGeometry.filmBCMode == .custom && nFilmBC > 0)
+        let zeroLoad = !vm.pfGeometry.enabled && vm.nonCustomZeroLoadWarning != nil
+        let clamped = vm.pfNx > maxM || vm.pfNy > maxM
+        let under2D = eh2D < 1.5
+
+        let ne1D = max(4, vm.pf1DNe)
+        let h1 = max(1e-6, vm.pf1DLengthL) / Double(ne1D)
+        let eh1D = vm.pf1DEll / h1
+        let under1D = eh1D < 2.0
+
+        self.maxMesh = maxM
+        self.cNx = cx
+        self.cNy = cy
+        self.ellOverH = eh2D
+        self.nNodesEst = nEst
+        self.nActiveSubBC = nSubBC
+        self.nActiveFilmBC = nFilmBC
+        self.customGeometryMissingBCs = missingBC
+        self.nonCustomZeroLoad = zeroLoad
+        self.gridClamped = clamped
+        self.underResolved2D = under2D
+
+        self.safeNe1D = ne1D
+        self.h1D = h1
+        self.ellOverH1D = eh1D
+        self.underResolved1D = under1D
+
+        if vm.isPhaseField2DMode {
+            self.hasMeshWarning = under2D || clamped || missingBC || zeroLoad
+        } else if vm.isPhaseField1DMode {
+            self.hasMeshWarning = under1D
+        } else {
+            self.hasMeshWarning = false
+        }
+    }
+}
+
+/// Left inspector sidebar: Pinned dimension/family/preset header, 4-tab compact inspector
+/// (`Physics` | `Mesh` | `Solver` | `Output`), and isolated pinned Run dock.
 public struct SidebarInspector: View {
     @Bindable var vm: StudioViewModel
+    let sweepCoordinator: ParameterSweepCoordinator?
+    @Environment(\.openWindow) private var openWindow
 
-    public init(vm: StudioViewModel) {
+    public init(vm: StudioViewModel, sweepCoordinator: ParameterSweepCoordinator? = nil) {
         self.vm = vm
+        self.sweepCoordinator = sweepCoordinator
     }
 
     public var body: some View {
+        let solverClass = SidebarSolverClassification(vm: vm)
+        let meshDiag = SidebarMeshDiagnostics(vm: vm)
+
         VStack(spacing: 0) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    dimensionAndFamilyHeader
-                    presetSection
-                    if vm.isPhaseField2DMode {
-                        phaseFieldModelSection
-                        phaseFieldDomainAndMeshSection
-                    } else if vm.is2DMode {
-                        potential2DSection
-                        physicsAndMesh2DSection
-                    } else if vm.isPhaseField1DMode {
-                        phaseField1DModelSection
-                        phaseField1DMeshSection
-                    } else {
-                        potentialSection
-                        physicsAndMeshSection
-                    }
-                    recursionAndContinuationSection
-                }
-                .padding(14)
+            VStack(alignment: .leading, spacing: 8) {
+                dimensionAndFamilyHeader
+                compactPresetRow
+                tabSwitcherBar(solverClass: solverClass, meshDiag: meshDiag)
             }
+            .padding(.horizontal, 12)
+            .padding(.top, 10)
+            .padding(.bottom, 8)
+            .background(Color(nsColor: .windowBackgroundColor))
 
             Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    switch vm.sidebarTab {
+                    case .physics:
+                        physicsTabContent
+                    case .mesh:
+                        meshTabContent(meshDiag: meshDiag)
+                    case .solver:
+                        solverTabContent(solverClass: solverClass)
+                    case .output:
+                        outputTabContent(solverClass: solverClass)
+                    }
+                }
+                .padding(12)
+            }
+            .id(vm.sidebarTab)
+
+            Divider()
+            SidebarQuickRunControls(vm: vm)
             RunFooterBar(vm: vm)
         }
         .background(Color(nsColor: .windowBackgroundColor))
@@ -148,7 +302,11 @@ public struct SidebarInspector: View {
         .onChange(of: vm.pfSubHardeningH) { _, _ in vm.noteUserConfigEdit(); if vm.isPhaseField2DMode && vm.useElasticFoundation && vm.pfUseBilayerSubstrate { vm.refreshPotentialPreview() } }
         .onChange(of: vm.pfBilayerFreeFilmEdges) { _, _ in vm.noteUserConfigEdit() }
         .onChange(of: vm.pfUseOutOfPlane) { _, on in
-            if !vm.isSuppressingPresetEdits && on { vm.pfSolverMode = .quasiStaticLBFGS }
+            if !vm.isSuppressingPresetEdits && on {
+                vm.pfSolverMode = .quasiStaticLBFGS
+                vm.pfElementTopology = .q1Quad
+                vm.pfGeometry.elementTopology = .q1Quad
+            }
             vm.noteUserConfigEdit()
             if vm.isPhaseField2DMode { vm.refreshPotentialPreview() }
         }
@@ -266,7 +424,7 @@ public struct SidebarInspector: View {
     // MARK: - 0. Two-Level Dimension & Model Family Switcher
 
     private var dimensionAndFamilyHeader: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 5) {
             Picker("Dimension", selection: Binding<SpatialDimensionMode>(
                 get: { vm.spatialDimensionMode },
                 set: { vm.setSpatialDimensionMode($0) }
@@ -295,88 +453,181 @@ public struct SidebarInspector: View {
         }
     }
 
-    // MARK: - 1. Examples & Benchmarks
+    private func tabSwitcherBar(solverClass: SidebarSolverClassification, meshDiag: SidebarMeshDiagnostics) -> some View {
+        HStack(spacing: 2) {
+            ForEach(SidebarInspectorTab.allCases) { tab in
+                let isSelected = (vm.sidebarTab == tab)
+                let dotColor: Color? = {
+                    switch tab {
+                    case .physics: return (vm.formulaError != nil) ? .red : nil
+                    case .mesh: return meshDiag.hasMeshWarning ? .orange : nil
+                    case .solver: return nil
+                    case .output: return solverClass.outputHasActiveDiagnostics ? .accentColor : nil
+                    }
+                }()
+                Button {
+                    NSApp?.keyWindow?.makeFirstResponder(nil)
+                    vm.sidebarTab = tab
+                } label: {
+                    ZStack(alignment: .topTrailing) {
+                        VStack(spacing: 2) {
+                            Image(systemName: tab.icon)
+                                .font(.system(size: 10.5, weight: isSelected ? .semibold : .regular))
+                            Text(tab.title)
+                                .font(.system(size: 10, weight: isSelected ? .semibold : .medium))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 5)
+                        .padding(.horizontal, 2)
+                        .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                        .background(
+                            RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                                .fill(isSelected ? Color(nsColor: .selectedControlColor).opacity(0.45) : Color.clear)
+                        )
+                        if let dotColor {
+                            Circle()
+                                .fill(dotColor)
+                                .frame(width: 5, height: 5)
+                                .padding(.top, 3)
+                                .padding(.trailing, 4)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(2)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(Color(nsColor: .controlBackgroundColor).opacity(0.85))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
 
-    private var presetSection: some View {
-        SidebarCard(title: "Examples & Benchmarks", icon: "sparkles") {
-            VStack(alignment: .leading, spacing: 8) {
-                Picker("Example", selection: Binding<BuiltinPreset?>(
-                    get: { vm.selectedPreset },
-                    set: { newVal in
-                        if let p = newVal {
-                            vm.applyPreset(p, autoRun: false)
-                        }
-                    }
-                )) {
-                    if vm.selectedPreset == nil {
-                        Text("Custom Configuration").tag(BuiltinPreset?.none)
-                        Divider()
-                    }
-                    if vm.isPhaseField2DMode {
-                        Section("2D Phase-Field Fracture (Q1 FEM)") {
-                            Text(BuiltinPreset.pf2DNiCubicAnisotropic.rawValue).tag(Optional(BuiltinPreset.pf2DNiCubicAnisotropic))
-                            Text(BuiltinPreset.pf2DAT2UniaxialStrip.rawValue).tag(Optional(BuiltinPreset.pf2DAT2UniaxialStrip))
-                            Text(BuiltinPreset.pf2DAT2ThinFilmSubstrate.rawValue).tag(Optional(BuiltinPreset.pf2DAT2ThinFilmSubstrate))
-                            Text(BuiltinPreset.pf2DAT1UniaxialStrip.rawValue).tag(Optional(BuiltinPreset.pf2DAT1UniaxialStrip))
-                            Text(BuiltinPreset.pf2DAT1IrreversibleAmor.rawValue).tag(Optional(BuiltinPreset.pf2DAT1IrreversibleAmor))
-                            Text(BuiltinPreset.pf2DPureShearMiehe.rawValue).tag(Optional(BuiltinPreset.pf2DPureShearMiehe))
-                        }
-                        Section("2D Out-of-Plane Buckling + Fracture (FvK+MITC4)") {
-                            Text(BuiltinPreset.pf2DStretchedCrackBuckle.rawValue).tag(Optional(BuiltinPreset.pf2DStretchedCrackBuckle))
-                            Text(BuiltinPreset.pf2DPeriodicHorizCrackBuckle.rawValue).tag(Optional(BuiltinPreset.pf2DPeriodicHorizCrackBuckle))
-                            Text(BuiltinPreset.pf2DCordillChannelBuckle.rawValue).tag(Optional(BuiltinPreset.pf2DCordillChannelBuckle))
-                            Text(BuiltinPreset.pf2DPureShearBuckle.rawValue).tag(Optional(BuiltinPreset.pf2DPureShearBuckle))
-                        }
-                    } else if vm.is2DMode {
-                        Section("2D Scalar Strain-Gradient (C¹ B-Spline)") {
-                            Text(BuiltinPreset.scalar2DSquare4Well.rawValue).tag(Optional(BuiltinPreset.scalar2DSquare4Well))
-                            Text(BuiltinPreset.scalar2DST21Strip.rawValue).tag(Optional(BuiltinPreset.scalar2DST21Strip))
-                            Text(BuiltinPreset.scalar2DPeriodicSlip.rawValue).tag(Optional(BuiltinPreset.scalar2DPeriodicSlip))
-                            Text(BuiltinPreset.scalar2DUniaxialShear.rawValue).tag(Optional(BuiltinPreset.scalar2DUniaxialShear))
-                        }
-                    } else if vm.isPhaseField1DMode {
-                        Section("1D Phase-Field Fracture (P1 FEM)") {
-                            Text(BuiltinPreset.pf1DReversibleAT2Continuation.rawValue).tag(Optional(BuiltinPreset.pf1DReversibleAT2Continuation))
-                            Text(BuiltinPreset.pf1DFreestandingAT1.rawValue).tag(Optional(BuiltinPreset.pf1DFreestandingAT1))
-                            Text(BuiltinPreset.pf1DStiffWinklerCascade.rawValue).tag(Optional(BuiltinPreset.pf1DStiffWinklerCascade))
-                            Text(BuiltinPreset.pf1DStiffPlasticSlip.rawValue).tag(Optional(BuiltinPreset.pf1DStiffPlasticSlip))
-                            Text(BuiltinPreset.pf1DDeformablePlasticBilayer.rawValue).tag(Optional(BuiltinPreset.pf1DDeformablePlasticBilayer))
-                        }
-                    } else {
-                        Section("Lagrangian Strain-Gradient") {
-                            Text(BuiltinPreset.st21Sec3.rawValue).tag(Optional(BuiltinPreset.st21Sec3))
-                            Text(BuiltinPreset.st21Sec4.rawValue).tag(Optional(BuiltinPreset.st21Sec4))
-                        }
-                        Section("Eulerian Density-Gradient") {
-                            Text(BuiltinPreset.eulerianBuriedATW.rawValue).tag(Optional(BuiltinPreset.eulerianBuriedATW))
-                            Text(BuiltinPreset.eulerianST21.rawValue).tag(Optional(BuiltinPreset.eulerianST21))
-                            Text(BuiltinPreset.eulerianSignSym.rawValue).tag(Optional(BuiltinPreset.eulerianSignSym))
-                        }
+    @ViewBuilder
+    private var physicsTabContent: some View {
+        if vm.isPhaseField2DMode {
+            phaseFieldModelSection
+            phaseFieldSubstrateAndBucklingSection
+            phaseFieldStabilityMiniMapSection
+        } else if vm.is2DMode {
+            potential2DSection
+            scalar2DPhysicsSection
+        } else if vm.isPhaseField1DMode {
+            phaseField1DModelSection
+            phaseField1DSubstrateSection
+        } else {
+            potentialSection
+            elastic1DPhysicsSection
+        }
+    }
+
+    @ViewBuilder
+    private func meshTabContent(meshDiag: SidebarMeshDiagnostics) -> some View {
+        if vm.isPhaseField2DMode {
+            phaseFieldGeometryCard(meshDiag: meshDiag)
+            if !vm.pfGeometry.enabled {
+                phaseFieldLoadingAndBCsCard
+            }
+            phaseFieldDomainAndMeshCard(meshDiag: meshDiag)
+        } else if vm.is2DMode {
+            scalar2DMeshSection
+        } else if vm.isPhaseField1DMode {
+            phaseField1DMeshSection(meshDiag: meshDiag)
+        } else {
+            elastic1DMeshSection
+        }
+    }
+
+    // MARK: - 1. Examples & Benchmarks (Compact Pinned Row)
+
+    private var compactPresetRow: some View {
+        let subtitle = vm.selectedPreset?.subtitle ?? (vm.isPhaseField2DMode
+            ? "Custom 2D vectorial phase-field fracture configuration"
+            : (vm.is2DMode
+                ? "Custom 2D scalar strain-gradient configuration"
+                : (vm.isPhaseField1DMode
+                    ? "Custom 1D P1 phase-field fracture configuration"
+                    : (vm.formulation == .eulerian
+                        ? "Custom Eulerian density-gradient configuration"
+                        : "Custom Lagrangian strain-gradient configuration"))))
+
+        return HStack(spacing: 6) {
+            Image(systemName: "sparkles")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            Picker("Example", selection: Binding<BuiltinPreset?>(
+                get: { vm.selectedPreset },
+                set: { newVal in
+                    if let p = newVal {
+                        vm.applyPreset(p, autoRun: false)
                     }
                 }
-                .labelsHidden()
-                .pickerStyle(.menu)
-
-                Text(vm.selectedPreset?.subtitle ?? (vm.isPhaseField2DMode
-                    ? "Custom 2D vectorial phase-field fracture configuration"
-                    : (vm.is2DMode
-                        ? "Custom 2D scalar strain-gradient configuration"
-                        : (vm.isPhaseField1DMode
-                            ? "Custom 1D P1 phase-field fracture configuration"
-                            : (vm.formulation == .eulerian
-                                ? "Custom Eulerian density-gradient configuration"
-                                : "Custom Lagrangian strain-gradient configuration")))))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+            )) {
+                if vm.selectedPreset == nil {
+                    Text("Custom Configuration").tag(BuiltinPreset?.none)
+                    Divider()
+                }
+                if vm.isPhaseField2DMode {
+                    Section("2D Phase-Field Fracture (Q1 FEM)") {
+                        Text(BuiltinPreset.pf2DNiCubicAnisotropic.rawValue).tag(Optional(BuiltinPreset.pf2DNiCubicAnisotropic))
+                        Text(BuiltinPreset.pf2DAT2UniaxialStrip.rawValue).tag(Optional(BuiltinPreset.pf2DAT2UniaxialStrip))
+                        Text(BuiltinPreset.pf2DAT2ThinFilmSubstrate.rawValue).tag(Optional(BuiltinPreset.pf2DAT2ThinFilmSubstrate))
+                        Text(BuiltinPreset.pf2DAT1UniaxialStrip.rawValue).tag(Optional(BuiltinPreset.pf2DAT1UniaxialStrip))
+                        Text(BuiltinPreset.pf2DAT1IrreversibleAmor.rawValue).tag(Optional(BuiltinPreset.pf2DAT1IrreversibleAmor))
+                        Text(BuiltinPreset.pf2DPureShearMiehe.rawValue).tag(Optional(BuiltinPreset.pf2DPureShearMiehe))
+                    }
+                    Section("2D Out-of-Plane Buckling + Fracture (FvK+MITC4)") {
+                        Text(BuiltinPreset.pf2DStretchedCrackBuckle.rawValue).tag(Optional(BuiltinPreset.pf2DStretchedCrackBuckle))
+                        Text(BuiltinPreset.pf2DPeriodicHorizCrackBuckle.rawValue).tag(Optional(BuiltinPreset.pf2DPeriodicHorizCrackBuckle))
+                        Text(BuiltinPreset.pf2DCordillChannelBuckle.rawValue).tag(Optional(BuiltinPreset.pf2DCordillChannelBuckle))
+                        Text(BuiltinPreset.pf2DPureShearBuckle.rawValue).tag(Optional(BuiltinPreset.pf2DPureShearBuckle))
+                    }
+                } else if vm.is2DMode {
+                    Section("2D Scalar Strain-Gradient (C¹ B-Spline)") {
+                        Text(BuiltinPreset.scalar2DSquare4Well.rawValue).tag(Optional(BuiltinPreset.scalar2DSquare4Well))
+                        Text(BuiltinPreset.scalar2DST21Strip.rawValue).tag(Optional(BuiltinPreset.scalar2DST21Strip))
+                        Text(BuiltinPreset.scalar2DPeriodicSlip.rawValue).tag(Optional(BuiltinPreset.scalar2DPeriodicSlip))
+                        Text(BuiltinPreset.scalar2DUniaxialShear.rawValue).tag(Optional(BuiltinPreset.scalar2DUniaxialShear))
+                    }
+                } else if vm.isPhaseField1DMode {
+                    Section("1D Phase-Field Fracture (P1 FEM)") {
+                        Text(BuiltinPreset.pf1DReversibleAT2Continuation.rawValue).tag(Optional(BuiltinPreset.pf1DReversibleAT2Continuation))
+                        Text(BuiltinPreset.pf1DFreestandingAT1.rawValue).tag(Optional(BuiltinPreset.pf1DFreestandingAT1))
+                        Text(BuiltinPreset.pf1DStiffWinklerCascade.rawValue).tag(Optional(BuiltinPreset.pf1DStiffWinklerCascade))
+                        Text(BuiltinPreset.pf1DStiffPlasticSlip.rawValue).tag(Optional(BuiltinPreset.pf1DStiffPlasticSlip))
+                        Text(BuiltinPreset.pf1DDeformablePlasticBilayer.rawValue).tag(Optional(BuiltinPreset.pf1DDeformablePlasticBilayer))
+                    }
+                } else {
+                    Section("Lagrangian Strain-Gradient") {
+                        Text(BuiltinPreset.st21Sec3.rawValue).tag(Optional(BuiltinPreset.st21Sec3))
+                        Text(BuiltinPreset.st21Sec4.rawValue).tag(Optional(BuiltinPreset.st21Sec4))
+                    }
+                    Section("Eulerian Density-Gradient") {
+                        Text(BuiltinPreset.eulerianBuriedATW.rawValue).tag(Optional(BuiltinPreset.eulerianBuriedATW))
+                        Text(BuiltinPreset.eulerianST21.rawValue).tag(Optional(BuiltinPreset.eulerianST21))
+                        Text(BuiltinPreset.eulerianSignSym.rawValue).tag(Optional(BuiltinPreset.eulerianSignSym))
+                    }
+                }
             }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .controlSize(.small)
+            .frame(maxWidth: .infinity)
+            .help(subtitle)
         }
     }
 
     // MARK: - 2D. 1D Phase-Field Fracture Model & Substrate
 
     private var phaseField1DModelSection: some View {
-        SidebarCard(title: "1D Phase-Field Fracture", icon: "waveform.path.ecg.rectangle") {
+        SidebarCard(title: "1D Phase-Field Model", icon: "waveform.path.ecg.rectangle") {
             VStack(alignment: .leading, spacing: 8) {
                 EnergyFunctionalFormulaCard(
                     formulation: .phaseField1D,
@@ -478,26 +729,19 @@ public struct SidebarInspector: View {
                     let psiT = compiled1D.elasticThresholdPsi(gc: Gc, ell: ell)
                     if psiT > 1e-12 && psiT.isFinite {
                         let epsC = sqrt(2.0 * psiT / E)
-                        return String(format: "%@ threshold ε_c ≈ %.4f · σ_c ≈ %.4f", lawLabel, epsC, E * epsC)
+                        return posixFormat("%@ threshold ε_c ≈ %.4f · σ_c ≈ %.4f", lawLabel, epsC, E * epsC)
                     } else if !psiT.isFinite {
-                        return String(format: "%@ barrier (ψ_thresh = ∞) · ℓ/L = %.3f", lawLabel, ell / max(1e-6, vm.pf1DLengthL))
+                        return posixFormat("%@ barrier (ψ_thresh = ∞) · ℓ/L = %.3f", lawLabel, ell / max(1e-6, vm.pf1DLengthL))
                     } else if compiled1D.isStandardQuadraticAT1OrAT2 {
                         let epsP = sqrt(Gc / (3.0 * E * ell))
-                        return String(format: "AT2 peak ε_p ≈ %.4f · ℓ/L = %.3f", epsP, ell / max(1e-6, vm.pf1DLengthL))
+                        return posixFormat("AT2 peak ε_p ≈ %.4f · ℓ/L = %.3f", epsP, ell / max(1e-6, vm.pf1DLengthL))
                     } else {
-                        return String(format: "%@ smooth · c_w=%.4g · ℓ/L = %.3f", lawLabel, compiled1D.cw, ell / max(1e-6, vm.pf1DLengthL))
+                        return posixFormat("%@ smooth · c_w=%.4g · ℓ/L = %.3f", lawLabel, compiled1D.cw, ell / max(1e-6, vm.pf1DLengthL))
                     }
                 }()
                 Text(critStr)
                     .font(.system(size: 9.5, design: .monospaced))
                     .foregroundStyle(.secondary)
-
-                Picker("Defect / Notch", selection: $vm.pf1DNotchKind) {
-                    ForEach(PhaseField1DNotchKind.allCases) { notch in
-                        Text(notch.rawValue).tag(notch)
-                    }
-                }
-                .pickerStyle(.menu)
 
                 Toggle("Heterogeneous G_c(X) disorder", isOn: $vm.pf1DUseGcDisorder)
                     .font(.callout)
@@ -508,7 +752,7 @@ public struct SidebarInspector: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             Spacer()
-                            Text(String(format: "%.2f", vm.pf1DGcDisorderSigma))
+                            Text(posixFormat("%.2f", vm.pf1DGcDisorderSigma))
                                 .font(.system(.caption, design: .monospaced))
                                 .foregroundStyle(Color.accentColor)
                         }
@@ -529,9 +773,13 @@ public struct SidebarInspector: View {
                     }
                     .padding(.leading, 8)
                 }
+            }
+        }
+    }
 
-                Divider().padding(.vertical, 2)
-
+    private var phaseField1DSubstrateSection: some View {
+        SidebarCard(title: "1D Substrate", icon: "square.3.layers.3d.down.right") {
+            VStack(alignment: .leading, spacing: 8) {
                 Picker("Substrate", selection: $vm.pf1DSubstrateMode) {
                     ForEach(SubstrateMode1D.allCases) { mode in
                         Text(mode.rawValue).tag(mode)
@@ -554,7 +802,7 @@ public struct SidebarInspector: View {
                             LabeledNumberRow(label: "Yield shear τ_y", value: $vm.pf1DInterfaceYieldStress)
                             LabeledNumberRow(label: "Hardening H_int", value: $vm.pf1DInterfaceHardeningH)
                             let ks = 1.0 / max(1e-8, vm.lam2 * vm.lam2)
-                            Text(String(format: "k_int = %.2f · yield slip w_y = %.3g", ks, vm.pf1DInterfaceYieldStress / ks))
+                            Text(posixFormat("k_int = %.2f · yield slip w_y = %.3g", ks, vm.pf1DInterfaceYieldStress / ks))
                                 .font(.system(size: 9.5, design: .monospaced))
                                 .foregroundStyle(.secondary)
                         }
@@ -582,7 +830,7 @@ public struct SidebarInspector: View {
                             LabeledNumberRow(label: "Sub. Yield σ_y,s", value: $vm.pf1DSubYieldStress)
                             LabeledNumberRow(label: "Hardening H_s", value: $vm.pf1DSubHardeningH)
                             let epsYs = vm.pf1DSubYieldStress / max(1e-8, vm.pf1DSubYoungE)
-                            Text(String(format: "Isotropic hardening · ε_y,s = %.3g", epsYs))
+                            Text(posixFormat("Isotropic hardening · ε_y,s = %.3g", epsYs))
                                 .font(.system(size: 9.5, design: .monospaced))
                                 .foregroundStyle(.secondary)
                         }
@@ -593,8 +841,8 @@ public struct SidebarInspector: View {
         }
     }
 
-    private var phaseField1DMeshSection: some View {
-        SidebarCard(title: "1D Domain & P1 Mesh", icon: "ruler") {
+    private func phaseField1DMeshSection(meshDiag: SidebarMeshDiagnostics) -> some View {
+        SidebarCard(title: "1D Domain, BCs & P1 Mesh", icon: "ruler") {
             VStack(alignment: .leading, spacing: 8) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Boundary BC")
@@ -609,6 +857,13 @@ public struct SidebarInspector: View {
                     .pickerStyle(.segmented)
                     .controlSize(.small)
                 }
+
+                Picker("Defect / Notch", selection: $vm.pf1DNotchKind) {
+                    ForEach(PhaseField1DNotchKind.allCases) { notch in
+                        Text(notch.rawValue).tag(notch)
+                    }
+                }
+                .pickerStyle(.menu)
 
                 LabeledNumberRow(label: "Domain length L", value: $vm.pf1DLengthL)
 
@@ -625,13 +880,10 @@ public struct SidebarInspector: View {
                         .labelsHidden()
                 }
 
-                let safeNe = max(4, vm.pf1DNe)
-                let h = max(1e-6, vm.pf1DLengthL) / Double(safeNe)
-                let ratio = vm.pf1DEll / h
                 let dofsPerNode = (vm.pf1DSubstrateMode == .deformableContinuum) ? 3 : 2
-                Text(String(format: "h = %.4f · ℓ/h = %.1f · DOFs = %d", h, ratio, safeNe * dofsPerNode))
+                Text(posixFormat("h = %.4f · ℓ/h = %.1f · DOFs = %d", meshDiag.h1D, meshDiag.ellOverH1D, meshDiag.safeNe1D * dofsPerNode))
                     .font(.system(size: 9.5, design: .monospaced))
-                    .foregroundStyle(ratio < 2.0 ? Color.orange : .secondary)
+                    .foregroundStyle(meshDiag.underResolved1D ? Color.orange : .secondary)
             }
         }
     }
@@ -639,7 +891,7 @@ public struct SidebarInspector: View {
     // MARK: - 2C. 2D Vectorial Phase-Field Fracture Constitutive Model
 
     private var phaseFieldModelSection: some View {
-        SidebarCard(title: "2D Phase-Field Fracture", icon: "bolt.horizontal.circle") {
+        SidebarCard(title: "2D Phase-Field Model", icon: "bolt.horizontal.circle") {
             VStack(alignment: .leading, spacing: 8) {
                 EnergyFunctionalFormulaCard(
                     formulation: .phaseField2D,
@@ -778,7 +1030,7 @@ public struct SidebarInspector: View {
                             .lineLimit(1)
                             .minimumScaleFactor(0.85)
                         Spacer()
-                        Text(String(format: "%.1f GPa (Ẽ_iso = 1)", cubicMat.cubicIsoYoungE))
+                        Text(posixFormat("%.1f GPa (Ẽ_iso = 1)", cubicMat.cubicIsoYoungE))
                             .font(.system(.caption, design: .monospaced))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -792,7 +1044,7 @@ public struct SidebarInspector: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             Spacer()
-                            Text(String(format: "f = %.2f · A = %.2f", fClamped, cubicMat.zenerRatio))
+                            Text(posixFormat("f = %.2f · A = %.2f", fClamped, cubicMat.zenerRatio))
                                 .font(.system(size: 10, weight: .semibold, design: .monospaced))
                                 .foregroundStyle(fClamped > 1e-4 ? Color.accentColor : .secondary)
                         }
@@ -823,7 +1075,7 @@ public struct SidebarInspector: View {
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.85)
                             Spacer()
-                            Text(String(format: "%.1f GPa (Ẽ = 1)", vals.eGPa))
+                            Text(posixFormat("%.1f GPa (Ẽ = 1)", vals.eGPa))
                                 .font(.system(.caption, design: .monospaced))
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
@@ -849,7 +1101,7 @@ public struct SidebarInspector: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             Spacer()
-                            Text(String(format: "%.2f", vm.pfGcDisorderSigma))
+                            Text(posixFormat("%.2f", vm.pfGcDisorderSigma))
                                 .font(.system(.caption, design: .monospaced))
                                 .foregroundStyle(Color.accentColor)
                         }
@@ -871,7 +1123,7 @@ public struct SidebarInspector: View {
                         let lo = vm.pfGc * exp(-2.0 * s - 0.5 * s * s)
                         let hi = vm.pfGc * exp(2.0 * s - 0.5 * s * s)
                         let xiRatio = vm.pfGcCorrelationLength / max(1e-6, vm.pfEll)
-                        Text(String(format: "95%% range [%.3g, %.3g] · ξ/ℓ = %.2f", lo, hi, xiRatio))
+                        Text(posixFormat("95%% range [%.3g, %.3g] · ξ/ℓ = %.2f", lo, hi, xiRatio))
                             .font(.system(size: 9.5, design: .monospaced))
                             .foregroundStyle(.secondary)
                     }
@@ -879,9 +1131,13 @@ public struct SidebarInspector: View {
                 }
                 LabeledNumberRow(label: "Length scale ℓ", value: $vm.pfEll)
                 LabeledNumberRow(label: "Residual stiffness k", value: $vm.pfKRes)
-                LabeledNumberRow(label: "XRD intact α_th", value: $vm.pfIntactAlphaThreshold)
-                    .help("Damage threshold α < α_th defining the undamaged metal region for XRD-style intact-film stress statistics ⟨σ₁₁⟩, ⟨σ₂₂⟩, ⟨σ_vM⟩, their spatial Std/Var, and intact area fraction f_intact.")
+            }
+        }
+    }
 
+    private var phaseFieldSubstrateAndBucklingSection: some View {
+        SidebarCard(title: "Substrate & Buckling", icon: "square.3.layers.3d.down.right") {
+            VStack(alignment: .leading, spacing: 8) {
                 Toggle("Winkler substrate (λ₂ < ∞)", isOn: $vm.useElasticFoundation)
                     .font(.callout)
                 if vm.useElasticFoundation {
@@ -899,7 +1155,7 @@ public struct SidebarInspector: View {
                             LabeledNumberRow(label: "Hardening H_int", value: $vm.pfSubstrateHardeningH)
                             let ks = 1.0 / max(1e-8, vm.lam2 * vm.lam2)
                             let wy = vm.pfSubstrateYieldStress / ks
-                            Text(String(format: "k_int = %.2f · yield slip w_y = %.3g", ks, wy))
+                            Text(posixFormat("k_int = %.2f · yield slip w_y = %.3g", ks, wy))
                                 .font(.system(size: 9.5, design: .monospaced))
                                 .foregroundStyle(.secondary)
                             if !vm.pfUseBilayerSubstrate && vm.pfSubstratePlasticity == .elastoplastic && vm.pfSolverMode == .continuation && !vm.pfIrreversible && !vm.pf2DRequiresIrreversibility {
@@ -934,7 +1190,7 @@ public struct SidebarInspector: View {
                                 LabeledNumberRow(label: "Sub. Yield σ_y,s", value: $vm.pfSubYieldStress)
                                 LabeledNumberRow(label: "Sub. Hardening H_s", value: $vm.pfSubHardeningH)
                                 let epsYs = vm.pfSubYieldStress / max(1e-8, vm.pfSubYoungE)
-                                Text(String(format: "ε_y,s = σ_y,s/E_s = %.3g", epsYs))
+                                Text(posixFormat("ε_y,s = σ_y,s/E_s = %.3g", epsYs))
                                     .font(.system(size: 9.5, design: .monospaced))
                                     .foregroundStyle(.secondary)
                             }
@@ -991,18 +1247,24 @@ public struct SidebarInspector: View {
                                 ? (2.0 * sqrt(dTilde * safeKPerp))
                                 : (min(kxFree * kxFree, kyFree * kyFree) * dTilde)
                             let lamWr = hasFoundation
-                                ? String(format: "%.3f", 2.0 * Double.pi * pow(dTilde / safeKPerp, 0.25))
+                                ? posixFormat("%.3f", 2.0 * Double.pi * pow(dTilde / safeKPerp, 0.25))
                                 : "∞"
-                            Text(String(format: "D̃=%.2e · |σ_c|=%.3g · λ_wr=%@", dTilde, sigC, lamWr))
+                            Text(posixFormat("D̃=%.2e · |σ_c|=%.3g · λ_wr=%@", dTilde, sigC, lamWr))
                                 .font(.system(size: 9.5, design: .monospaced))
                                 .foregroundStyle(.secondary)
                         }
                         .padding(.leading, 8)
                     }
                 }
+            }
+        }
+    }
 
-                if !vm.pfGeometry.enabled, let stabMap = vm.pfStabilityMap, stabMap.isValid {
-                    Divider().padding(.vertical, 2)
+    @ViewBuilder
+    private var phaseFieldStabilityMiniMapSection: some View {
+        if !vm.pfGeometry.enabled, let stabMap = vm.pfStabilityMap {
+            SidebarCard(title: "Analytical Stability", icon: "waveform.path.ecg") {
+                if stabMap.isValid {
                     VStack(alignment: .leading, spacing: 5) {
                         PhaseFieldGrowthRateMiniMapView(data: stabMap)
                             .frame(height: 122)
@@ -1013,12 +1275,12 @@ public struct SidebarInspector: View {
                         let biTag = stabMap.isBilayer ? (stabMap.substrateYielded ? " · 5-DOF J₂" : " · 5-DOF") : ""
                         if showIrrev {
                             let uniStr = stabMap.muUnilateral.isFinite
-                                ? String(format: "%.4g", stabMap.muUnilateral)
+                                ? posixFormat("%.4g", stabMap.muUnilateral)
                                 : "∞"
                             if stabMap.muElasticThreshold > 0.0 && stabMap.muElasticThreshold.isFinite {
                                 let at1Text = (stabMap.muThreshold > stabMap.muElasticThreshold * 1.005)
-                                    ? String(format: "ε̄_e=%.4g · ε̄_b=%.4g · ε̄_s=%@%@", stabMap.muElasticThreshold, stabMap.muThreshold, uniStr, biTag)
-                                    : String(format: "ε̄_e=ε̄_b=%.4g · ε̄_s=%@ (δα≥0)%@", stabMap.muElasticThreshold, uniStr, biTag)
+                                    ? posixFormat("ε̄_e=%.4g · ε̄_b=%.4g · ε̄_s=%@%@", stabMap.muElasticThreshold, stabMap.muThreshold, uniStr, biTag)
+                                    : posixFormat("ε̄_e=ε̄_b=%.4g · ε̄_s=%@ (δα≥0)%@", stabMap.muElasticThreshold, uniStr, biTag)
                                 Text(at1Text)
                                     .font(.system(size: 9.5, weight: .medium, design: .monospaced))
                                     .foregroundStyle(.secondary)
@@ -1026,7 +1288,7 @@ public struct SidebarInspector: View {
                                     .fixedSize(horizontal: false, vertical: true)
                                     .help("ε̄_e: elastic damage nucleation threshold (where α = 0 loses local optimality). ε̄_b: rate-bifurcation strain where min_q S(q; ε̄) = 0. ε̄_s: unilateral fixed-load stability limit where F₂[δα; ε̄] ≤ 0 first admits δα(x) ≥ 0 despite S(0) > 0.")
                             } else {
-                                Text(String(format: "ε̄_b=%.4g · ε̄_s=%@ (δα≥0)%@", stabMap.muThreshold, uniStr, biTag))
+                                Text(posixFormat("ε̄_b=%.4g · ε̄_s=%@ (δα≥0)%@", stabMap.muThreshold, uniStr, biTag))
                                     .font(.system(size: 9.5, weight: .medium, design: .monospaced))
                                     .foregroundStyle(.secondary)
                                     .lineLimit(2)
@@ -1037,8 +1299,8 @@ public struct SidebarInspector: View {
                             HStack(spacing: 6) {
                                 if stabMap.hasFiniteWavelength {
                                     let shiftPct = stabMap.wavelengthShiftFraction * 100.0
-                                    let wText = stabMap.widthUnilateral.isFinite ? String(format: " · w_s=%.3g", stabMap.widthUnilateral) : ""
-                                    Text(String(format: "λ_g=%.4g (%+.1f%%)%@", stabMap.lambdaGrowth, shiftPct, wText))
+                                    let wText = stabMap.widthUnilateral.isFinite ? posixFormat(" · w_s=%.3g", stabMap.widthUnilateral) : ""
+                                    Text(posixFormat("λ_g=%.4g (%+.1f%%)%@", stabMap.lambdaGrowth, shiftPct, wText))
                                         .font(.system(size: 9.5, design: .monospaced))
                                         .foregroundStyle(.secondary)
                                         .lineLimit(2)
@@ -1054,7 +1316,7 @@ public struct SidebarInspector: View {
                                         .help("Set square domain Lx = Ly = 2·λ_growth (2 periods)")
                                 } else {
                                     let wDomText = (stabMap.widthUnilateral.isFinite && stabMap.widthUnilateral < 1.9 * max(vm.pfLx, vm.pfLy))
-                                        ? String(format: " · w_s=%.3g", stabMap.widthUnilateral)
+                                        ? posixFormat(" · w_s=%.3g", stabMap.widthUnilateral)
                                         : ""
                                     Text("Type-II (q→0 / finite Ω)\(wDomText)")
                                         .font(.system(size: 9.5, design: .monospaced))
@@ -1064,7 +1326,7 @@ public struct SidebarInspector: View {
                         } else {
                             if stabMap.hasFiniteWavelength {
                                 let shiftPct = stabMap.wavelengthShiftFraction * 100.0
-                                Text(String(format: "ε̄_c=%.4g · λ_g=%.4g (%+.1f%%)%@", stabMap.muThreshold, stabMap.lambdaGrowth, shiftPct, biTag))
+                                Text(posixFormat("ε̄_c=%.4g · λ_g=%.4g (%+.1f%%)%@", stabMap.muThreshold, stabMap.lambdaGrowth, shiftPct, biTag))
                                     .font(.system(size: 9.5, design: .monospaced))
                                     .foregroundStyle(.secondary)
                                     .lineLimit(2)
@@ -1081,7 +1343,7 @@ public struct SidebarInspector: View {
                                         .help("Set square domain Lx = Ly = 2·λ_growth (2 periods)")
                                 }
                             } else {
-                                Text(String(format: "ε̄_c=%.4g · Type-II (q→0)%@", stabMap.muThreshold, biTag))
+                                Text(posixFormat("ε̄_c=%.4g · Type-II (q→0)%@", stabMap.muThreshold, biTag))
                                     .font(.system(size: 9.5, design: .monospaced))
                                     .foregroundStyle(.secondary)
                                     .lineLimit(2)
@@ -1089,13 +1351,13 @@ public struct SidebarInspector: View {
                             }
                         }
                     }
-                } else if !vm.pfGeometry.enabled, vm.pfStabilityMap != nil {
+                } else {
                     let ratio = vm.useElasticFoundation && vm.lam2 > 1e-6 ? (vm.pfEll / vm.lam2) : 0.0
                     Label(
                         vm.useElasticFoundation
                             ? (vm.pfUseBilayerSubstrate
-                                ? String(format: "Homogeneous 5-DOF bilayer state stable for all ε̄ (E_s=%.3g, h_s/h_f=%.3g, ℓ/λ₂=%.2f)", vm.pfSubYoungE, vm.pfSubThicknessRatio, ratio)
-                                : String(format: "Homogeneous state stable for all ε̄ (substrate too stiff: ℓ/λ₂ = %.2f; increase λ₂ or reduce ℓ)", ratio))
+                                ? posixFormat("Homogeneous 5-DOF bilayer state stable for all ε̄ (E_s=%.3g, h_s/h_f=%.3g, ℓ/λ₂=%.2f)", vm.pfSubYoungE, vm.pfSubThicknessRatio, ratio)
+                                : posixFormat("Homogeneous state stable for all ε̄ (substrate too stiff: ℓ/λ₂ = %.2f; increase λ₂ or reduce ℓ)", ratio))
                             : "No linear fracture instability detected for this loading tensor",
                         systemImage: "info.circle.fill"
                     )
@@ -1107,252 +1369,229 @@ public struct SidebarInspector: View {
         }
     }
 
-    // MARK: - 3C. 2D Phase-Field Loading, BCs & Q1 Mesh
+    // MARK: - 3C. 2D Phase-Field Geometry, Loading/BCs & Mesh Cards
 
-    private var phaseFieldDomainAndMeshSection: some View {
-        let minNx = (!vm.pfGeometry.enabled && vm.pfBCX == .periodic) ? 3 : 4
-        let minNy = (!vm.pfGeometry.enabled && vm.pfBCY == .periodic) ? 3 : 4
-        let maxMesh = 1024
-        let cNx = max(minNx, min(maxMesh, vm.pfNx))
-        let cNy = max(minNy, min(maxMesh, vm.pfNy))
-        let hMax = max(max(0.1, vm.pfLx) / Double(cNx), max(0.1, vm.pfLy) / Double(cNy))
-        let ellOverH = max(1e-4, vm.pfEll) / max(1e-6, hMax)
-        let nNodesEst = ((!vm.pfGeometry.enabled && vm.pfBCX == .periodic) ? cNx : (cNx + 1)) * ((!vm.pfGeometry.enabled && vm.pfBCY == .periodic) ? cNy : (cNy + 1))
-
-        return SidebarCard(title: "Loading, BCs & Q1 Mesh", icon: "square.grid.2x2") {
-            VStack(alignment: .leading, spacing: 8) {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 6) {
-                        Toggle("Geometry & Microstructure", isOn: Binding(
-                            get: { vm.hasAnyGeometryOrMicrostructureActive },
-                            set: { vm.setGeometryOrMicrostructureEnabled($0) }
-                        ))
-                        .font(.caption)
-                        .fixedSize()
-                        Spacer(minLength: 4)
-                        Button {
-                            vm.presentSheet(.geometry)
-                        } label: {
-                            Label("Studio…", systemImage: "square.on.circle")
-                        }
-                        .controlSize(.small)
-                        .buttonStyle(.bordered)
-                        .fixedSize()
-                        .help("Open unified 2D Geometry & Microstructure Studio (shapes, holes, Voronoi polycrystal grains, random mesh jitter & BCs)")
+    private func phaseFieldGeometryCard(meshDiag: SidebarMeshDiagnostics) -> some View {
+        SidebarCard(title: "Geometry & Microstructure", icon: "square.on.circle") {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Toggle("Geometry & Microstructure", isOn: Binding(
+                        get: { vm.hasAnyGeometryOrMicrostructureActive },
+                        set: { vm.setGeometryOrMicrostructureEnabled($0) }
+                    ))
+                    .font(.caption)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                    Spacer(minLength: 4)
+                    Button {
+                        vm.presentSheet(.geometry)
+                    } label: {
+                        Label("Studio…", systemImage: "square.on.circle")
                     }
-                    if vm.hasAnyGeometryOrMicrostructureActive {
-                        VStack(alignment: .leading, spacing: 2) {
-                            if vm.pfGeometry.enabled {
-                                let nCut = vm.pfGeometry.cutouts.filter(\.enabled).count
-                                let nCrk = vm.pfGeometry.preCracks.filter(\.enabled).count
-                                let nActiveSubBC = vm.pfGeometry.bcRules.filter { $0.enabled && $0.kind != .free }.count
-                                let nActiveFilmBC = vm.pfGeometry.filmBCRules.filter { $0.enabled && $0.kind != .free }.count
-                                let biTag = (vm.useElasticFoundation && vm.pfUseBilayerSubstrate)
-                                    ? (vm.pfGeometry.bilayerMode == .patternedFilmOnContinuousSubstrate ? " · Patterned Film" : " · Matched Bilayer")
-                                    : ""
-                                Text("\(vm.pfGeometry.shape.displayName)\(biTag)")
-                                    .font(.system(size: 10.5, weight: .semibold))
-                                    .foregroundStyle(Color.accentColor)
-                                if nActiveSubBC == 0 && !(vm.useElasticFoundation && vm.pfGeometry.filmBCMode == .custom && nActiveFilmBC > 0) {
-                                    Label(
-                                        vm.useElasticFoundation
-                                            ? "No active substrate BCs — open Studio… to set loading"
-                                            : "No active BCs — open Studio… to set loading",
-                                        systemImage: "exclamationmark.triangle.fill"
-                                    )
-                                        .font(.caption2)
-                                        .foregroundStyle(.orange)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                } else if vm.useElasticFoundation {
-                                    let filmTag: String = {
-                                        switch vm.pfGeometry.filmBCMode {
-                                        case .freeEdges: return "Film: Free Edges"
-                                        case .matchSubstrate: return "Film: Match Sub"
-                                        case .custom: return "Film: Custom (\(nActiveFilmBC))"
-                                        }
-                                    }()
-                                    Text("\(nCut) cutouts · \(nCrk) cracks · Sub \(nActiveSubBC) BCs · \(filmTag)")
-                                        .font(.system(size: 10, design: .monospaced))
-                                        .foregroundStyle(.secondary)
-                                } else {
-                                    Text("\(nCut) cutouts · \(nCrk) cracks · \(nActiveSubBC) BCs")
-                                        .font(.system(size: 10, design: .monospaced))
-                                        .foregroundStyle(.secondary)
-                                }
-                                Text("Loading, pre-cracks & BCs are set in Geometry Studio (u = μ·u₀ + w).")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                            if vm.pfUsePolycrystal {
-                                let modeTag = (vm.pfPolycrystalMode == .random3D) ? "3D" : "2D"
-                                let gbSnapTag = vm.pfPolycrystalSnapMeshToGB ? " · GB-snap" : ""
-                                let noElasticContrast = (!vm.pfSplit.isCubicAnisotropic || vm.pfCubicTextureF < 0.05)
-                                let noEffect = noElasticContrast && vm.pfPolycrystalGBRatio >= 0.995
-                                HStack(spacing: 4) {
-                                    Text(String(format: "Polycrystal: %dG · %@ · ρ=%.2f%@", vm.pfPolycrystalGrainCount, modeTag, vm.pfPolycrystalGBRatio, gbSnapTag))
-                                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                                        .foregroundStyle(noEffect ? Color.orange : Color.accentColor)
-                                    if noEffect {
-                                        Text("· Isotropic")
-                                            .font(.system(size: 10, weight: .medium))
-                                            .foregroundStyle(.orange)
-                                    }
-                                    Spacer(minLength: 0)
-                                }
-                            }
-                            if vm.pfUseMeshJitter {
-                                Text(String(format: "Random mesh jitter %.0f%% (seed %d)", max(0.05, vm.pfMeshJitter) * 100.0, vm.pfMeshJitterSeed))
-                                    .font(.system(size: 10, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        .padding(.leading, 18)
-                    }
+                    .controlSize(.small)
+                    .buttonStyle(.bordered)
+                    .fixedSize()
+                    .help("Open unified 2D Geometry & Microstructure Studio (shapes, holes, Voronoi polycrystal grains, random mesh jitter & BCs)")
                 }
-
-                if !vm.pfGeometry.enabled {
-                    Picker("Loading", selection: $vm.pfLoadingKind) {
-                        ForEach(PhaseFieldLoadingKind.allCases) { lk in
-                            Text(lk.rawValue).tag(lk)
-                        }
-                    }
-                    .pickerStyle(.menu)
-
-                    if vm.pfLoadingKind == .custom {
-                        HStack(spacing: 4) {
-                            Text("E₀").font(.caption).foregroundStyle(.secondary)
-                            TextField("E11", value: $vm.pfCustomE11, formatter: POSIXFormatters.decimal)
-                                .font(.system(.caption, design: .monospaced)).textFieldStyle(.roundedBorder)
-                            TextField("E22", value: $vm.pfCustomE22, formatter: POSIXFormatters.decimal)
-                                .font(.system(.caption, design: .monospaced)).textFieldStyle(.roundedBorder)
-                            TextField("E12", value: $vm.pfCustomE12, formatter: POSIXFormatters.decimal)
-                                .font(.system(.caption, design: .monospaced)).textFieldStyle(.roundedBorder)
-                        }
-                    }
-
-                    Picker("Initial Notch", selection: $vm.pfNotchKind) {
-                        ForEach(PhaseFieldNotchKind.allCases) { nk in
-                            Text(nk.rawValue).tag(nk)
-                        }
-                    }
-                    .pickerStyle(.menu)
-
-                    if vm.pfNotchKind == .randomPinholes {
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(spacing: 6) {
-                                Text("Pinholes N")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                                TextField("N", value: $vm.pfPinholeCount, formatter: POSIXFormatters.integer)
-                                    .font(.system(.caption, design: .monospaced))
-                                    .multilineTextAlignment(.trailing)
-                                    .frame(width: 54)
-                                    .textFieldStyle(.roundedBorder)
-                                Stepper("", value: $vm.pfPinholeCount, in: 1...500, step: 5)
-                                    .labelsHidden()
-                            }
-                            LabeledNumberRow(label: "Pinhole radius r_p", value: $vm.pfPinholeRadius)
-                            HStack(spacing: 6) {
-                                Text("Pinhole seed")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                                TextField("seed", value: $vm.pfPinholeSeed, formatter: POSIXFormatters.integer)
-                                    .font(.system(.caption, design: .monospaced))
-                                    .multilineTextAlignment(.trailing)
-                                    .frame(width: 72)
-                                    .textFieldStyle(.roundedBorder)
-                            }
-                        }
-                        .padding(.leading, 8)
-                    }
-
-                    Divider().padding(.vertical, 2)
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("X₁ Boundary (X₁ = 0, Lx)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Picker("X1 BC", selection: $vm.pfBCX) {
-                            Text("Dirichlet").tag(EdgeBC2D.dirichlet)
-                            Text("Periodic").tag(EdgeBC2D.periodic)
-                            Text("Natural").tag(EdgeBC2D.natural)
-                        }
-                        .labelsHidden()
-                        .pickerStyle(.segmented)
-                        .controlSize(.small)
-                    }
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("X₂ Boundary (X₂ = 0, Ly)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Picker("X2 BC", selection: $vm.pfBCY) {
-                            Text("Natural").tag(EdgeBC2D.natural)
-                            Text("Periodic").tag(EdgeBC2D.periodic)
-                            Text("Dirichlet").tag(EdgeBC2D.dirichlet)
-                        }
-                        .labelsHidden()
-                        .pickerStyle(.segmented)
-                        .controlSize(.small)
-                    }
-
-                    let zeroLoadWarn = vm.nonCustomZeroLoadWarning
-                    if vm.useElasticFoundation {
-                        if vm.pfUseBilayerSubstrate {
-                            let allPeriodic = (vm.pfBCX == .periodic && vm.pfBCY == .periodic)
-                            let hasDirichlet = (vm.pfBCX == .dirichlet || vm.pfBCY == .dirichlet)
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("Film Edges (5/8-DOF Bilayer)")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                Picker("Film Edges", selection: $vm.pfBilayerFreeFilmEdges) {
-                                    Text("Match Substrate").tag(false)
-                                    Text("Free (Shear-Lag)").tag(true)
-                                }
-                                .labelsHidden()
-                                .pickerStyle(.segmented)
-                                .controlSize(.small)
-                                .disabled(!hasDirichlet)
-                                .help("Pull the substrate using X₁/X₂ BCs above while optionally leaving non-periodic Dirichlet film edges traction-free so load enters solely via interfacial shear.")
-                            }
-
-                            if let warn = zeroLoadWarn {
-                                Label(warn, systemImage: "exclamationmark.triangle.fill")
+                if vm.hasAnyGeometryOrMicrostructureActive {
+                    VStack(alignment: .leading, spacing: 2) {
+                        if vm.pfGeometry.enabled {
+                            let nCut = vm.pfGeometry.cutouts.filter(\.enabled).count
+                            let nCrk = vm.pfGeometry.preCracks.filter(\.enabled).count
+                            let biTag = (vm.useElasticFoundation && vm.pfUseBilayerSubstrate)
+                                ? (vm.pfGeometry.bilayerMode == .patternedFilmOnContinuousSubstrate ? " · Patterned Film" : " · Matched Bilayer")
+                                : ""
+                            Text("\(vm.pfGeometry.shape.displayName)\(biTag)")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(Color.accentColor)
+                            if meshDiag.customGeometryMissingBCs {
+                                Label(
+                                    vm.useElasticFoundation
+                                        ? "No active substrate BCs — open Studio… to set loading"
+                                        : "No active BCs — open Studio… to set loading",
+                                    systemImage: "exclamationmark.triangle.fill"
+                                )
                                     .font(.caption2)
                                     .foregroundStyle(.orange)
                                     .fixedSize(horizontal: false, vertical: true)
-                            } else {
-                                let wzNote = vm.pfUseOutOfPlane ? " Out-of-plane w_z follows film edges." : ""
-                                let readout: String = {
-                                    if allPeriodic {
-                                        return "Substrate & Film share periodic RVE (E₀).\(wzNote)"
-                                    } else if !hasDirichlet {
-                                        return "Substrate & Film share periodic/natural X₁/X₂ BCs above (E₀ on periodic axis).\(wzNote)"
-                                    } else if vm.pfBilayerFreeFilmEdges {
-                                        return "Substrate loaded by X₁/X₂ BCs above; non-periodic film edges are Free (shear-lag transfer).\(wzNote)"
-                                    } else {
-                                        return "Substrate & Film both follow X₁/X₂ BCs above (Match Substrate).\(wzNote)"
+                            } else if vm.useElasticFoundation {
+                                let filmTag: String = {
+                                    switch vm.pfGeometry.filmBCMode {
+                                    case .freeEdges: return "Film: Free Edges"
+                                    case .matchSubstrate: return "Film: Match Sub"
+                                    case .custom: return "Film: Custom (\(meshDiag.nActiveFilmBC))"
                                     }
                                 }()
-                                Text(readout)
-                                    .font(.caption2)
+                                Text("\(nCut) cutouts · \(nCrk) cracks · Sub \(meshDiag.nActiveSubBC) BCs · \(filmTag)")
+                                    .font(.system(size: 10, design: .monospaced))
                                     .foregroundStyle(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
+                            } else {
+                                Text("\(nCut) cutouts · \(nCrk) cracks · \(meshDiag.nActiveSubBC) BCs")
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundStyle(.secondary)
                             }
-                        } else if let warn = zeroLoadWarn {
+                            Text("Loading, pre-cracks & BCs are set in Geometry Studio (u = μ·u₀ + w).")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        if vm.pfUsePolycrystal {
+                            let modeTag = (vm.pfPolycrystalMode == .random3D) ? "3D" : "2D"
+                            let gbSnapTag = vm.pfPolycrystalSnapMeshToGB ? " · GB-snap" : ""
+                            let noElasticContrast = (!vm.pfSplit.isCubicAnisotropic || vm.pfCubicTextureF < 0.05)
+                            let noEffect = noElasticContrast && vm.pfPolycrystalGBRatio >= 0.995
+                            HStack(spacing: 4) {
+                                Text(posixFormat("Polycrystal: %dG · %@ · ρ=%.2f%@", vm.pfPolycrystalGrainCount, modeTag, vm.pfPolycrystalGBRatio, gbSnapTag))
+                                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(noEffect ? Color.orange : Color.accentColor)
+                                if noEffect {
+                                    Text("· Isotropic")
+                                        .font(.system(size: 10, weight: .medium))
+                                        .foregroundStyle(.orange)
+                                }
+                                Spacer(minLength: 0)
+                            }
+                        }
+                        if vm.pfUseMeshJitter {
+                            Text(posixFormat("Random mesh jitter %.0f%% (seed %d)", max(0.05, vm.pfMeshJitter) * 100.0, vm.pfMeshJitterSeed))
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.leading, 18)
+                }
+            }
+        }
+    }
+
+    private var phaseFieldLoadingAndBCsCard: some View {
+        SidebarCard(title: "Loading & Boundary Conditions", icon: "arrow.left.and.right.square") {
+            VStack(alignment: .leading, spacing: 8) {
+                Picker("Loading", selection: $vm.pfLoadingKind) {
+                    ForEach(PhaseFieldLoadingKind.allCases) { lk in
+                        Text(lk.rawValue).tag(lk)
+                    }
+                }
+                .pickerStyle(.menu)
+
+                if vm.pfLoadingKind == .custom {
+                    HStack(spacing: 4) {
+                        Text("E₀").font(.caption).foregroundStyle(.secondary)
+                        TextField("E11", value: $vm.pfCustomE11, formatter: POSIXFormatters.decimal)
+                            .font(.system(.caption, design: .monospaced)).textFieldStyle(.roundedBorder)
+                        TextField("E22", value: $vm.pfCustomE22, formatter: POSIXFormatters.decimal)
+                            .font(.system(.caption, design: .monospaced)).textFieldStyle(.roundedBorder)
+                        TextField("E12", value: $vm.pfCustomE12, formatter: POSIXFormatters.decimal)
+                            .font(.system(.caption, design: .monospaced)).textFieldStyle(.roundedBorder)
+                    }
+                }
+
+                Picker("Initial Notch", selection: $vm.pfNotchKind) {
+                    ForEach(PhaseFieldNotchKind.allCases) { nk in
+                        Text(nk.rawValue).tag(nk)
+                    }
+                }
+                .pickerStyle(.menu)
+
+                if vm.pfNotchKind == .randomPinholes {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Text("Pinholes N")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            TextField("N", value: $vm.pfPinholeCount, formatter: POSIXFormatters.integer)
+                                .font(.system(.caption, design: .monospaced))
+                                .multilineTextAlignment(.trailing)
+                                .frame(width: 54)
+                                .textFieldStyle(.roundedBorder)
+                            Stepper("", value: $vm.pfPinholeCount, in: 1...500, step: 5)
+                                .labelsHidden()
+                        }
+                        LabeledNumberRow(label: "Pinhole radius r_p", value: $vm.pfPinholeRadius)
+                        HStack(spacing: 6) {
+                            Text("Pinhole seed")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            TextField("seed", value: $vm.pfPinholeSeed, formatter: POSIXFormatters.integer)
+                                .font(.system(.caption, design: .monospaced))
+                                .multilineTextAlignment(.trailing)
+                                .frame(width: 72)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                    }
+                    .padding(.leading, 8)
+                }
+
+                Divider().padding(.vertical, 2)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("X₁ Boundary (X₁ = 0, Lx)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Picker("X1 BC", selection: $vm.pfBCX) {
+                        Text("Dirichlet").tag(EdgeBC2D.dirichlet)
+                        Text("Periodic").tag(EdgeBC2D.periodic)
+                        Text("Natural").tag(EdgeBC2D.natural)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .controlSize(.small)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("X₂ Boundary (X₂ = 0, Ly)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Picker("X2 BC", selection: $vm.pfBCY) {
+                        Text("Natural").tag(EdgeBC2D.natural)
+                        Text("Periodic").tag(EdgeBC2D.periodic)
+                        Text("Dirichlet").tag(EdgeBC2D.dirichlet)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .controlSize(.small)
+                }
+
+                let zeroLoadWarn = vm.nonCustomZeroLoadWarning
+                if vm.useElasticFoundation {
+                    if vm.pfUseBilayerSubstrate {
+                        let allPeriodic = (vm.pfBCX == .periodic && vm.pfBCY == .periodic)
+                        let hasDirichlet = (vm.pfBCX == .dirichlet || vm.pfBCY == .dirichlet)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Film Edges (5/8-DOF Bilayer)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Picker("Film Edges", selection: $vm.pfBilayerFreeFilmEdges) {
+                                Text("Match Substrate").tag(false)
+                                Text("Free (Shear-Lag)").tag(true)
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.segmented)
+                            .controlSize(.small)
+                            .disabled(!hasDirichlet)
+                            .help("Pull the substrate using X₁/X₂ BCs above while optionally leaving non-periodic Dirichlet film edges traction-free so load enters solely via interfacial shear.")
+                        }
+
+                        if let warn = zeroLoadWarn {
                             Label(warn, systemImage: "exclamationmark.triangle.fill")
                                 .font(.caption2)
                                 .foregroundStyle(.orange)
                                 .fixedSize(horizontal: false, vertical: true)
                         } else {
-                            let allNatural = (vm.pfBCX == .natural && vm.pfBCY == .natural)
                             let wzNote = vm.pfUseOutOfPlane ? " Out-of-plane w_z follows film edges." : ""
-                            let readout = allNatural
-                                ? "Substrate stretches affinely (μ·E₀·X); all 4 film edges are traction-free (shear-lag transfer).\(wzNote)"
-                                : "Substrate stretches affinely (μ·E₀·X); X₁/X₂ BCs above constrain film edges.\(wzNote)"
+                            let readout: String = {
+                                if allPeriodic {
+                                    return "Substrate & Film share periodic RVE (E₀).\(wzNote)"
+                                } else if !hasDirichlet {
+                                    return "Substrate & Film share periodic/natural X₁/X₂ BCs above (E₀ on periodic axis).\(wzNote)"
+                                } else if vm.pfBilayerFreeFilmEdges {
+                                    return "Substrate loaded by X₁/X₂ BCs above; non-periodic film edges are Free (shear-lag transfer).\(wzNote)"
+                                } else {
+                                    return "Substrate & Film both follow X₁/X₂ BCs above (Match Substrate).\(wzNote)"
+                                }
+                            }()
                             Text(readout)
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
@@ -1363,9 +1602,30 @@ public struct SidebarInspector: View {
                             .font(.caption2)
                             .foregroundStyle(.orange)
                             .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        let allNatural = (vm.pfBCX == .natural && vm.pfBCY == .natural)
+                        let wzNote = vm.pfUseOutOfPlane ? " Out-of-plane w_z follows film edges." : ""
+                        let readout = allNatural
+                            ? "Substrate stretches affinely (μ·E₀·X); all 4 film edges are traction-free (shear-lag transfer).\(wzNote)"
+                            : "Substrate stretches affinely (μ·E₀·X); X₁/X₂ BCs above constrain film edges.\(wzNote)"
+                        Text(readout)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
+                } else if let warn = zeroLoadWarn {
+                    Label(warn, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
+            }
+        }
+    }
 
+    private func phaseFieldDomainAndMeshCard(meshDiag: SidebarMeshDiagnostics) -> some View {
+        SidebarCard(title: "Domain & 2D Mesh", icon: "square.grid.2x2") {
+            VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
                     Text("Domain Lx × Ly")
                         .font(.caption)
@@ -1398,33 +1658,85 @@ public struct SidebarInspector: View {
                         .textFieldStyle(.roundedBorder)
                 }
 
+                if !vm.pfGeometry.enabled {
+                    HStack(spacing: 6) {
+                        Text("Element")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Picker("Element", selection: Binding(
+                            get: { vm.pfUseOutOfPlane ? .q1Quad : vm.pfElementTopology },
+                            set: { newVal in
+                                vm.pfElementTopology = newVal
+                                vm.pfGeometry.elementTopology = newVal
+                                vm.noteUserConfigEdit()
+                            }
+                        )) {
+                            Text("Q1 Quads").tag(ElementTopology2D.q1Quad)
+                            Text("P1 Tri").tag(ElementTopology2D.p1Tri)
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .frame(width: 146)
+                        .disabled(vm.pfUseOutOfPlane)
+                        .help(vm.pfUseOutOfPlane
+                              ? "Out-of-plane FvK+MITC4 plate buckling requires structured Q1 quads."
+                              : "Choose structured Q1 quadrilaterals or non-uniform P1 triangles (with seamless MTM torus PBC when periodic).")
+                    }
+                    if !vm.pfUseOutOfPlane && vm.pfElementTopology == .p1Tri {
+                        HStack(spacing: 6) {
+                            Text("Grading ratio")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            Slider(value: Binding(
+                                get: { vm.pfTriRefinementRatio },
+                                set: { val in
+                                    vm.pfTriRefinementRatio = val
+                                    vm.pfGeometry.triRefinementRatio = val
+                                    vm.noteUserConfigEdit()
+                                }
+                            ), in: 1.0...10.0, step: 0.5)
+                            Text(posixFormat("%.1f×", vm.pfTriRefinementRatio))
+                                .font(.system(.caption2, design: .monospaced))
+                                .frame(width: 34, alignment: .trailing)
+                        }
+                    }
+                }
+
                 let baseDofs = (vm.useElasticFoundation && vm.pfUseBilayerSubstrate) ? 5 : 3
                 let dofsPerNode = baseDofs + (vm.pfUseOutOfPlane ? 3 : 0)
+                let isP1Active = !vm.pfUseOutOfPlane && (vm.pfGeometry.enabled ? vm.pfGeometry.elementTopology == .p1Tri : vm.pfElementTopology == .p1Tri)
                 let meshTag: String = {
                     if vm.pfUseOutOfPlane {
                         return (vm.useElasticFoundation && vm.pfUseBilayerSubstrate) ? "Q1+MITC4 (8-DOF)" : "Q1+MITC4 (6-DOF)"
                     }
+                    if isP1Active {
+                        return (vm.useElasticFoundation && vm.pfUseBilayerSubstrate) ? "P1 Tri (5-DOF)" : "P1 Tri"
+                    }
                     return (vm.useElasticFoundation && vm.pfUseBilayerSubstrate) ? "Q1 FEM (5-DOF)" : "Q1 FEM"
                 }()
-                Text(vm.pfGeometry.enabled
-                     ? String(format: "%@ · bg grid ≤%d DOFs · ℓ/h = %.2f", meshTag, nNodesEst * dofsPerNode, ellOverH)
-                     : String(format: "%@ · ~%d DOFs · ℓ/h = %.2f", meshTag, nNodesEst * dofsPerNode, ellOverH))
+                let activeRatio = vm.pfGeometry.enabled ? vm.pfGeometry.triRefinementRatio : vm.pfTriRefinementRatio
+                Text(isP1Active
+                     ? posixFormat("%@ · ~%d DOFs · ℓ/h = %.2f..%.2f", meshTag, meshDiag.nNodesEst * dofsPerNode, meshDiag.ellOverH, meshDiag.ellOverH * max(1.0, activeRatio))
+                     : (vm.pfGeometry.enabled
+                        ? posixFormat("%@ · bg grid ≤%d DOFs · ℓ/h = %.2f", meshTag, meshDiag.nNodesEst * dofsPerNode, meshDiag.ellOverH)
+                        : posixFormat("%@ · ~%d DOFs · ℓ/h = %.2f", meshTag, meshDiag.nNodesEst * dofsPerNode, meshDiag.ellOverH)))
                     .font(.caption2)
-                    .foregroundStyle(ellOverH < 1.5 ? Color.orange : Color.secondary)
+                    .foregroundStyle(meshDiag.underResolved2D ? Color.orange : Color.secondary)
 
-                if vm.pfNx > maxMesh || vm.pfNy > maxMesh {
-                    Text("Clamped to \(maxMesh)×\(maxMesh) maximum grid size.")
+                if meshDiag.gridClamped {
+                    Text("Clamped to \(meshDiag.maxMesh)×\(meshDiag.maxMesh) maximum grid size.")
                         .font(.caption2)
                         .foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
-                } else if vm.pfSolverMode == .continuation && (nNodesEst * dofsPerNode) > 30_000 {
+                } else if vm.pfSolverMode == .continuation && (meshDiag.nNodesEst * dofsPerNode) > 30_000 {
                     Text("Large mesh for direct sparse LDLᵀ — may take longer (cancel anytime with ⌘.).")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
-                if ellOverH < 1.5 {
+                if meshDiag.underResolved2D {
                     Label("Under-resolved: increase Nx/Ny or ℓ so ℓ/h ≥ 2.", systemImage: "exclamationmark.triangle.fill")
                         .font(.caption2)
                         .foregroundStyle(.orange)
@@ -1558,6 +1870,7 @@ public struct SidebarInspector: View {
                                         .font(.system(.caption, design: .monospaced))
                                         .textFieldStyle(.roundedBorder)
                                     Button {
+                                        NSApp?.keyWindow?.makeFirstResponder(nil)
                                         vm.customParameters2D.removeAll { $0.id == item.id }
                                         vm.noteUserConfigEdit()
                                     } label: {
@@ -1582,16 +1895,10 @@ public struct SidebarInspector: View {
         }
     }
 
-    // MARK: - 3B. 2D Parameters & C¹ Quadratic B-Spline Mesh
+    // MARK: - 3B. 2D Scalar Physics & C¹ Quadratic B-Spline Mesh
 
-    private var physicsAndMesh2DSection: some View {
-        let clampedNx = max(6, min(48, vm.nx2D))
-        let minNy = (vm.transverseBC2D == .periodic) ? 3 : 4
-        let clampedNy = max(minNy, min(48, vm.ny2D))
-        let nyFreeEst = (vm.transverseBC2D == .natural) ? (clampedNy + 2) : clampedNy
-        let estDOFs = clampedNx * nyFreeEst
-
-        return SidebarCard(title: "Parameters & C¹ B-Spline Mesh", icon: "slider.horizontal.3") {
+    private var scalar2DPhysicsSection: some View {
+        SidebarCard(title: "Gradient & Foundation", icon: "slider.horizontal.3") {
             VStack(alignment: .leading, spacing: 8) {
                 LabeledNumberRow(label: "Gradient scale λ₁", value: $vm.lam1)
                 Toggle("Winkler foundation (λ₂ < ∞)", isOn: $vm.useElasticFoundation)
@@ -1600,9 +1907,19 @@ public struct SidebarInspector: View {
                     LabeledNumberRow(label: "Foundation scale λ₂", value: $vm.lam2)
                 }
                 LabeledNumberRow(label: "Loading angle θ (°)", value: $vm.loadingThetaDeg2D)
+            }
+        }
+    }
 
-                Divider().padding(.vertical, 2)
+    private var scalar2DMeshSection: some View {
+        let clampedNx = max(6, min(48, vm.nx2D))
+        let minNy = (vm.transverseBC2D == .periodic) ? 3 : 4
+        let clampedNy = max(minNy, min(48, vm.ny2D))
+        let nyFreeEst = (vm.transverseBC2D == .natural) ? (clampedNy + 2) : clampedNy
+        let estDOFs = clampedNx * nyFreeEst
 
+        return SidebarCard(title: "2D Domain & C¹ B-Spline Mesh", icon: "square.grid.2x2") {
+            VStack(alignment: .leading, spacing: 8) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Transverse BC (X₂ = 0, Ly)")
                         .font(.caption)
@@ -1791,6 +2108,7 @@ public struct SidebarInspector: View {
                                         .font(.system(.caption, design: .monospaced))
                                         .textFieldStyle(.roundedBorder)
                                     Button {
+                                        NSApp?.keyWindow?.makeFirstResponder(nil)
                                         vm.customParameters.removeAll { $0.id == item.id }
                                         vm.noteUserConfigEdit()
                                     } label: {
@@ -1815,10 +2133,10 @@ public struct SidebarInspector: View {
         }
     }
 
-    // MARK: - 3. Parameters & Hermite Mesh
+    // MARK: - 3. 1D Elastic Physical Parameters & C¹ Hermite Mesh
 
-    private var physicsAndMeshSection: some View {
-        SidebarCard(title: "Parameters & C¹ Hermite Mesh", icon: "slider.horizontal.3") {
+    private var elastic1DPhysicsSection: some View {
+        SidebarCard(title: "Physical Parameters", icon: "slider.horizontal.3") {
             VStack(alignment: .leading, spacing: 8) {
                 if vm.formulation == .lagrangian {
                     LabeledNumberRow(label: "Gradient scale λ₁", value: $vm.lam1)
@@ -1861,9 +2179,13 @@ public struct SidebarInspector: View {
                         LabeledNumberRow(label: "Initial μ₀ (unfolded)", value: $vm.initialMuUnfolded)
                     }
                 }
+            }
+        }
+    }
 
-                Divider().padding(.vertical, 2)
-
+    private var elastic1DMeshSection: some View {
+        SidebarCard(title: "1D C¹ Hermite Mesh", icon: "ruler") {
+            VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Text("Elements Nₑ")
                         .font(.callout)
@@ -1883,7 +2205,7 @@ public struct SidebarInspector: View {
                     Spacer()
                     Slider(value: $vm.meshBeta, in: 0.0...2.5, step: 0.1)
                         .frame(width: 90)
-                    Text(String(format: "%.1f", vm.meshBeta))
+                    Text(posixFormat("%.1f", vm.meshBeta))
                         .font(.system(.caption, design: .monospaced))
                         .frame(width: 28, alignment: .trailing)
                 }
@@ -1906,30 +2228,19 @@ public struct SidebarInspector: View {
         }
     }
 
-    // MARK: - 4. Unified Solver / Continuation Engine
+    // MARK: - 4. Solver Tab Content
 
-    private var recursionAndContinuationSection: some View {
-        let bilayerActive2D = vm.useElasticFoundation && vm.pfUseBilayerSubstrate
-        let is2DPDAS = vm.isPhaseField2DMode && !vm.pfUseOutOfPlane && vm.pfSolverMode == .continuation
-            && (vm.pfIrreversible || vm.pf2DRequiresIrreversibility || bilayerActive2D)
-        let isReversibleBilayerPDAS = is2DPDAS && bilayerActive2D && !(vm.pfIrreversible || vm.pf2DRequiresIrreversibility)
-        let is2DPFLBFGS = vm.isPhaseField2DMode && vm.pfSolverMode == .quasiStaticLBFGS
-        let is1DPFLBFGS = vm.isPhaseField1DMode && vm.effectivePF1DSolverMode == .quasiStaticLBFGS
-        let is1DElasticLBFGS = vm.is1DElasticMode && vm.oneDSolverMode == .quasiStaticLBFGS
-        let isLBFGS = is2DPFLBFGS || is1DPFLBFGS || is1DElasticLBFGS
-        let isIrrevPDAS = is2DPDAS
-            || (vm.isPhaseField1DMode && vm.effectivePF1DSolverMode == .continuation && (vm.pf1DIrreversible || vm.pf1DRequiresIrreversibility))
-        let cardTitle = isLBFGS
+    private func solverTabContent(solverClass: SidebarSolverClassification) -> some View {
+        let cardTitle = solverClass.isLBFGS
             ? "Quasi-Static L-BFGS Solver"
-            : (isIrrevPDAS ? (isReversibleBilayerPDAS ? "Quasi-Static PDAS Solver" : "Irreversible PDAS Solver") : "Continuation Engine")
-        let cardIcon = isLBFGS ? "bolt.fill" : (isIrrevPDAS ? "dial.medium.fill" : "point.3.connected.trianglepath.dotted")
+            : (solverClass.isIrrevPDAS ? (solverClass.isReversibleBilayerPDAS ? "Quasi-Static PDAS Solver" : "Irreversible PDAS Solver") : "Continuation Engine")
+        let cardIcon = solverClass.isLBFGS ? "bolt.fill" : (solverClass.isIrrevPDAS ? "dial.medium.fill" : "point.3.connected.trianglepath.dotted")
 
         return SidebarCard(title: cardTitle, icon: cardIcon) {
             VStack(alignment: .leading, spacing: 8) {
                 if vm.isPhaseField2DMode {
-                    let bilayerActive = vm.useElasticFoundation && vm.pfUseBilayerSubstrate
                     let mustUseLBFGS = vm.pfUseOutOfPlane
-                    let leftSegmentLabel = (!vm.pfUseOutOfPlane && (vm.pfIrreversible || vm.pf2DRequiresIrreversibility || bilayerActive))
+                    let leftSegmentLabel = (!vm.pfUseOutOfPlane && (vm.pfIrreversible || vm.pf2DRequiresIrreversibility || solverClass.bilayerActive2D))
                         ? "PDAS"
                         : "Continuation"
                     Picker("Solver Mode", selection: $vm.pfSolverMode) {
@@ -1941,7 +2252,7 @@ public struct SidebarInspector: View {
                     .controlSize(.small)
                     .disabled(mustUseLBFGS)
                     if vm.pfUseOutOfPlane {
-                        let dofLabel = bilayerActive ? "8-DOF Bilayer FvK+MITC4" : "6-DOF FvK+MITC4"
+                        let dofLabel = solverClass.bilayerActive2D ? "8-DOF Bilayer FvK+MITC4" : "6-DOF FvK+MITC4"
                         Text("\(dofLabel) uses Block-SPD Quasi-Static L-BFGS.")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
@@ -1973,8 +2284,11 @@ public struct SidebarInspector: View {
                     .controlSize(.small)
                 }
 
-                if is2DPFLBFGS {
-                    Text("MTM Cholesky Hessian-scaled L-BFGS · Augmented Lagrangian bounds · Multi-core Q1 (up to 1024×1024)")
+                if solverClass.is2DPFLBFGS {
+                    let isP1Solver = !vm.pfUseOutOfPlane && (vm.pfGeometry.enabled ? vm.pfGeometry.elementTopology == .p1Tri : vm.pfElementTopology == .p1Tri)
+                    Text(isP1Solver
+                         ? "MTM Cholesky Hessian-scaled L-BFGS · Augmented Lagrangian bounds · Multi-core P1 Tri"
+                         : "MTM Cholesky Hessian-scaled L-BFGS · Augmented Lagrangian bounds · Multi-core Q1 (up to 1024×1024)")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -2012,8 +2326,11 @@ public struct SidebarInspector: View {
                             let estNodes = (vm.pfNx + (vm.pfBCX == .periodic ? 0 : 1)) * (vm.pfNy + (vm.pfBCY == .periodic ? 0 : 1))
                             let wolfeNote = vm.pfLBFGSBackend == .wolfeMTM ? " · uses Native L-BFGS when active" : ""
                             let gmgNote: String = {
+                                let isP1GMG = !vm.pfUseOutOfPlane && (vm.pfGeometry.enabled ? vm.pfGeometry.elementTopology == .p1Tri : vm.pfElementTopology == .p1Tri)
                                 if vm.pfGeometry.enabled {
                                     return "Custom geometry mesh (unstructured) — auto-fallback to Adaptive SPD"
+                                } else if isP1GMG {
+                                    return "P1 triangular mesh (unstructured) — auto-fallback to Adaptive SPD"
                                 } else if estNodes < gmgThresh {
                                     return "Mesh ~\(estNodes) < \(gmgThresh) nodes — auto-fallback to Adaptive SPD (exact O(N) GMG above threshold)\(wolfeNote)"
                                 } else {
@@ -2030,7 +2347,8 @@ public struct SidebarInspector: View {
                     let gpuIsBilayer2D = (vm.useElasticFoundation && vm.pfUseBilayerSubstrate)
                     let gpuCarved = vm.pfGeometry.enabled && (!vm.pfGeometry.cutouts.isEmpty || vm.pfGeometry.shape != .rectangle)
                     let gpuPatternedBilayer = (gpuCarved && gpuIsBilayer2D && vm.pfGeometry.bilayerMode == .patternedFilmOnContinuousSubstrate)
-                    let gpuEstElems = vm.pfNx * vm.pfNy
+                    let isP1GPU = !vm.pfUseOutOfPlane && (vm.pfGeometry.enabled ? vm.pfGeometry.elementTopology == .p1Tri : vm.pfElementTopology == .p1Tri)
+                    let gpuEstElems = isP1GPU ? (2 * vm.pfNx * vm.pfNy) : (vm.pfNx * vm.pfNy)
                     Toggle("Metal GPU Acceleration (3/5/6/8-DOF)", isOn: $vm.pfUseGPUAcceleration)
                         .font(.caption)
                         .disabled(!MetalComputeSupport.isAvailable)
@@ -2064,7 +2382,7 @@ public struct SidebarInspector: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
 
-                    pfBoundsAndLoadStepsControls
+                    pfAdaptiveAndDeltaMuReadout
 
                     HStack {
                         Text("L-BFGS history m")
@@ -2091,56 +2409,7 @@ public struct SidebarInspector: View {
                     }
 
                     LabeledNumberRow(label: "Precond grad tol", value: $vm.pfLBFGSGradTol)
-
-                    let isBilayer2D = (vm.useElasticFoundation && vm.pfUseBilayerSubstrate)
-                    let estDOFs2D = vm.pfNx * vm.pfNy * ((isBilayer2D ? 5 : 3) + (vm.pfUseOutOfPlane ? 3 : 0))
-                    Toggle("Monitor stability n₋ & κ (Cholesky-shift)", isOn: vm.pfUseOutOfPlane ? .constant(false) : $vm.pfLBFGSComputeStability)
-                        .font(.caption)
-                        .disabled(vm.pfUseOutOfPlane)
-                        .help(vm.pfUseOutOfPlane
-                            ? "Shifted-Cholesky stability monitoring is not yet implemented for 6/8-DOF FvK+MITC4 buckling models"
-                            : (estDOFs2D <= 3600
-                                ? "Evaluate shifted-Cholesky stability (n₋ & κ) at every load step for 3-DOF single-layer or 5-DOF bilayer models"
-                                : "Evaluate MTM shifted-Cholesky stability (n₋ & κ) using adaptive stride + pre-jump retroactive checks (no DOF limit; cancel anytime with ⌘.)"))
-                    if vm.pfUseOutOfPlane {
-                        Text("Stability monitor n₋/κ disabled for 6/8-DOF FvK+MITC4 buckling")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    } else if vm.pfLBFGSComputeStability && estDOFs2D > 3600 {
-                        let autoStride = estDOFs2D <= 16_000 ? 3 : (estDOFs2D <= 60_000 ? 5 : 8)
-                        Text("Adaptive monitor (~every \(autoStride) steps + saddle-node refinement + pre-jump retro)")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    Toggle("Eigenmode bifurcation escape (β⁽¹⁾)", isOn: vm.pfUseOutOfPlane ? .constant(false) : $vm.pfLBFGSAlgorithm3Escape)
-                        .font(.caption)
-                        .disabled(vm.pfUseOutOfPlane)
-                        .help("Check reduced-Hessian incremental stability (n₋) at each step; if unstable, run bound-constrained 1D line search h_opt along lowest eigenmode β⁽¹⁾ and re-solve until stable (León Baldelli & Maurini 2021, Algorithms 2+3; no DOF cap; cancel anytime with ⌘.).")
-
-                    Divider().padding(.vertical, 2)
-
-                    Toggle("Live inner-step preview", isOn: $vm.pfLiveInnerPreview)
-                        .font(.caption)
-                        .help("Stream evolving phase-field states and load curves live during inner L-BFGS minimization iterations")
-
-                    Toggle("Record inner minimization steps", isOn: $vm.pfRecordInnerSteps)
-                        .font(.caption)
-                        .help("Store inner L-BFGS convergence history and snapshot frames for playback & CSV/PNG export")
-
-                    if vm.pfRecordInnerSteps {
-                        HStack {
-                            Text("Frame stride")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Text("every \(vm.pfInnerFrameStride) iters")
-                                .font(.system(.caption, design: .monospaced))
-                            Stepper("", value: $vm.pfInnerFrameStride, in: 1...50)
-                                .labelsHidden()
-                        }
-                    }
-                } else if is1DPFLBFGS {
+                } else if solverClass.is1DPFLBFGS {
                     Text("Banded Block-SPD Preconditioned L-BFGS · Augmented Lagrangian bounds · Forward/Reverse/Cyclic sweeps")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
@@ -2187,7 +2456,7 @@ public struct SidebarInspector: View {
                     }
                     .pickerStyle(.menu)
 
-                    pfBoundsAndLoadStepsControls
+                    pfAdaptiveAndDeltaMuReadout
 
                     HStack {
                         Text("L-BFGS history m")
@@ -2213,30 +2482,7 @@ public struct SidebarInspector: View {
                     }
 
                     LabeledNumberRow(label: "Precond grad tol", value: $vm.pfLBFGSGradTol)
-
-                    Toggle("Compute exact Morse n₋", isOn: $vm.pfLBFGSComputeStability)
-                        .font(.caption)
-                        .disabled(vm.pf1DRequiresLBFGS)
-
-                    Divider().padding(.vertical, 2)
-
-                    Toggle("Live inner-step preview", isOn: $vm.pfLiveInnerPreview)
-                        .font(.caption)
-                    Toggle("Record inner minimization steps", isOn: $vm.pfRecordInnerSteps)
-                        .font(.caption)
-                    if vm.pfRecordInnerSteps {
-                        HStack {
-                            Text("Frame stride")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Text("every \(vm.pfInnerFrameStride) iters")
-                                .font(.system(.caption, design: .monospaced))
-                            Stepper("", value: $vm.pfInnerFrameStride, in: 1...50)
-                                .labelsHidden()
-                        }
-                    }
-                } else if is1DElasticLBFGS {
+                } else if solverClass.is1DElasticLBFGS {
                     Text("Banded Hessian-Scaled C¹ Hermite L-BFGS · Quasi-static loading/unloading hysteresis sweeps")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
@@ -2264,32 +2510,6 @@ public struct SidebarInspector: View {
                     }
                     .pickerStyle(.menu)
 
-                    HStack(spacing: 6) {
-                        Text("μ bounds")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        TextField("min", value: $vm.muMin, formatter: POSIXFormatters.decimal)
-                            .font(.system(.caption, design: .monospaced))
-                            .textFieldStyle(.roundedBorder)
-                        Text("–")
-                        TextField("max", value: $vm.muMax, formatter: POSIXFormatters.decimal)
-                            .font(.system(.caption, design: .monospaced))
-                            .textFieldStyle(.roundedBorder)
-                    }
-
-                    HStack {
-                        Text("Load steps")
-                            .font(.callout)
-                        Spacer()
-                        TextField("", value: $vm.oneDLBFGSLoadSteps, formatter: POSIXFormatters.integer)
-                            .font(.system(.callout, design: .monospaced))
-                            .multilineTextAlignment(.trailing)
-                            .frame(width: 64)
-                            .textFieldStyle(.roundedBorder)
-                        Stepper("", value: $vm.oneDLBFGSLoadSteps, in: 10...2000, step: 10)
-                            .labelsHidden()
-                    }
-
                     HStack {
                         Text("L-BFGS history m")
                             .font(.callout)
@@ -2314,76 +2534,22 @@ public struct SidebarInspector: View {
                     }
 
                     LabeledNumberRow(label: "Precond grad tol", value: $vm.oneDLBFGSGradTol)
-                    Toggle("Compute exact Morse n₋ & κ", isOn: $vm.pfLBFGSComputeStability)
-                        .font(.caption)
-
-                    Divider().padding(.vertical, 2)
-
-                    Toggle("Live inner-step preview", isOn: $vm.pfLiveInnerPreview)
-                        .font(.caption)
-                    Toggle("Record inner minimization steps", isOn: $vm.pfRecordInnerSteps)
-                        .font(.caption)
-                    if vm.pfRecordInnerSteps {
-                        HStack {
-                            Text("Frame stride")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Text("every \(vm.pfInnerFrameStride) iters")
-                                .font(.system(.caption, design: .monospaced))
-                            Stepper("", value: $vm.pfInnerFrameStride, in: 1...50)
-                                .labelsHidden()
-                        }
-                    }
-                } else if isIrrevPDAS {
+                } else if solverClass.isIrrevPDAS {
                     let meshDesc: String = {
                         if vm.isPhaseField1DMode { return "1D P1" }
                         let isBi = (vm.useElasticFoundation && vm.pfUseBilayerSubstrate)
                         if vm.pfPDASConicStability {
                             return isBi ? "5-DOF Bilayer Eigenmode Escape" : "Eigenmode Escape"
                         }
-                        return isBi ? "5-DOF Coupled Bilayer" : "3-DOF Q1"
+                        let isP1PDAS = !vm.pfUseOutOfPlane && (vm.pfGeometry.enabled ? vm.pfGeometry.elementTopology == .p1Tri : vm.pfElementTopology == .p1Tri)
+                        return isBi ? "5-DOF Coupled Bilayer" : (isP1PDAS ? "3-DOF P1 Tri" : "3-DOF Q1")
                     }()
                     Text("Incremental AM + Exact Sparse PDAS · \(meshDesc)")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
 
-                    pfBoundsAndLoadStepsControls
-
-                    if !vm.isPhaseField1DMode {
-                        Toggle("Eigenmode bifurcation escape (β⁽¹⁾)", isOn: $vm.pfPDASConicStability)
-                            .font(.caption)
-                            .help("Check reduced-Hessian incremental stability on inactive set Nᵢ at every load step; if unstable, run bound-constrained 1D energy line search h_opt along lowest eigenmode β⁽¹⁾ and re-solve until stable (León Baldelli & Maurini 2021, Algorithms 2+3).")
-                    }
-
-                    Toggle("Compute generalized κ_H¹ (slower)", isOn: $vm.computeH1)
-                        .font(.caption)
-
-                    Divider().padding(.vertical, 2)
-
-                    Toggle("Live inner-step preview", isOn: $vm.pfLiveInnerPreview)
-                        .font(.caption)
-                        .help("Stream evolving phase-field states live during \(vm.isPhaseField1DMode ? "1D PDAS" : "inner Alternating Minimization") iterations")
-
-                    if !vm.isPhaseField1DMode {
-                        Toggle("Record inner minimization steps", isOn: $vm.pfRecordInnerSteps)
-                            .font(.caption)
-                            .help("Store inner AM/PDAS convergence logs and snapshot frames for playback & CSV/PNG export")
-
-                        if vm.pfRecordInnerSteps {
-                            HStack {
-                                Text("Frame stride")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                                Text("every \(vm.pfInnerFrameStride) iters")
-                                    .font(.system(.caption, design: .monospaced))
-                                Stepper("", value: $vm.pfInnerFrameStride, in: 1...50)
-                                    .labelsHidden()
-                            }
-                        }
-                    }
+                    pfAdaptiveAndDeltaMuReadout
                 } else {
                     Text("Unified Keller arclength · Exact Morse index")
                         .font(.caption2)
@@ -2423,39 +2589,11 @@ public struct SidebarInspector: View {
                             .labelsHidden()
                     }
 
-                    HStack(spacing: 6) {
-                        Text("BP scan")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        TextField("min", value: $vm.muScanMin, formatter: POSIXFormatters.decimal)
-                            .font(.system(.caption, design: .monospaced))
-                            .textFieldStyle(.roundedBorder)
-                        Text("–")
-                        TextField("max", value: $vm.muScanMax, formatter: POSIXFormatters.decimal)
-                            .font(.system(.caption, design: .monospaced))
-                            .textFieldStyle(.roundedBorder)
-                    }
-
-                    HStack(spacing: 6) {
-                        Text("μ bounds")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        TextField("min", value: $vm.muMin, formatter: POSIXFormatters.decimal)
-                            .font(.system(.caption, design: .monospaced))
-                            .textFieldStyle(.roundedBorder)
-                        Text("–")
-                        TextField("max", value: $vm.muMax, formatter: POSIXFormatters.decimal)
-                            .font(.system(.caption, design: .monospaced))
-                            .textFieldStyle(.roundedBorder)
-                    }
-
                     Toggle("Trace ±v on even modes", isOn: $vm.traceBothSignsEven)
                         .font(.caption)
                     Toggle("Trace ±v on secondary BPs", isOn: $vm.traceBothSignsSecondary)
                         .font(.caption)
                     Toggle("Auto-pin interior Goldstone modes", isOn: $vm.autoPinEvenInterior)
-                        .font(.caption)
-                    Toggle("Compute generalized κ_H¹ (slower)", isOn: $vm.computeH1)
                         .font(.caption)
 
                     DisclosureGroup("Advanced Arclength", isExpanded: $vm.showAdvancedContinuation) {
@@ -2485,34 +2623,163 @@ public struct SidebarInspector: View {
         }
     }
 
+    // MARK: - 5. Output & Diagnostics Tab Content
+
     @ViewBuilder
-    private var pfBoundsAndLoadStepsControls: some View {
-        HStack(spacing: 6) {
-            Text("μ bounds")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            TextField("min", value: $vm.muMin, formatter: POSIXFormatters.decimal)
-                .font(.system(.caption, design: .monospaced))
-                .textFieldStyle(.roundedBorder)
-            Text("–")
-            TextField("max", value: $vm.muMax, formatter: POSIXFormatters.decimal)
-                .font(.system(.caption, design: .monospaced))
-                .textFieldStyle(.roundedBorder)
+    private func outputTabContent(solverClass: SidebarSolverClassification) -> some View {
+        SidebarCard(title: "Stability & Bifurcation Diagnostics", icon: "bolt.shield") {
+            VStack(alignment: .leading, spacing: 8) {
+                if solverClass.is2DPFLBFGS {
+                    let isBilayer2D = (vm.useElasticFoundation && vm.pfUseBilayerSubstrate)
+                    let estDOFs2D = vm.pfNx * vm.pfNy * ((isBilayer2D ? 5 : 3) + (vm.pfUseOutOfPlane ? 3 : 0))
+                    Toggle("Monitor stability n₋ & κ (Cholesky-shift)", isOn: vm.pfUseOutOfPlane ? .constant(false) : $vm.pfLBFGSComputeStability)
+                        .font(.caption)
+                        .disabled(vm.pfUseOutOfPlane)
+                        .help(vm.pfUseOutOfPlane
+                            ? "Shifted-Cholesky stability monitoring is not yet implemented for 6/8-DOF FvK+MITC4 buckling models"
+                            : (estDOFs2D <= 3600
+                                ? "Evaluate shifted-Cholesky stability (n₋ & κ) at every load step for 3-DOF single-layer or 5-DOF bilayer models"
+                                : "Evaluate MTM shifted-Cholesky stability (n₋ & κ) using adaptive stride + pre-jump retroactive checks (no DOF limit; cancel anytime with ⌘.)"))
+                    if vm.pfUseOutOfPlane {
+                        Text("Stability monitor n₋/κ disabled for 6/8-DOF FvK+MITC4 buckling")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    } else if vm.pfLBFGSComputeStability && estDOFs2D > 3600 {
+                        let autoStride = estDOFs2D <= 16_000 ? 3 : (estDOFs2D <= 60_000 ? 5 : 8)
+                        Text("Adaptive monitor (~every \(autoStride) steps + saddle-node refinement + pre-jump retro)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Toggle("Eigenmode bifurcation escape (β⁽¹⁾)", isOn: vm.pfUseOutOfPlane ? .constant(false) : $vm.pfLBFGSAlgorithm3Escape)
+                        .font(.caption)
+                        .disabled(vm.pfUseOutOfPlane)
+                        .help("Check reduced-Hessian incremental stability (n₋) at each step; if unstable, run bound-constrained 1D line search h_opt along lowest eigenmode β⁽¹⁾ and re-solve until stable (León Baldelli & Maurini 2021, Algorithms 2+3; no DOF cap; cancel anytime with ⌘.).")
+                } else if solverClass.is2DPDAS {
+                    Toggle("Eigenmode bifurcation escape (β⁽¹⁾)", isOn: $vm.pfPDASConicStability)
+                        .font(.caption)
+                        .help("Check reduced-Hessian incremental stability on inactive set Nᵢ at every load step; if unstable, run bound-constrained 1D energy line search h_opt along lowest eigenmode β⁽¹⁾ and re-solve until stable (León Baldelli & Maurini 2021, Algorithms 2+3).")
+                    Toggle("Compute generalized κ_H¹ (slower)", isOn: $vm.computeH1)
+                        .font(.caption)
+                } else if solverClass.is1DPFLBFGS {
+                    Toggle("Compute exact Morse n₋", isOn: $vm.pfLBFGSComputeStability)
+                        .font(.caption)
+                        .disabled(vm.pf1DRequiresLBFGS)
+                } else if solverClass.is1DPDAS {
+                    Toggle("Compute generalized κ_H¹ (slower)", isOn: $vm.computeH1)
+                        .font(.caption)
+                } else if solverClass.is1DElasticLBFGS {
+                    Toggle("Compute exact Morse n₋ & κ", isOn: $vm.pfLBFGSComputeStability)
+                        .font(.caption)
+                } else {
+                    Toggle("Compute generalized κ_H¹ (slower)", isOn: $vm.computeH1)
+                        .font(.caption)
+                    Text("Exact Morse index n₋ and fold/BP detection run automatically.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
         }
 
-        HStack {
-            Text("Load steps")
-                .font(.callout)
-            Spacer()
-            TextField("", value: $vm.pfLBFGSLoadSteps, formatter: POSIXFormatters.integer)
-                .font(.system(.callout, design: .monospaced))
-                .multilineTextAlignment(.trailing)
-                .frame(width: 64)
-                .textFieldStyle(.roundedBorder)
-            Stepper("", value: $vm.pfLBFGSLoadSteps, in: 4...5000, step: 10)
-                .labelsHidden()
+        if solverClass.isLBFGS || solverClass.isIrrevPDAS {
+            SidebarCard(title: "Live Preview & Recording", icon: "film") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Toggle("Live inner-step preview", isOn: $vm.pfLiveInnerPreview)
+                        .font(.caption)
+                        .help(solverClass.isIrrevPDAS
+                            ? "Stream evolving phase-field states live during \(vm.isPhaseField1DMode ? "1D PDAS" : "inner Alternating Minimization") iterations"
+                            : "Stream evolving phase-field states and load curves live during inner L-BFGS minimization iterations")
+
+                    if !solverClass.is1DPDAS {
+                        Toggle("Record inner minimization steps", isOn: $vm.pfRecordInnerSteps)
+                            .font(.caption)
+                            .help(solverClass.isIrrevPDAS
+                                ? "Store inner AM/PDAS convergence logs and snapshot frames for playback & CSV/PNG export"
+                                : "Store inner L-BFGS convergence history and snapshot frames for playback & CSV/PNG export")
+
+                        if vm.pfRecordInnerSteps {
+                            HStack {
+                                Text("Frame stride")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Text("every \(vm.pfInnerFrameStride) iters")
+                                    .font(.system(.caption, design: .monospaced))
+                                Stepper("", value: $vm.pfInnerFrameStride, in: 1...50)
+                                    .labelsHidden()
+                            }
+                        }
+                    }
+
+                    if solverClass.is2DPFLBFGS && vm.pfUseGPUAcceleration && (vm.pfLiveInnerPreview || vm.pfRecordInnerSteps) {
+                        Text("Inner preview/recording runs on multi-core CPU.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
         }
 
+        if vm.isPhaseField2DMode || vm.isPhaseField1DMode || sweepCoordinator != nil {
+            SidebarCard(title: "Post-Processing & Studios", icon: "chart.xyaxis.line") {
+                VStack(alignment: .leading, spacing: 8) {
+                    if vm.isPhaseField2DMode {
+                        LabeledNumberRow(label: "XRD intact α_th", value: $vm.pfIntactAlphaThreshold)
+                            .help("Damage threshold α < α_th defining the undamaged metal region for XRD-style intact-film stress statistics ⟨σ₁₁⟩, ⟨σ₂₂⟩, ⟨σ_vM⟩, their spatial Std/Var, and intact area fraction f_intact.")
+                    }
+
+                    if let sweep = sweepCoordinator {
+                        Button {
+                            if !sweep.hasInitialized && !sweep.isLoadingStudy {
+                                sweep.captureFromStudio(vm, resetStudy: true)
+                            }
+                            openWindow(id: "sweep-pipeline")
+                        } label: {
+                            HStack {
+                                Label("Parameter Sweep Pipeline…", systemImage: "square.stack.3d.down.right")
+                                    .lineLimit(1)
+                                Spacer()
+                                Text("⌥⌘P")
+                                    .font(.system(size: 9.5, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+
+                    if vm.isPhaseField2DMode || vm.isPhaseField1DMode {
+                        let disableStabilityStudio = vm.isPhaseField2DMode && vm.pfUseOutOfPlane
+                        Button {
+                            openWindow(id: "stability-studio")
+                        } label: {
+                            HStack {
+                                Label("Spectral Stability Studio…", systemImage: "bolt.shield")
+                                    .lineLimit(1)
+                                Spacer()
+                                Text("⌥⌘K")
+                                    .font(.system(size: 9.5, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(disableStabilityStudio)
+                        .help(disableStabilityStudio
+                            ? "Spectral Stability Studio is not yet supported for 6/8-DOF FvK+MITC4 buckling models."
+                            : "Open Spectral Stability Studio (⌥⌘K) to inspect multi-mode eigenpairs, cone stability λ₊(μ), spectrum vs. μ, and energy slices.")
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var pfAdaptiveAndDeltaMuReadout: some View {
         if vm.isPhaseField2DMode {
             Toggle("Adaptive Δμ load stepping", isOn: $vm.pfAdaptiveLoadStepping)
                 .font(.caption)
@@ -2530,10 +2797,10 @@ public struct SidebarInspector: View {
         let dMin = max(1e-6 * (hi - lo), dEps / 32.0)
         let dMax = max(dEps, min(0.10 * (hi - lo), dEps * 4.0))
         Text(isCyclic1D
-            ? String(format: "Δε̄ = %.4g per leg (%d steps cyclic)", dEps, 2 * effIncrements)
+            ? posixFormat("Δε̄ = %.4g per leg (%d steps cyclic)", dEps, 2 * effIncrements)
             : (vm.isPhaseField2DMode && vm.pfAdaptiveLoadStepping
-                ? String(format: "Δε̄₀ = %.4g (adaptive ∈ [%.3g, %.3g])", dEps, dMin, dMax)
-                : String(format: "Δε̄ = %.4g per step (%d uniform increments)", dEps, safeSteps)))
+                ? posixFormat("Δε̄₀ = %.4g (adaptive ∈ [%.3g, %.3g])", dEps, dMin, dMax)
+                : posixFormat("Δε̄ = %.4g per step (%d uniform increments)", dEps, safeSteps)))
             .font(.system(size: 9.5, design: .monospaced))
             .foregroundStyle(.secondary)
     }
@@ -2569,12 +2836,177 @@ public struct SidebarInspector: View {
     }
 }
 
+/// Isolated quick-run configuration dock above `RunFooterBar`.
+/// Never reads 25 Hz solver progress (`progressFraction`, `statusText`, `isSolving`, `isExporting`).
+private struct SidebarQuickRunControls: View {
+    @Bindable var vm: StudioViewModel
+
+    private func activeSummaryBadge() -> String {
+        if vm.isPhaseField2DMode {
+            let law = vm.pfDamageLaw.overridesDissipation
+                ? vm.pfDamageLaw.shortBadge
+                : (vm.pfKind == .at1 ? "AT1" : "AT2")
+            let isP1 = !vm.pfUseOutOfPlane && (vm.pfGeometry.enabled ? vm.pfGeometry.elementTopology == .p1Tri : vm.pfElementTopology == .p1Tri)
+            let meshKind = vm.pfUseOutOfPlane ? "MITC4" : (isP1 ? "P1 Tri" : "Q1")
+            let gpuTag: String = {
+                guard vm.pfSolverMode == .quasiStaticLBFGS, vm.pfUseGPUAcceleration, MetalComputeSupport.isAvailable else {
+                    return ""
+                }
+                return " · GPU"
+            }()
+            return "\(law) · \(meshKind) \(vm.pfNx)×\(vm.pfNy)\(gpuTag)"
+        } else if vm.is2DMode {
+            return "2D Scalar · \(vm.nx2D)×\(vm.ny2D)"
+        } else if vm.isPhaseField1DMode {
+            let law = vm.pf1DDamageLaw.overridesDissipation
+                ? vm.pf1DDamageLaw.shortBadge
+                : (vm.pf1DKind == .at1 ? "AT1" : "AT2")
+            return "1D PF · \(law) · Nₑ=\(vm.pf1DNe)"
+        } else {
+            let tag = (vm.formulation == .eulerian) ? "1D Eul" : "1D Lag"
+            return "\(tag) · Nₑ=\(vm.ne)"
+        }
+    }
+
+    var body: some View {
+        let solverClass = SidebarSolverClassification(vm: vm)
+        let meshDiag = SidebarMeshDiagnostics(vm: vm)
+
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text(activeSummaryBadge())
+                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 4)
+                if vm.formulaError != nil {
+                    Button {
+                        NSApp?.keyWindow?.makeFirstResponder(nil)
+                        vm.sidebarTab = .physics
+                    } label: {
+                        Label("Error", systemImage: "exclamationmark.triangle.fill")
+                            .font(.system(size: 9, weight: .semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.red.opacity(0.16), in: Capsule())
+                            .foregroundStyle(.red)
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                } else if meshDiag.hasMeshWarning {
+                    Button {
+                        NSApp?.keyWindow?.makeFirstResponder(nil)
+                        vm.sidebarTab = .mesh
+                    } label: {
+                        Label("Warn", systemImage: "exclamationmark.triangle.fill")
+                            .font(.system(size: 9, weight: .semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.orange.opacity(0.18), in: Capsule())
+                            .foregroundStyle(.orange)
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                }
+            }
+
+            HStack(spacing: 5) {
+                Text("μ bounds")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
+                TextField("min", value: $vm.muMin, formatter: POSIXFormatters.decimal)
+                    .font(.system(.caption, design: .monospaced))
+                    .controlSize(.small)
+                    .textFieldStyle(.roundedBorder)
+                Text("–")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                TextField("max", value: $vm.muMax, formatter: POSIXFormatters.decimal)
+                    .font(.system(.caption, design: .monospaced))
+                    .controlSize(.small)
+                    .textFieldStyle(.roundedBorder)
+            }
+
+            if solverClass.is2DPFLBFGS || solverClass.is1DPFLBFGS || solverClass.isIrrevPDAS {
+                HStack(spacing: 5) {
+                    Text("Load steps")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
+                    if vm.isPhaseField2DMode && vm.pfAdaptiveLoadStepping {
+                        Text("Adap")
+                            .font(.system(size: 9, weight: .semibold))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.accentColor.opacity(0.16), in: Capsule())
+                            .foregroundStyle(Color.accentColor)
+                            .fixedSize()
+                    }
+                    Spacer(minLength: 4)
+                    TextField("", value: $vm.pfLBFGSLoadSteps, formatter: POSIXFormatters.integer)
+                        .font(.system(.caption, design: .monospaced))
+                        .controlSize(.small)
+                        .multilineTextAlignment(.trailing)
+                        .frame(width: 58)
+                        .textFieldStyle(.roundedBorder)
+                    Stepper("", value: $vm.pfLBFGSLoadSteps, in: 4...5000, step: 10)
+                        .labelsHidden()
+                        .controlSize(.small)
+                }
+            } else if solverClass.is1DElasticLBFGS {
+                HStack(spacing: 5) {
+                    Text("Load steps")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
+                    Spacer(minLength: 4)
+                    TextField("", value: $vm.oneDLBFGSLoadSteps, formatter: POSIXFormatters.integer)
+                        .font(.system(.caption, design: .monospaced))
+                        .controlSize(.small)
+                        .multilineTextAlignment(.trailing)
+                        .frame(width: 58)
+                        .textFieldStyle(.roundedBorder)
+                    Stepper("", value: $vm.oneDLBFGSLoadSteps, in: 10...2000, step: 10)
+                        .labelsHidden()
+                        .controlSize(.small)
+                }
+            } else {
+                HStack(spacing: 5) {
+                    Text("BP scan")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
+                    TextField("min", value: $vm.muScanMin, formatter: POSIXFormatters.decimal)
+                        .font(.system(.caption, design: .monospaced))
+                        .controlSize(.small)
+                        .textFieldStyle(.roundedBorder)
+                    Text("–")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    TextField("max", value: $vm.muScanMax, formatter: POSIXFormatters.decimal)
+                        .font(.system(.caption, design: .monospaced))
+                        .controlSize(.small)
+                        .textFieldStyle(.roundedBorder)
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 8)
+        .padding(.bottom, 6)
+        .background(.ultraThinMaterial)
+    }
+}
+
 /// Isolated footer view so 25 Hz solver progress updates never invalidate the sidebar forms.
 private struct RunFooterBar: View {
     let vm: StudioViewModel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let solverClass = SidebarSolverClassification(vm: vm)
+
+        VStack(alignment: .leading, spacing: 6) {
             if vm.isSolving {
                 ProgressView(value: vm.progressFraction)
                     .progressViewStyle(.linear)
@@ -2584,22 +3016,18 @@ private struct RunFooterBar: View {
                     if vm.isSolving {
                         vm.cancelSolve()
                     } else {
+                        NSApp?.keyWindow?.makeFirstResponder(nil)
                         vm.runContinuation()
                     }
                 } label: {
                     HStack {
                         Image(systemName: vm.isSolving ? "stop.fill" : "play.fill")
                         let runLabel: String = {
-                            let bilayer2D = vm.useElasticFoundation && vm.pfUseBilayerSubstrate && !vm.pfUseOutOfPlane
-                            if (vm.isPhaseField2DMode && vm.pfSolverMode == .quasiStaticLBFGS)
-                                || (vm.isPhaseField1DMode && vm.effectivePF1DSolverMode == .quasiStaticLBFGS)
-                                || (vm.is1DElasticMode && vm.oneDSolverMode == .quasiStaticLBFGS) {
+                            if solverClass.isLBFGS {
                                 return "Run Quasi-Static L-BFGS"
-                            } else if vm.isPhaseField2DMode && !vm.pfUseOutOfPlane && vm.pfSolverMode == .continuation
-                                && (vm.pfIrreversible || vm.pf2DRequiresIrreversibility || bilayer2D) {
-                                return (vm.pfIrreversible || vm.pf2DRequiresIrreversibility) ? "Run Irreversible PDAS" : "Run Quasi-Static PDAS"
-                            } else if vm.isPhaseField1DMode && vm.effectivePF1DSolverMode == .continuation
-                                && (vm.pf1DIrreversible || vm.pf1DRequiresIrreversibility) {
+                            } else if solverClass.is2DPDAS {
+                                return solverClass.isReversibleBilayerPDAS ? "Run Quasi-Static PDAS" : "Run Irreversible PDAS"
+                            } else if solverClass.is1DPDAS {
                                 return "Run Irreversible PDAS"
                             } else {
                                 return "Run Continuation"
@@ -2607,6 +3035,7 @@ private struct RunFooterBar: View {
                         }()
                         Text(vm.isSolving ? "Cancel" : runLabel)
                             .fontWeight(.semibold)
+                            .lineLimit(1)
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 5)
@@ -2623,7 +3052,9 @@ private struct RunFooterBar: View {
             DirectLicenseFooterRow(vm: vm)
             #endif
         }
-        .padding(12)
+        .padding(.horizontal, 12)
+        .padding(.top, 4)
+        .padding(.bottom, 10)
         .background(.ultraThinMaterial)
     }
 }
@@ -2886,7 +3317,7 @@ private struct PhaseFieldGrowthRateMiniMapView: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
                 Spacer(minLength: 4)
-                Text(String(format: "±%.3g", data.qMax))
+                Text(posixFormat("±%.3g", data.qMax))
                     .font(.system(size: 8, design: .monospaced))
                     .foregroundStyle(.secondary)
                     .fixedSize()
@@ -3028,7 +3459,7 @@ struct EnergyFunctionalFormulaCard: View {
         case .custom where damageLawConfig.customWMode == .wuQuadratic:
             return (base("(2α−α") + sup("2") + base(")/ℓ"), "π")
         case .custom where damageLawConfig.customWMode == .customFormula:
-            let cwStr = damageLawCw.map { String(format: "%.4g", $0) } ?? "c_w"
+            let cwStr = damageLawCw.map { posixFormat("%.4g", $0) } ?? "c_w"
             return (base("w(α)/ℓ"), cwStr)
         default:
             let wTerm = (pfKind == .at2) ? (base("α") + sup("2") + base("/ℓ")) : base("α/ℓ")
@@ -3124,7 +3555,7 @@ struct EnergyFunctionalFormulaCard: View {
         case .lagrangian:
             return "u(0)=−ε̄/2, u(1)=+ε̄/2 · ε=u' · σ=dE/dε̄"
         case .lagrangian2D:
-            let th = String(format: "%.0f°", loadingThetaDeg2D)
+            let th = posixFormat("%.0f°", loadingThetaDeg2D)
             return "X₁: hard w=0 · X₂: \(transverseBC2D.rawValue) · γ̄=(cos \(th), sin \(th)) · σ=dE/dγ̄"
         case .phaseField2D:
             let irrev = pfIrreversible ? "Irrev (α̇≥0)" : "Reversible"

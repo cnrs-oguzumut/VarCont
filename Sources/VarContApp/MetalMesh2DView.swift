@@ -440,12 +440,22 @@ public struct QuadSpatialIndex: Sendable {
 
     public init?(snap: FieldSnapshot2D, deformScale: Double) {
         guard snap.isUnstructured,
-              let quads = snap.quadIndices,
               let vX = snap.vertexX,
               let vY = snap.vertexY else { return nil }
-        let nE = quads.count / 4
+        let triOpt = snap.triIndices
+        let quadOpt = snap.quadIndices
+        let isTri = (triOpt != nil)
+        let nE: Int
+        if let tris = triOpt {
+            nE = tris.count / 3
+        } else if let quads = quadOpt {
+            nE = quads.count / 4
+        } else {
+            return nil
+        }
         let nV = min(vX.count, vY.count)
-        guard nE > 0, nV >= 4 else { return nil }
+        let minVerts = isTri ? 3 : 4
+        guard nE > 0, nV >= minVerts else { return nil }
         let u1 = snap.u1
         let u2 = snap.u2
         let hasDisp = (deformScale != 0.0 && snap.isPhaseField && u1 != nil && u2 != nil && u1!.count >= nV && u2!.count >= nV)
@@ -473,12 +483,14 @@ public struct QuadSpatialIndex: Sendable {
         self.invCellH = Double(nyB) / max(1e-12, (maxY + padY) - self.yMin)
         self.deformScale = deformScale
         var tempBins = [[Int]](repeating: [], count: nxB * nyB)
+        let npe = isTri ? 3 : 4
+        let idxArr = isTri ? triOpt! : quadOpt!
         for e in 0..<nE {
-            let base = 4 * e
+            let base = npe * e
             var qMinX = Double.infinity, qMaxX = -Double.infinity
             var qMinY = Double.infinity, qMaxY = -Double.infinity
-            for c in 0..<4 {
-                let nd = Int(quads[base + c])
+            for c in 0..<npe {
+                let nd = Int(idxArr[base + c])
                 guard nd >= 0 && nd < nV else { continue }
                 let x = vX[nd] + (hasDisp ? deformScale * u1![nd] : 0.0)
                 let y = vY[nd] + (hasDisp ? deformScale * u2![nd] : 0.0)
@@ -504,8 +516,17 @@ public struct QuadSpatialIndex: Sendable {
     }
 
     public func sample(snap: FieldSnapshot2D, field: [Double], at world: SIMD2<Float>) -> Double? {
-        guard let quads = snap.quadIndices, let vX = snap.vertexX, let vY = snap.vertexY else { return nil }
-        let nE = quads.count / 4
+        guard let vX = snap.vertexX, let vY = snap.vertexY else { return nil }
+        let triOpt = snap.triIndices
+        let quadOpt = snap.quadIndices
+        let nE: Int
+        if let tris = triOpt {
+            nE = tris.count / 3
+        } else if let quads = quadOpt {
+            nE = quads.count / 4
+        } else {
+            return nil
+        }
         let nV = min(vX.count, vY.count)
         let isCellCentered = (field.count == nE)
         guard isCellCentered || field.count >= nV else { return nil }
@@ -535,6 +556,27 @@ public struct QuadSpatialIndex: Sendable {
             }
             return nil
         }
+        if let tris = triOpt {
+            for e in bins[iy * nxBins + ix] {
+                let base = 3 * e
+                let i0 = Int(tris[base]), i1 = Int(tris[base + 1]), i2 = Int(tris[base + 2])
+                guard i0 >= 0 && i0 < nV && i1 >= 0 && i1 < nV && i2 >= 0 && i2 < nV else { continue }
+                let x0 = vX[i0] + (hasDisp ? deformScale * u1![i0] : 0.0)
+                let y0 = vY[i0] + (hasDisp ? deformScale * u2![i0] : 0.0)
+                let x1 = vX[i1] + (hasDisp ? deformScale * u1![i1] : 0.0)
+                let y1 = vY[i1] + (hasDisp ? deformScale * u2![i1] : 0.0)
+                let x2 = vX[i2] + (hasDisp ? deformScale * u1![i2] : 0.0)
+                let y2 = vY[i2] + (hasDisp ? deformScale * u2![i2] : 0.0)
+                guard px >= min(x0, min(x1, x2)) - 1e-9 && px <= max(x0, max(x1, x2)) + 1e-9 &&
+                      py >= min(y0, min(y1, y2)) - 1e-9 && py <= max(y0, max(y1, y2)) + 1e-9 else { continue }
+                let f0 = isCellCentered ? field[e] : field[i0]
+                let f1 = isCellCentered ? field[e] : field[i1]
+                let f2 = isCellCentered ? field[e] : field[i2]
+                if let hit = baryHit(x0, y0, f0, x1, y1, f1, x2, y2, f2) { return hit }
+            }
+            return nil
+        }
+        guard let quads = quadOpt else { return nil }
         for e in bins[iy * nxBins + ix] {
             let base = 4 * e
             let i0 = Int(quads[base]), i1 = Int(quads[base + 1]), i2 = Int(quads[base + 2]), i3 = Int(quads[base + 3])
@@ -574,7 +616,8 @@ public enum Field2DMeshBuilder {
         guard (mode == .substratePlasticStrain || mode == .substrateVonMises),
               let ov = snap.substrateOverlay else { return snap }
         let nV = min(ov.vertexX.count, ov.vertexY.count)
-        let nE = max(1, ov.quadIndices.count / 4)
+        let isTriOv = (ov.triIndices != nil)
+        let nE = max(1, ov.elementCount)
         let approxN = max(2, Int(Double(nE).squareRoot().rounded()))
         let zeros = [Double](repeating: 0.0, count: nV)
         var gn = [Double](repeating: 0.0, count: nV)
@@ -599,7 +642,8 @@ public enum Field2DMeshBuilder {
             substrateVonMises: ov.vonMises,
             vertexX: ov.vertexX,
             vertexY: ov.vertexY,
-            quadIndices: ov.quadIndices,
+            quadIndices: isTriOv ? nil : ov.quadIndices,
+            triIndices: ov.triIndices,
             boundaryEdges: ov.boundaryEdges,
             xMin: ov.xMin,
             yMin: ov.yMin,
@@ -607,7 +651,7 @@ public enum Field2DMeshBuilder {
             maxAbsU1: maxU1,
             maxAbsU2: maxU2,
             maxAbsWz: 0.0,
-            meshKindLabel: "C⁰ Q1 Substrate",
+            meshKindLabel: isTriOv ? "C⁰ P1 Tri Substrate" : "C⁰ Q1 Substrate",
             meshGeometryTag: "\(snap.meshGeometryTag)_subov"
         )
     }
@@ -691,6 +735,71 @@ public enum Field2DMeshBuilder {
     /// (supports both uniform grids, jittered Q1 meshes, and arbitrary unstructured all-quad meshes).
     public static func buildGeometry(for snap: FieldSnapshot2D, filmOutlineSource: FieldSnapshot2D? = nil) -> MeshGeometry {
         let overlaySegs = buildFilmOutlineOverlayPositions(from: filmOutlineSource)
+        if snap.isUnstructured,
+           let tris = snap.triIndices,
+           let vX = snap.vertexX,
+           let vY = snap.vertexY {
+            let nE = tris.count / 3
+            let nV = min(vX.count, vY.count)
+            @inline(__always) func posAtNode(_ nd: Int) -> SIMD2<Float> {
+                SIMD2<Float>(Float(vX[nd]), Float(vY[nd]))
+            }
+            var tri: [SIMD2<Float>] = []
+            tri.reserveCapacity(nE * 3)
+            var edges: [SIMD2<Float>] = []
+            edges.reserveCapacity(nE * 3)
+            var gbSegments: [SIMD2<Float>] = []
+            let gIDs = (snap.grainID?.count == nE) ? snap.grainID : nil
+            let gOrient = (snap.grainOrientation?.count == nE) ? snap.grainOrientation : nil
+            var seenEdges: [UInt64: Int] = [:]
+            seenEdges.reserveCapacity(nE * 2)
+            for e in 0..<nE {
+                let base = 3 * e
+                let i0 = Int(tris[base]), i1 = Int(tris[base + 1]), i2 = Int(tris[base + 2])
+                guard i0 >= 0 && i0 < nV && i1 >= 0 && i1 < nV && i2 >= 0 && i2 < nV else { continue }
+                let p0 = posAtNode(i0), p1 = posAtNode(i1), p2 = posAtNode(i2)
+                tri.append(contentsOf: [p0, p1, p2])
+                let corners = [(i0, i1), (i1, i2), (i2, i0)]
+                for (a, b) in corners {
+                    let lo = min(a, b), hi = max(a, b)
+                    let key = (UInt64(UInt32(lo)) << 32) | UInt64(UInt32(hi))
+                    if let prevE = seenEdges[key] {
+                        if let gIDs, gIDs[prevE] != gIDs[e] {
+                            gbSegments.append(posAtNode(a))
+                            gbSegments.append(posAtNode(b))
+                        } else if let gOrient, gIDs == nil, abs(gOrient[prevE] - gOrient[e]) > 1e-6 {
+                            gbSegments.append(posAtNode(a))
+                            gbSegments.append(posAtNode(b))
+                        }
+                    } else {
+                        seenEdges[key] = e
+                        edges.append(posAtNode(a))
+                        edges.append(posAtNode(b))
+                    }
+                }
+            }
+            var outline: [SIMD2<Float>] = []
+            if let bEdges = snap.boundaryEdges {
+                outline.reserveCapacity(bEdges.count)
+                var i = 0
+                while i + 1 < bEdges.count {
+                    let a = Int(bEdges[i]), b = Int(bEdges[i + 1])
+                    if a >= 0 && a < nV && b >= 0 && b < nV {
+                        outline.append(posAtNode(a))
+                        outline.append(posAtNode(b))
+                    }
+                    i += 2
+                }
+            }
+            return MeshGeometry(
+                id: geometryID(for: snap, filmOutlineSource: filmOutlineSource),
+                triPositions: tri,
+                edgePositions: edges,
+                outlineSegments: outline,
+                grainBoundarySegments: gbSegments,
+                overlayOutlineSegments: overlaySegs
+            )
+        }
         if snap.isUnstructured,
            let quads = snap.quadIndices,
            let vX = snap.vertexX,
@@ -885,6 +994,69 @@ public enum Field2DMeshBuilder {
     public static func buildDisplacements(for snap: FieldSnapshot2D, version: Int, filmOutlineSource: FieldSnapshot2D? = nil) -> MeshDisplacements? {
         guard snap.isPhaseField, let u1 = snap.u1, let u2 = snap.u2 else { return nil }
         let overlayDisp = buildFilmOutlineOverlayDisplacements(from: filmOutlineSource)
+        if snap.isUnstructured, let tris = snap.triIndices {
+            let nE = tris.count / 3
+            let nV = min(u1.count, u2.count)
+            guard nV >= 3 else { return nil }
+            @inline(__always) func dispAtNode(_ nd: Int) -> SIMD2<Float> {
+                SIMD2<Float>(Float(u1[nd]), Float(u2[nd]))
+            }
+            var triD: [SIMD2<Float>] = []
+            triD.reserveCapacity(nE * 3)
+            var edgeD: [SIMD2<Float>] = []
+            edgeD.reserveCapacity(nE * 3)
+            var gbD: [SIMD2<Float>] = []
+            let gIDs = (snap.grainID?.count == nE) ? snap.grainID : nil
+            let gOrient = (snap.grainOrientation?.count == nE) ? snap.grainOrientation : nil
+            var seenEdges: [UInt64: Int] = [:]
+            seenEdges.reserveCapacity(nE * 2)
+            for e in 0..<nE {
+                let base = 3 * e
+                let i0 = Int(tris[base]), i1 = Int(tris[base + 1]), i2 = Int(tris[base + 2])
+                guard i0 >= 0 && i0 < nV && i1 >= 0 && i1 < nV && i2 >= 0 && i2 < nV else { continue }
+                let d0 = dispAtNode(i0), d1 = dispAtNode(i1), d2 = dispAtNode(i2)
+                triD.append(contentsOf: [d0, d1, d2])
+                let corners = [(i0, i1), (i1, i2), (i2, i0)]
+                for (a, b) in corners {
+                    let lo = min(a, b), hi = max(a, b)
+                    let key = (UInt64(UInt32(lo)) << 32) | UInt64(UInt32(hi))
+                    if let prevE = seenEdges[key] {
+                        if let gIDs, gIDs[prevE] != gIDs[e] {
+                            gbD.append(dispAtNode(a))
+                            gbD.append(dispAtNode(b))
+                        } else if let gOrient, gIDs == nil, abs(gOrient[prevE] - gOrient[e]) > 1e-6 {
+                            gbD.append(dispAtNode(a))
+                            gbD.append(dispAtNode(b))
+                        }
+                    } else {
+                        seenEdges[key] = e
+                        edgeD.append(dispAtNode(a))
+                        edgeD.append(dispAtNode(b))
+                    }
+                }
+            }
+            var outD: [SIMD2<Float>] = []
+            if let bEdges = snap.boundaryEdges {
+                outD.reserveCapacity(bEdges.count)
+                var i = 0
+                while i + 1 < bEdges.count {
+                    let a = Int(bEdges[i]), b = Int(bEdges[i + 1])
+                    if a >= 0 && a < nV && b >= 0 && b < nV {
+                        outD.append(dispAtNode(a))
+                        outD.append(dispAtNode(b))
+                    }
+                    i += 2
+                }
+            }
+            return MeshDisplacements(
+                version: version,
+                triDisplacements: triD,
+                edgeDisplacements: edgeD,
+                outlineDisplacements: outD,
+                grainBoundaryDisplacements: gbD,
+                overlayOutlineDisplacements: overlayDisp
+            )
+        }
         if snap.isUnstructured, let quads = snap.quadIndices {
             let nE = quads.count / 4
             let nV = min(u1.count, u2.count)
@@ -1065,8 +1237,9 @@ public enum Field2DMeshBuilder {
         let cellCount = snap.isUnstructured ? snap.elementCount : (cellNx * cellNy)
 
         if mode == .fragmentID, let fragIDs = elementFragmentID, fragIDs.count == cellCount {
+            let isTri = snap.isTriangular
             var perV: [Float] = []
-            perV.reserveCapacity(cellCount * 6)
+            perV.reserveCapacity(cellCount * (isTri ? 3 : 6))
             for e in 0..<cellCount {
                 let fid = fragIDs[e]
                 let v: Float
@@ -1077,11 +1250,27 @@ public enum Field2DMeshBuilder {
                     let frac = (Double(fid) * 0.618033988749895).truncatingRemainder(dividingBy: 1.0)
                     v = Float(0.08 + 0.90 * frac)
                 }
-                perV.append(contentsOf: [v, v, v, v, v, v])
+                if isTri {
+                    perV.append(contentsOf: [v, v, v])
+                } else {
+                    perV.append(contentsOf: [v, v, v, v, v, v])
+                }
             }
             var alphaOv: [Float]? = nil
             if includeCrackOverlay, let alphaArr = snap.alpha {
-                if snap.isUnstructured, let quads = snap.quadIndices, alphaArr.count >= snap.vertexCount {
+                if snap.isUnstructured, let tris = snap.triIndices, alphaArr.count >= snap.vertexCount {
+                    var ov: [Float] = []
+                    ov.reserveCapacity(cellCount * 3)
+                    for e in 0..<cellCount {
+                        let base = 3 * e
+                        let i0 = Int(tris[base]), i1 = Int(tris[base + 1]), i2 = Int(tris[base + 2])
+                        let a0 = (i0 >= 0 && i0 < alphaArr.count) ? Float(alphaArr[i0]) : 0
+                        let a1 = (i1 >= 0 && i1 < alphaArr.count) ? Float(alphaArr[i1]) : 0
+                        let a2 = (i2 >= 0 && i2 < alphaArr.count) ? Float(alphaArr[i2]) : 0
+                        ov.append(contentsOf: [a0, a1, a2])
+                    }
+                    alphaOv = ov
+                } else if snap.isUnstructured, let quads = snap.quadIndices, alphaArr.count >= snap.vertexCount {
                     var ov: [Float] = []
                     ov.reserveCapacity(cellCount * 6)
                     for e in 0..<cellCount {
@@ -1113,9 +1302,13 @@ public enum Field2DMeshBuilder {
         }
 
         let raw = mode.values(from: snap)
-        let isCellCentered = snap.isUnstructured ? (raw.count == cellCount) : (gnx >= 2 && gny >= 2 && raw.count == cellCount)
+        let isCellCenteredMode = (mode == .grainOrientation || mode == .grainModulus || mode == .fragmentID)
+        let isCellCentered = snap.isUnstructured
+            ? (raw.count == cellCount && (isCellCenteredMode || raw.count != snap.vertexCount))
+            : (gnx >= 2 && gny >= 2 && raw.count == cellCount)
         if snap.isUnstructured {
-            guard let quads = snap.quadIndices, !quads.isEmpty, isCellCentered || raw.count >= snap.vertexCount else {
+            let hasIdx = (snap.triIndices.map { !$0.isEmpty } ?? false) || (snap.quadIndices.map { !$0.isEmpty } ?? false)
+            guard hasIdx, isCellCentered || raw.count >= snap.vertexCount else {
                 return (MeshValues(version: version, perVertex: []), 0, 1)
             }
         } else {
@@ -1162,8 +1355,25 @@ public enum Field2DMeshBuilder {
         }
 
         var perV: [Float] = []
-        perV.reserveCapacity(cellCount * 6)
-        if snap.isUnstructured, let quads = snap.quadIndices {
+        perV.reserveCapacity(cellCount * (snap.isTriangular ? 3 : 6))
+        if snap.isUnstructured, let tris = snap.triIndices {
+            if isCellCentered {
+                for e in 0..<cellCount {
+                    let ve = Float(raw[e])
+                    perV.append(contentsOf: [ve, ve, ve])
+                }
+            } else {
+                let rCount = raw.count
+                for e in 0..<cellCount {
+                    let base = 3 * e
+                    let i0 = Int(tris[base]), i1 = Int(tris[base + 1]), i2 = Int(tris[base + 2])
+                    let v0 = i0 < rCount ? Float(raw[i0]) : 0
+                    let v1 = i1 < rCount ? Float(raw[i1]) : 0
+                    let v2 = i2 < rCount ? Float(raw[i2]) : 0
+                    perV.append(contentsOf: [v0, v1, v2])
+                }
+            }
+        } else if snap.isUnstructured, let quads = snap.quadIndices {
             if isCellCentered {
                 for e in 0..<cellCount {
                     let ve = Float(raw[e])
@@ -1205,7 +1415,17 @@ public enum Field2DMeshBuilder {
         var alphaOv: [Float]? = nil
         if includeCrackOverlay && snap.isPhaseField && (mode == .grainOrientation || mode == .grainModulus),
            let alphaArr = snap.alpha {
-            if snap.isUnstructured, let quads = snap.quadIndices, alphaArr.count >= snap.vertexCount {
+            if snap.isUnstructured, let tris = snap.triIndices, alphaArr.count >= snap.vertexCount {
+                var ov: [Float] = []
+                ov.reserveCapacity(cellCount * 3)
+                for e in 0..<cellCount {
+                    let base = 3 * e
+                    let i0 = Int(tris[base]), i1 = Int(tris[base + 1]), i2 = Int(tris[base + 2])
+                    let a0 = Float(alphaArr[i0]), a1 = Float(alphaArr[i1]), a2 = Float(alphaArr[i2])
+                    ov.append(contentsOf: [a0, a1, a2])
+                }
+                alphaOv = ov
+            } else if snap.isUnstructured, let quads = snap.quadIndices, alphaArr.count >= snap.vertexCount {
                 var ov: [Float] = []
                 ov.reserveCapacity(cellCount * 6)
                 for e in 0..<cellCount {

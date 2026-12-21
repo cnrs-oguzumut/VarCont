@@ -297,7 +297,7 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
     @inline(__always)
     func subBaseStrainAtGP(elemIndex sEi: Int, gpIndex gIdx: Int) -> (Double, Double, Double) {
         if let lift = subMesh.elemGPLiftingStrain {
-            return lift[sEi * 4 + gIdx]
+            return lift[sEi * subMesh.gpPerElement + gIdx]
         }
         return (film.e0_11, film.e0_22, film.e0_g12)
     }
@@ -312,11 +312,11 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
     }
 
     public func makeZeroSubstratePlasticHistory() -> J2PlasticHistory2D {
-        J2PlasticHistory2D.zero(nGaussPoints: 4 * subMesh.elements.count)
+        J2PlasticHistory2D.zero(nGaussPoints: subMesh.totalGaussPoints)
     }
 
     public func makeZeroInterfaceSlipHistory() -> SubstratePlasticHistory {
-        SubstratePlasticHistory.zero(nGaussPoints: 4 * film.mesh.elements.count)
+        SubstratePlasticHistory.zero(nGaussPoints: film.mesh.totalGaussPoints)
     }
 
     // MARK: - Symmetry Hooks
@@ -573,11 +573,13 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
         let nSubElems = subMesh.elements.count
         let fusedSub = isMatchedConformal
 
-        if useGPU && !computeDiagnostics && fusedSub && nElems >= gpuMinElements && film.material.split != .cubicNoTension && film.damageLaw.supportsMetalGPU && MetalComputeSupport.isAvailable {
+        let fGPPerElem = film.mesh.gpPerElement
+        let sGPPerElem = subMesh.gpPerElement
+        if useGPU && !computeDiagnostics && fusedSub && film.mesh.elementTopology == subMesh.elementTopology && nElems >= gpuMinElements && film.material.split != .cubicNoTension && film.damageLaw.supportsMetalGPU && MetalComputeSupport.isAvailable {
             if let gpuEval = gpuEvaluatorCache.getOrCreate({ MetalBilayer5DEvaluator(model: self) }) {
                 var gpuGrad = [Double](repeating: 0.0, count: nFree)
-                let pHistGPU = (substrate.isPlastic && subPlasticHistory?.count == 4 * nSubElems) ? subPlasticHistory : nil
-                let iHistGPU = (usesPlasticSubstrateHistory && intSlipHistory?.count == 4 * nElems) ? intSlipHistory : nil
+                let pHistGPU = (substrate.isPlastic && subPlasticHistory?.count == subMesh.totalGaussPoints) ? subPlasticHistory : nil
+                let iHistGPU = (usesPlasticSubstrateHistory && intSlipHistory?.count == film.mesh.totalGaussPoints) ? intSlipHistory : nil
                 if let gpuRes = gpuEval.evaluate(
                     zFree: zFree,
                     mu: mu,
@@ -634,8 +636,8 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
 
         let useParallel = nElems >= 512
         let nChunks = useParallel ? min(max(2, ProcessInfo.processInfo.activeProcessorCount), max(2, nElems / 128)) : 1
-        let nFilmGP = 4 * nElems
-        let nSubGP = 4 * nSubElems
+        let nFilmGP = film.mesh.totalGaussPoints
+        let nSubGP = subMesh.totalGaussPoints
         let pHist = (substrate.isPlastic && subPlasticHistory?.count == nSubGP) ? subPlasticHistory : nil
         let iHist = (usesPlasticSubstrateHistory && intSlipHistory?.count == nFilmGP) ? intSlipHistory : nil
 
@@ -699,20 +701,20 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
                 let wf1_0 = fu1DOF[n0] >= 0 ? zFree[fu1DOF[n0]] : 0.0
                 let wf1_1 = fu1DOF[n1] >= 0 ? zFree[fu1DOF[n1]] : 0.0
                 let wf1_2 = fu1DOF[n2] >= 0 ? zFree[fu1DOF[n2]] : 0.0
-                let wf1_3 = fu1DOF[n3] >= 0 ? zFree[fu1DOF[n3]] : 0.0
+                let wf1_3 = (n3 >= 0 && fu1DOF[n3] >= 0) ? zFree[fu1DOF[n3]] : 0.0
                 let wf2_0 = fu2DOF[n0] >= 0 ? zFree[fu2DOF[n0]] : 0.0
                 let wf2_1 = fu2DOF[n1] >= 0 ? zFree[fu2DOF[n1]] : 0.0
                 let wf2_2 = fu2DOF[n2] >= 0 ? zFree[fu2DOF[n2]] : 0.0
-                let wf2_3 = fu2DOF[n3] >= 0 ? zFree[fu2DOF[n3]] : 0.0
+                let wf2_3 = (n3 >= 0 && fu2DOF[n3] >= 0) ? zFree[fu2DOF[n3]] : 0.0
 
                 let sd1_0 = su1SubDOF[sn0] >= 0 ? (nF + su1SubDOF[sn0]) : -1
                 let sd1_1 = su1SubDOF[sn1] >= 0 ? (nF + su1SubDOF[sn1]) : -1
                 let sd1_2 = su1SubDOF[sn2] >= 0 ? (nF + su1SubDOF[sn2]) : -1
-                let sd1_3 = su1SubDOF[sn3] >= 0 ? (nF + su1SubDOF[sn3]) : -1
+                let sd1_3 = (sn3 >= 0 && su1SubDOF[sn3] >= 0) ? (nF + su1SubDOF[sn3]) : -1
                 let sd2_0 = su2SubDOF[sn0] >= 0 ? (nF + su2SubDOF[sn0]) : -1
                 let sd2_1 = su2SubDOF[sn1] >= 0 ? (nF + su2SubDOF[sn1]) : -1
                 let sd2_2 = su2SubDOF[sn2] >= 0 ? (nF + su2SubDOF[sn2]) : -1
-                let sd2_3 = su2SubDOF[sn3] >= 0 ? (nF + su2SubDOF[sn3]) : -1
+                let sd2_3 = (sn3 >= 0 && su2SubDOF[sn3] >= 0) ? (nF + su2SubDOF[sn3]) : -1
 
                 let ws1_0 = sd1_0 >= 0 ? zFree[sd1_0] : 0.0
                 let ws1_1 = sd1_1 >= 0 ? zFree[sd1_1] : 0.0
@@ -723,9 +725,9 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
                 let ws2_2 = sd2_2 >= 0 ? zFree[sd2_2] : 0.0
                 let ws2_3 = sd2_3 >= 0 ? zFree[sd2_3] : 0.0
 
-                let a0 = zFree[faDOF[n0]], a1 = zFree[faDOF[n1]], a2 = zFree[faDOF[n2]], a3 = zFree[faDOF[n3]]
+                let a0 = zFree[faDOF[n0]], a1 = zFree[faDOF[n1]], a2 = zFree[faDOF[n2]], a3 = n3 >= 0 ? zFree[faDOF[n3]] : 0.0
                 let mFilm = elem.activeCoupledDOFs.count
-                let gpBase = ei * 4
+                let gpBase = ei * fGPPerElem
 
                 for gIdx in 0..<elem.gaussPoints.count {
                     let gp = elem.gaussPoints[gIdx]
@@ -883,8 +885,8 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
             for sEi in startIdx..<endIdx {
                 let sElem = sElems[sEi]
                 let sn0 = sElem.nodes.0, sn1 = sElem.nodes.1, sn2 = sElem.nodes.2, sn3 = sElem.nodes.3
-                let sd1_0 = su1SubDOF[sn0], sd1_1 = su1SubDOF[sn1], sd1_2 = su1SubDOF[sn2], sd1_3 = su1SubDOF[sn3]
-                let sd2_0 = su2SubDOF[sn0], sd2_1 = su2SubDOF[sn1], sd2_2 = su2SubDOF[sn2], sd2_3 = su2SubDOF[sn3]
+                let sd1_0 = su1SubDOF[sn0], sd1_1 = su1SubDOF[sn1], sd1_2 = su1SubDOF[sn2], sd1_3 = sn3 >= 0 ? su1SubDOF[sn3] : -1
+                let sd2_0 = su2SubDOF[sn0], sd2_1 = su2SubDOF[sn1], sd2_2 = su2SubDOF[sn2], sd2_3 = sn3 >= 0 ? su2SubDOF[sn3] : -1
 
                 let ws1_0 = sd1_0 >= 0 ? zFree[nF + sd1_0] : 0.0
                 let ws1_1 = sd1_1 >= 0 ? zFree[nF + sd1_1] : 0.0
@@ -895,7 +897,7 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
                 let ws2_2 = sd2_2 >= 0 ? zFree[nF + sd2_2] : 0.0
                 let ws2_3 = sd2_3 >= 0 ? zFree[nF + sd2_3] : 0.0
 
-                let gpBase = sEi * 4
+                let gpBase = sEi * sGPPerElem
                 for gIdx in 0..<sElem.gaussPoints.count {
                     let sGP = sElem.gaussPoints[gIdx]
                     let sWT = sGP.weight
@@ -1106,8 +1108,8 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
 
         let nElems = fMesh.elements.count
         let nSubElems = subMesh.elements.count
-        let nFilmGP = 4 * nElems
-        let nSubGP = 4 * nSubElems
+        let nFilmGP = film.mesh.totalGaussPoints
+        let nSubGP = subMesh.totalGaussPoints
         let pHist = (!undamaged && substrate.isPlastic && subPlasticHistory?.count == nSubGP) ? subPlasticHistory : nil
         let iHist = (!undamaged && usesPlasticSubstrateHistory && intSlipHistory?.count == nFilmGP) ? intSlipHistory : nil
         let etaEff = substrate.thicknessRatio * subAreaRatio
@@ -1124,6 +1126,8 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
         var sBg12 = [Double](repeating: 0.0, count: 8)
         var sShN = [Double](repeating: 0.0, count: 8)
 
+        let fGPPerElem = fMesh.gpPerElement
+        let sGPPerElem = subMesh.gpPerElement
         let hasZ = (zFree.count == nFreeDOFs && !undamaged)
 
         // 1. Film + Interface contribution to kFilmU and kSubU
@@ -1137,38 +1141,38 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
                 fMesh.u1DOF[n0] >= 0 ? zFree[fMesh.u1DOF[n0]] : 0.0,
                 fMesh.u1DOF[n1] >= 0 ? zFree[fMesh.u1DOF[n1]] : 0.0,
                 fMesh.u1DOF[n2] >= 0 ? zFree[fMesh.u1DOF[n2]] : 0.0,
-                fMesh.u1DOF[n3] >= 0 ? zFree[fMesh.u1DOF[n3]] : 0.0
+                (n3 >= 0 && fMesh.u1DOF[n3] >= 0) ? zFree[fMesh.u1DOF[n3]] : 0.0
             ) : (0.0, 0.0, 0.0, 0.0)
             let wf2 = hasZ ? (
                 fMesh.u2DOF[n0] >= 0 ? zFree[fMesh.u2DOF[n0]] : 0.0,
                 fMesh.u2DOF[n1] >= 0 ? zFree[fMesh.u2DOF[n1]] : 0.0,
                 fMesh.u2DOF[n2] >= 0 ? zFree[fMesh.u2DOF[n2]] : 0.0,
-                fMesh.u2DOF[n3] >= 0 ? zFree[fMesh.u2DOF[n3]] : 0.0
+                (n3 >= 0 && fMesh.u2DOF[n3] >= 0) ? zFree[fMesh.u2DOF[n3]] : 0.0
             ) : (0.0, 0.0, 0.0, 0.0)
 
             let ws1 = hasZ ? (
                 subMesh.u1SubDOF[sn0] >= 0 ? zFree[nFilmDOFs + subMesh.u1SubDOF[sn0]] : 0.0,
                 subMesh.u1SubDOF[sn1] >= 0 ? zFree[nFilmDOFs + subMesh.u1SubDOF[sn1]] : 0.0,
                 subMesh.u1SubDOF[sn2] >= 0 ? zFree[nFilmDOFs + subMesh.u1SubDOF[sn2]] : 0.0,
-                subMesh.u1SubDOF[sn3] >= 0 ? zFree[nFilmDOFs + subMesh.u1SubDOF[sn3]] : 0.0
+                (sn3 >= 0 && subMesh.u1SubDOF[sn3] >= 0) ? zFree[nFilmDOFs + subMesh.u1SubDOF[sn3]] : 0.0
             ) : (0.0, 0.0, 0.0, 0.0)
             let ws2 = hasZ ? (
                 subMesh.u2SubDOF[sn0] >= 0 ? zFree[nFilmDOFs + subMesh.u2SubDOF[sn0]] : 0.0,
                 subMesh.u2SubDOF[sn1] >= 0 ? zFree[nFilmDOFs + subMesh.u2SubDOF[sn1]] : 0.0,
                 subMesh.u2SubDOF[sn2] >= 0 ? zFree[nFilmDOFs + subMesh.u2SubDOF[sn2]] : 0.0,
-                subMesh.u2SubDOF[sn3] >= 0 ? zFree[nFilmDOFs + subMesh.u2SubDOF[sn3]] : 0.0
+                (sn3 >= 0 && subMesh.u2SubDOF[sn3] >= 0) ? zFree[nFilmDOFs + subMesh.u2SubDOF[sn3]] : 0.0
             ) : (0.0, 0.0, 0.0, 0.0)
 
             let aN = hasZ ? (
                 min(1.0, max(0.0, zFree[fMesh.alphaNodeToCoupled[n0]])),
                 min(1.0, max(0.0, zFree[fMesh.alphaNodeToCoupled[n1]])),
                 min(1.0, max(0.0, zFree[fMesh.alphaNodeToCoupled[n2]])),
-                min(1.0, max(0.0, zFree[fMesh.alphaNodeToCoupled[n3]]))
+                n3 >= 0 ? min(1.0, max(0.0, zFree[fMesh.alphaNodeToCoupled[n3]])) : 0.0
             ) : (0.0, 0.0, 0.0, 0.0)
 
             let mF = fElem.activeUDOFs.count
             let mS = sElem.activeUDOFs.count
-            let gpBase = ei * 4
+            let gpBase = ei * fGPPerElem
 
             for gIdx in 0..<fElem.gaussPoints.count {
                 let gp = fElem.gaussPoints[gIdx]
@@ -1260,16 +1264,16 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
                 subMesh.u1SubDOF[sn0] >= 0 ? zFree[nFilmDOFs + subMesh.u1SubDOF[sn0]] : 0.0,
                 subMesh.u1SubDOF[sn1] >= 0 ? zFree[nFilmDOFs + subMesh.u1SubDOF[sn1]] : 0.0,
                 subMesh.u1SubDOF[sn2] >= 0 ? zFree[nFilmDOFs + subMesh.u1SubDOF[sn2]] : 0.0,
-                subMesh.u1SubDOF[sn3] >= 0 ? zFree[nFilmDOFs + subMesh.u1SubDOF[sn3]] : 0.0
+                (sn3 >= 0 && subMesh.u1SubDOF[sn3] >= 0) ? zFree[nFilmDOFs + subMesh.u1SubDOF[sn3]] : 0.0
             ) : (0.0, 0.0, 0.0, 0.0)
             let ws2 = hasZ ? (
                 subMesh.u2SubDOF[sn0] >= 0 ? zFree[nFilmDOFs + subMesh.u2SubDOF[sn0]] : 0.0,
                 subMesh.u2SubDOF[sn1] >= 0 ? zFree[nFilmDOFs + subMesh.u2SubDOF[sn1]] : 0.0,
                 subMesh.u2SubDOF[sn2] >= 0 ? zFree[nFilmDOFs + subMesh.u2SubDOF[sn2]] : 0.0,
-                subMesh.u2SubDOF[sn3] >= 0 ? zFree[nFilmDOFs + subMesh.u2SubDOF[sn3]] : 0.0
+                (sn3 >= 0 && subMesh.u2SubDOF[sn3] >= 0) ? zFree[nFilmDOFs + subMesh.u2SubDOF[sn3]] : 0.0
             ) : (0.0, 0.0, 0.0, 0.0)
             let mS = sElem.activeUDOFs.count
-            let gpBase = sEi * 4
+            let gpBase = sEi * sGPPerElem
             for gIdx in 0..<sElem.gaussPoints.count {
                 let sGP = sElem.gaussPoints[gIdx]
                 let sWT = sGP.weight
@@ -1354,8 +1358,8 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
         var kVals = [Double](repeating: 0.0, count: table.pattern.nnz)
         let nElems = fMesh.elements.count
         let nSubElems = subMesh.elements.count
-        let nFilmGP = 4 * nElems
-        let nSubGP = 4 * nSubElems
+        let nFilmGP = film.mesh.totalGaussPoints
+        let nSubGP = subMesh.totalGaussPoints
         let pHist = (!undamaged && substrate.isPlastic && subPlasticHistory?.count == nSubGP) ? subPlasticHistory : nil
         let iHist = (!undamaged && usesPlasticSubstrateHistory && intSlipHistory?.count == nFilmGP) ? intSlipHistory : nil
         let etaEff = substrate.thicknessRatio * subAreaRatio
@@ -1372,6 +1376,8 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
         var sBg12 = [Double](repeating: 0.0, count: 8)
         var sShN = [Double](repeating: 0.0, count: 8)
 
+        let fGPPerElem = fMesh.gpPerElement
+        let sGPPerElem = subMesh.gpPerElement
         let hasZ = (zFree.count == nFreeDOFs && !undamaged)
 
         // 1. Film + Interface contribution to K_ff, K_ss, and off-diagonal K_fs
@@ -1386,33 +1392,33 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
                 fMesh.u1DOF[n0] >= 0 ? zFree[fMesh.u1DOF[n0]] : 0.0,
                 fMesh.u1DOF[n1] >= 0 ? zFree[fMesh.u1DOF[n1]] : 0.0,
                 fMesh.u1DOF[n2] >= 0 ? zFree[fMesh.u1DOF[n2]] : 0.0,
-                fMesh.u1DOF[n3] >= 0 ? zFree[fMesh.u1DOF[n3]] : 0.0
+                (n3 >= 0 && fMesh.u1DOF[n3] >= 0) ? zFree[fMesh.u1DOF[n3]] : 0.0
             ) : (0.0, 0.0, 0.0, 0.0)
             let wf2 = hasZ ? (
                 fMesh.u2DOF[n0] >= 0 ? zFree[fMesh.u2DOF[n0]] : 0.0,
                 fMesh.u2DOF[n1] >= 0 ? zFree[fMesh.u2DOF[n1]] : 0.0,
                 fMesh.u2DOF[n2] >= 0 ? zFree[fMesh.u2DOF[n2]] : 0.0,
-                fMesh.u2DOF[n3] >= 0 ? zFree[fMesh.u2DOF[n3]] : 0.0
+                (n3 >= 0 && fMesh.u2DOF[n3] >= 0) ? zFree[fMesh.u2DOF[n3]] : 0.0
             ) : (0.0, 0.0, 0.0, 0.0)
 
             let ws1 = hasZ ? (
                 subMesh.u1SubDOF[sn0] >= 0 ? zFree[nFilmDOFs + subMesh.u1SubDOF[sn0]] : 0.0,
                 subMesh.u1SubDOF[sn1] >= 0 ? zFree[nFilmDOFs + subMesh.u1SubDOF[sn1]] : 0.0,
                 subMesh.u1SubDOF[sn2] >= 0 ? zFree[nFilmDOFs + subMesh.u1SubDOF[sn2]] : 0.0,
-                subMesh.u1SubDOF[sn3] >= 0 ? zFree[nFilmDOFs + subMesh.u1SubDOF[sn3]] : 0.0
+                (sn3 >= 0 && subMesh.u1SubDOF[sn3] >= 0) ? zFree[nFilmDOFs + subMesh.u1SubDOF[sn3]] : 0.0
             ) : (0.0, 0.0, 0.0, 0.0)
             let ws2 = hasZ ? (
                 subMesh.u2SubDOF[sn0] >= 0 ? zFree[nFilmDOFs + subMesh.u2SubDOF[sn0]] : 0.0,
                 subMesh.u2SubDOF[sn1] >= 0 ? zFree[nFilmDOFs + subMesh.u2SubDOF[sn1]] : 0.0,
                 subMesh.u2SubDOF[sn2] >= 0 ? zFree[nFilmDOFs + subMesh.u2SubDOF[sn2]] : 0.0,
-                subMesh.u2SubDOF[sn3] >= 0 ? zFree[nFilmDOFs + subMesh.u2SubDOF[sn3]] : 0.0
+                (sn3 >= 0 && subMesh.u2SubDOF[sn3] >= 0) ? zFree[nFilmDOFs + subMesh.u2SubDOF[sn3]] : 0.0
             ) : (0.0, 0.0, 0.0, 0.0)
 
             let aN = hasZ ? (
                 min(1.0, max(0.0, zFree[fMesh.alphaNodeToCoupled[n0]])),
                 min(1.0, max(0.0, zFree[fMesh.alphaNodeToCoupled[n1]])),
                 min(1.0, max(0.0, zFree[fMesh.alphaNodeToCoupled[n2]])),
-                min(1.0, max(0.0, zFree[fMesh.alphaNodeToCoupled[n3]]))
+                n3 >= 0 ? min(1.0, max(0.0, zFree[fMesh.alphaNodeToCoupled[n3]])) : 0.0
             ) : (0.0, 0.0, 0.0, 0.0)
 
             let mF = fElem.activeUDOFs.count
@@ -1420,7 +1426,7 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
             let scFF = table.scatterFF[ei]
             let scSS = table.scatterSS[sEi]
             let scFS = table.scatterFS[ei]
-            let gpBase = ei * 4
+            let gpBase = ei * fGPPerElem
             let matE = film.elementMaterial(ei)
 
             for gIdx in 0..<fElem.gaussPoints.count {
@@ -1526,17 +1532,17 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
                 subMesh.u1SubDOF[sn0] >= 0 ? zFree[nFilmDOFs + subMesh.u1SubDOF[sn0]] : 0.0,
                 subMesh.u1SubDOF[sn1] >= 0 ? zFree[nFilmDOFs + subMesh.u1SubDOF[sn1]] : 0.0,
                 subMesh.u1SubDOF[sn2] >= 0 ? zFree[nFilmDOFs + subMesh.u1SubDOF[sn2]] : 0.0,
-                subMesh.u1SubDOF[sn3] >= 0 ? zFree[nFilmDOFs + subMesh.u1SubDOF[sn3]] : 0.0
+                (sn3 >= 0 && subMesh.u1SubDOF[sn3] >= 0) ? zFree[nFilmDOFs + subMesh.u1SubDOF[sn3]] : 0.0
             ) : (0.0, 0.0, 0.0, 0.0)
             let ws2 = hasZ ? (
                 subMesh.u2SubDOF[sn0] >= 0 ? zFree[nFilmDOFs + subMesh.u2SubDOF[sn0]] : 0.0,
                 subMesh.u2SubDOF[sn1] >= 0 ? zFree[nFilmDOFs + subMesh.u2SubDOF[sn1]] : 0.0,
                 subMesh.u2SubDOF[sn2] >= 0 ? zFree[nFilmDOFs + subMesh.u2SubDOF[sn2]] : 0.0,
-                subMesh.u2SubDOF[sn3] >= 0 ? zFree[nFilmDOFs + subMesh.u2SubDOF[sn3]] : 0.0
+                (sn3 >= 0 && subMesh.u2SubDOF[sn3] >= 0) ? zFree[nFilmDOFs + subMesh.u2SubDOF[sn3]] : 0.0
             ) : (0.0, 0.0, 0.0, 0.0)
             let mS = sElem.activeUDOFs.count
             let scSS = table.scatterSS[sEi]
-            let gpBase = sEi * 4
+            let gpBase = sEi * sGPPerElem
             for gIdx in 0..<sElem.gaussPoints.count {
                 let sGP = sElem.gaussPoints[gIdx]
                 let sWT = sGP.weight
@@ -1838,8 +1844,8 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
 
         let nElems = fMesh.elements.count
         let nSubElems = subMesh.elements.count
-        let nFilmGP = 4 * nElems
-        let nSubGP = 4 * nSubElems
+        let nFilmGP = film.mesh.totalGaussPoints
+        let nSubGP = subMesh.totalGaussPoints
         let pHist = (substrate.isPlastic && subPlasticHistory?.count == nSubGP) ? subPlasticHistory : nil
         let iHist = (usesPlasticSubstrateHistory && intSlipHistory?.count == nFilmGP) ? intSlipHistory : nil
         let etaEff = substrate.thicknessRatio * subAreaRatio
@@ -1861,6 +1867,8 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
         var sBg12 = [Double](repeating: 0.0, count: 8)
         var sShN = [Double](repeating: 0.0, count: 8)
 
+        let fGPPerElem = fMesh.gpPerElement
+        let sGPPerElem = subMesh.gpPerElement
         // 1. Film + Interface loop
         for ei in 0..<nElems {
             let fElem = fMesh.elements[ei]
@@ -1873,34 +1881,34 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
                 fu1DOF[n0] >= 0 ? uFilm[fu1DOF[n0]] : 0.0,
                 fu1DOF[n1] >= 0 ? uFilm[fu1DOF[n1]] : 0.0,
                 fu1DOF[n2] >= 0 ? uFilm[fu1DOF[n2]] : 0.0,
-                fu1DOF[n3] >= 0 ? uFilm[fu1DOF[n3]] : 0.0
+                (n3 >= 0 && fu1DOF[n3] >= 0) ? uFilm[fu1DOF[n3]] : 0.0
             )
             let wf2 = (
                 fu2DOF[n0] >= 0 ? uFilm[fu2DOF[n0]] : 0.0,
                 fu2DOF[n1] >= 0 ? uFilm[fu2DOF[n1]] : 0.0,
                 fu2DOF[n2] >= 0 ? uFilm[fu2DOF[n2]] : 0.0,
-                fu2DOF[n3] >= 0 ? uFilm[fu2DOF[n3]] : 0.0
+                (n3 >= 0 && fu2DOF[n3] >= 0) ? uFilm[fu2DOF[n3]] : 0.0
             )
             let ws1 = (
                 su1DOF[sn0] >= 0 ? uSub[su1DOF[sn0]] : 0.0,
                 su1DOF[sn1] >= 0 ? uSub[su1DOF[sn1]] : 0.0,
                 su1DOF[sn2] >= 0 ? uSub[su1DOF[sn2]] : 0.0,
-                su1DOF[sn3] >= 0 ? uSub[su1DOF[sn3]] : 0.0
+                (sn3 >= 0 && su1DOF[sn3] >= 0) ? uSub[su1DOF[sn3]] : 0.0
             )
             let ws2 = (
                 su2DOF[sn0] >= 0 ? uSub[su2DOF[sn0]] : 0.0,
                 su2DOF[sn1] >= 0 ? uSub[su2DOF[sn1]] : 0.0,
                 su2DOF[sn2] >= 0 ? uSub[su2DOF[sn2]] : 0.0,
-                su2DOF[sn3] >= 0 ? uSub[su2DOF[sn3]] : 0.0
+                (sn3 >= 0 && su2DOF[sn3] >= 0) ? uSub[su2DOF[sn3]] : 0.0
             )
-            let lA = (alphaNodes[n0], alphaNodes[n1], alphaNodes[n2], alphaNodes[n3])
+            let lA = (alphaNodes[n0], alphaNodes[n1], alphaNodes[n2], n3 >= 0 ? alphaNodes[n3] : 0.0)
             let matF = film.elementMaterial(ei)
             let mF = fElem.activeUDOFs.count
             let mS = sElem.activeUDOFs.count
             let scFF = table.scatterFF[ei]
             let scSS = table.scatterSS[sEi]
             let scFS = table.scatterFS[ei]
-            let gpBase = ei * 4
+            let gpBase = ei * fGPPerElem
 
             for gIdx in 0..<fElem.gaussPoints.count {
                 let gp = fElem.gaussPoints[gIdx]
@@ -2034,17 +2042,17 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
                 su1DOF[sn0] >= 0 ? uSub[su1DOF[sn0]] : 0.0,
                 su1DOF[sn1] >= 0 ? uSub[su1DOF[sn1]] : 0.0,
                 su1DOF[sn2] >= 0 ? uSub[su1DOF[sn2]] : 0.0,
-                su1DOF[sn3] >= 0 ? uSub[su1DOF[sn3]] : 0.0
+                (sn3 >= 0 && su1DOF[sn3] >= 0) ? uSub[su1DOF[sn3]] : 0.0
             )
             let ws2 = (
                 su2DOF[sn0] >= 0 ? uSub[su2DOF[sn0]] : 0.0,
                 su2DOF[sn1] >= 0 ? uSub[su2DOF[sn1]] : 0.0,
                 su2DOF[sn2] >= 0 ? uSub[su2DOF[sn2]] : 0.0,
-                su2DOF[sn3] >= 0 ? uSub[su2DOF[sn3]] : 0.0
+                (sn3 >= 0 && su2DOF[sn3] >= 0) ? uSub[su2DOF[sn3]] : 0.0
             )
             let mS = sElem.activeUDOFs.count
             let scSS = table.scatterSS[sEi]
-            let gpBase = sEi * 4
+            let gpBase = sEi * sGPPerElem
             for gIdx in 0..<sElem.gaussPoints.count {
                 let sGP = sElem.gaussPoints[gIdx]
                 let sWT = sGP.weight
@@ -2119,8 +2127,8 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
 
         let nElems = fMesh.elements.count
         let nSubElems = subMesh.elements.count
-        let nFilmGP = 4 * nElems
-        let nSubGP = 4 * nSubElems
+        let nFilmGP = film.mesh.totalGaussPoints
+        let nSubGP = subMesh.totalGaussPoints
         let pHist = (substrate.isPlastic && subPlasticHistory?.count == nSubGP) ? subPlasticHistory : nil
         let iHist = (usesPlasticSubstrateHistory && intSlipHistory?.count == nFilmGP) ? intSlipHistory : nil
         let etaEff = substrate.thicknessRatio * subAreaRatio
@@ -2137,6 +2145,8 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
         let su2SubDOF = subMesh.u2SubDOF
         let duGPs = fMesh.elemGPInterfaceDeltaU0
 
+        let fGPPerElem = fMesh.gpPerElement
+        let sGPPerElem = subMesh.gpPerElement
         // 1. Interface contribution over film elements
         for ei in 0..<nElems {
             let fElem = fMesh.elements[ei]
@@ -2149,25 +2159,25 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
                 fu1DOF[n0] >= 0 ? zFree[fu1DOF[n0]] : 0.0,
                 fu1DOF[n1] >= 0 ? zFree[fu1DOF[n1]] : 0.0,
                 fu1DOF[n2] >= 0 ? zFree[fu1DOF[n2]] : 0.0,
-                fu1DOF[n3] >= 0 ? zFree[fu1DOF[n3]] : 0.0
+                (n3 >= 0 && fu1DOF[n3] >= 0) ? zFree[fu1DOF[n3]] : 0.0
             )
             let wf2 = (
                 fu2DOF[n0] >= 0 ? zFree[fu2DOF[n0]] : 0.0,
                 fu2DOF[n1] >= 0 ? zFree[fu2DOF[n1]] : 0.0,
                 fu2DOF[n2] >= 0 ? zFree[fu2DOF[n2]] : 0.0,
-                fu2DOF[n3] >= 0 ? zFree[fu2DOF[n3]] : 0.0
+                (n3 >= 0 && fu2DOF[n3] >= 0) ? zFree[fu2DOF[n3]] : 0.0
             )
             let ws1 = (
                 su1SubDOF[sn0] >= 0 ? zFree[nf + su1SubDOF[sn0]] : 0.0,
                 su1SubDOF[sn1] >= 0 ? zFree[nf + su1SubDOF[sn1]] : 0.0,
                 su1SubDOF[sn2] >= 0 ? zFree[nf + su1SubDOF[sn2]] : 0.0,
-                su1SubDOF[sn3] >= 0 ? zFree[nf + su1SubDOF[sn3]] : 0.0
+                (sn3 >= 0 && su1SubDOF[sn3] >= 0) ? zFree[nf + su1SubDOF[sn3]] : 0.0
             )
             let ws2 = (
                 su2SubDOF[sn0] >= 0 ? zFree[nf + su2SubDOF[sn0]] : 0.0,
                 su2SubDOF[sn1] >= 0 ? zFree[nf + su2SubDOF[sn1]] : 0.0,
                 su2SubDOF[sn2] >= 0 ? zFree[nf + su2SubDOF[sn2]] : 0.0,
-                su2SubDOF[sn3] >= 0 ? zFree[nf + su2SubDOF[sn3]] : 0.0
+                (sn3 >= 0 && su2SubDOF[sn3] >= 0) ? zFree[nf + su2SubDOF[sn3]] : 0.0
             )
 
             let mF = fElem.activeUDOFs.count
@@ -2175,7 +2185,7 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
             let scFF = table.scatterFF[ei]
             let scSS = table.scatterSS[sEi]
             let scFS = table.scatterFS[ei]
-            let gpBase = ei * 4
+            let gpBase = ei * fGPPerElem
 
             for gIdx in 0..<fElem.gaussPoints.count {
                 let gp = fElem.gaussPoints[gIdx]
@@ -2271,17 +2281,17 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
                 su1SubDOF[sn0] >= 0 ? zFree[nf + su1SubDOF[sn0]] : 0.0,
                 su1SubDOF[sn1] >= 0 ? zFree[nf + su1SubDOF[sn1]] : 0.0,
                 su1SubDOF[sn2] >= 0 ? zFree[nf + su1SubDOF[sn2]] : 0.0,
-                su1SubDOF[sn3] >= 0 ? zFree[nf + su1SubDOF[sn3]] : 0.0
+                (sn3 >= 0 && su1SubDOF[sn3] >= 0) ? zFree[nf + su1SubDOF[sn3]] : 0.0
             )
             let ws2 = (
                 su2SubDOF[sn0] >= 0 ? zFree[nf + su2SubDOF[sn0]] : 0.0,
                 su2SubDOF[sn1] >= 0 ? zFree[nf + su2SubDOF[sn1]] : 0.0,
                 su2SubDOF[sn2] >= 0 ? zFree[nf + su2SubDOF[sn2]] : 0.0,
-                su2SubDOF[sn3] >= 0 ? zFree[nf + su2SubDOF[sn3]] : 0.0
+                (sn3 >= 0 && su2SubDOF[sn3] >= 0) ? zFree[nf + su2SubDOF[sn3]] : 0.0
             )
             let mS = sElem.activeUDOFs.count
             let scSS = table.scatterSS[sEi]
-            let gpBase = sEi * 4
+            let gpBase = sEi * sGPPerElem
             for gIdx in 0..<sElem.gaussPoints.count {
                 let sGP = sElem.gaussPoints[gIdx]
                 let sWT = sGP.weight
@@ -2384,8 +2394,8 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
         let fMesh = film.mesh
         let nElems = fMesh.elements.count
         let nSubElems = subMesh.elements.count
-        let nFilmGP = 4 * nElems
-        let nSubGP = 4 * nSubElems
+        let nFilmGP = film.mesh.totalGaussPoints
+        let nSubGP = subMesh.totalGaussPoints
         let commitSub = substrate.isPlastic && nSubElems > 0 && subPlasticHistory.count == nSubGP
         let commitInt = usesPlasticSubstrateHistory && nElems > 0
         guard zFree.count == nFreeDOFs, (commitSub || commitInt) else {
@@ -2404,6 +2414,8 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
         let subMat = substrate
         let nF = nFilmDOFs
 
+        let fGPPerElem = fMesh.gpPerElement
+        let sGPPerElem = subMesh.gpPerElement
         if commitSub {
             let oldEp11 = subPlasticHistory.ep11
             let oldEp22 = subPlasticHistory.ep22
@@ -2416,12 +2428,12 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
                     let ws1_0 = su1SubDOF[sn0] >= 0 ? zFree[nF + su1SubDOF[sn0]] : 0.0
                     let ws1_1 = su1SubDOF[sn1] >= 0 ? zFree[nF + su1SubDOF[sn1]] : 0.0
                     let ws1_2 = su1SubDOF[sn2] >= 0 ? zFree[nF + su1SubDOF[sn2]] : 0.0
-                    let ws1_3 = su1SubDOF[sn3] >= 0 ? zFree[nF + su1SubDOF[sn3]] : 0.0
+                    let ws1_3 = (sn3 >= 0 && su1SubDOF[sn3] >= 0) ? zFree[nF + su1SubDOF[sn3]] : 0.0
                     let ws2_0 = su2SubDOF[sn0] >= 0 ? zFree[nF + su2SubDOF[sn0]] : 0.0
                     let ws2_1 = su2SubDOF[sn1] >= 0 ? zFree[nF + su2SubDOF[sn1]] : 0.0
                     let ws2_2 = su2SubDOF[sn2] >= 0 ? zFree[nF + su2SubDOF[sn2]] : 0.0
-                    let ws2_3 = su2SubDOF[sn3] >= 0 ? zFree[nF + su2SubDOF[sn3]] : 0.0
-                    let gpBase = sEi * 4
+                    let ws2_3 = (sn3 >= 0 && su2SubDOF[sn3] >= 0) ? zFree[nF + su2SubDOF[sn3]] : 0.0
+                    let gpBase = sEi * sGPPerElem
                     for gIdx in 0..<sElem.gaussPoints.count {
                         let sGP = sElem.gaussPoints[gIdx]
                         let flatGP = gpBase + gIdx
@@ -2488,20 +2500,20 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
                     let wf1_0 = fu1DOF[n0] >= 0 ? zFree[fu1DOF[n0]] : 0.0
                     let wf1_1 = fu1DOF[n1] >= 0 ? zFree[fu1DOF[n1]] : 0.0
                     let wf1_2 = fu1DOF[n2] >= 0 ? zFree[fu1DOF[n2]] : 0.0
-                    let wf1_3 = fu1DOF[n3] >= 0 ? zFree[fu1DOF[n3]] : 0.0
+                    let wf1_3 = (n3 >= 0 && fu1DOF[n3] >= 0) ? zFree[fu1DOF[n3]] : 0.0
                     let wf2_0 = fu2DOF[n0] >= 0 ? zFree[fu2DOF[n0]] : 0.0
                     let wf2_1 = fu2DOF[n1] >= 0 ? zFree[fu2DOF[n1]] : 0.0
                     let wf2_2 = fu2DOF[n2] >= 0 ? zFree[fu2DOF[n2]] : 0.0
-                    let wf2_3 = fu2DOF[n3] >= 0 ? zFree[fu2DOF[n3]] : 0.0
+                    let wf2_3 = (n3 >= 0 && fu2DOF[n3] >= 0) ? zFree[fu2DOF[n3]] : 0.0
                     let ws1_0 = su1SubDOF[sn0] >= 0 ? zFree[nF + su1SubDOF[sn0]] : 0.0
                     let ws1_1 = su1SubDOF[sn1] >= 0 ? zFree[nF + su1SubDOF[sn1]] : 0.0
                     let ws1_2 = su1SubDOF[sn2] >= 0 ? zFree[nF + su1SubDOF[sn2]] : 0.0
-                    let ws1_3 = su1SubDOF[sn3] >= 0 ? zFree[nF + su1SubDOF[sn3]] : 0.0
+                    let ws1_3 = (sn3 >= 0 && su1SubDOF[sn3] >= 0) ? zFree[nF + su1SubDOF[sn3]] : 0.0
                     let ws2_0 = su2SubDOF[sn0] >= 0 ? zFree[nF + su2SubDOF[sn0]] : 0.0
                     let ws2_1 = su2SubDOF[sn1] >= 0 ? zFree[nF + su2SubDOF[sn1]] : 0.0
                     let ws2_2 = su2SubDOF[sn2] >= 0 ? zFree[nF + su2SubDOF[sn2]] : 0.0
-                    let ws2_3 = su2SubDOF[sn3] >= 0 ? zFree[nF + su2SubDOF[sn3]] : 0.0
-                    let gpBase = ei * 4
+                    let ws2_3 = (sn3 >= 0 && su2SubDOF[sn3] >= 0) ? zFree[nF + su2SubDOF[sn3]] : 0.0
+                    let gpBase = ei * fGPPerElem
                     for gIdx in 0..<elem.gaussPoints.count {
                         let gp = elem.gaussPoints[gIdx]
                         let sGP = sElem.gaussPoints[gIdx]
@@ -2585,15 +2597,17 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
             }
         }
 
-        let pHist = (substrate.isPlastic && subPlasticHistory?.count == 4 * sElems) ? subPlasticHistory : nil
+        let sGPPerElem = subMesh.gpPerElement
+        let invSGP = 1.0 / Double(sGPPerElem)
+        let pHist = (substrate.isPlastic && subPlasticHistory?.count == subMesh.totalGaussPoints) ? subPlasticHistory : nil
         for sEi in 0..<sElems {
             let sElem = subMesh.elements[sEi]
             let sn0 = sElem.nodes.0, sn1 = sElem.nodes.1, sn2 = sElem.nodes.2, sn3 = sElem.nodes.3
-            let ws1_0 = w1S[sn0], ws1_1 = w1S[sn1], ws1_2 = w1S[sn2], ws1_3 = w1S[sn3]
-            let ws2_0 = w2S[sn0], ws2_1 = w2S[sn1], ws2_2 = w2S[sn2], ws2_3 = w2S[sn3]
+            let ws1_0 = w1S[sn0], ws1_1 = w1S[sn1], ws1_2 = w1S[sn2], ws1_3 = sn3 >= 0 ? w1S[sn3] : 0.0
+            let ws2_0 = w2S[sn0], ws2_1 = w2S[sn1], ws2_2 = w2S[sn2], ws2_3 = sn3 >= 0 ? w2S[sn3] : 0.0
             var pEl = 0.0, vmEl = 0.0
-            let gpBase = sEi * 4
-            for gIdx in 0..<4 {
+            let gpBase = sEi * sGPPerElem
+            for gIdx in 0..<sGPPerElem {
                 let sGP = sElem.gaussPoints[gIdx]
                 let flatGP = gpBase + gIdx
                 let baseS = subBaseStrainAtGP(elemIndex: sEi, gpIndex: gIdx)
@@ -2608,12 +2622,15 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
                     gp12Old: pHist?.gp12[flatGP] ?? 0.0,
                     pOld: pHist?.p[flatGP] ?? 0.0
                 )
-                pEl += 0.25 * evS.pNew
-                vmEl += 0.25 * evS.vonMises
+                pEl += invSGP * evS.pNew
+                vmEl += invSGP * evS.vonMises
             }
-            pSum[sn0] += pEl; pSum[sn1] += pEl; pSum[sn2] += pEl; pSum[sn3] += pEl
-            vmSum[sn0] += vmEl; vmSum[sn1] += vmEl; vmSum[sn2] += vmEl; vmSum[sn3] += vmEl
-            cnt[sn0] += 1.0; cnt[sn1] += 1.0; cnt[sn2] += 1.0; cnt[sn3] += 1.0
+            pSum[sn0] += pEl; pSum[sn1] += pEl; pSum[sn2] += pEl
+            vmSum[sn0] += vmEl; vmSum[sn1] += vmEl; vmSum[sn2] += vmEl
+            cnt[sn0] += 1.0; cnt[sn1] += 1.0; cnt[sn2] += 1.0
+            if sn3 >= 0 {
+                pSum[sn3] += pEl; vmSum[sn3] += vmEl; cnt[sn3] += 1.0
+            }
         }
         var pOut = [Double](repeating: 0.0, count: sNodes)
         var vmOut = [Double](repeating: 0.0, count: sNodes)
@@ -2635,7 +2652,6 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
         let fMesh = film.mesh
         let nNodes = fMesh.nNodes
         let nElems = fMesh.elements.count
-        let nSubElems = subMesh.elements.count
         let wantPlastic = substrate.isPlastic
         let wantSlip = hasNonlinearSubstrate
         guard zFree.count == nFreeDOFs else {
@@ -2647,8 +2663,11 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
         let su1SubDOF = subMesh.u1SubDOF
         let su2SubDOF = subMesh.u2SubDOF
 
-        let pHist = (wantPlastic && subPlasticHistory?.count == 4 * nSubElems) ? subPlasticHistory : nil
-        let iHist = (usesPlasticSubstrateHistory && intSlipHistory?.count == 4 * nElems) ? intSlipHistory : nil
+        let fGPPerElem = fMesh.gpPerElement
+        let sGPPerElem = subMesh.gpPerElement
+        let invFGP = 1.0 / Double(fGPPerElem)
+        let pHist = (wantPlastic && subPlasticHistory?.count == subMesh.totalGaussPoints) ? subPlasticHistory : nil
+        let iHist = (usesPlasticSubstrateHistory && intSlipHistory?.count == fMesh.totalGaussPoints) ? intSlipHistory : nil
         let duGPs = fMesh.elemGPInterfaceDeltaU0
 
         let fElems = fMesh.elements
@@ -2678,25 +2697,25 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
                 let wf1_0 = fu1DOF[n0] >= 0 ? zFree[fu1DOF[n0]] : 0.0
                 let wf1_1 = fu1DOF[n1] >= 0 ? zFree[fu1DOF[n1]] : 0.0
                 let wf1_2 = fu1DOF[n2] >= 0 ? zFree[fu1DOF[n2]] : 0.0
-                let wf1_3 = fu1DOF[n3] >= 0 ? zFree[fu1DOF[n3]] : 0.0
+                let wf1_3 = (n3 >= 0 && fu1DOF[n3] >= 0) ? zFree[fu1DOF[n3]] : 0.0
                 let wf2_0 = fu2DOF[n0] >= 0 ? zFree[fu2DOF[n0]] : 0.0
                 let wf2_1 = fu2DOF[n1] >= 0 ? zFree[fu2DOF[n1]] : 0.0
                 let wf2_2 = fu2DOF[n2] >= 0 ? zFree[fu2DOF[n2]] : 0.0
-                let wf2_3 = fu2DOF[n3] >= 0 ? zFree[fu2DOF[n3]] : 0.0
+                let wf2_3 = (n3 >= 0 && fu2DOF[n3] >= 0) ? zFree[fu2DOF[n3]] : 0.0
 
                 let ws1_0 = su1SubDOF[sn0] >= 0 ? zFree[nF + su1SubDOF[sn0]] : 0.0
                 let ws1_1 = su1SubDOF[sn1] >= 0 ? zFree[nF + su1SubDOF[sn1]] : 0.0
                 let ws1_2 = su1SubDOF[sn2] >= 0 ? zFree[nF + su1SubDOF[sn2]] : 0.0
-                let ws1_3 = su1SubDOF[sn3] >= 0 ? zFree[nF + su1SubDOF[sn3]] : 0.0
+                let ws1_3 = (sn3 >= 0 && su1SubDOF[sn3] >= 0) ? zFree[nF + su1SubDOF[sn3]] : 0.0
                 let ws2_0 = su2SubDOF[sn0] >= 0 ? zFree[nF + su2SubDOF[sn0]] : 0.0
                 let ws2_1 = su2SubDOF[sn1] >= 0 ? zFree[nF + su2SubDOF[sn1]] : 0.0
                 let ws2_2 = su2SubDOF[sn2] >= 0 ? zFree[nF + su2SubDOF[sn2]] : 0.0
-                let ws2_3 = su2SubDOF[sn3] >= 0 ? zFree[nF + su2SubDOF[sn3]] : 0.0
+                let ws2_3 = (sn3 >= 0 && su2SubDOF[sn3] >= 0) ? zFree[nF + su2SubDOF[sn3]] : 0.0
 
-                let fGpBase = ei * 4
-                let sGpBase = sEi * 4
+                let fGpBase = ei * fGPPerElem
+                let sGpBase = sEi * sGPPerElem
                 var pElem = 0.0, vmElem = 0.0, sElemVal = 0.0
-                for gIdx in 0..<4 {
+                for gIdx in 0..<fGPPerElem {
                     let gp = elem.gaussPoints[gIdx]
                     let sGP = sElem.gaussPoints[gIdx]
                     let fFlatGP = fGpBase + gIdx
@@ -2715,8 +2734,8 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
                         gp12Old: pHist?.gp12[sFlatGP] ?? 0.0,
                         pOld: pHist?.p[sFlatGP] ?? 0.0
                     )
-                    if wantPlastic { pElem += 0.25 * evS.pNew }
-                    vmElem += 0.25 * evS.vonMises
+                    if wantPlastic { pElem += invFGP * evS.pNew }
+                    vmElem += invFGP * evS.vonMises
 
                     if wantSlip {
                         let wf1Val = gp.n.0 * wf1_0 + gp.n.1 * wf1_1 + gp.n.2 * wf1_2 + gp.n.3 * wf1_3
@@ -2731,17 +2750,21 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
                             pOld: iHist?.p[fFlatGP] ?? 0.0,
                             kFound: kI, tauY: intTauY, hardH: intHardH
                         )
-                        sElemVal += 0.25 * iRes.pNew
+                        sElemVal += invFGP * iRes.pNew
                     }
                 }
                 if wantPlastic {
-                    pBase[n0] += pElem; pBase[n1] += pElem; pBase[n2] += pElem; pBase[n3] += pElem
+                    pBase[n0] += pElem; pBase[n1] += pElem; pBase[n2] += pElem
+                    if n3 >= 0 { pBase[n3] += pElem }
                 }
-                vmBase[n0] += vmElem; vmBase[n1] += vmElem; vmBase[n2] += vmElem; vmBase[n3] += vmElem
+                vmBase[n0] += vmElem; vmBase[n1] += vmElem; vmBase[n2] += vmElem
+                if n3 >= 0 { vmBase[n3] += vmElem }
                 if wantSlip {
-                    sBase[n0] += sElemVal; sBase[n1] += sElemVal; sBase[n2] += sElemVal; sBase[n3] += sElemVal
+                    sBase[n0] += sElemVal; sBase[n1] += sElemVal; sBase[n2] += sElemVal
+                    if n3 >= 0 { sBase[n3] += sElemVal }
                 }
-                cntBase[n0] += 1.0; cntBase[n1] += 1.0; cntBase[n2] += 1.0; cntBase[n3] += 1.0
+                cntBase[n0] += 1.0; cntBase[n1] += 1.0; cntBase[n2] += 1.0
+                if n3 >= 0 { cntBase[n3] += 1.0 }
             }
         }
 
@@ -2914,32 +2937,61 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
                 let sCount = subMesh.nNodes
                 var pCov = [Double](repeating: 0.0, count: sCount)
                 var covCnt = [Double](repeating: 0.0, count: sCount)
+                let invNPE = 1.0 / Double(fMesh.nodesPerElement)
                 for ei in 0..<fMesh.elements.count {
                     let sEi = filmToSubElement[ei]
                     guard sEi >= 0 && sEi < subMesh.elements.count else { continue }
                     let fNd = fMesh.elements[ei].nodes
-                    let avgP = 0.25 * (Double(pFilm[fNd.0]) + Double(pFilm[fNd.1]) + Double(pFilm[fNd.2]) + Double(pFilm[fNd.3]))
+                    let fP3 = fNd.3 >= 0 ? Double(pFilm[fNd.3]) : 0.0
+                    let avgP = invNPE * (Double(pFilm[fNd.0]) + Double(pFilm[fNd.1]) + Double(pFilm[fNd.2]) + fP3)
                     let sNd = subMesh.elements[sEi].nodes
                     pCov[sNd.0] += avgP; covCnt[sNd.0] += 1.0
                     pCov[sNd.1] += avgP; covCnt[sNd.1] += 1.0
                     pCov[sNd.2] += avgP; covCnt[sNd.2] += 1.0
-                    pCov[sNd.3] += avgP; covCnt[sNd.3] += 1.0
+                    if sNd.3 >= 0 { pCov[sNd.3] += avgP; covCnt[sNd.3] += 1.0 }
                 }
                 for sNd in 0..<sCount where covCnt[sNd] > 0.0 {
                     overlayP[sNd] = max(overlayP[sNd], pCov[sNd] / covCnt[sNd])
                 }
             }
+            let dispX = subMesh.displayVertexX ?? subMesh.nodeX
+            let dispY = subMesh.displayVertexY ?? subMesh.nodeY
+            let dispW1 = subMesh.mapNodalToDisplay(cs.w1)
+            let dispW2 = subMesh.mapNodalToDisplay(cs.w2)
+            let dispU1: [Double]
+            let dispU2: [Double]
+            if subMesh.hasPeriodicBC && subMesh.u0_1 == nil {
+                let xcSub = subMesh.xMin + 0.5 * subMesh.lx
+                let ycSub = subMesh.yMin + 0.5 * subMesh.ly
+                let eBar11 = mu * film.e0_11
+                let eBar22 = mu * film.e0_22
+                let eBar12 = 0.5 * mu * film.e0_g12
+                var du1 = [Double](repeating: 0.0, count: dispX.count)
+                var du2 = [Double](repeating: 0.0, count: dispX.count)
+                for vi in 0..<dispX.count {
+                    let dx = dispX[vi] - xcSub
+                    let dy = dispY[vi] - ycSub
+                    du1[vi] = eBar11 * dx + eBar12 * dy + dispW1[vi]
+                    du2[vi] = eBar12 * dx + eBar22 * dy + dispW2[vi]
+                }
+                dispU1 = du1
+                dispU2 = du2
+            } else {
+                dispU1 = subMesh.mapNodalToDisplay(cs.u1)
+                dispU2 = subMesh.mapNodalToDisplay(cs.u2)
+            }
             subOverlay = UnstructuredSubstrateSnapshot2D(
-                vertexX: subMesh.nodeX,
-                vertexY: subMesh.nodeY,
-                quadIndices: subMesh.quadIndices,
+                vertexX: dispX,
+                vertexY: dispY,
+                quadIndices: subMesh.isTriangular ? [] : subMesh.quadIndices,
+                triIndices: subMesh.triIndices,
                 boundaryEdges: subMesh.boundaryEdges,
-                u1: cs.u1,
-                u2: cs.u2,
-                w1: cs.w1,
-                w2: cs.w2,
-                plasticStrain: overlayP,
-                vonMises: cs.vonMises,
+                u1: dispU1,
+                u2: dispU2,
+                w1: dispW1,
+                w2: dispW2,
+                plasticStrain: subMesh.mapNodalToDisplay(overlayP),
+                vonMises: subMesh.mapNodalToDisplay(cs.vonMises),
                 xMin: subMesh.xMin,
                 yMin: subMesh.yMin,
                 lx: subMesh.lx,
@@ -2976,12 +3028,13 @@ public struct BilayerFracture2DModel: PhaseField2DInspectable {
                 grainOrientationMode: base.grainOrientationMode,
                 grainModulus: base.grainModulus,
                 grainID: base.grainID,
-                substrateSlip: slipNodes?.map(Double.init),
-                substratePlasticStrain: pSubNodes?.map(Double.init),
-                substrateVonMises: vmSubNodes.map(Double.init),
+                substrateSlip: slipNodes.map { fMesh.mapNodalToDisplay($0.map(Double.init)) },
+                substratePlasticStrain: pSubNodes.map { fMesh.mapNodalToDisplay($0.map(Double.init)) },
+                substrateVonMises: fMesh.mapNodalToDisplay(vmSubNodes.map(Double.init)),
                 vertexX: base.vertexX,
                 vertexY: base.vertexY,
                 quadIndices: base.quadIndices,
+                triIndices: base.triIndices,
                 boundaryEdges: base.boundaryEdges,
                 xMin: base.xMin,
                 yMin: base.yMin,

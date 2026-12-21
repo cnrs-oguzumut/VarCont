@@ -331,6 +331,7 @@ public struct UnstructuredSubstrateSnapshot2D: Sendable, Equatable {
     public let vertexX: [Double]
     public let vertexY: [Double]
     public let quadIndices: [Int32]
+    public let triIndices: [Int32]?
     public let boundaryEdges: [Int32]
     public let u1: [Double]
     public let u2: [Double]
@@ -343,10 +344,14 @@ public struct UnstructuredSubstrateSnapshot2D: Sendable, Equatable {
     public let lx: Double
     public let ly: Double
 
+    public var isTriangular: Bool { triIndices != nil }
+    public var elementCount: Int { triIndices.map { $0.count / 3 } ?? (quadIndices.count / 4) }
+
     public init(
         vertexX: [Double],
         vertexY: [Double],
         quadIndices: [Int32],
+        triIndices: [Int32]? = nil,
         boundaryEdges: [Int32],
         u1: [Double],
         u2: [Double],
@@ -362,6 +367,7 @@ public struct UnstructuredSubstrateSnapshot2D: Sendable, Equatable {
         self.vertexX = vertexX
         self.vertexY = vertexY
         self.quadIndices = quadIndices
+        self.triIndices = triIndices
         self.boundaryEdges = boundaryEdges
         self.u1 = u1
         self.u2 = u2
@@ -416,6 +422,7 @@ public struct FieldSnapshot2D: Sendable, Equatable {
     public let vertexX: [Double]?        // Optional explicit per-vertex X coords (required for jittered & unstructured meshes)
     public let vertexY: [Double]?        // Optional explicit per-vertex Y coords (required for jittered & unstructured meshes)
     public let quadIndices: [Int32]?     // Optional explicit CCW Q1 connectivity (4 * elementCount) when unstructured
+    public let triIndices: [Int32]?      // Optional explicit CCW P1 triangular connectivity (3 * elementCount)
     public let boundaryEdges: [Int32]?   // Optional explicit boundary outline segments (2 * edgeCount) when unstructured
     public let xMin: Double              // Domain bbox min X (0.0 for structured rectangular meshes)
     public let yMin: Double              // Domain bbox min Y (0.0 for structured rectangular meshes)
@@ -432,9 +439,17 @@ public struct FieldSnapshot2D: Sendable, Equatable {
     public let pfEll: Double             // Phase-field regularization length ℓ (0.0 for scalar models)
 
     public var isPhaseField: Bool { alpha != nil }
-    public var isUnstructured: Bool { quadIndices != nil }
+    public var isUnstructured: Bool { quadIndices != nil || triIndices != nil }
+    public var isTriangular: Bool { triIndices != nil }
     public var supportsRegularFFT: Bool { isPhaseField && !isUnstructured }
-    public var elementCount: Int { quadIndices.map { $0.count / 4 } ?? (nx * ny) }
+    public var elementCount: Int {
+        if let tris = triIndices { return tris.count / 3 }
+        return quadIndices.map { $0.count / 4 } ?? (nx * ny)
+    }
+    public var triangleVertexCount: Int {
+        if let tris = triIndices { return tris.count }
+        return elementCount * 6
+    }
     public var vertexCount: Int { (isUnstructured ? vertexX?.count : nil) ?? (gridNx * gridNy) }
 
     public var isBilayer: Bool {
@@ -472,7 +487,7 @@ public struct FieldSnapshot2D: Sendable, Equatable {
             substrateVonMises: substrateVonMises, wz: wz,
             minPrincipalStress: minPrincipalStress,
             vertexX: vertexX, vertexY: vertexY,
-            quadIndices: quadIndices, boundaryEdges: boundaryEdges,
+            quadIndices: quadIndices, triIndices: triIndices, boundaryEdges: boundaryEdges,
             xMin: xMin, yMin: yMin,
             substrateOverlay: substrateOverlay,
             conicMode: conicMode, escapeEigenmode: escapeEigenmode,
@@ -499,7 +514,7 @@ public struct FieldSnapshot2D: Sendable, Equatable {
             substratePlasticStrain: nil, substrateVonMises: nil, wz: nil,
             minPrincipalStress: nil,
             vertexX: vertexX, vertexY: vertexY,
-            quadIndices: quadIndices, boundaryEdges: boundaryEdges,
+            quadIndices: quadIndices, triIndices: triIndices, boundaryEdges: boundaryEdges,
             xMin: xMin, yMin: yMin,
             substrateOverlay: substrateOverlay,
             conicMode: conicMode, escapeEigenmode: escapeEigenmode,
@@ -534,6 +549,7 @@ public struct FieldSnapshot2D: Sendable, Equatable {
         vertexX: [Double]? = nil,
         vertexY: [Double]? = nil,
         quadIndices: [Int32]? = nil,
+        triIndices: [Int32]? = nil,
         boundaryEdges: [Int32]? = nil,
         xMin: Double = 0.0,
         yMin: Double = 0.0,
@@ -584,6 +600,7 @@ public struct FieldSnapshot2D: Sendable, Equatable {
         self.vertexX = vertexX
         self.vertexY = vertexY
         self.quadIndices = quadIndices
+        self.triIndices = triIndices
         self.boundaryEdges = boundaryEdges
         self.xMin = xMin
         self.yMin = yMin

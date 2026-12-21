@@ -1662,8 +1662,8 @@ public enum PhaseFieldStabilityAnalyzer {
         let hyMid = mesh.yMin + 0.5 * mesh.ly
         let tipX = bestTipNd >= 0 ? mesh.nodeX[bestTipNd] : hxMid
         let tipY = bestTipNd >= 0 ? mesh.nodeY[bestTipNd] : hyMid
-        let perX = mesh.isStructured && mesh.bcX == .periodic
-        let perY = mesh.isStructured && mesh.bcY == .periodic
+        let perX = (mesh.bcX == .periodic)
+        let perY = (mesh.bcY == .periodic)
 
         for nd in 0..<nNodes where coneKind[nd] != 0 {
             let x = mesh.nodeX[nd]
@@ -2793,7 +2793,7 @@ extension PhaseFieldFracture2DModel {
         )
 
         var deflateModes: [[Double]] = []
-        if mesh.isStructured && !mesh.pinRigidModes && kFound == 0.0 && mesh.bcX == .periodic && mesh.bcY == .periodic {
+        if !mesh.pinRigidModes && kFound == 0.0 && mesh.bcX == .periodic && mesh.bcY == .periodic {
             var r1 = [Double](repeating: 0.0, count: kFull.n)
             var r2 = [Double](repeating: 0.0, count: kFull.n)
             for nd in 0..<mesh.nNodes {
@@ -3640,7 +3640,7 @@ extension PhaseFieldFracture2DModel {
             substrateHistory: substrateHistory, preconditionerFloor: false
         )
         let rigidSlideRisk = (kFound == 0.0 || (hasNonlinearSubstrate && substrateHardeningH == 0.0))
-        let needRigidFilter = (mesh.isStructured && !mesh.pinRigidModes && kFound == 0.0 && mesh.bcX == .periodic && mesh.bcY == .periodic)
+        let needRigidFilter = (!mesh.pinRigidModes && kFound == 0.0 && mesh.bcX == .periodic && mesh.bcY == .periodic)
         if !mesh.pinRigidModes && rigidSlideRisk && (mesh.isStructured ? (mesh.bcX != .dirichlet && mesh.bcY != .dirichlet) : !mesh.hasDirichletU) && kU.n > 0 {
             let regU = max(1e-10, 1e-9 * kU.maxAbsDiagonal())
             for iu in 0..<kU.n {
@@ -3816,7 +3816,7 @@ extension PhaseFieldFracture2DModel {
         let isPurelyBilateral = !cls.hasUnilateralNode
 
         var deflateModes: [[Double]] = []
-        if mesh.isStructured && !mesh.pinRigidModes && kFound == 0.0 && mesh.bcX == .periodic && mesh.bcY == .periodic {
+        if !mesh.pinRigidModes && kFound == 0.0 && mesh.bcX == .periodic && mesh.bcY == .periodic {
             var r1 = [Double](repeating: 0.0, count: kFull.n)
             var r2 = [Double](repeating: 0.0, count: kFull.n)
             for nd in 0..<nNodes {
@@ -3870,7 +3870,7 @@ extension PhaseFieldFracture2DModel {
             substrateHistory: substrateHistory, preconditionerFloor: false
         )
         let rigidSlideRisk = (kFound == 0.0 || (hasNonlinearSubstrate && substrateHardeningH == 0.0))
-        let needRigidFilter = (mesh.isStructured && !mesh.pinRigidModes && kFound == 0.0 && mesh.bcX == .periodic && mesh.bcY == .periodic)
+        let needRigidFilter = (!mesh.pinRigidModes && kFound == 0.0 && mesh.bcX == .periodic && mesh.bcY == .periodic)
         if !mesh.pinRigidModes && rigidSlideRisk && (mesh.isStructured ? (mesh.bcX != .dirichlet && mesh.bcY != .dirichlet) : !mesh.hasDirichletU) && kU.n > 0 {
             let regU = max(1e-10, 1e-9 * kU.maxAbsDiagonal())
             for iu in 0..<kU.n { kU.values[kU.pattern.diagOffsets[iu]] += regU }

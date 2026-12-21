@@ -42,6 +42,9 @@ private enum GeometryDragTarget: Equatable {
     case crackEnd(UUID)
     case outerPolygonVertex(Int)
     case bcBoxCenter(UUID)
+    case refinementZoneCenter(UUID)
+    case refinementZoneEdgeX(UUID)
+    case refinementZoneEdgeY(UUID)
 }
 
 private enum StudioBCTarget: String, CaseIterable, Identifiable {
@@ -146,7 +149,7 @@ private final class GeometryMeshPreviewCache {
             hasSubstrate: hasSubstrate,
             isBilayer: isBilayer,
             bilayerMode: config.bilayerMode,
-            geomSig: customEnabled ? config.cacheSignature(nx: nx, ny: ny, lx: lx, ly: ly) : "rect",
+            geomSig: customEnabled ? config.cacheSignature(nx: nx, ny: ny, lx: lx, ly: ly) : "rect_\(config.elementTopology.rawValue)_\(config.triRefinementRatio)_\(config.triGradingRate)_\(config.triSmoothPasses)_\(config.refinementZones.map { "\($0.enabled)\($0.kind.rawValue)\($0.cx)\($0.cy)\($0.width)\($0.height)\($0.radius)\($0.angleDeg)\($0.refinementRatio)" }.joined(separator: "|"))",
             nx: nx,
             ny: ny,
             lx: lx,
@@ -194,9 +197,10 @@ private final class GeometryMeshPreviewCache {
                 fixedWzNodes: biBuilt.fixedWzNodes,
                 bcRuleMatchedCounts: biBuilt.bcRuleMatchedCounts,
                 filmBCRuleMatchedCounts: biBuilt.filmBCRuleMatchedCounts,
-                elementCount: biBuilt.filmMesh.quadIndices.count / 4,
+                elementCount: biBuilt.filmMesh.elementCount,
                 vertexCount: biBuilt.filmMesh.nNodes,
-                minDetJRatio: biBuilt.minDetJRatio
+                minDetJRatio: biBuilt.minDetJRatio,
+                triQuality: biBuilt.triQuality
             )
             substrateMesh = biBuilt.subMesh
             isPatternedBilayer = true
@@ -259,27 +263,44 @@ private final class GeometryMeshPreviewCache {
                 )
                 : nil
             let snapPoly = (cleanPoly.enabled && cleanPoly.snapMeshToGB) ? rawPoly : nil
-            let sMesh = QuadMesh2D(
-                nx: nx,
-                ny: ny,
-                lx: lx,
-                ly: ly,
-                bcX: bcX,
-                bcY: bcY,
-                pinRigidModes: false,
-                meshJitter: jitter,
-                meshJitterSeed: jitterSeed,
-                polycrystalGBSnap: snapPoly
-            )
-            built = MacroscopicMeshBuildResult(
-                mesh: sMesh,
-                pinnedDamageNodes: [],
-                fixedWzNodes: [],
-                bcRuleMatchedCounts: [],
-                elementCount: sMesh.quadIndices.count / 4,
-                vertexCount: sMesh.nNodes,
-                minDetJRatio: sMesh.elementMinDetJRatio
-            )
+            if config.elementTopology == .p1Tri {
+                built = TriangularMesher2D.buildPlainRect(
+                    nx: nx,
+                    ny: ny,
+                    lx: lx,
+                    ly: ly,
+                    bcX: bcX,
+                    bcY: bcY,
+                    refinementRatio: config.triRefinementRatio,
+                    gradingRate: config.triGradingRate,
+                    smoothPasses: config.triSmoothPasses,
+                    refinementZones: config.refinementZones,
+                    polycrystalConfig: cleanPoly,
+                    pinRigidModes: false
+                )
+            } else {
+                let sMesh = QuadMesh2D(
+                    nx: nx,
+                    ny: ny,
+                    lx: lx,
+                    ly: ly,
+                    bcX: bcX,
+                    bcY: bcY,
+                    pinRigidModes: false,
+                    meshJitter: jitter,
+                    meshJitterSeed: jitterSeed,
+                    polycrystalGBSnap: snapPoly
+                )
+                built = MacroscopicMeshBuildResult(
+                    mesh: sMesh,
+                    pinnedDamageNodes: [],
+                    fixedWzNodes: [],
+                    bcRuleMatchedCounts: [],
+                    elementCount: sMesh.elementCount,
+                    vertexCount: sMesh.nNodes,
+                    minDetJRatio: sMesh.elementMinDetJRatio
+                )
+            }
             polyMicro = rawPoly
         }
 
@@ -415,12 +436,16 @@ private final class GeometryMeshPreviewCache {
         ly: Double
     ) -> (gbEdgeSegments: [(Double, Double, Double, Double)], grainSolidCentroids: [(grainID: Int, x: Double, y: Double)]) {
         guard let polyMicro, let polyAssign else { return ([], []) }
+        let isTri = mesh.isTriangular
+        let tIdx = mesh.triIndices
         let qIdx = mesh.quadIndices
-        let vX = mesh.nodeX
-        let vY = mesh.nodeY
-        let nE = qIdx.count / 4
+        let vX = isTri ? (mesh.displayVertexX ?? mesh.nodeX) : mesh.nodeX
+        let vY = isTri ? (mesh.displayVertexY ?? mesh.nodeY) : mesh.nodeY
+        let nE = isTri ? ((tIdx?.count ?? 0) / 3) : (qIdx.count / 4)
         let perX = mesh.isStructured && mesh.bcX == .periodic
         let perY = mesh.isStructured && mesh.bcY == .periodic
+        let centroidPerX = (mesh.bcX == .periodic)
+        let centroidPerY = (mesh.bcY == .periodic)
 
         @inline(__always)
         func unwrappedCoord(_ n: Int, refX: Double, refY: Double) -> (Double, Double) {
@@ -451,29 +476,44 @@ private final class GeometryMeshPreviewCache {
         var sinY = [Double](repeating: 0.0, count: nGrains)
         var gCount = [Int](repeating: 0, count: nGrains)
 
+        let dispElemGrain = isTri ? mesh.mapElementIntToDisplay(polyAssign.elemGrain) : polyAssign.elemGrain
         for e in 0..<nE {
-            let b = 4 * e
-            let ns = [Int(qIdx[b]), Int(qIdx[b + 1]), Int(qIdx[b + 2]), Int(qIdx[b + 3])]
-            let g = polyAssign.elemGrain[e]
-            let rX = vX[ns[0]], rY = vY[ns[0]]
-            let p0 = (rX, rY)
-            let p1 = unwrappedCoord(ns[1], refX: rX, refY: rY)
-            let p2 = unwrappedCoord(ns[2], refX: rX, refY: rY)
-            let p3 = unwrappedCoord(ns[3], refX: rX, refY: rY)
-            let pts = [p0, p1, p2, p3]
-
-            var cx = 0.25 * (p0.0 + p1.0 + p2.0 + p3.0)
-            var cy = 0.25 * (p0.1 + p1.1 + p2.1 + p3.1)
-            if perX && cx > lx { cx -= lx }
-            if perY && cy > ly { cy -= ly }
+            let ns: [Int]
+            let pts: [(Double, Double)]
+            var cx: Double
+            var cy: Double
+            if isTri, let tris = tIdx {
+                let b = 3 * e
+                ns = [Int(tris[b]), Int(tris[b + 1]), Int(tris[b + 2])]
+                let p0 = (vX[ns[0]], vY[ns[0]])
+                let p1 = (vX[ns[1]], vY[ns[1]])
+                let p2 = (vX[ns[2]], vY[ns[2]])
+                pts = [p0, p1, p2]
+                cx = (p0.0 + p1.0 + p2.0) / 3.0
+                cy = (p0.1 + p1.1 + p2.1) / 3.0
+            } else {
+                let b = 4 * e
+                ns = [Int(qIdx[b]), Int(qIdx[b + 1]), Int(qIdx[b + 2]), Int(qIdx[b + 3])]
+                let rX = vX[ns[0]], rY = vY[ns[0]]
+                let p0 = (rX, rY)
+                let p1 = unwrappedCoord(ns[1], refX: rX, refY: rY)
+                let p2 = unwrappedCoord(ns[2], refX: rX, refY: rY)
+                let p3 = unwrappedCoord(ns[3], refX: rX, refY: rY)
+                pts = [p0, p1, p2, p3]
+                cx = 0.25 * (p0.0 + p1.0 + p2.0 + p3.0)
+                cy = 0.25 * (p0.1 + p1.1 + p2.1 + p3.1)
+            }
+            let g = (e < dispElemGrain.count) ? dispElemGrain[e] : -1
+            if centroidPerX && cx > lx { cx -= lx }
+            if centroidPerY && cy > ly { cy -= ly }
             if g >= 0 && g < nGrains {
-                if perX {
+                if centroidPerX {
                     let ang = (2.0 * Double.pi / max(1e-12, lx)) * cx
                     cosX[g] += cos(ang); sinX[g] += sin(ang)
                 } else {
                     sumX[g] += cx
                 }
-                if perY {
+                if centroidPerY {
                     let ang = (2.0 * Double.pi / max(1e-12, ly)) * cy
                     cosY[g] += cos(ang); sinY[g] += sin(ang)
                 } else {
@@ -482,11 +522,12 @@ private final class GeometryMeshPreviewCache {
                 gCount[g] += 1
             }
 
-            for k in 0..<4 {
-                let u = ns[k], v = ns[(k + 1) % 4]
+            let nSides = ns.count
+            for k in 0..<nSides {
+                let u = ns[k], v = ns[(k + 1) % nSides]
                 let lo = min(u, v), hi = max(u, v)
                 let key = (UInt64(UInt32(lo)) << 32) | UInt64(UInt32(hi))
-                let pa = pts[k], pb = pts[(k + 1) % 4]
+                let pa = pts[k], pb = pts[(k + 1) % nSides]
                 if let prev = edgeMap[key] {
                     if prev.grain != g {
                         gbSegs.append((prev.x1, prev.y1, prev.x2, prev.y2))
@@ -503,7 +544,7 @@ private final class GeometryMeshPreviewCache {
         for g in 0..<nGrains where gCount[g] > 0 {
             let inv = 1.0 / Double(gCount[g])
             let cx: Double
-            if perX {
+            if centroidPerX {
                 var a = atan2(sinX[g], cosX[g])
                 if a < 0.0 { a += 2.0 * Double.pi }
                 cx = (a / (2.0 * Double.pi)) * lx
@@ -511,7 +552,7 @@ private final class GeometryMeshPreviewCache {
                 cx = sumX[g] * inv
             }
             let cy: Double
-            if perY {
+            if centroidPerY {
                 var a = atan2(sinY[g], cosY[g])
                 if a < 0.0 { a += 2.0 * Double.pi }
                 cy = (a / (2.0 * Double.pi)) * ly
@@ -857,15 +898,45 @@ public struct GeometryStudioSheetView: View {
         )
     }
 
+    private var effectiveTopology: ElementTopology2D {
+        if vm.pfUseOutOfPlane { return .q1Quad }
+        return vm.pfGeometry.enabled ? vm.pfGeometry.elementTopology : vm.pfElementTopology
+    }
+
+    private func refinementZoneBinding<T>(id: UUID, _ keyPath: WritableKeyPath<RefinementZone2D, T>, fallback: T) -> Binding<T> {
+        Binding(
+            get: {
+                guard let z = vm.pfGeometry.refinementZones.first(where: { $0.id == id }) else { return fallback }
+                return z[keyPath: keyPath]
+            },
+            set: { newValue in
+                guard let idx = vm.pfGeometry.refinementZones.firstIndex(where: { $0.id == id }) else { return }
+                var list = vm.pfGeometry.refinementZones
+                list[idx][keyPath: keyPath] = newValue
+                vm.pfGeometry.refinementZones = list
+            }
+        )
+    }
+
     public var body: some View {
         let jitterAmp = vm.pfUseMeshJitter ? max(0.05, min(0.25, vm.pfMeshJitter)) : 0.0
         let jitterSeed = UInt64(bitPattern: Int64(vm.pfMeshJitterSeed))
         let isBilayer = vm.useElasticFoundation && vm.pfUseBilayerSubstrate
+        let previewKeyConfig: MacroscopicGeometryConfig2D = {
+            var c = vm.pfGeometry
+            if !vm.pfGeometry.enabled {
+                c.elementTopology = vm.pfUseOutOfPlane ? .q1Quad : vm.pfElementTopology
+                c.triRefinementRatio = vm.pfTriRefinementRatio
+            } else if vm.pfUseOutOfPlane {
+                c.elementTopology = .q1Quad
+            }
+            return c
+        }()
         let previewData = previewCache.previewData(
             customEnabled: vm.pfGeometry.enabled,
             hasSubstrate: vm.useElasticFoundation,
             isBilayer: isBilayer,
-            config: vm.pfGeometry,
+            config: previewKeyConfig,
             nx: previewNx,
             ny: previewNy,
             lx: safeLx,
@@ -965,7 +1036,14 @@ public struct GeometryStudioSheetView: View {
                     if isSelected {
                         Button {
                             NSApp.keyWindow?.makeFirstResponder(nil)
-                            vm.pfGeometry = MacroscopicGeometryConfig2D.preset(preset, lx: safeLx, ly: safeLy, enabled: true)
+                            let prevTopo = effectiveTopology
+                            let prevRatio = vm.pfGeometry.enabled ? vm.pfGeometry.triRefinementRatio : vm.pfTriRefinementRatio
+                            var next = MacroscopicGeometryConfig2D.preset(preset, lx: safeLx, ly: safeLy, enabled: true)
+                            next.elementTopology = prevTopo
+                            next.triRefinementRatio = prevRatio
+                            vm.pfGeometry = next
+                            vm.pfElementTopology = prevTopo
+                            vm.pfTriRefinementRatio = prevRatio
                         } label: {
                             Text(preset.rawValue)
                                 .font(.caption)
@@ -975,7 +1053,14 @@ public struct GeometryStudioSheetView: View {
                     } else {
                         Button {
                             NSApp.keyWindow?.makeFirstResponder(nil)
-                            vm.pfGeometry = MacroscopicGeometryConfig2D.preset(preset, lx: safeLx, ly: safeLy, enabled: true)
+                            let prevTopo = effectiveTopology
+                            let prevRatio = vm.pfGeometry.enabled ? vm.pfGeometry.triRefinementRatio : vm.pfTriRefinementRatio
+                            var next = MacroscopicGeometryConfig2D.preset(preset, lx: safeLx, ly: safeLy, enabled: true)
+                            next.elementTopology = prevTopo
+                            next.triRefinementRatio = prevRatio
+                            vm.pfGeometry = next
+                            vm.pfElementTopology = prevTopo
+                            vm.pfTriRefinementRatio = prevRatio
                         } label: {
                             Text(preset.rawValue)
                                 .font(.caption)
@@ -1045,23 +1130,41 @@ public struct GeometryStudioSheetView: View {
 
         let qMesh = buildResult.mesh
         if previewData.isPatternedBilayer, let sMesh = previewData.substrateMesh {
-            let sqIdx = sMesh.quadIndices
-            let svX = sMesh.nodeX, svY = sMesh.nodeY
-            let snE = sqIdx.count / 4
+            let sIsTri = sMesh.isTriangular
+            let svX = sIsTri ? (sMesh.displayVertexX ?? sMesh.nodeX) : sMesh.nodeX
+            let svY = sIsTri ? (sMesh.displayVertexY ?? sMesh.nodeY) : sMesh.nodeY
             var subFill = Path()
             var subEdges = Path()
-            for e in 0..<snE {
-                let b = 4 * e
-                let p0 = xf.toScreen(svX[Int(sqIdx[b])], svY[Int(sqIdx[b])])
-                let p1 = xf.toScreen(svX[Int(sqIdx[b + 1])], svY[Int(sqIdx[b + 1])])
-                let p2 = xf.toScreen(svX[Int(sqIdx[b + 2])], svY[Int(sqIdx[b + 2])])
-                let p3 = xf.toScreen(svX[Int(sqIdx[b + 3])], svY[Int(sqIdx[b + 3])])
-                subFill.move(to: p0); subFill.addLine(to: p1); subFill.addLine(to: p2); subFill.addLine(to: p3); subFill.closeSubpath()
-                if showQ1Mesh {
-                    subEdges.move(to: p0); subEdges.addLine(to: p1)
-                    subEdges.move(to: p1); subEdges.addLine(to: p2)
-                    subEdges.move(to: p2); subEdges.addLine(to: p3)
-                    subEdges.move(to: p3); subEdges.addLine(to: p0)
+            if sIsTri, let stIdx = sMesh.triIndices {
+                let snE = stIdx.count / 3
+                for e in 0..<snE {
+                    let b = 3 * e
+                    let p0 = xf.toScreen(svX[Int(stIdx[b])], svY[Int(stIdx[b])])
+                    let p1 = xf.toScreen(svX[Int(stIdx[b + 1])], svY[Int(stIdx[b + 1])])
+                    let p2 = xf.toScreen(svX[Int(stIdx[b + 2])], svY[Int(stIdx[b + 2])])
+                    subFill.move(to: p0); subFill.addLine(to: p1); subFill.addLine(to: p2); subFill.closeSubpath()
+                    if showQ1Mesh {
+                        subEdges.move(to: p0); subEdges.addLine(to: p1)
+                        subEdges.move(to: p1); subEdges.addLine(to: p2)
+                        subEdges.move(to: p2); subEdges.addLine(to: p0)
+                    }
+                }
+            } else {
+                let sqIdx = sMesh.quadIndices
+                let snE = sqIdx.count / 4
+                for e in 0..<snE {
+                    let b = 4 * e
+                    let p0 = xf.toScreen(svX[Int(sqIdx[b])], svY[Int(sqIdx[b])])
+                    let p1 = xf.toScreen(svX[Int(sqIdx[b + 1])], svY[Int(sqIdx[b + 1])])
+                    let p2 = xf.toScreen(svX[Int(sqIdx[b + 2])], svY[Int(sqIdx[b + 2])])
+                    let p3 = xf.toScreen(svX[Int(sqIdx[b + 3])], svY[Int(sqIdx[b + 3])])
+                    subFill.move(to: p0); subFill.addLine(to: p1); subFill.addLine(to: p2); subFill.addLine(to: p3); subFill.closeSubpath()
+                    if showQ1Mesh {
+                        subEdges.move(to: p0); subEdges.addLine(to: p1)
+                        subEdges.move(to: p1); subEdges.addLine(to: p2)
+                        subEdges.move(to: p2); subEdges.addLine(to: p3)
+                        subEdges.move(to: p3); subEdges.addLine(to: p0)
+                    }
                 }
             }
             ctx.fill(subFill, with: .color(Color.teal.opacity(0.08)))
@@ -1079,10 +1182,12 @@ public struct GeometryStudioSheetView: View {
             }
             ctx.stroke(sbPath, with: .color(Color.teal.opacity(0.75)), style: StrokeStyle(lineWidth: 1.4, dash: [5, 3]))
         }
+        let isTri = qMesh.isTriangular
+        let tIdxOpt = qMesh.triIndices
         let qIdx = qMesh.quadIndices
-        let vX = qMesh.nodeX
-        let vY = qMesh.nodeY
-        let nE = qIdx.count / 4
+        let vX = isTri ? (qMesh.displayVertexX ?? qMesh.nodeX) : qMesh.nodeX
+        let vY = isTri ? (qMesh.displayVertexY ?? qMesh.nodeY) : qMesh.nodeY
+        let nE = isTri ? ((tIdxOpt?.count ?? 0) / 3) : (qIdx.count / 4)
         let perX = qMesh.isStructured && qMesh.bcX == .periodic
         let perY = qMesh.isStructured && qMesh.bcY == .periodic
         @inline(__always)
@@ -1100,6 +1205,8 @@ public struct GeometryStudioSheetView: View {
 
         let polyMicro = previewData.polyMicro
         let polyAssign = previewData.polyAssign
+        let dispElemGrain = (isTri && polyAssign != nil) ? qMesh.mapElementIntToDisplay(polyAssign!.elemGrain) : (polyAssign?.elemGrain ?? [])
+        let dispElemGB = (isTri && polyAssign != nil) ? qMesh.mapElementToDisplay(polyAssign!.elemGBScale) : (polyAssign?.elemGBScale ?? [])
         let mLo = polyMicro?.modulusMin ?? 1.0
         let mRawSpan = (polyMicro?.modulusMax ?? 1.0) - mLo
         let relEps = 1e-6 * max(1.0, abs(mLo))
@@ -1109,6 +1216,41 @@ public struct GeometryStudioSheetView: View {
         let rhoSpan = max(1e-9, 1.0 - rho)
 
         for e in 0..<nE {
+            if isTri, let tIdx = tIdxOpt {
+                let b = 3 * e
+                let i0 = Int(tIdx[b]), i1 = Int(tIdx[b + 1]), i2 = Int(tIdx[b + 2])
+                let p0 = xf.toScreen(vX[i0], vY[i0])
+                let p1 = xf.toScreen(vX[i1], vY[i1])
+                let p2 = xf.toScreen(vX[i2], vY[i2])
+                if !useSmoothVoronoi, drawPolycrystal, let pm = polyMicro, e < dispElemGrain.count {
+                    var tPath = Path()
+                    tPath.move(to: p0); tPath.addLine(to: p1); tPath.addLine(to: p2); tPath.closeSubpath()
+                    let g = pm.grains[max(0, min(pm.grains.count - 1, dispElemGrain[e]))]
+                    let rgb: (Double, Double, Double)
+                    switch grainColorMode {
+                    case .orientation:
+                        rgb = (g.ipfR, g.ipfG, g.ipfB)
+                    case .modulus:
+                        let t: Float = modulusFlat ? 0.5 : Float((g.biaxialModulus - mLo) / mSpan)
+                        let c = MeshColormap.viridis.sample(t)
+                        rgb = (Double(c.x), Double(c.y), Double(c.z))
+                    case .toughness:
+                        let gbVal = e < dispElemGB.count ? dispElemGB[e] : 1.0
+                        let t = Float((gbVal - rho) / rhoSpan)
+                        let c = MeshColormap.inferno.sample(rho < 1.0 - 1e-6 ? t : 0.92)
+                        rgb = (Double(c.x), Double(c.y), Double(c.z))
+                    }
+                    ctx.fill(tPath, with: .color(Color(red: rgb.0, green: rgb.1, blue: rgb.2).opacity(0.88)))
+                } else {
+                    fillPath.move(to: p0); fillPath.addLine(to: p1); fillPath.addLine(to: p2); fillPath.closeSubpath()
+                }
+                if showQ1Mesh {
+                    edgePath.move(to: p0); edgePath.addLine(to: p1)
+                    edgePath.move(to: p1); edgePath.addLine(to: p2)
+                    edgePath.move(to: p2); edgePath.addLine(to: p0)
+                }
+                continue
+            }
             let b = 4 * e
             let i0 = Int(qIdx[b]), i1 = Int(qIdx[b + 1]), i2 = Int(qIdx[b + 2]), i3 = Int(qIdx[b + 3])
             let rX = vX[i0], rY = vY[i0]
@@ -1430,11 +1572,76 @@ public struct GeometryStudioSheetView: View {
                 )
             }
         }
+        if effectiveTopology == .p1Tri {
+            let minL = min(safeLx, safeLy)
+            for zone in vm.pfGeometry.refinementZones where zone.enabled {
+                let cxW = zone.cx * safeLx
+                let cyW = zone.cy * safeLy
+                let cPt = xf.toScreen(cxW, cyW)
+                var zPath = Path()
+                let hX: CGPoint
+                let hY: CGPoint?
+                switch zone.kind {
+                case .box:
+                    let hw = 0.5 * zone.width
+                    let hh = 0.5 * zone.height
+                    let p0 = xf.toScreen((zone.cx - hw) * safeLx, (zone.cy - hh) * safeLy)
+                    let p1 = xf.toScreen((zone.cx + hw) * safeLx, (zone.cy + hh) * safeLy)
+                    let rect = CGRect(x: min(p0.x, p1.x), y: min(p0.y, p1.y), width: max(4, abs(p1.x - p0.x)), height: max(4, abs(p1.y - p0.y)))
+                    zPath.addRect(rect)
+                    hX = xf.toScreen((zone.cx + hw) * safeLx, cyW)
+                    hY = xf.toScreen(cxW, (zone.cy + hh) * safeLy)
+                case .circle:
+                    let rW = max(0.02, zone.radius) * minL
+                    let rPx = CGFloat(rW) * xf.scale
+                    zPath.addEllipse(in: CGRect(x: cPt.x - rPx, y: cPt.y - rPx, width: 2 * rPx, height: 2 * rPx))
+                    hX = xf.toScreen(cxW + rW, cyW)
+                    hY = nil
+                }
+                ctx.fill(zPath, with: .color(Color.cyan.opacity(0.08)))
+                ctx.stroke(zPath, with: .color(Color.cyan.opacity(0.88)), style: StrokeStyle(lineWidth: 1.4, dash: [4, 3]))
+                ctx.fill(Path(ellipseIn: CGRect(x: cPt.x - 4, y: cPt.y - 4, width: 8, height: 8)), with: .color(.cyan))
+                ctx.fill(Path(ellipseIn: CGRect(x: hX.x - 3.5, y: hX.y - 3.5, width: 7, height: 7)), with: .color(.orange))
+                if let hY {
+                    ctx.fill(Path(ellipseIn: CGRect(x: hY.x - 3.5, y: hY.y - 3.5, width: 7, height: 7)), with: .color(.orange))
+                }
+                ctx.draw(
+                    Text(String(format: "%.1f×", locale: Locale(identifier: "en_US_POSIX"), zone.refinementRatio))
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.cyan),
+                    at: CGPoint(x: cPt.x, y: cPt.y - 8),
+                    anchor: .bottom
+                )
+            }
+        }
     }
 
     private func handleCanvasDrag(_ value: DragGesture.Value, xf: CanvasTransform) {
-        guard vm.pfGeometry.enabled else { return }
         let hitRadius: CGFloat = 14.0
+        if dragTarget == nil && effectiveTopology == .p1Tri {
+            let minL = min(safeLx, safeLy)
+            for zone in vm.pfGeometry.refinementZones where zone.enabled {
+                let cxW = zone.cx * safeLx
+                let cyW = zone.cy * safeLy
+                let hX = zone.kind == .circle
+                    ? xf.toScreen(cxW + max(0.02, zone.radius) * minL, cyW)
+                    : xf.toScreen((zone.cx + 0.5 * zone.width) * safeLx, cyW)
+                if hypot(hX.x - value.startLocation.x, hX.y - value.startLocation.y) <= hitRadius {
+                    dragTarget = .refinementZoneEdgeX(zone.id); break
+                }
+                if zone.kind == .box {
+                    let hY = xf.toScreen(cxW, (zone.cy + 0.5 * zone.height) * safeLy)
+                    if hypot(hY.x - value.startLocation.x, hY.y - value.startLocation.y) <= hitRadius {
+                        dragTarget = .refinementZoneEdgeY(zone.id); break
+                    }
+                }
+                let cPt = xf.toScreen(cxW, cyW)
+                if hypot(cPt.x - value.startLocation.x, cPt.y - value.startLocation.y) <= hitRadius {
+                    dragTarget = .refinementZoneCenter(zone.id); break
+                }
+            }
+        }
+        guard vm.pfGeometry.enabled || dragTarget != nil else { return }
         if dragTarget == nil {
             if vm.pfGeometry.shape == .polygon {
                 for (idx, v) in vm.pfGeometry.polygonVertices.enumerated() {
@@ -1609,6 +1816,26 @@ public struct GeometryStudioSheetView: View {
                 ruleList[i].boxYMax = cy + 0.5 * h
                 setRules(ruleList, for: editTarget)
             }
+        case .refinementZoneCenter(let id):
+            if let i = vm.pfGeometry.refinementZones.firstIndex(where: { $0.id == id }) {
+                vm.pfGeometry.refinementZones[i].cx = max(0.0, min(1.0, nPt.x))
+                vm.pfGeometry.refinementZones[i].cy = max(0.0, min(1.0, nPt.y))
+            }
+        case .refinementZoneEdgeX(let id):
+            if let i = vm.pfGeometry.refinementZones.firstIndex(where: { $0.id == id }) {
+                let z = vm.pfGeometry.refinementZones[i]
+                if z.kind == .circle {
+                    let minL = min(safeLx, safeLy)
+                    let dx = abs(nPt.x * safeLx - z.cx * safeLx)
+                    vm.pfGeometry.refinementZones[i].radius = min(0.45, max(0.02, dx / max(1e-6, minL)))
+                } else {
+                    vm.pfGeometry.refinementZones[i].width = min(0.96, max(0.04, 2.0 * abs(nPt.x - z.cx)))
+                }
+            }
+        case .refinementZoneEdgeY(let id):
+            if let i = vm.pfGeometry.refinementZones.firstIndex(where: { $0.id == id }) {
+                vm.pfGeometry.refinementZones[i].height = min(0.96, max(0.04, 2.0 * abs(nPt.y - vm.pfGeometry.refinementZones[i].cy)))
+            }
         case .none:
             break
         }
@@ -1706,20 +1933,20 @@ public struct GeometryStudioSheetView: View {
             Divider()
 
             HStack(spacing: 10) {
-                Toggle("Q1 Mesh", isOn: $showQ1Mesh)
+                Toggle(effectiveTopology == .p1Tri ? "P1 Mesh" : "Q1 Mesh", isOn: $showQ1Mesh)
                     .toggleStyle(.checkbox)
                     .font(.caption)
-                    .help("Overlay the carved or random-jittered all-quad (Q1) finite element mesh.")
+                    .help("Overlay the finite element mesh edges.")
                 if vm.pfUsePolycrystal {
                     Toggle("Grains", isOn: $showGrains)
                         .toggleStyle(.checkbox)
                         .font(.caption)
                         .help("Overlay Voronoi grain orientations, modulus, or GB toughness.")
                     if showGrains {
-                        Toggle("Q1 Cells", isOn: $showDiscreteQ1Grains)
+                        Toggle(effectiveTopology == .p1Tri ? "Tri Cells" : "Q1 Cells", isOn: $showDiscreteQ1Grains)
                             .toggleStyle(.checkbox)
                             .font(.caption)
-                            .help("Inspect discrete Q1 element grain assignment instead of smooth Voronoi polygons.")
+                            .help("Inspect discrete element grain assignment instead of smooth Voronoi polygons.")
                     }
                 }
                 Toggle("BCs", isOn: $showBCGlyphs)
@@ -1727,23 +1954,49 @@ public struct GeometryStudioSheetView: View {
                     .font(.caption)
                     .help("Overlay boundary pins (green = fixed u=0), displacement arrows (orange = u₀ direction), and selector zones on the canvas.")
                 Spacer()
-                let detColor: Color = (buildResult.minDetJRatio < 0.05) ? .orange : .secondary
+                let posixLoc = Locale(identifier: "en_US_POSIX")
+                let detColor: Color = {
+                    if let tq = buildResult.triQuality {
+                        return tq.minAngleDeg < 15.0 ? .orange : .secondary
+                    }
+                    return (buildResult.minDetJRatio < 0.05) ? .orange : .secondary
+                }()
                 let statsText: String = {
+                    if let tq = buildResult.triQuality {
+                        let prefix = (vm.pfNx != previewNx || vm.pfNy != previewNy)
+                            ? String(format: "Preview %dx%d (solver %dx%d) · ", locale: posixLoc, previewNx, previewNy, vm.pfNx, vm.pfNy)
+                            : ""
+                        let approxDOFs: Int = {
+                            if let sMesh = previewData.substrateMesh, previewData.isPatternedBilayer {
+                                return buildResult.vertexCount * 3 + sMesh.nNodes * 2
+                            }
+                            return buildResult.vertexCount * dofsPerNode
+                        }()
+                        return prefix + String(
+                            format: "%d tris (%d nodes) · ~%d DOFs · θ_min=%.1f° · q_min=%.2f · h=%.3g..%.3g",
+                            locale: posixLoc,
+                            tq.triangleCount, tq.vertexCount, approxDOFs,
+                            tq.minAngleDeg, tq.minQualityRatio, tq.hMin, tq.hMax
+                        )
+                    }
                     if let sMesh = previewData.substrateMesh, previewData.isPatternedBilayer {
                         let filmDofsPerNode = 3 + (vm.pfUseOutOfPlane ? 3 : 0)
                         let approxDOFs = buildResult.vertexCount * filmDofsPerNode + sMesh.nNodes * 2
                         let prefix = (vm.pfNx != previewNx || vm.pfNy != previewNy)
-                            ? String(format: "Preview %dx%d (solver %dx%d)", previewNx, previewNy, vm.pfNx, vm.pfNy)
-                            : String(format: "Preview %dx%d", previewNx, previewNy)
+                            ? String(format: "Preview %dx%d (solver %dx%d)", locale: posixLoc, previewNx, previewNy, vm.pfNx, vm.pfNy)
+                            : String(format: "Preview %dx%d", locale: posixLoc, previewNx, previewNy)
                         return String(format: "%@: Film %dq (%dn) on Sub %dq · ~%d DOFs · minJ/meanJ=%.2f",
+                                      locale: posixLoc,
                                       prefix, buildResult.elementCount, buildResult.vertexCount,
-                                      sMesh.quadIndices.count / 4, approxDOFs, buildResult.minDetJRatio)
+                                      sMesh.elementCount, approxDOFs, buildResult.minDetJRatio)
                     } else if vm.pfNx != previewNx || vm.pfNy != previewNy {
                         return String(format: "Preview %dx%d (solver %dx%d): %d quads · %d nodes · ~%d DOFs · minJ/meanJ=%.2f",
+                                      locale: posixLoc,
                                       previewNx, previewNy, vm.pfNx, vm.pfNy, buildResult.elementCount, buildResult.vertexCount,
                                       buildResult.vertexCount * dofsPerNode, buildResult.minDetJRatio)
                     } else {
                         return String(format: "Preview %dx%d: %d quads · %d nodes · ~%d DOFs · minJ/meanJ=%.2f",
+                                      locale: posixLoc,
                                       previewNx, previewNy, buildResult.elementCount, buildResult.vertexCount,
                                       buildResult.vertexCount * dofsPerNode, buildResult.minDetJRatio)
                     }
@@ -1889,8 +2142,137 @@ public struct GeometryStudioSheetView: View {
             .disabled(!vm.pfGeometry.enabled)
             .opacity(vm.pfGeometry.enabled ? 1.0 : 0.48)
 
-            GroupBox("Domain & Q1 Discretization") {
+            GroupBox("Domain & Finite Element Discretization") {
                 VStack(alignment: .leading, spacing: 8) {
+                    Picker("Element Type", selection: Binding(
+                        get: { effectiveTopology },
+                        set: { newVal in
+                            vm.pfGeometry.elementTopology = newVal
+                            vm.pfElementTopology = newVal
+                        }
+                    )) {
+                        Text("Q1 Quads").tag(ElementTopology2D.q1Quad)
+                        Text("P1 Triangles").tag(ElementTopology2D.p1Tri)
+                    }
+                    .pickerStyle(.segmented)
+                    .disabled(vm.pfUseOutOfPlane)
+                    .help(vm.pfUseOutOfPlane
+                          ? "Out-of-plane FvK+MITC4 buckling requires structured Q1 quadrilaterals."
+                          : "Use bilinear Q1 quads or graded non-uniform P1 triangles with automatic feature refinement & seamless torus PBC.")
+
+                    if effectiveTopology == .p1Tri {
+                        let posixLoc = Locale(identifier: "en_US_POSIX")
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 6) {
+                                Text("Refinement ratio").font(.caption2).foregroundStyle(.secondary)
+                                Slider(value: Binding(
+                                    get: { vm.pfGeometry.enabled ? vm.pfGeometry.triRefinementRatio : vm.pfTriRefinementRatio },
+                                    set: { val in
+                                        vm.pfGeometry.triRefinementRatio = val
+                                        vm.pfTriRefinementRatio = val
+                                    }
+                                ), in: 1.0...10.0, step: 0.5)
+                                Text(String(format: "%.1f×", locale: posixLoc, vm.pfGeometry.enabled ? vm.pfGeometry.triRefinementRatio : vm.pfTriRefinementRatio))
+                                    .font(.system(.caption2, design: .monospaced))
+                                    .frame(width: 34, alignment: .trailing)
+                            }
+                            HStack(spacing: 6) {
+                                Text("Grading rate").font(.caption2).foregroundStyle(.secondary)
+                                Slider(value: $vm.pfGeometry.triGradingRate, in: 1.15...1.80, step: 0.05)
+                                Text(String(format: "%.2f", locale: posixLoc, vm.pfGeometry.triGradingRate))
+                                    .font(.system(.caption2, design: .monospaced))
+                                    .frame(width: 34, alignment: .trailing)
+                            }
+                            Stepper("Smoothing passes: \(vm.pfGeometry.triSmoothPasses)", value: $vm.pfGeometry.triSmoothPasses, in: 0...10)
+                                .font(.caption)
+
+                            if vm.pfGeometry.enabled {
+                                Text("Auto-refine near:").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                                HStack(spacing: 10) {
+                                    Toggle("Crack tips", isOn: $vm.pfGeometry.triRefineCrackTips).font(.caption2)
+                                    Toggle("Cutouts", isOn: $vm.pfGeometry.triRefineCutouts).font(.caption2)
+                                }
+                                HStack(spacing: 10) {
+                                    Toggle("Curved outer", isOn: $vm.pfGeometry.triRefineCurvedBoundaries).font(.caption2)
+                                    Toggle("Grain bdry", isOn: $vm.pfGeometry.triRefineGrainBoundaries).font(.caption2)
+                                }
+                            }
+
+                            Divider()
+                            HStack {
+                                Text("Refinement Zones").font(.caption2.weight(.semibold))
+                                Spacer()
+                                Button("+ Box") {
+                                    vm.pfGeometry.refinementZones.append(
+                                        RefinementZone2D(kind: .box, cx: 0.5, cy: 0.5, width: 0.32, height: 0.20, refinementRatio: 3.0)
+                                    )
+                                }
+                                .controlSize(.mini)
+                                Button("+ Circle") {
+                                    vm.pfGeometry.refinementZones.append(
+                                        RefinementZone2D(kind: .circle, cx: 0.5, cy: 0.5, radius: 0.14, refinementRatio: 3.0)
+                                    )
+                                }
+                                .controlSize(.mini)
+                            }
+                            ForEach(vm.pfGeometry.refinementZones) { zone in
+                                let zid = zone.id
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack(spacing: 6) {
+                                        Toggle(zone.kind.rawValue, isOn: refinementZoneBinding(id: zid, \.enabled, fallback: zone.enabled))
+                                            .font(.caption2.weight(.medium))
+                                        Spacer()
+                                        Text(String(format: "%.1f×", locale: posixLoc, zone.refinementRatio))
+                                            .font(.system(.caption2, design: .monospaced))
+                                            .foregroundStyle(.cyan)
+                                        Button(role: .destructive) {
+                                            NSApp.keyWindow?.makeFirstResponder(nil)
+                                            var list = vm.pfGeometry.refinementZones
+                                            list.removeAll { $0.id == zid }
+                                            vm.pfGeometry.refinementZones = list
+                                        } label: {
+                                            Image(systemName: "trash")
+                                        }
+                                        .buttonStyle(.borderless)
+                                        .controlSize(.mini)
+                                    }
+                                    Slider(value: refinementZoneBinding(id: zid, \.refinementRatio, fallback: zone.refinementRatio), in: 1.5...10.0, step: 0.5)
+                                    HStack(spacing: 4) {
+                                        Text("cx").font(.system(size: 9)).foregroundStyle(.secondary)
+                                        TextField("", value: refinementZoneBinding(id: zid, \.cx, fallback: zone.cx), formatter: GeoPOSIXFormatters.decimal)
+                                            .font(.system(size: 10, design: .monospaced)).textFieldStyle(.roundedBorder)
+                                        Text("cy").font(.system(size: 9)).foregroundStyle(.secondary)
+                                        TextField("", value: refinementZoneBinding(id: zid, \.cy, fallback: zone.cy), formatter: GeoPOSIXFormatters.decimal)
+                                            .font(.system(size: 10, design: .monospaced)).textFieldStyle(.roundedBorder)
+                                        if zone.kind == .circle {
+                                            Text("r").font(.system(size: 9)).foregroundStyle(.secondary)
+                                            TextField("", value: refinementZoneBinding(id: zid, \.radius, fallback: zone.radius), formatter: GeoPOSIXFormatters.decimal)
+                                                .font(.system(size: 10, design: .monospaced)).textFieldStyle(.roundedBorder)
+                                        } else {
+                                            Text("w").font(.system(size: 9)).foregroundStyle(.secondary)
+                                            TextField("", value: refinementZoneBinding(id: zid, \.width, fallback: zone.width), formatter: GeoPOSIXFormatters.decimal)
+                                                .font(.system(size: 10, design: .monospaced)).textFieldStyle(.roundedBorder)
+                                            Text("h").font(.system(size: 9)).foregroundStyle(.secondary)
+                                            TextField("", value: refinementZoneBinding(id: zid, \.height, fallback: zone.height), formatter: GeoPOSIXFormatters.decimal)
+                                                .font(.system(size: 10, design: .monospaced)).textFieldStyle(.roundedBorder)
+                                        }
+                                    }
+                                }
+                                .padding(6)
+                                .background(Color.cyan.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
+                            }
+
+                            if vm.pfPlaneKind == .planeStrain && vm.useElasticFoundation && vm.pfUseBilayerSubstrate && vm.pfSubLaw != .linearElastic {
+                                Label("Tip: linear P1 triangles can exhibit mild volumetric locking in nearly incompressible plane-strain J₂ plasticity.", systemImage: "info.circle")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                        Divider()
+                    }
+
                     HStack {
                         Text("Domain Lx × Ly").font(.caption).foregroundStyle(.secondary)
                         Spacer()
@@ -1909,53 +2291,57 @@ public struct GeometryStudioSheetView: View {
                         TextField("Ny", value: $vm.pfNy, formatter: GeoPOSIXFormatters.integer)
                             .font(.system(.caption, design: .monospaced)).frame(width: 56).textFieldStyle(.roundedBorder)
                     }
-                    Toggle("Random mesh jitter", isOn: Binding(
-                        get: { vm.pfUseMeshJitter },
-                        set: { newVal in vm.setUseMeshJitter(newVal) }
-                    ))
-                    .font(.caption)
-                    .help("Perturb interior Q1 node coordinates randomly (Jacobian-guarded, eliminating Cartesian 0°/90° grid bias on crack angles).")
+                    if effectiveTopology == .q1Quad {
+                        Toggle("Random mesh jitter", isOn: Binding(
+                            get: { vm.pfUseMeshJitter },
+                            set: { newVal in vm.setUseMeshJitter(newVal) }
+                        ))
+                        .font(.caption)
+                        .help("Perturb interior Q1 node coordinates randomly (Jacobian-guarded, eliminating Cartesian 0°/90° grid bias on crack angles).")
 
-                    if vm.pfUseMeshJitter {
-                        HStack(spacing: 6) {
-                            Text("Amplitude")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                            Slider(value: Binding(
-                                get: { max(0.05, vm.pfMeshJitter) },
-                                set: { newVal in
-                                    vm.pfMeshJitter = newVal
-                                    vm.pfLastMeshJitter = newVal
-                                }
-                            ), in: 0.05...0.25, step: 0.05)
-                            Text(String(format: "%.0f%%", max(0.05, vm.pfMeshJitter) * 100.0))
-                                .font(.system(.caption2, design: .monospaced))
-                                .frame(width: 34, alignment: .trailing)
-                        }
-                        HStack(spacing: 6) {
-                            Text("Jitter seed")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                            TextField("", value: $vm.pfMeshJitterSeed, formatter: GeoPOSIXFormatters.integer)
-                                .font(.system(.caption, design: .monospaced))
-                                .textFieldStyle(.roundedBorder)
-                                .frame(width: 80)
-                            Button {
-                                vm.pfMeshJitterSeed = Int.random(in: 1...999_999)
-                            } label: {
-                                Label("Shuffle", systemImage: "dice")
+                        if vm.pfUseMeshJitter {
+                            HStack(spacing: 6) {
+                                Text("Amplitude")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                Slider(value: Binding(
+                                    get: { max(0.05, vm.pfMeshJitter) },
+                                    set: { newVal in
+                                        vm.pfMeshJitter = newVal
+                                        vm.pfLastMeshJitter = newVal
+                                    }
+                                ), in: 0.05...0.25, step: 0.05)
+                                Text(String(format: "%.0f%%", max(0.05, vm.pfMeshJitter) * 100.0))
+                                    .font(.system(.caption2, design: .monospaced))
+                                    .frame(width: 34, alignment: .trailing)
                             }
-                            .controlSize(.mini)
+                            HStack(spacing: 6) {
+                                Text("Jitter seed")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                TextField("", value: $vm.pfMeshJitterSeed, formatter: GeoPOSIXFormatters.integer)
+                                    .font(.system(.caption, design: .monospaced))
+                                    .textFieldStyle(.roundedBorder)
+                                    .frame(width: 80)
+                                Button {
+                                    vm.pfMeshJitterSeed = Int.random(in: 1...999_999)
+                                } label: {
+                                    Label("Shuffle", systemImage: "dice")
+                                }
+                                .controlSize(.mini)
+                            }
                         }
                     }
 
                     if vm.pfGeometry.enabled {
-                        Toggle("Snap boundary to smooth contour", isOn: $vm.pfGeometry.snapBoundaryToSDF)
-                            .font(.caption)
-                            .help("Projects carved boundary nodes onto the exact analytical shape contour (signed distance field) with Jacobian guards and interior Laplacian smoothing.")
-                        if vm.pfGeometry.snapBoundaryToSDF {
-                            Stepper("Smoothing passes: \(vm.pfGeometry.sdfSmoothPasses)", value: $vm.pfGeometry.sdfSmoothPasses, in: 0...10)
+                        if effectiveTopology == .q1Quad {
+                            Toggle("Snap boundary to smooth contour", isOn: $vm.pfGeometry.snapBoundaryToSDF)
                                 .font(.caption)
+                                .help("Projects carved boundary nodes onto the exact analytical shape contour (signed distance field) with Jacobian guards and interior Laplacian smoothing.")
+                            if vm.pfGeometry.snapBoundaryToSDF {
+                                Stepper("Smoothing passes: \(vm.pfGeometry.sdfSmoothPasses)", value: $vm.pfGeometry.sdfSmoothPasses, in: 0...10)
+                                    .font(.caption)
+                            }
                         }
                         if vm.useElasticFoundation && vm.pfUseBilayerSubstrate {
                             Picker("Bilayer Domain Mode", selection: $vm.pfGeometry.bilayerMode) {
@@ -2382,9 +2768,12 @@ public struct GeometryStudioSheetView: View {
                         set: { newVal in vm.setUseMeshJitter(newVal) }
                     ))
                     .font(.caption)
-                    .help("Perturb interior Q1 node coordinates randomly (Jacobian-guarded) to combine random geometry with Voronoi grains like MTM.")
+                    .disabled(effectiveTopology == .p1Tri)
+                    .help(effectiveTopology == .p1Tri
+                          ? "Not needed for unstructured P1 triangular meshes (already non-Cartesian)."
+                          : "Perturb interior Q1 node coordinates randomly (Jacobian-guarded) to combine random geometry with Voronoi grains like MTM.")
 
-                    if vm.pfUseMeshJitter {
+                    if effectiveTopology == .q1Quad && vm.pfUseMeshJitter {
                         HStack(spacing: 6) {
                             Text("Amplitude").font(.caption2).foregroundStyle(.secondary)
                             Slider(value: Binding(
@@ -2415,8 +2804,10 @@ public struct GeometryStudioSheetView: View {
 
                     Toggle("Snap mesh nodes to grain boundaries", isOn: $vm.pfPolycrystalSnapMeshToGB)
                         .font(.caption)
-                        .disabled(!vm.pfUsePolycrystal)
-                        .help("Jacobian-guarded projection of nearby interior Q1 nodes onto Voronoi grain bisectors so quad edges align with grain boundaries.")
+                        .disabled(!vm.pfUsePolycrystal || effectiveTopology == .p1Tri)
+                        .help(effectiveTopology == .p1Tri
+                              ? "Use 'Grain bdry' auto-refinement under Domain & Finite Element Discretization for P1 triangular meshes."
+                              : "Jacobian-guarded projection of nearby interior Q1 nodes onto Voronoi grain bisectors so quad edges align with grain boundaries.")
                 }
                 .padding(6)
             }
@@ -2821,7 +3212,14 @@ public struct GeometryStudioSheetView: View {
             Spacer()
             Button("Reset to Plate w/ Hole") {
                 NSApp.keyWindow?.makeFirstResponder(nil)
-                vm.pfGeometry = MacroscopicGeometryConfig2D.preset(.plateWithHole, lx: safeLx, ly: safeLy, enabled: vm.pfGeometry.enabled)
+                let prevTopo = effectiveTopology
+                let prevRatio = vm.pfGeometry.enabled ? vm.pfGeometry.triRefinementRatio : vm.pfTriRefinementRatio
+                var next = MacroscopicGeometryConfig2D.preset(.plateWithHole, lx: safeLx, ly: safeLy, enabled: vm.pfGeometry.enabled)
+                next.elementTopology = prevTopo
+                next.triRefinementRatio = prevRatio
+                vm.pfGeometry = next
+                vm.pfElementTopology = prevTopo
+                vm.pfTriRefinementRatio = prevRatio
             }
             .buttonStyle(.bordered)
             Button("Done") {

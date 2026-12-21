@@ -27,10 +27,23 @@ public struct BifurcationWorkspaceView: View {
                 }
             }
         }
+        .frame(minWidth: 0, idealWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var diagramToolbar: some View {
-        HStack(spacing: 6) {
+        ViewThatFits(in: .horizontal) {
+            diagramToolbarRow(compactCore: false, compactWorkspace: false)
+            diagramToolbarRow(compactCore: true, compactWorkspace: false)
+            diagramToolbarRow(compactCore: true, compactWorkspace: true)
+        }
+        .frame(minWidth: 0, idealWidth: 0, maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    private func diagramToolbarRow(compactCore: Bool, compactWorkspace: Bool) -> some View {
+        HStack(spacing: compactCore ? 5 : 6) {
             Button {
                 vm.showLeftInspector.toggle()
             } label: {
@@ -60,11 +73,17 @@ public struct BifurcationWorkspaceView: View {
                 Button("Stability & Spectrum (κ, κ_H¹, Morse)") { vm.applyMeasureSuite("Stability & Spectrum") }
                 Button("Eulerian Phase Fractions (β_S, ν_S)") { vm.applyMeasureSuite("Eulerian Phases") }
             } label: {
-                Label("Suites", systemImage: "square.grid.2x2")
-                    .font(.caption.weight(.medium))
+                if compactCore {
+                    Image(systemName: "square.grid.2x2")
+                        .font(.caption.weight(.medium))
+                } else {
+                    Label("Suites", systemImage: "square.grid.2x2")
+                        .font(.caption.weight(.medium))
+                }
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
+            .help("Apply Preset Measure Suite")
 
             Menu {
                 Toggle("Trivial Branch", isOn: $vm.showTrivialBranch)
@@ -76,11 +95,17 @@ public struct BifurcationWorkspaceView: View {
                 Toggle("Color by Tree Depth", isOn: $vm.colorByDepth)
                 Toggle("Show Legend", isOn: $vm.showLegend)
             } label: {
-                Label("Overlays", systemImage: "eye")
-                    .font(.caption.weight(.medium))
+                if compactCore {
+                    Image(systemName: "eye")
+                        .font(.caption.weight(.medium))
+                } else {
+                    Label("Overlays", systemImage: "eye")
+                        .font(.caption.weight(.medium))
+                }
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
+            .help("Toggle Plot Overlays")
 
             Button {
                 vm.resetAllZooms()
@@ -98,20 +123,19 @@ public struct BifurcationWorkspaceView: View {
                     }
                     openWindow(id: "sweep-pipeline")
                 } label: {
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 4) {
-                            if sweep.isRunning {
-                                ProgressView().controlSize(.mini)
-                                Text("\(sweep.completedRunCount)/\(sweep.totalRunCount)")
-                                    .font(.caption.monospacedDigit().weight(.medium))
-                            } else {
-                                Label("Pipeline", systemImage: "square.stack.3d.up")
-                                    .font(.caption.weight(.medium))
-                            }
-                        }
+                    if compactWorkspace {
                         Image(systemName: sweep.isRunning ? "square.stack.3d.up.fill" : "square.stack.3d.up")
                             .font(.caption.weight(.medium))
                             .foregroundStyle(sweep.isRunning ? Color.accentColor : Color.primary)
+                    } else if sweep.isRunning {
+                        HStack(spacing: 4) {
+                            ProgressView().controlSize(.mini)
+                            Text("\(sweep.completedRunCount)/\(sweep.totalRunCount)")
+                                .font(.caption.monospacedDigit().weight(.medium))
+                        }
+                    } else {
+                        Label("Pipeline", systemImage: "square.stack.3d.up")
+                            .font(.caption.weight(.medium))
                     }
                 }
                 .buttonStyle(.borderless)
@@ -123,10 +147,11 @@ public struct BifurcationWorkspaceView: View {
                 Button {
                     openWindow(id: "stability-studio")
                 } label: {
-                    ViewThatFits(in: .horizontal) {
-                        Label("Stability", systemImage: "bolt.shield")
-                            .font(.caption.weight(.medium))
+                    if compactWorkspace {
                         Image(systemName: "bolt.shield")
+                            .font(.caption.weight(.medium))
+                    } else {
+                        Label("Stability", systemImage: "bolt.shield")
                             .font(.caption.weight(.medium))
                     }
                 }
@@ -137,19 +162,20 @@ public struct BifurcationWorkspaceView: View {
 
             Spacer(minLength: 4)
 
-            // Stability key pill: adapts cleanly to available width without ever crowding toolbar ends
-            ViewThatFits(in: .horizontal) {
-                stabilityKeyPill(compact: false)
-                stabilityKeyPill(compact: true)
-                EmptyView()
+            if !compactWorkspace {
+                stabilityKeyPill(compact: compactCore)
             }
-            .layoutPriority(-1)
 
             Button {
                 VarContProjectIO.openProjectPanel(vm: vm)
             } label: {
-                Label("Open", systemImage: "folder")
-                    .font(.caption.weight(.medium))
+                if compactCore {
+                    Image(systemName: "folder")
+                        .font(.caption.weight(.medium))
+                } else {
+                    Label("Open", systemImage: "folder")
+                        .font(.caption.weight(.medium))
+                }
             }
             .buttonStyle(.borderless)
             .fixedSize()
@@ -164,8 +190,13 @@ public struct BifurcationWorkspaceView: View {
                     VarContProjectIO.saveProject(vm: vm, forceSaveAs: true)
                 }
             } label: {
-                Label("Save", systemImage: "square.and.arrow.down")
-                    .font(.caption.weight(.medium))
+                if compactCore {
+                    Image(systemName: "square.and.arrow.down")
+                        .font(.caption.weight(.medium))
+                } else {
+                    Label("Save", systemImage: "square.and.arrow.down")
+                        .font(.caption.weight(.medium))
+                }
             } primaryAction: {
                 VarContProjectIO.saveProject(vm: vm, forceSaveAs: false)
             }
@@ -177,12 +208,18 @@ public struct BifurcationWorkspaceView: View {
             Menu {
                 VarContExportMenuContent(vm: vm)
             } label: {
-                Label("Export", systemImage: "square.and.arrow.up")
-                    .font(.caption.weight(.medium))
+                if compactCore {
+                    Image(systemName: "square.and.arrow.up")
+                        .font(.caption.weight(.medium))
+                } else {
+                    Label("Export", systemImage: "square.and.arrow.up")
+                        .font(.caption.weight(.medium))
+                }
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
             .disabled((!vm.hasExportableData && vm.innerFrames.isEmpty) || vm.isSolving || vm.isExporting)
+            .help("Export Diagram, Field, Movie, or Results Bundle")
 
             Button {
                 vm.helpGuideTab = .quickStart
@@ -205,10 +242,6 @@ public struct BifurcationWorkspaceView: View {
             .buttonStyle(.borderless)
             .help("Toggle Right Bifurcation Tree Inspector (⌥⌘I)")
         }
-        .frame(maxWidth: .infinity)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(Color(nsColor: .windowBackgroundColor))
     }
 
     private func stabilityKeyPill(compact: Bool) -> some View {
@@ -365,6 +398,7 @@ private struct BifurcationPanelView: View {
                 Text("Y:")
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.secondary)
+                    .fixedSize()
                 Picker("Y", selection: Binding(
                     get: { vm.panels[panelIndex].yMeasure },
                     set: { newVal in
@@ -381,10 +415,12 @@ private struct BifurcationPanelView: View {
                 .labelsHidden()
                 .pickerStyle(.menu)
                 .controlSize(.small)
+                .frame(minWidth: 0)
 
                 Text("vs X:")
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.secondary)
+                    .fixedSize()
                 Picker("X", selection: Binding(
                     get: { vm.panels[panelIndex].xMeasure },
                     set: { newVal in
@@ -401,8 +437,9 @@ private struct BifurcationPanelView: View {
                 .labelsHidden()
                 .pickerStyle(.menu)
                 .controlSize(.small)
+                .frame(minWidth: 0)
 
-                Spacer()
+                Spacer(minLength: 0)
 
                 if panel.xZoom != nil || panel.yZoom != nil {
                     Button {
@@ -412,9 +449,11 @@ private struct BifurcationPanelView: View {
                             .font(.caption)
                     }
                     .buttonStyle(.plain)
+                    .fixedSize()
                     .help("Reset zoom on this panel")
                 }
             }
+            .frame(minWidth: 0, maxWidth: .infinity)
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
             .background(Color(nsColor: .controlBackgroundColor))

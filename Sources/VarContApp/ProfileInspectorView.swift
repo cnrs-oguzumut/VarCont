@@ -40,7 +40,7 @@ public struct ProfileInspectorView: View {
                     .fixedSize()
 
                 if vm.isSolving, vm.pfLiveInnerPreview, let liveRec = vm.liveInnerRecord {
-                    ScrollView(.horizontal, showsIndicators: false) {
+                    horizontalTickerSlot {
                         HStack(spacing: 8) {
                             Label("LIVE", systemImage: "record.circle")
                                 .font(.caption.weight(.bold))
@@ -86,11 +86,10 @@ public struct ProfileInspectorView: View {
                         }
                         .font(.system(.caption, design: .monospaced))
                     }
-                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                 } else if vm.inspectingInnerSteps, (vm.isPlayingTimeline || vm.inspection.hovered == nil), !vm.innerFrames.isEmpty {
                     let idx = min(max(0, vm.selectedInnerFrameIndex), vm.innerFrames.count - 1)
                     let fr = vm.innerFrames[idx]
-                    ScrollView(.horizontal, showsIndicators: false) {
+                    horizontalTickerSlot {
                         HStack(spacing: 8) {
                             Label("Inner \(idx + 1)/\(vm.innerFrames.count)", systemImage: "film")
                                 .font(.caption.weight(.semibold))
@@ -102,10 +101,9 @@ public struct ProfileInspectorView: View {
                         }
                         .font(.system(.caption, design: .monospaced))
                     }
-                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                 } else if let target = vm.inspection.active {
                     let pt = target.point
-                    ScrollView(.horizontal, showsIndicators: false) {
+                    horizontalTickerSlot {
                         HStack(spacing: 8) {
                             Text(target.branchLabel)
                                 .font(.caption.weight(.semibold))
@@ -151,7 +149,6 @@ public struct ProfileInspectorView: View {
                         }
                         .font(.system(.caption, design: .monospaced))
                     }
-                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                 } else {
                     Text(is2DPF
                         ? "Hover or click a curve to inspect the 2D damage phase field α & deformed Q1 mesh"
@@ -235,7 +232,8 @@ public struct ProfileInspectorView: View {
                             Text(String(format: "λ₁=%+.2e · n₋=%d (%@)", ci.lambdaCone, max(0, ci.nNegUnconstrained), statusTag))
                                 .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                                 .foregroundStyle(ci.isStable ? Color.green : Color.red)
-                                .fixedSize()
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
                         } else {
                             let statusTag = ci.isStable
                                 ? (ci.isPurelyBilateral ? "C Stable" : "δα≥0 Stable")
@@ -243,13 +241,14 @@ public struct ProfileInspectorView: View {
                             Text(String(format: "λ_c=%+.2e (%@)", ci.lambdaCone, statusTag))
                                 .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                                 .foregroundStyle(ci.isStable ? Color.green : Color.red)
-                                .fixedSize()
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
                         }
                     }
                     Button {
                         openWindow(id: "stability-studio")
                     } label: {
-                        Label("Stability Studio", systemImage: "bolt.shield")
+                        Label("Stability", systemImage: "bolt.shield")
                             .font(.caption2.weight(.medium))
                     }
                     .buttonStyle(.bordered)
@@ -283,7 +282,7 @@ public struct ProfileInspectorView: View {
                     .disabled(vm.isSolving || vm.isExporting)
                 }
             }
-            .frame(maxWidth: .infinity)
+            .frame(minWidth: 0, idealWidth: 0, maxWidth: .infinity)
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
             .background(Color(nsColor: .controlBackgroundColor))
@@ -293,147 +292,19 @@ public struct ProfileInspectorView: View {
             let hasInner = !vm.innerFrames.isEmpty
             if !vm.isSolving && (timelineEntries.count > 1 || stepCount > 1 || hasInner || !vm.innerRecords.isEmpty) {
                 let activeIdx = vm.activeTimelineIndex(in: timelineEntries)
+                let escapePoints = (vm.activeInspectedBranchInfo?.branch.points ?? []).enumerated().filter { $0.element.escapeEigenmode != nil }
+                let canExportMovie = ((vm.playbackMode == .innerOnly && hasInner)
+                    || (vm.playbackMode == .loadStepsOnly && stepCount >= 2)
+                    || (vm.playbackMode == .combined && (stepCount >= 2 || hasInner)))
                 Divider()
-                HStack(spacing: 8) {
-                    if hasInner {
-                        Picker("Timeline", selection: Binding(
-                            get: { vm.playbackMode },
-                            set: { newMode in
-                                vm.stopTimelinePlayback()
-                                vm.playbackMode = newMode
-                                let nextEntries = vm.currentPlaybackEntries(modeOverride: newMode)
-                                if !nextEntries.isEmpty {
-                                    let clamped = min(max(0, vm.activeTimelineIndex(in: nextEntries)), nextEntries.count - 1)
-                                    vm.selectTimelineIndex(clamped, in: nextEntries)
-                                }
-                            }
-                        )) {
-                            let allCount = vm.currentPlaybackEntries(modeOverride: .combined).count
-                            Text("All (\(allCount))").tag(PlaybackTimelineMode.combined)
-                            Text("Steps (\(stepCount))").tag(PlaybackTimelineMode.loadStepsOnly)
-                            Text("Inner (\(vm.innerFrames.count))").tag(PlaybackTimelineMode.innerOnly)
-                        }
-                        .labelsHidden()
-                        .pickerStyle(.segmented)
-                        .controlSize(.mini)
-                        .frame(width: 230)
-                    } else if stepCount > 1 {
-                        Label("Steps (\(stepCount))", systemImage: "film.stack")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Text("Recorded \(vm.innerRecords.count) inner iterations")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    if timelineEntries.count > 1 {
-                        Button { vm.toggleTimelinePlayback() } label: {
-                            Image(systemName: vm.isPlayingTimeline ? "pause.fill" : "play.fill")
-                                .font(.caption2)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
-                        .help(vm.isPlayingTimeline ? "Pause Animation" : "Play Chronological Animation")
-
-                        Button {
-                            vm.stopTimelinePlayback()
-                            vm.selectTimelineIndex(max(0, activeIdx - 1), in: timelineEntries)
-                        } label: {
-                            Image(systemName: "chevron.left").font(.caption2)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
-                        .disabled(activeIdx <= 0)
-
-                        Slider(
-                            value: Binding(
-                                get: { Double(activeIdx) },
-                                set: { val in
-                                    vm.stopTimelinePlayback()
-                                    vm.selectTimelineIndex(Int(val.rounded()), in: timelineEntries)
-                                }
-                            ),
-                            in: 0...Double(max(1, timelineEntries.count - 1)),
-                            step: 1
-                        )
-                        .controlSize(.small)
-
-                        Button {
-                            vm.stopTimelinePlayback()
-                            vm.selectTimelineIndex(min(timelineEntries.count - 1, activeIdx + 1), in: timelineEntries)
-                        } label: {
-                            Image(systemName: "chevron.right").font(.caption2)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
-                        .disabled(activeIdx >= timelineEntries.count - 1)
-
-                        Text("\(activeIdx + 1)/\(timelineEntries.count)")
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .fixedSize()
-                    }
-
-                    let escapePoints = (vm.activeInspectedBranchInfo?.branch.points ?? []).enumerated().filter { $0.element.escapeEigenmode != nil }
-                    if !escapePoints.isEmpty {
-                        Menu {
-                            ForEach(escapePoints, id: \.offset) { idx, pt in
-                                let l1Str = pt.escapeLambda1.map { String(format: "%+.2e", $0) } ?? "?"
-                                Button("Step \(idx + 1) · \(vm.activeParamLabel)=\(String(format: "%.4g", pt.mu)) (n₋=\(pt.escapeNNeg ?? 0), λ₁=\(l1Str))") {
-                                    vm.jumpToEscapeStep(pointIndex: idx, showMode: true)
-                                }
-                            }
-                        } label: {
-                            Label("\(escapePoints.count) β⁽¹⁾*", systemImage: "bolt.fill")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.orange)
-                        }
-                        .menuStyle(.borderedButton)
-                        .controlSize(.mini)
-                        .fixedSize()
-                        .help("Jump directly to a bifurcation step where eigenmode escape triggered and view its pre-escape mode β⁽¹⁾")
-                    }
-
-                    Spacer(minLength: 4)
-
-                    let canExportMovie = ((vm.playbackMode == .innerOnly && hasInner)
-                        || (vm.playbackMode == .loadStepsOnly && stepCount >= 2)
-                        || (vm.playbackMode == .combined && (stepCount >= 2 || hasInner)))
-                    if stepCount >= 2 || hasInner {
-                        Button {
-                            VectorExporter.exportAnimationMovieMP4(
-                                vm: vm,
-                                includeInner: vm.playbackMode != .loadStepsOnly,
-                                innerOnly: vm.playbackMode == .innerOnly,
-                                composite: true
-                            )
-                        } label: {
-                            Label("Movie (.mp4)", systemImage: "film")
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
-                        .disabled(vm.isExporting || !canExportMovie)
-                        .help("Export H.264 .mp4 animation covering the selected timeline (load steps + inner minimizations if saved)")
-                    }
-
-                    if !vm.innerRecords.isEmpty {
-                        Button("Inner CSV") { VectorExporter.exportInnerMinimizationCSV(vm: vm) }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
-                    }
-                    if stepCount >= 2 || hasInner {
-                        Button("Save Images…") {
-                            VectorExporter.exportAllAnimationImagesFolder(vm: vm, includeInner: vm.playbackMode != .loadStepsOnly, composite: false)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
-                        .disabled(vm.isExporting || !canExportMovie)
-                    }
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 4)
-                .background(Color(nsColor: .windowBackgroundColor).opacity(0.7))
+                timelinePlaybackBar(
+                    timelineEntries: timelineEntries,
+                    activeIdx: activeIdx,
+                    stepCount: stepCount,
+                    hasInner: hasInner,
+                    escapePoints: escapePoints,
+                    canExportMovie: canExportMovie
+                )
             }
 
             Divider()
@@ -533,6 +404,263 @@ public struct ProfileInspectorView: View {
                     .background(Color(nsColor: .textBackgroundColor))
             }
         }
+        .frame(minWidth: 0, idealWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func horizontalTickerSlot<Content: View>(@ViewBuilder content: @escaping () -> Content) -> some View {
+        Color.clear
+            .frame(minWidth: 0, idealWidth: 0, maxWidth: .infinity, minHeight: 18, maxHeight: 18)
+            .overlay(alignment: .leading) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    content()
+                        .frame(minHeight: 18, alignment: .center)
+                }
+            }
+            .clipped()
+    }
+
+    private func timelinePlaybackModeBinding() -> Binding<PlaybackTimelineMode> {
+        Binding(
+            get: { vm.playbackMode },
+            set: { newMode in
+                vm.stopTimelinePlayback()
+                vm.playbackMode = newMode
+                let nextEntries = vm.currentPlaybackEntries(modeOverride: newMode)
+                if !nextEntries.isEmpty {
+                    let clamped = min(max(0, vm.activeTimelineIndex(in: nextEntries)), nextEntries.count - 1)
+                    vm.selectTimelineIndex(clamped, in: nextEntries)
+                }
+            }
+        )
+    }
+
+    @ViewBuilder
+    private func timelineSourceControl(stepCount: Int, hasInner: Bool, segmented: Bool, segWidth: CGFloat) -> some View {
+        if hasInner {
+            let allCount = vm.currentPlaybackEntries(modeOverride: .combined).count
+            let picker = Picker("Timeline", selection: timelinePlaybackModeBinding()) {
+                Text("All (\(allCount))").tag(PlaybackTimelineMode.combined)
+                Text("Steps (\(stepCount))").tag(PlaybackTimelineMode.loadStepsOnly)
+                Text("Inner (\(vm.innerFrames.count))").tag(PlaybackTimelineMode.innerOnly)
+            }
+            .labelsHidden()
+            .controlSize(.mini)
+            if segmented {
+                picker
+                    .pickerStyle(.segmented)
+                    .frame(width: segWidth)
+                    .fixedSize()
+            } else {
+                picker
+                    .pickerStyle(.menu)
+                    .fixedSize()
+            }
+        } else if stepCount > 1 {
+            Label("Steps (\(stepCount))", systemImage: "film.stack")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .fixedSize()
+        } else {
+            Text("Recorded \(vm.innerRecords.count) inner iterations")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .fixedSize()
+        }
+    }
+
+    @ViewBuilder
+    private func timelineTransportControls(timelineEntries: [AnimationPlaybackEntry], activeIdx: Int, sliderMinWidth: CGFloat) -> some View {
+        if timelineEntries.count > 1 {
+            Button { vm.toggleTimelinePlayback() } label: {
+                Image(systemName: vm.isPlayingTimeline ? "pause.fill" : "play.fill")
+                    .font(.caption2)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            .fixedSize()
+            .help(vm.isPlayingTimeline ? "Pause Animation" : "Play Chronological Animation")
+
+            Button {
+                vm.stopTimelinePlayback()
+                vm.selectTimelineIndex(max(0, activeIdx - 1), in: timelineEntries)
+            } label: {
+                Image(systemName: "chevron.left").font(.caption2)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            .fixedSize()
+            .disabled(activeIdx <= 0)
+
+            Slider(
+                value: Binding(
+                    get: { Double(activeIdx) },
+                    set: { val in
+                        vm.stopTimelinePlayback()
+                        vm.selectTimelineIndex(Int(val.rounded()), in: timelineEntries)
+                    }
+                ),
+                in: 0...Double(max(1, timelineEntries.count - 1)),
+                step: 1
+            )
+            .controlSize(.small)
+            .frame(minWidth: sliderMinWidth)
+            .layoutPriority(1)
+
+            Button {
+                vm.stopTimelinePlayback()
+                vm.selectTimelineIndex(min(timelineEntries.count - 1, activeIdx + 1), in: timelineEntries)
+            } label: {
+                Image(systemName: "chevron.right").font(.caption2)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            .fixedSize()
+            .disabled(activeIdx >= timelineEntries.count - 1)
+
+            Text("\(activeIdx + 1)/\(timelineEntries.count)")
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .fixedSize()
+        }
+    }
+
+    @ViewBuilder
+    private func timelineEscapeMenu(escapePoints: [(offset: Int, element: BranchPoint)]) -> some View {
+        if !escapePoints.isEmpty {
+            Menu {
+                ForEach(escapePoints, id: \.offset) { idx, pt in
+                    let l1Str = pt.escapeLambda1.map { String(format: "%+.2e", locale: Locale(identifier: "en_US_POSIX"), $0) } ?? "?"
+                    Button("Step \(idx + 1) · \(vm.activeParamLabel)=\(String(format: "%.4g", locale: Locale(identifier: "en_US_POSIX"), pt.mu)) (n₋=\(pt.escapeNNeg ?? 0), λ₁=\(l1Str))") {
+                        vm.jumpToEscapeStep(pointIndex: idx, showMode: true)
+                    }
+                }
+            } label: {
+                Label("\(escapePoints.count) β⁽¹⁾*", systemImage: "bolt.fill")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.orange)
+            }
+            .menuStyle(.borderedButton)
+            .controlSize(.mini)
+            .fixedSize()
+            .help("Jump directly to a bifurcation step where eigenmode escape triggered and view its pre-escape mode β⁽¹⁾")
+        }
+    }
+
+    @ViewBuilder
+    private func timelineClipsMenu(stepCount: Int, hasInner: Bool, canExportMovie: Bool) -> some View {
+        if stepCount >= 2 || hasInner || !vm.innerRecords.isEmpty {
+            Menu {
+                if stepCount >= 2 || hasInner {
+                    Button {
+                        VectorExporter.exportAnimationMovieMP4(
+                            vm: vm,
+                            includeInner: vm.playbackMode != .loadStepsOnly,
+                            innerOnly: vm.playbackMode == .innerOnly,
+                            composite: true
+                        )
+                    } label: {
+                        Label("Movie (.mp4)", systemImage: "film")
+                    }
+                    .disabled(vm.isExporting || !canExportMovie)
+                }
+                if !vm.innerRecords.isEmpty {
+                    Button {
+                        VectorExporter.exportInnerMinimizationCSV(vm: vm)
+                    } label: {
+                        Label("Inner CSV", systemImage: "tablecells")
+                    }
+                }
+                if stepCount >= 2 || hasInner {
+                    Button {
+                        VectorExporter.exportAllAnimationImagesFolder(vm: vm, includeInner: vm.playbackMode != .loadStepsOnly, composite: false)
+                    } label: {
+                        Label("Save Images…", systemImage: "photo.on.rectangle")
+                    }
+                    .disabled(vm.isExporting || !canExportMovie)
+                }
+            } label: {
+                Label("Clips", systemImage: "film")
+                    .font(.caption2.weight(.medium))
+            }
+            .menuStyle(.borderedButton)
+            .controlSize(.mini)
+            .fixedSize()
+            .help("Export animation movie (.mp4), inner minimization CSV, or PNG image sequence")
+        }
+    }
+
+    private func timelinePlaybackBar(
+        timelineEntries: [AnimationPlaybackEntry],
+        activeIdx: Int,
+        stepCount: Int,
+        hasInner: Bool,
+        escapePoints: [(offset: Int, element: BranchPoint)],
+        canExportMovie: Bool
+    ) -> some View {
+        ViewThatFits(in: .horizontal) {
+            // Wide tier: full inline playback & export buttons
+            HStack(spacing: 8) {
+                timelineSourceControl(stepCount: stepCount, hasInner: hasInner, segmented: true, segWidth: 216)
+                timelineTransportControls(timelineEntries: timelineEntries, activeIdx: activeIdx, sliderMinWidth: 50)
+                timelineEscapeMenu(escapePoints: escapePoints)
+                Spacer(minLength: 4)
+                if stepCount >= 2 || hasInner {
+                    Button {
+                        VectorExporter.exportAnimationMovieMP4(
+                            vm: vm,
+                            includeInner: vm.playbackMode != .loadStepsOnly,
+                            innerOnly: vm.playbackMode == .innerOnly,
+                            composite: true
+                        )
+                    } label: {
+                        Label("Movie (.mp4)", systemImage: "film")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .fixedSize()
+                    .disabled(vm.isExporting || !canExportMovie)
+                    .help("Export H.264 .mp4 animation covering the selected timeline (load steps + inner minimizations if saved)")
+                }
+                if !vm.innerRecords.isEmpty {
+                    Button("Inner CSV") { VectorExporter.exportInnerMinimizationCSV(vm: vm) }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .fixedSize()
+                }
+                if stepCount >= 2 || hasInner {
+                    Button("Save Images…") {
+                        VectorExporter.exportAllAnimationImagesFolder(vm: vm, includeInner: vm.playbackMode != .loadStepsOnly, composite: false)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .fixedSize()
+                    .disabled(vm.isExporting || !canExportMovie)
+                }
+            }
+
+            // Medium tier: segmented timeline picker + compact Clips menu
+            HStack(spacing: 8) {
+                timelineSourceControl(stepCount: stepCount, hasInner: hasInner, segmented: true, segWidth: 204)
+                timelineTransportControls(timelineEntries: timelineEntries, activeIdx: activeIdx, sliderMinWidth: 50)
+                timelineEscapeMenu(escapePoints: escapePoints)
+                Spacer(minLength: 4)
+                timelineClipsMenu(stepCount: stepCount, hasInner: hasInner, canExportMovie: canExportMovie)
+            }
+
+            // Narrow tier (540pt center pane): compact .menu timeline picker + compact Clips menu
+            HStack(spacing: 6) {
+                timelineSourceControl(stepCount: stepCount, hasInner: hasInner, segmented: false, segWidth: 0)
+                timelineTransportControls(timelineEntries: timelineEntries, activeIdx: activeIdx, sliderMinWidth: 48)
+                timelineEscapeMenu(escapePoints: escapePoints)
+                Spacer(minLength: 2)
+                timelineClipsMenu(stepCount: stepCount, hasInner: hasInner, canExportMovie: canExportMovie)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .frame(minWidth: 0, idealWidth: 0, maxWidth: .infinity)
+        .background(Color(nsColor: .windowBackgroundColor).opacity(0.7))
     }
 
     private func makeTopologyEvolutionRunner(solvedEll: Double) -> @MainActor (Double) async -> [CrackTopologyEvolutionPoint2D] {

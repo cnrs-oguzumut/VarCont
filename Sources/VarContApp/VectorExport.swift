@@ -539,7 +539,7 @@ public enum VectorExporter {
         let geom: MeshGeometry = {
             if let pre = precomputedGeometry,
                pre.id == expectedGeomID,
-               pre.triPositions.count == renderSnap.elementCount * 6 {
+               pre.triPositions.count == renderSnap.triangleVertexCount {
                 return pre
             }
             return Field2DMeshBuilder.buildGeometry(for: renderSnap, filmOutlineSource: filmOutlineSource)

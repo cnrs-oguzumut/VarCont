@@ -382,7 +382,28 @@ public enum BranchExporter {
                 lines.reserveCapacity(nV + 1)
                 var nodalOrient = [Double](repeating: 0.0, count: hasGrainOrient ? nV : 0)
                 var nodalMod = [Double](repeating: 0.0, count: hasGrainMod ? nV : 0)
-                if (hasGrainOrient || hasGrainMod), let quads = snapshot.quadIndices {
+                if (hasGrainOrient || hasGrainMod), let tris = snapshot.triIndices {
+                    var counts = [Int](repeating: 0, count: nV)
+                    let nE = tris.count / 3
+                    for e in 0..<nE {
+                        let base = 3 * e
+                        let oVal = (hasGrainOrient && e < grainOrients.count) ? grainOrients[e] : 0.0
+                        let mVal = (hasGrainMod && e < grainMods.count) ? grainMods[e] : 0.0
+                        for c in 0..<3 {
+                            let nd = Int(tris[base + c])
+                            if nd >= 0 && nd < nV {
+                                if hasGrainOrient { nodalOrient[nd] += oVal }
+                                if hasGrainMod { nodalMod[nd] += mVal }
+                                counts[nd] += 1
+                            }
+                        }
+                    }
+                    for nd in 0..<nV where counts[nd] > 1 {
+                        let inv = 1.0 / Double(counts[nd])
+                        if hasGrainOrient { nodalOrient[nd] *= inv }
+                        if hasGrainMod { nodalMod[nd] *= inv }
+                    }
+                } else if (hasGrainOrient || hasGrainMod), let quads = snapshot.quadIndices {
                     var counts = [Int](repeating: 0, count: nV)
                     let nE = quads.count / 4
                     for e in 0..<nE {

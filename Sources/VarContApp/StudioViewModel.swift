@@ -64,6 +64,31 @@ public enum DiagramLayoutMode: String, CaseIterable, Identifiable, Sendable, Cod
     }
 }
 
+public enum SidebarInspectorTab: String, CaseIterable, Identifiable, Sendable {
+    case physics
+    case mesh
+    case solver
+    case output
+
+    public var id: String { rawValue }
+    public var title: String {
+        switch self {
+        case .physics: return "Physics"
+        case .mesh: return "Mesh"
+        case .solver: return "Solver"
+        case .output: return "Output"
+        }
+    }
+    public var icon: String {
+        switch self {
+        case .physics: return "function"
+        case .mesh: return "square.grid.2x2"
+        case .solver: return "bolt.fill"
+        case .output: return "waveform.path.ecg"
+        }
+    }
+}
+
 public struct NamedParameterItem: Identifiable, Equatable, Sendable, Codable {
     public let id: UUID
     public var name: String
@@ -371,6 +396,8 @@ public final class StudioViewModel {
     public var pfMeshJitter: Double = 0.0
     public var pfLastMeshJitter: Double = 0.15
     public var pfMeshJitterSeed: Int = 12345
+    public var pfElementTopology: ElementTopology2D = .q1Quad
+    public var pfTriRefinementRatio: Double = 3.0
     public var pfSolverMode: PhaseFieldSolverMode = .continuation
     public var pfLBFGSBackend: PhaseFieldLBFGSBackend = PhaseFieldLBFGSBackend.isWolfeBackendAvailable ? .wolfeMTM : .nativeSwift
     public var pfLBFGSPreconditioner: PhaseFieldPreconditionerKind = .adaptiveBlockSPD
@@ -522,6 +549,7 @@ public final class StudioViewModel {
     public var showLeftInspector: Bool = true
     public var showRightInspector: Bool = true
     public var showAdvancedContinuation: Bool = false
+    public var sidebarTab: SidebarInspectorTab = .physics
     public var rightInspectorTab: Int = 0
     public var activeSheet: ActiveStudioSheet? = nil
     public var pendingSheet: ActiveStudioSheet? = nil
@@ -880,7 +908,8 @@ public final class StudioViewModel {
                 "gbSnap": "\(pfUsePolycrystal && pfPolycrystalSnapMeshToGB)"
             ]
             if let pfInspect = activeModel as? any PhaseField2DInspectable {
-                meshInfo["elements"] = "\(pfInspect.mesh.quadIndices.count / 4)"
+                meshInfo["elements"] = "\(pfInspect.mesh.elementCount)"
+                meshInfo["elementTopology"] = pfInspect.mesh.elementTopology.rawValue
                 meshInfo["nodes"] = "\(pfInspect.mesh.nNodes)"
                 meshInfo["structured"] = "\(pfInspect.mesh.isStructured)"
             }
@@ -1581,7 +1610,11 @@ public final class StudioViewModel {
             pfCubicTextureF: pfCubicTextureF,
             pfCubicAngleDeg: pfCubicAngleDeg,
             pfPolycrystal: currentPolycrystalConfig,
-            pfGeometry: pfGeometry,
+            pfGeometry: {
+                var g = pfGeometry
+                if pfUseOutOfPlane { g.elementTopology = .q1Quad }
+                return g
+            }(),
             pfGc: pfGc,
             pfUseGcDisorder: pfUseGcDisorder,
             pfGcDisorderSigma: pfGcDisorderSigma,
@@ -1630,6 +1663,8 @@ public final class StudioViewModel {
             pfMeshJitter: pfMeshJitter,
             pfLastMeshJitter: pfLastMeshJitter,
             pfMeshJitterSeed: pfMeshJitterSeed,
+            pfElementTopology: pfUseOutOfPlane ? .q1Quad : (pfGeometry.enabled ? pfGeometry.elementTopology : pfElementTopology),
+            pfTriRefinementRatio: pfGeometry.enabled ? pfGeometry.triRefinementRatio : pfTriRefinementRatio,
             pfSolverMode: pfSolverMode,
             pfLBFGSBackend: pfLBFGSBackend,
             pfLBFGSPreconditioner: pfLBFGSPreconditioner,
@@ -1822,6 +1857,12 @@ public final class StudioViewModel {
         pfLastMeshJitter = c.pfLastMeshJitter
         let legacyDefaultJitterSeed = (c.useElasticFoundation && c.pfUseBilayerSubstrate && c.pfGeometry?.enabled != true) ? 42 : 12345
         pfMeshJitterSeed = c.pfMeshJitterSeed ?? legacyDefaultJitterSeed
+        let effTopo: ElementTopology2D = pfUseOutOfPlane ? .q1Quad : ((c.pfGeometry?.enabled == true ? c.pfGeometry?.elementTopology : c.pfElementTopology) ?? .q1Quad)
+        let effRatio: Double = (c.pfGeometry?.enabled == true ? c.pfGeometry?.triRefinementRatio : c.pfTriRefinementRatio) ?? 3.0
+        pfElementTopology = effTopo
+        pfTriRefinementRatio = effRatio
+        pfGeometry.elementTopology = effTopo
+        pfGeometry.triRefinementRatio = effRatio
         savedStudioToggleState = nil
         pfSolverMode = c.pfSolverMode
         pfLBFGSBackend = c.pfLBFGSBackend
@@ -2207,7 +2248,8 @@ public final class StudioViewModel {
             }
         }
         if let pfModel = rebuiltModel as? any PhaseField2DInspectable {
-            field2DShowWireframe = (pfModel.mesh.quadIndices.count / 4) <= 3600
+            let wfCap = pfModel.mesh.isTriangular ? 7200 : 3600
+            field2DShowWireframe = pfModel.mesh.elementCount <= wfCap
         }
 
         if let br = newTree.branches.first, let lastPt = br.points.last {
@@ -2380,6 +2422,8 @@ public final class StudioViewModel {
         pfPolycrystalSeed = polyDef.seed
         pfPolycrystalSnapMeshToGB = polyDef.snapMeshToGB
         pfGeometry = MacroscopicGeometryConfig2D()
+        pfElementTopology = .q1Quad
+        pfTriRefinementRatio = 3.0
         pfUseMeshJitter = false
         pfMeshJitter = 0.0
         pfMeshJitterSeed = 12345
@@ -3912,11 +3956,15 @@ public final class StudioViewModel {
         cancelSolve()
         conicInspection = nil
         loadedSweepRunID = nil
-        guard let model = buildModel() else {
-            statusText = formulaError ?? "Invalid model configuration."
+        let runConfigRaw = captureModelConfig()
+        let (normalizedCfg, validationErr) = runConfigRaw.normalizedAndValidateFormulas()
+        if let validationErr {
+            formulaError = validationErr
+            statusText = validationErr
             return
         }
-        let runConfig = captureModelConfig()
+        formulaError = nil
+        let runConfig = normalizedCfg
         #if VARCONT_DIRECT_LICENSING
         guard DirectLicenseManager.shared.consumeFreeRunIfNeeded() else {
             statusText = "Free trial limit reached (5 of 5 runs used) — activate a license to continue."
@@ -3930,20 +3978,21 @@ public final class StudioViewModel {
         expOpts.innerFrameStride = strideVal
         expOpts.emitLiveInnerStates = pfLiveInnerPreview
 
-        let isLBFGS2D = (formulation == .phaseField2D && pfSolverMode == .quasiStaticLBFGS)
+        let isLBFGS2D = (runConfig.formulation == .phaseField2D && runConfig.pfSolverMode == .quasiStaticLBFGS)
         let isLBFGS1DElastic = (is1DElasticMode && oneDSolverMode == .quasiStaticLBFGS)
         let isLBFGS1DPF = (formulation == .phaseField1D && effectivePF1DSolverMode == .quasiStaticLBFGS)
         let isLBFGSMode = isLBFGS2D || isLBFGS1DElastic || isLBFGS1DPF
+        let livePreviewEnabled = pfLiveInnerPreview
         let lbfgsOpts = runConfig.buildLBFGSOptions(
             expOpts: expOpts,
             forceCPU: false,
             recordInner: pfRecordInnerSteps,
-            livePreview: pfLiveInnerPreview
+            livePreview: livePreviewEnabled
         )
         let oneDLBFGSOpts = runConfig.buildOneDLBFGSOptions(
             expOpts: expOpts,
             recordInner: pfRecordInnerSteps,
-            livePreview: pfLiveInnerPreview
+            livePreview: livePreviewEnabled
         )
         solveGeneration &+= 1
         let gen = solveGeneration
@@ -3959,51 +4008,9 @@ public final class StudioViewModel {
         inspection.hovered = nil
         inspection.pinned = nil
 
-        if pfLiveInnerPreview {
-            if let pfModel = model as? any PhaseField2DInspectable {
-                // Prepare live streaming workspace right away so curves & 2D fields animate live as steps solve
-                lastSolvedConfig = runConfig
-                activeModel = pfModel
-                activeContinuationOptions = expOpts.continuation
-                activeFormulation = pfModel.formulation
-                activeParamLabel = pfModel.parameterLabel
-                activeNe = pfModel.referenceElementCount
-                field2DShowWireframe = (pfModel.mesh.quadIndices.count / 4) <= 3600
-                let liveMuStart: Double = (pfModel is BucklingFracture2DModel && expOpts.continuation.muMax <= 0.0 && expOpts.continuation.muMin < 0.0)
-                    ? expOpts.continuation.muMax
-                    : expOpts.continuation.muMin
-                let z0 = pfModel.homogeneousState(mu: liveMuStart)
-                liveInnerSnapshot = pfModel.spatialSnapshot(wFree: z0, mu: liveMuStart)
-                let liveLabel: String = {
-                    if let buck = pfModel as? BucklingFracture2DModel {
-                        return buck.bilayer != nil ? "Live 8-DOF FvK+MITC4" : "Live 6-DOF FvK+MITC4"
-                    }
-                    if pfModel is BilayerFracture2DModel {
-                        return isLBFGSMode ? "Live 5-DOF Bilayer L-BFGS" : "Live 5-DOF Bilayer PDAS"
-                    }
-                    return isLBFGSMode ? "Live Quasi-Static L-BFGS" : "Live Irreversible Evolution"
-                }()
-                tree = BifurcationTree(branches: [Branch(label: liveLabel, depth: 1, modeN: 1, sign: 1, muStart: liveMuStart)])
-            } else if model is PhaseField1DModel || model is any VariationalModel1D {
-                lastSolvedConfig = runConfig
-                activeModel = model
-                activeContinuationOptions = expOpts.continuation
-                activeFormulation = model.formulation
-                activeParamLabel = model.parameterLabel
-                activeNe = model.referenceElementCount
-                let mu0 = (formulation == .phaseField1D) ? (oneDLBFGSOpts.sweepDirection == .reverse ? oneDLBFGSOpts.muEnd : oneDLBFGSOpts.muStart) : expOpts.continuation.muMin
-                let z0 = model.homogeneousState(mu: mu0)
-                liveInnerSnapshot = model.spatialSnapshot(wFree: z0, mu: mu0)
-                let liveLabel = (model is PhaseField1DModel)
-                    ? (isLBFGSMode ? "Live 1D Fracture L-BFGS" : "Live 1D PDAS Evolution")
-                    : "Live 1D L-BFGS"
-                tree = BifurcationTree(branches: [Branch(label: liveLabel, depth: 1, modeN: 1, sign: 1, muStart: mu0)])
-            }
-        }
-
         isSolving = true
-        progressFraction = 0.02
-        statusText = isLBFGSMode ? "Starting Quasi-Static L-BFGS..." : "Starting VarCont continuation..."
+        progressFraction = 0.01
+        statusText = "Building finite-element mesh & operators…"
 
         let throttleLock = NSLock()
         nonisolated(unsafe) var lastPush = Date.distantPast
@@ -4022,122 +4029,161 @@ public final class StudioViewModel {
             }
         }
 
-        var innerCallback: (@Sendable (InnerStepLiveEvent) -> Void)? = nil
-        if pfLiveInnerPreview, let pfModel = model as? any PhaseField2DInspectable {
-            let nElems = pfModel.mesh.quadIndices.count / 4
-            let liveInterval: TimeInterval = nElems > 65_536 ? 0.85 : (nElems > 16_384 ? 0.28 : 0.06)
-            let liveLock = NSLock()
-            nonisolated(unsafe) var lastLiveEmit = Date.distantPast
-            innerCallback = { [weak self] (ev: InnerStepLiveEvent) in
-                let isMilestone = (ev.completedBranchPoint != nil)
-                liveLock.lock()
-                let now = Date()
-                let shouldEmit = isMilestone || now.timeIntervalSince(lastLiveEmit) >= liveInterval
-                if shouldEmit { lastLiveEmit = now }
-                liveLock.unlock()
-                guard shouldEmit else { return }
-
-                let computedSnap: FieldSnapshot2D?
-                if nElems <= 262_144, let z = ev.zFree, z.count == pfModel.nFreeDOFs {
-                    computedSnap = pfModel.fieldSnapshot2D(
-                        zFree: z,
-                        mu: ev.record.mu,
-                        nodalSubstrateSlip: ev.substrateSlip,
-                        nodalSubstratePlasticStrain: ev.substratePlasticStrain,
-                        nodalSubstrateVonMises: ev.substrateVonMises
-                    )
-                } else if isMilestone, nElems <= 262_144, let bp = ev.completedBranchPoint, bp.w.count == pfModel.nFreeDOFs {
-                    computedSnap = pfModel.fieldSnapshot2D(
-                        zFree: bp.w,
-                        mu: bp.mu,
-                        nodalSubstrateSlip: bp.substrateSlip,
-                        nodalSubstratePlasticStrain: bp.substratePlasticStrain,
-                        nodalSubstrateVonMises: bp.substrateVonMises
-                    )
-                } else {
-                    computedSnap = nil
+        solveTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let built = normalizedCfg.buildModel()
+            guard !Task.isCancelled else { return }
+            guard let model = built.model else {
+                let errText = built.formulaError ?? "Invalid model configuration."
+                await MainActor.run { [weak self] in
+                    guard let self, self.solveGeneration == gen else { return }
+                    self.isSolving = false
+                    self.progressFraction = 0.0
+                    self.formulaError = built.formulaError
+                    self.statusText = errText
                 }
-                let rec = ev.record
-                let completedBP = ev.completedBranchPoint
-                let patchedIdx = ev.patchedPointIndex
-                Task { @MainActor [weak self] in
-                    guard let self, self.solveGeneration == gen, self.isSolving else { return }
-                    self.liveInnerRecord = rec
-                    if let computedSnap {
-                        self.liveInnerSnapshot = .field2D(computedSnap)
+                return
+            }
+            let effectiveConfig = built.normalized
+
+            var innerCallback: (@Sendable (InnerStepLiveEvent) -> Void)? = nil
+            if livePreviewEnabled, let pfModel = model as? any PhaseField2DInspectable {
+                let nElems = pfModel.mesh.elementCount
+                let liveInterval: TimeInterval = nElems > 65_536 ? 0.85 : (nElems > 16_384 ? 0.28 : 0.06)
+                let liveLock = NSLock()
+                nonisolated(unsafe) var lastLiveEmit = Date.distantPast
+                innerCallback = { [weak self] (ev: InnerStepLiveEvent) in
+                    let isMilestone = (ev.completedBranchPoint != nil)
+                    liveLock.lock()
+                    let now = Date()
+                    let shouldEmit = isMilestone || now.timeIntervalSince(lastLiveEmit) >= liveInterval
+                    if shouldEmit { lastLiveEmit = now }
+                    liveLock.unlock()
+                    guard shouldEmit else { return }
+
+                    let computedSnap: FieldSnapshot2D?
+                    if nElems <= 262_144, let z = ev.zFree, z.count == pfModel.nFreeDOFs {
+                        computedSnap = pfModel.fieldSnapshot2D(
+                            zFree: z,
+                            mu: ev.record.mu,
+                            nodalSubstrateSlip: ev.substrateSlip,
+                            nodalSubstratePlasticStrain: ev.substratePlasticStrain,
+                            nodalSubstrateVonMises: ev.substrateVonMises
+                        )
+                    } else if isMilestone, nElems <= 262_144, let bp = ev.completedBranchPoint, bp.w.count == pfModel.nFreeDOFs {
+                        computedSnap = pfModel.fieldSnapshot2D(
+                            zFree: bp.w,
+                            mu: bp.mu,
+                            nodalSubstrateSlip: bp.substrateSlip,
+                            nodalSubstratePlasticStrain: bp.substratePlasticStrain,
+                            nodalSubstrateVonMises: bp.substrateVonMises
+                        )
+                    } else {
+                        computedSnap = nil
                     }
-                    if let completedBP {
-                        if let pIdx = patchedIdx, !self.tree.branches.isEmpty, pIdx >= 0, pIdx < self.tree.branches[0].points.count {
-                            self.tree.branches[0].points[pIdx] = completedBP
-                            if let curPin = self.inspection.pinned, curPin.pointIndex == pIdx {
+                    let rec = ev.record
+                    let completedBP = ev.completedBranchPoint
+                    let patchedIdx = ev.patchedPointIndex
+                    Task { @MainActor [weak self] in
+                        guard let self, self.solveGeneration == gen, self.isSolving else { return }
+                        self.liveInnerRecord = rec
+                        if let computedSnap {
+                            self.liveInnerSnapshot = .field2D(computedSnap)
+                        }
+                        if let completedBP {
+                            if let pIdx = patchedIdx, !self.tree.branches.isEmpty, pIdx >= 0, pIdx < self.tree.branches[0].points.count {
+                                self.tree.branches[0].points[pIdx] = completedBP
+                                if let curPin = self.inspection.pinned, curPin.pointIndex == pIdx {
+                                    self.inspection.pinned = HoverInspectionState.Target(
+                                        branchID: curPin.branchID,
+                                        branchLabel: curPin.branchLabel,
+                                        pointIndex: pIdx,
+                                        point: completedBP,
+                                        colorIndex: curPin.colorIndex
+                                    )
+                                }
+                            } else {
+                                if self.tree.branches.isEmpty {
+                                    self.tree.branches.append(Branch(label: "Live Evolution", depth: 1, modeN: 1, sign: 1, muStart: completedBP.mu))
+                                }
+                                self.tree.branches[0].points.append(completedBP)
                                 self.inspection.pinned = HoverInspectionState.Target(
-                                    branchID: curPin.branchID,
-                                    branchLabel: curPin.branchLabel,
-                                    pointIndex: pIdx,
+                                    branchID: self.tree.branches[0].id,
+                                    branchLabel: self.tree.branches[0].label,
+                                    pointIndex: max(0, self.tree.branches[0].points.count - 1),
                                     point: completedBP,
-                                    colorIndex: curPin.colorIndex
+                                    colorIndex: 0
                                 )
                             }
+                        }
+                    }
+                }
+            }
+
+            var oneDLiveCallback: (@Sendable (Branch, InnerIterationRecord?, InnerMinimizationFrame?) -> Void)? = nil
+            var pdas1DLiveCallback: (@Sendable (BifurcationTree) -> Void)? = nil
+            if livePreviewEnabled {
+                let live1DLock = NSLock()
+                nonisolated(unsafe) var last1DLiveEmit = Date.distantPast
+                let muMinDefault = expOpts.continuation.muMin
+                oneDLiveCallback = { [weak self] (br: Branch, rec: InnerIterationRecord?, optFrame: InnerMinimizationFrame?) in
+                    let isMilestone = (rec == nil)
+                    live1DLock.lock()
+                    let now = Date()
+                    let shouldEmit = isMilestone || now.timeIntervalSince(last1DLiveEmit) >= 0.06
+                    if shouldEmit { last1DLiveEmit = now }
+                    live1DLock.unlock()
+                    guard shouldEmit else { return }
+
+                    let optZ = optFrame?.zFree ?? br.points.last?.w
+                    let optMu = rec?.mu ?? br.points.last?.mu ?? muMinDefault
+                    var snap: SpatialSnapshot? = nil
+                    if let z = optZ, z.count == model.nFreeDOFs {
+                        if let pf1D = model as? PhaseField1DModel {
+                            let slip = optFrame?.substrateSlip ?? br.points.last?.substrateSlip
+                            let subP = optFrame?.substratePlasticStrain ?? br.points.last?.substratePlasticStrain
+                            snap = .profile1D(pf1D.nodalProfile(wFree: z, mu: optMu, nodalSlip: slip, nodalSubPlastic: subP))
                         } else {
+                            snap = model.spatialSnapshot(wFree: z, mu: optMu)
+                        }
+                    }
+                    let lastBP = isMilestone ? br.points.last : nil
+                    let brLabel = br.label
+                    Task { @MainActor [weak self] in
+                        guard let self, self.solveGeneration == gen, self.isSolving else { return }
+                        if let rec { self.liveInnerRecord = rec }
+                        if let snap { self.liveInnerSnapshot = snap }
+                        if let lastBP {
                             if self.tree.branches.isEmpty {
-                                self.tree.branches.append(Branch(label: "Live Evolution", depth: 1, modeN: 1, sign: 1, muStart: completedBP.mu))
+                                self.tree.branches.append(Branch(label: brLabel, depth: 1, modeN: 1, sign: 1, muStart: lastBP.mu))
                             }
-                            self.tree.branches[0].points.append(completedBP)
+                            self.tree.branches[0].points.append(lastBP)
                             self.inspection.pinned = HoverInspectionState.Target(
                                 branchID: self.tree.branches[0].id,
                                 branchLabel: self.tree.branches[0].label,
                                 pointIndex: max(0, self.tree.branches[0].points.count - 1),
-                                point: completedBP,
+                                point: lastBP,
                                 colorIndex: 0
                             )
                         }
                     }
                 }
-            }
-        }
 
-        var oneDLiveCallback: (@Sendable (Branch, InnerIterationRecord?, InnerMinimizationFrame?) -> Void)? = nil
-        var pdas1DLiveCallback: (@Sendable (BifurcationTree) -> Void)? = nil
-        if pfLiveInnerPreview {
-            let live1DLock = NSLock()
-            nonisolated(unsafe) var last1DLiveEmit = Date.distantPast
-            let muMinDefault = expOpts.continuation.muMin
-            oneDLiveCallback = { [weak self] (br: Branch, rec: InnerIterationRecord?, optFrame: InnerMinimizationFrame?) in
-                let isMilestone = (rec == nil)
-                live1DLock.lock()
-                let now = Date()
-                let shouldEmit = isMilestone || now.timeIntervalSince(last1DLiveEmit) >= 0.06
-                if shouldEmit { last1DLiveEmit = now }
-                live1DLock.unlock()
-                guard shouldEmit else { return }
-
-                let optZ = optFrame?.zFree ?? br.points.last?.w
-                let optMu = rec?.mu ?? br.points.last?.mu ?? muMinDefault
-                var snap: SpatialSnapshot? = nil
-                if let z = optZ, z.count == model.nFreeDOFs {
-                    if let pf1D = model as? PhaseField1DModel {
-                        let slip = optFrame?.substrateSlip ?? br.points.last?.substrateSlip
-                        let subP = optFrame?.substratePlasticStrain ?? br.points.last?.substratePlasticStrain
-                        snap = .profile1D(pf1D.nodalProfile(wFree: z, mu: optMu, nodalSlip: slip, nodalSubPlastic: subP))
-                    } else {
-                        snap = model.spatialSnapshot(wFree: z, mu: optMu)
+                pdas1DLiveCallback = { [weak self] (liveTree: BifurcationTree) in
+                    guard let br = liveTree.branches.first, let lastBP = br.points.last else { return }
+                    let snap: SpatialSnapshot? = (model as? PhaseField1DModel).map { pf1D in
+                        .profile1D(pf1D.nodalProfile(
+                            wFree: lastBP.w, mu: lastBP.mu,
+                            nodalSlip: lastBP.substrateSlip, nodalSubPlastic: lastBP.substratePlasticStrain
+                        ))
                     }
-                }
-                let lastBP = isMilestone ? br.points.last : nil
-                let brLabel = br.label
-                Task { @MainActor [weak self] in
-                    guard let self, self.solveGeneration == gen, self.isSolving else { return }
-                    if let rec { self.liveInnerRecord = rec }
-                    if let snap { self.liveInnerSnapshot = snap }
-                    if let lastBP {
-                        if self.tree.branches.isEmpty {
-                            self.tree.branches.append(Branch(label: brLabel, depth: 1, modeN: 1, sign: 1, muStart: lastBP.mu))
-                        }
-                        self.tree.branches[0].points.append(lastBP)
+                    Task { @MainActor [weak self] in
+                        guard let self, self.solveGeneration == gen, self.isSolving else { return }
+                        self.tree = liveTree
+                        if let snap { self.liveInnerSnapshot = snap }
                         self.inspection.pinned = HoverInspectionState.Target(
-                            branchID: self.tree.branches[0].id,
-                            branchLabel: self.tree.branches[0].label,
-                            pointIndex: max(0, self.tree.branches[0].points.count - 1),
+                            branchID: br.id,
+                            branchLabel: br.label,
+                            pointIndex: max(0, br.points.count - 1),
                             point: lastBP,
                             colorIndex: 0
                         )
@@ -4145,30 +4191,82 @@ public final class StudioViewModel {
                 }
             }
 
-            pdas1DLiveCallback = { [weak self] (liveTree: BifurcationTree) in
-                guard let br = liveTree.branches.first, let lastBP = br.points.last else { return }
-                let snap: SpatialSnapshot? = (model as? PhaseField1DModel).map { pf1D in
-                    .profile1D(pf1D.nodalProfile(
-                        wFree: lastBP.w, mu: lastBP.mu,
-                        nodalSlip: lastBP.substrateSlip, nodalSubPlastic: lastBP.substratePlasticStrain
-                    ))
+            if livePreviewEnabled {
+                guard !Task.isCancelled else { return }
+                if let pfModel = model as? any PhaseField2DInspectable {
+                    let liveMuStart: Double = (pfModel is BucklingFracture2DModel && expOpts.continuation.muMax <= 0.0 && expOpts.continuation.muMin < 0.0)
+                        ? expOpts.continuation.muMax
+                        : expOpts.continuation.muMin
+                    let z0 = pfModel.homogeneousState(mu: liveMuStart)
+                    let initSnap = pfModel.spatialSnapshot(wFree: z0, mu: liveMuStart)
+                    let wfCap = pfModel.mesh.isTriangular ? 7200 : 3600
+                    let initWF = pfModel.mesh.elementCount <= wfCap
+                    let liveLabel: String = {
+                        if let buck = pfModel as? BucklingFracture2DModel {
+                            return buck.bilayer != nil ? "Live 8-DOF FvK+MITC4" : "Live 6-DOF FvK+MITC4"
+                        }
+                        if pfModel is BilayerFracture2DModel {
+                            return isLBFGSMode ? "Live 5-DOF Bilayer L-BFGS" : "Live 5-DOF Bilayer PDAS"
+                        }
+                        return isLBFGSMode ? "Live Quasi-Static L-BFGS" : "Live Irreversible Evolution"
+                    }()
+                    let shouldRun = await MainActor.run { [weak self] () -> Bool in
+                        guard let self, self.solveGeneration == gen, self.isSolving else { return false }
+                        self.lastSolvedConfig = effectiveConfig
+                        self.activeModel = pfModel
+                        self.activeContinuationOptions = expOpts.continuation
+                        self.activeFormulation = pfModel.formulation
+                        self.activeParamLabel = pfModel.parameterLabel
+                        self.activeNe = pfModel.referenceElementCount
+                        self.field2DShowWireframe = initWF
+                        self.liveInnerSnapshot = initSnap
+                        self.tree = BifurcationTree(branches: [Branch(label: liveLabel, depth: 1, modeN: 1, sign: 1, muStart: liveMuStart)])
+                        self.progressFraction = 0.02
+                        self.statusText = isLBFGSMode ? "Starting Quasi-Static L-BFGS..." : "Starting VarCont continuation..."
+                        return true
+                    }
+                    guard shouldRun, !Task.isCancelled else { return }
+                } else if model is PhaseField1DModel || model is any VariationalModel1D {
+                    let mu0 = (effectiveConfig.formulation == .phaseField1D) ? (oneDLBFGSOpts.sweepDirection == .reverse ? oneDLBFGSOpts.muEnd : oneDLBFGSOpts.muStart) : expOpts.continuation.muMin
+                    let z0 = model.homogeneousState(mu: mu0)
+                    let initSnap = model.spatialSnapshot(wFree: z0, mu: mu0)
+                    let liveLabel = (model is PhaseField1DModel)
+                        ? (isLBFGSMode ? "Live 1D Fracture L-BFGS" : "Live 1D PDAS Evolution")
+                        : "Live 1D L-BFGS"
+                    let shouldRun = await MainActor.run { [weak self] () -> Bool in
+                        guard let self, self.solveGeneration == gen, self.isSolving else { return false }
+                        self.lastSolvedConfig = effectiveConfig
+                        self.activeModel = model
+                        self.activeContinuationOptions = expOpts.continuation
+                        self.activeFormulation = model.formulation
+                        self.activeParamLabel = model.parameterLabel
+                        self.activeNe = model.referenceElementCount
+                        self.liveInnerSnapshot = initSnap
+                        self.tree = BifurcationTree(branches: [Branch(label: liveLabel, depth: 1, modeN: 1, sign: 1, muStart: mu0)])
+                        self.progressFraction = 0.02
+                        self.statusText = isLBFGSMode ? "Starting Quasi-Static L-BFGS..." : "Starting VarCont continuation..."
+                        return true
+                    }
+                    guard shouldRun, !Task.isCancelled else { return }
+                } else {
+                    let shouldRun = await MainActor.run { [weak self] () -> Bool in
+                        guard let self, self.solveGeneration == gen, self.isSolving else { return false }
+                        self.progressFraction = 0.02
+                        self.statusText = isLBFGSMode ? "Starting Quasi-Static L-BFGS..." : "Starting VarCont continuation..."
+                        return true
+                    }
+                    guard shouldRun, !Task.isCancelled else { return }
                 }
-                Task { @MainActor [weak self] in
-                    guard let self, self.solveGeneration == gen, self.isSolving else { return }
-                    self.tree = liveTree
-                    if let snap { self.liveInnerSnapshot = snap }
-                    self.inspection.pinned = HoverInspectionState.Target(
-                        branchID: br.id,
-                        branchLabel: br.label,
-                        pointIndex: max(0, br.points.count - 1),
-                        point: lastBP,
-                        colorIndex: 0
-                    )
+            } else {
+                let shouldRun = await MainActor.run { [weak self] () -> Bool in
+                    guard let self, self.solveGeneration == gen, self.isSolving else { return false }
+                    self.progressFraction = 0.02
+                    self.statusText = isLBFGSMode ? "Starting Quasi-Static L-BFGS..." : "Starting VarCont continuation..."
+                    return true
                 }
+                guard shouldRun, !Task.isCancelled else { return }
             }
-        }
 
-        solveTask = Task.detached(priority: .userInitiated) { [weak self] in
             let resultTree: BifurcationTree
             var lbfgsSummary: String? = nil
             var recordedRecs: [InnerIterationRecord] = []
@@ -4287,7 +4385,7 @@ public final class StudioViewModel {
             await MainActor.run { [weak self] in
                 guard let self, self.solveGeneration == gen else { return }
                 // Commit model metadata, tree, and inspection state atomically so mesh DOFs always match!
-                self.lastSolvedConfig = runConfig
+                self.lastSolvedConfig = effectiveConfig
                 self.activeModel = model
                 self.activeContinuationOptions = expOpts.continuation
                 self.activeFormulation = model.formulation
@@ -4306,7 +4404,8 @@ public final class StudioViewModel {
                     }
                 }
                 if let pfModel = model as? any PhaseField2DInspectable {
-                    self.field2DShowWireframe = (pfModel.mesh.quadIndices.count / 4) <= 3600
+                    let wfCap = pfModel.mesh.isTriangular ? 7200 : 3600
+                    self.field2DShowWireframe = pfModel.mesh.elementCount <= wfCap
                 }
                 self.hiddenBranchIDs.removeAll()
                 self.inspection.hovered = nil
@@ -4355,6 +4454,7 @@ public final class StudioViewModel {
         inspection.pinned = nil
         if isSolving {
             isSolving = false
+            progressFraction = 0.0
             statusText = "Cancelled"
         }
     }

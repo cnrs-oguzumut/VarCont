@@ -28,3 +28,9 @@ git push origin release/1.0 appstore/v1.0.1-b1
 - Preserve native `minos 14.0` / `sdk 14.0` / `Runtime Version=14.0.0` with `LC_CODE_SIGNATURE` as the final load command (never rewrite headers with `vtool`).
 - Notarize and staple `VarCont.app` directly (`notarytool` + `stapler`) **before** copying with `ditto` into an **`HFS+`** DMG, then sign, notarize, and staple the DMG container.
 - Do not attach App-Sandbox-only entitlements (`com.apple.security.network.client`, `com.apple.security.files.user-selected.read-write`) to non-sandboxed Hardened Runtime Developer ID builds.
+
+## 5. Automatic Plan & Implementation Review (`varcont-review`)
+- **Always activate and follow the `varcont-review` skill** (`.agents/skills/varcont-review/SKILL.md`) automatically in two situations without waiting for the user to ask:
+  1. **Planning:** Whenever the user asks for a plan (`/plan` or any multi-file feature/architecture plan), run an independent read-only plan review before finalizing the plan or starting implementation.
+  2. **Implementation:** Immediately after finishing any nontrivial code implementation (core math/FEM/GPU/solver, persistence, or app UI), run the dual-lane read-only review/fix loop and re-verify fixes with the same reviewer subagent(s) before declaring done, committing, merging, or releasing.
+- Skip only for pure Q&A, trivial 1–2 line edits, or when the user explicitly asks to skip review.

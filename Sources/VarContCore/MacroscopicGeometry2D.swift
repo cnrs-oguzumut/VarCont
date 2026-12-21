@@ -334,6 +334,15 @@ public struct MacroscopicGeometryConfig2D: Codable, Sendable, Equatable {
     public var bilayerMode: BilayerGeometryMode
     public var snapBoundaryToSDF: Bool
     public var sdfSmoothPasses: Int
+    public var elementTopology: ElementTopology2D
+    public var triRefinementRatio: Double
+    public var triGradingRate: Double
+    public var triRefineCrackTips: Bool
+    public var triRefineCutouts: Bool
+    public var triRefineCurvedBoundaries: Bool
+    public var triRefineGrainBoundaries: Bool
+    public var triSmoothPasses: Int
+    public var refinementZones: [RefinementZone2D]
 
     public init(
         enabled: Bool = false,
@@ -366,7 +375,16 @@ public struct MacroscopicGeometryConfig2D: Codable, Sendable, Equatable {
         filmBCRules: [GeometryBCRule2D] = [],
         bilayerMode: BilayerGeometryMode = .patternedFilmOnContinuousSubstrate,
         snapBoundaryToSDF: Bool = true,
-        sdfSmoothPasses: Int = 4
+        sdfSmoothPasses: Int = 4,
+        elementTopology: ElementTopology2D = .q1Quad,
+        triRefinementRatio: Double = 3.0,
+        triGradingRate: Double = 1.35,
+        triRefineCrackTips: Bool = true,
+        triRefineCutouts: Bool = true,
+        triRefineCurvedBoundaries: Bool = true,
+        triRefineGrainBoundaries: Bool = true,
+        triSmoothPasses: Int = 6,
+        refinementZones: [RefinementZone2D] = []
     ) {
         self.enabled = enabled
         self.preset = preset
@@ -389,6 +407,15 @@ public struct MacroscopicGeometryConfig2D: Codable, Sendable, Equatable {
         self.bilayerMode = bilayerMode
         self.snapBoundaryToSDF = snapBoundaryToSDF
         self.sdfSmoothPasses = sdfSmoothPasses
+        self.elementTopology = elementTopology
+        self.triRefinementRatio = triRefinementRatio
+        self.triGradingRate = triGradingRate
+        self.triRefineCrackTips = triRefineCrackTips
+        self.triRefineCutouts = triRefineCutouts
+        self.triRefineCurvedBoundaries = triRefineCurvedBoundaries
+        self.triRefineGrainBoundaries = triRefineGrainBoundaries
+        self.triSmoothPasses = triSmoothPasses
+        self.refinementZones = refinementZones
     }
 
     enum CodingKeys: String, CodingKey {
@@ -398,6 +425,9 @@ public struct MacroscopicGeometryConfig2D: Codable, Sendable, Equatable {
         case diskRadius, polygonVertices, cutouts, preCracks, bcRules
         case filmBCMode, filmBCRules
         case bilayerMode, snapBoundaryToSDF, sdfSmoothPasses
+        case elementTopology, triRefinementRatio, triGradingRate
+        case triRefineCrackTips, triRefineCutouts, triRefineCurvedBoundaries, triRefineGrainBoundaries
+        case triSmoothPasses, refinementZones
     }
 
     public init(from decoder: Decoder) throws {
@@ -427,6 +457,15 @@ public struct MacroscopicGeometryConfig2D: Codable, Sendable, Equatable {
         filmBCRules = try c.decodeIfPresent([GeometryBCRule2D].self, forKey: .filmBCRules) ?? []
         snapBoundaryToSDF = try c.decodeIfPresent(Bool.self, forKey: .snapBoundaryToSDF) ?? true
         sdfSmoothPasses = try c.decodeIfPresent(Int.self, forKey: .sdfSmoothPasses) ?? 4
+        elementTopology = try c.decodeIfPresent(ElementTopology2D.self, forKey: .elementTopology) ?? .q1Quad
+        triRefinementRatio = try c.decodeIfPresent(Double.self, forKey: .triRefinementRatio) ?? 3.0
+        triGradingRate = try c.decodeIfPresent(Double.self, forKey: .triGradingRate) ?? 1.35
+        triRefineCrackTips = try c.decodeIfPresent(Bool.self, forKey: .triRefineCrackTips) ?? true
+        triRefineCutouts = try c.decodeIfPresent(Bool.self, forKey: .triRefineCutouts) ?? true
+        triRefineCurvedBoundaries = try c.decodeIfPresent(Bool.self, forKey: .triRefineCurvedBoundaries) ?? true
+        triRefineGrainBoundaries = try c.decodeIfPresent(Bool.self, forKey: .triRefineGrainBoundaries) ?? true
+        triSmoothPasses = try c.decodeIfPresent(Int.self, forKey: .triSmoothPasses) ?? 6
+        refinementZones = try c.decodeIfPresent([RefinementZone2D].self, forKey: .refinementZones) ?? []
     }
 
     /// Build a standard preset configuration with sensible continuum cutouts, cracks, and BCs.
@@ -596,6 +635,22 @@ public struct MacroscopicGeometryConfig2D: Codable, Sendable, Equatable {
         h.combine(bilayerMode)
         h.combine(snapBoundaryToSDF)
         h.combine(sdfSmoothPasses)
+        h.combine(elementTopology)
+        h.combine(triRefinementRatio.bitPattern)
+        h.combine(triGradingRate.bitPattern)
+        h.combine(triRefineCrackTips)
+        h.combine(triRefineCutouts)
+        h.combine(triRefineCurvedBoundaries)
+        h.combine(triRefineGrainBoundaries)
+        h.combine(triSmoothPasses)
+        h.combine(refinementZones.count)
+        for z in refinementZones {
+            h.combine(z.enabled); h.combine(z.kind)
+            h.combine(z.cx.bitPattern); h.combine(z.cy.bitPattern)
+            h.combine(z.width.bitPattern); h.combine(z.height.bitPattern)
+            h.combine(z.radius.bitPattern); h.combine(z.angleDeg.bitPattern)
+            h.combine(z.refinementRatio.bitPattern)
+        }
         return String(UInt64(bitPattern: Int64(h.finalize())), radix: 16)
     }
 }
@@ -630,7 +685,7 @@ extension MacroscopicGeometryConfig2D {
         return (0.0, 0.0)
     }
 
-    private func baseOuterSignedDistance(x: Double, y: Double, lx: Double, ly: Double) -> Double {
+    func baseOuterSignedDistance(x: Double, y: Double, lx: Double, ly: Double) -> Double {
         let cx = 0.5 * lx
         let cy = 0.5 * ly
         let minL = min(lx, ly)
@@ -698,7 +753,7 @@ extension MacroscopicGeometryConfig2D {
         }
     }
 
-    private func cutoutSignedDistance(_ cut: GeometryCutout2D, x: Double, y: Double, lx: Double, ly: Double) -> Double {
+    func cutoutSignedDistance(_ cut: GeometryCutout2D, x: Double, y: Double, lx: Double, ly: Double) -> Double {
         let pxCenter = cut.cx * lx
         let pyCenter = cut.cy * ly
         let minL = min(lx, ly)
@@ -832,6 +887,7 @@ public struct MacroscopicMeshBuildResult: Sendable {
     public let elementCount: Int
     public let vertexCount: Int
     public let minDetJRatio: Double
+    public let triQuality: TriMeshQualityStats?
 
     public init(
         mesh: QuadMesh2D,
@@ -845,7 +901,8 @@ public struct MacroscopicMeshBuildResult: Sendable {
         subU0_2: [Double]? = nil,
         elementCount: Int,
         vertexCount: Int,
-        minDetJRatio: Double
+        minDetJRatio: Double,
+        triQuality: TriMeshQualityStats? = nil
     ) {
         self.mesh = mesh
         self.pinnedDamageNodes = pinnedDamageNodes
@@ -859,6 +916,7 @@ public struct MacroscopicMeshBuildResult: Sendable {
         self.elementCount = elementCount
         self.vertexCount = vertexCount
         self.minDetJRatio = minDetJRatio
+        self.triQuality = triQuality
     }
 }
 
@@ -872,6 +930,7 @@ public struct MacroscopicBilayerBuildResult: Sendable {
     public let bcRuleMatchedCounts: [Int]
     public let filmBCRuleMatchedCounts: [Int]
     public let minDetJRatio: Double
+    public let triQuality: TriMeshQualityStats?
 
     public init(
         filmMesh: QuadMesh2D,
@@ -881,7 +940,8 @@ public struct MacroscopicBilayerBuildResult: Sendable {
         fixedWzNodes: [Bool],
         bcRuleMatchedCounts: [Int] = [],
         filmBCRuleMatchedCounts: [Int] = [],
-        minDetJRatio: Double
+        minDetJRatio: Double,
+        triQuality: TriMeshQualityStats? = nil
     ) {
         self.filmMesh = filmMesh
         self.subMesh = subMesh
@@ -891,6 +951,7 @@ public struct MacroscopicBilayerBuildResult: Sendable {
         self.bcRuleMatchedCounts = bcRuleMatchedCounts
         self.filmBCRuleMatchedCounts = filmBCRuleMatchedCounts
         self.minDetJRatio = minDetJRatio
+        self.triQuality = triQuality
     }
 }
 
@@ -912,6 +973,13 @@ public enum MacroscopicQuadMesher2D {
         meshJitterSeed: UInt64 = 12345,
         polycrystalConfig: PolycrystalConfig2D? = nil
     ) -> MacroscopicMeshBuildResult {
+        if config.elementTopology == .p1Tri {
+            return TriangularMesher2D.buildSingleLayer(
+                config: config, nx: nx, ny: ny, lx: lx, ly: ly,
+                pinRigidModesIfUnconstrained: pinRigidModesIfUnconstrained,
+                hasSubstrate: hasSubstrate, polycrystalConfig: polycrystalConfig
+            )
+        }
         let safeNx = max(4, nx)
         let safeNy = max(4, ny)
         let safeLx = max(0.05, lx.isFinite ? lx : 1.0)
@@ -1137,6 +1205,13 @@ public enum MacroscopicQuadMesher2D {
         meshJitterSeed: UInt64 = 12345,
         polycrystalConfig: PolycrystalConfig2D? = nil
     ) -> MacroscopicBilayerBuildResult {
+        if config.elementTopology == .p1Tri {
+            return TriangularMesher2D.buildBilayer(
+                config: config, nx: nx, ny: ny, lx: lx, ly: ly,
+                pinRigidModesIfUnconstrained: pinRigidModesIfUnconstrained,
+                polycrystalConfig: polycrystalConfig
+            )
+        }
         let safeNx = max(4, nx)
         let safeNy = max(4, ny)
         let safeLx = max(0.05, lx.isFinite ? lx : 1.0)
@@ -2209,7 +2284,7 @@ public enum MacroscopicQuadMesher2D {
         )
     }
 
-    private static func collectDamagePinNodes(
+    static func collectDamagePinNodes(
         config: MacroscopicGeometryConfig2D,
         lx: Double,
         ly: Double,
@@ -2238,7 +2313,7 @@ public enum MacroscopicQuadMesher2D {
 
     // MARK: - BC Evaluation & Harmonic Lifting
 
-    private static func evaluateBCRules(
+    static func evaluateBCRules(
         rules: [GeometryBCRule2D],
         nodeX: [Double],
         nodeY: [Double],
@@ -2340,6 +2415,177 @@ public enum MacroscopicQuadMesher2D {
             }
         }
         return (fixU1, fixU2, fixWz, g1, g2, matchedCounts)
+    }
+
+    static func collectBoundaryNodeSet(tris: [(Int, Int, Int)]) -> Set<Int> {
+        var edgeCounts: [UInt64: (Int, Int, Int)] = [:]
+        edgeCounts.reserveCapacity(tris.count * 2)
+        for t in tris {
+            let cs = [(t.0, t.1), (t.1, t.2), (t.2, t.0)]
+            for (u, v) in cs {
+                let lo = min(u, v), hi = max(u, v)
+                let key = (UInt64(UInt32(lo)) << 32) | UInt64(UInt32(hi))
+                if let prev = edgeCounts[key] {
+                    edgeCounts[key] = (prev.0, prev.1, prev.2 + 1)
+                } else {
+                    edgeCounts[key] = (u, v, 1)
+                }
+            }
+        }
+        var bdy = Set<Int>()
+        for (_, info) in edgeCounts where info.2 == 1 {
+            bdy.insert(info.0)
+            bdy.insert(info.1)
+        }
+        return bdy
+    }
+
+    static func solveHarmonicLiftingTris(
+        nodeX: [Double],
+        nodeY: [Double],
+        tris: [(Int, Int, Int)],
+        fixed: [Bool],
+        prescribed: [Double]
+    ) -> [Double] {
+        let nNodes = nodeX.count
+        var u0 = prescribed
+        var freeIdx = [Int](repeating: -1, count: nNodes)
+        var nFree = 0
+        var fixedCount = 0
+        var hasNonZero = false
+        for nd in 0..<nNodes {
+            if fixed[nd] {
+                fixedCount += 1
+                if abs(prescribed[nd]) > 1e-15 { hasNonZero = true }
+            } else {
+                freeIdx[nd] = nFree
+                nFree += 1
+            }
+        }
+        if nFree == 0 || fixedCount == 0 || !hasNonZero {
+            if fixedCount == 0 { return [Double](repeating: 0.0, count: nNodes) }
+            return u0
+        }
+
+        var colSets = Array(repeating: Set<Int>(), count: nFree)
+        for t in tris {
+            let ns = [t.0, t.1, t.2]
+            for i in 0..<3 {
+                let fi = freeIdx[ns[i]]
+                guard fi >= 0 else { continue }
+                for j in 0..<3 {
+                    let fj = freeIdx[ns[j]]
+                    if fj >= 0 && fj <= fi { colSets[fi].insert(fj) }
+                }
+            }
+        }
+        let pat = SparseSymmetricPattern(n: nFree, upperColumnRows: colSets.map { Array($0) })
+        var vals = [Double](repeating: 0.0, count: pat.nnz)
+        var rhs = [Double](repeating: 0.0, count: nFree)
+
+        for t in tris {
+            let ns = [t.0, t.1, t.2]
+            let x0 = nodeX[ns[0]], y0 = nodeY[ns[0]]
+            let x1 = nodeX[ns[1]], y1 = nodeY[ns[1]]
+            let x2 = nodeX[ns[2]], y2 = nodeY[ns[2]]
+            let twiceA = max(1e-18, abs((x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)))
+            let inv2A = 1.0 / twiceA
+            let area = 0.5 * twiceA
+            let gx = [(y1 - y2) * inv2A, (y2 - y0) * inv2A, (y0 - y1) * inv2A]
+            let gy = [(x2 - x1) * inv2A, (x0 - x2) * inv2A, (x1 - x0) * inv2A]
+            for a in 0..<3 {
+                let fa = freeIdx[ns[a]]
+                guard fa >= 0 else { continue }
+                for b in 0..<3 {
+                    let ke = area * (gx[a] * gx[b] + gy[a] * gy[b])
+                    let fb = freeIdx[ns[b]]
+                    if fb >= 0 {
+                        if fa <= fb, let p = pat.entryIndex(row: fa, col: fb) { vals[p] += ke }
+                    } else {
+                        rhs[fa] -= ke * prescribed[ns[b]]
+                    }
+                }
+            }
+        }
+        var maxD = 1.0
+        for p in pat.diagOffsets {
+            let av = abs(vals[p])
+            if av > maxD { maxD = av }
+        }
+        let reg = 1e-13 * maxD
+        for p in pat.diagOffsets { vals[p] += reg }
+        let chol = SparseCholeskyFactor(matrix: SparseSymmetricCSC(pattern: pat, values: vals))
+        let freeSol = chol.solve(rhs)
+        for nd in 0..<nNodes {
+            let fi = freeIdx[nd]
+            if fi >= 0 {
+                let val = freeSol[fi]
+                u0[nd] = val.isFinite ? val : 0.0
+            } else if !u0[nd].isFinite {
+                u0[nd] = 0.0
+            }
+        }
+        return u0
+    }
+
+    static func resolveFilmMeshBCsTris(
+        config: MacroscopicGeometryConfig2D,
+        filmNodeX: [Double],
+        filmNodeY: [Double],
+        filmTris: [(Int, Int, Int)],
+        filmBdyNodes: Set<Int>,
+        mappedSubFixU1: [Bool],
+        mappedSubFixU2: [Bool],
+        mappedSubFixWz: [Bool],
+        mappedSubU0_1: [Double],
+        mappedSubU0_2: [Double],
+        lx: Double,
+        ly: Double,
+        hx: Double,
+        hy: Double
+    ) -> (
+        fixU1: [Bool],
+        fixU2: [Bool],
+        fixWz: [Bool],
+        u0_1: [Double],
+        u0_2: [Double],
+        deltaU0_1: [Double]?,
+        deltaU0_2: [Double]?,
+        matchedCounts: [Int]
+    ) {
+        let n = filmNodeX.count
+        switch config.filmBCMode {
+        case .freeEdges:
+            let noFix = [Bool](repeating: false, count: n)
+            return (noFix, noFix, noFix, mappedSubU0_1, mappedSubU0_2, nil, nil, [])
+        case .matchSubstrate:
+            return (mappedSubFixU1, mappedSubFixU2, mappedSubFixWz, mappedSubU0_1, mappedSubU0_2, nil, nil, [])
+        case .custom:
+            let filmBCs = evaluateBCRules(
+                rules: config.filmBCRules, nodeX: filmNodeX, nodeY: filmNodeY, bdyNodes: filmBdyNodes,
+                lx: lx, ly: ly, hx: hx, hy: hy
+            )
+            let hasU1 = filmBCs.fixU1.contains(true)
+            let hasU2 = filmBCs.fixU2.contains(true)
+            let filmU0_1 = hasU1
+                ? solveHarmonicLiftingTris(nodeX: filmNodeX, nodeY: filmNodeY, tris: filmTris, fixed: filmBCs.fixU1, prescribed: filmBCs.g1)
+                : mappedSubU0_1
+            let filmU0_2 = hasU2
+                ? solveHarmonicLiftingTris(nodeX: filmNodeX, nodeY: filmNodeY, tris: filmTris, fixed: filmBCs.fixU2, prescribed: filmBCs.g2)
+                : mappedSubU0_2
+            var du1 = [Double](repeating: 0.0, count: n)
+            var du2 = [Double](repeating: 0.0, count: n)
+            var maxAbsDelta = 0.0
+            for i in 0..<n {
+                let d1 = filmU0_1[i] - mappedSubU0_1[i]
+                let d2 = filmU0_2[i] - mappedSubU0_2[i]
+                du1[i] = d1; du2[i] = d2
+                let m = max(abs(d1), abs(d2))
+                if m > maxAbsDelta { maxAbsDelta = m }
+            }
+            let useDelta = maxAbsDelta > 1e-14
+            return (filmBCs.fixU1, filmBCs.fixU2, filmBCs.fixWz, filmU0_1, filmU0_2, useDelta ? du1 : nil, useDelta ? du2 : nil, filmBCs.matchedCounts)
+        }
     }
 
     private static func solveHarmonicLifting(
